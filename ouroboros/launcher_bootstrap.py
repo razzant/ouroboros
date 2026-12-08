@@ -898,7 +898,7 @@ PANIC_CARRIED_ENV = "OUROBOROS_PANIC_CARRIED"  # a lifecycle's carried Panic mar
 def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_lock: Callable[[], None],
                          acquire_lock: Callable[[], bool], before_release: Callable[[], None],
                          on_failure: Callable[[], None], desktop: bool, macos: bool, cancelled=lambda: False,
-                         windowed: Callable[..., bool] | None = None, carried: dict | None = None) -> None:
+                         windowed: Callable[..., bool] | None = None, carried: dict | None = None) -> str:
     """Hand off to compatible managed source; keep the shell on probe or spawn refusal.
 
     macOS selects its signed entry and probes imports/protocol with plain Python before
@@ -911,6 +911,8 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     A successor that starts and then fails is not a spawn refusal; no retry state is kept.
     ``carried``: a running lifecycle's Panic mark (``carried_panic_input``), handed on so the successor's starts
     stay automatic: its owner's own input is not a new Panic, and no other is bypassed (``handed_panic_input``).
+    That mark is read again (``standing_panic``) after the import probe, right before any teardown, exec or spawn:
+    a Panic standing then returns its verdict with the shell untouched, for the caller's Panic exit (#5015).
     """
     from ouroboros.platform_layer import IS_WINDOWS, inherited_console_kwargs
 
@@ -920,7 +922,7 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
             context, desktop=desktop, python=(find_embedded_python(context.bundle_dir, macos=macos)
                 if entry is not None or frozen else context.embedded_python),
             require_macos_entry=entry is not None):
-        return  # old/rollback source or a missing dependency must not lose the working shell
+        return ""  # old/rollback source or a missing dependency must not lose the working shell
     handoff = source_handoff_argv(argv, keep_runtime_venv=entry is not None)
     if frozen:
         handoff += ["--seed-bundle", str(context.bundle_dir)]
@@ -935,7 +937,11 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     env = embedded_python_env(context.data_dir, {**os.environ, LAUNCHER_HANDOFF_ENV: "1", **(
         {} if carried is None else {PANIC_CARRIED_ENV: json.dumps(carried)})})
     if cancelled():
-        return
+        return ""
+    standing = ""
+
+    def check() -> str:  # without a mark, the successor takes its own at its first start
+        return "" if carried is None else standing_panic(context.data_dir, carried, context.log, cancelled)
 
     def recover() -> None:  # a definite refusal after unlock
         if acquire_lock():
@@ -948,8 +954,8 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
         released = False
 
         def replace() -> None:  # Stop is checked again after unlock, Panic's claim included
-            nonlocal released
-            if source_handoff.begin(cancelled):
+            nonlocal released, standing
+            if not (standing := check()) and source_handoff.begin(cancelled):
                 before_release()
                 release_lock()
                 released = True
@@ -965,14 +971,16 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
             context.log.error("The checkout's launcher did not start", exc_info=True)
         if released:  # a refusal before teardown leaves this shell as it was
             recover()
-        return
+        return standing
+    if standing := check():
+        return standing
     before_release()
     release_lock()
     try:
         if cancelled():
             if acquire_lock():
                 on_failure()
-            return  # the Panic owner must finish even if another launcher took the lock
+            return ""  # the Panic owner must finish even if another launcher took the lock
         from ouroboros.server_control import _windows_restart_handoff
 
         # Use the direct-restart parent handle/stdio contract. A current source
@@ -980,7 +988,7 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
         # imports/runs, but cannot guarantee this pre-Popen-return stop boundary.
         with _windows_restart_handoff(env, context.log) as (_, inheritance):
             if not source_handoff.begin(cancelled):
-                return
+                return ""
             successor = None
             try:
                 successor = subprocess.Popen(command, env=env, **inherited_console_kwargs(),
@@ -990,8 +998,9 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     except Exception:
         context.log.error("The checkout's launcher did not start", exc_info=True)
         recover()
-        return
+        return ""
     source_handoff.leave(0, cancelled)  # no atexit release over the successor's PID lock
+    return ""
 
 
 def source_launcher_importable(context: BootstrapContext, *, desktop: bool, python: str | None = None,
@@ -1049,36 +1058,49 @@ def automatic_launch_allowed(intent: str, data_dir: pathlib.Path, log: Any, carr
     return True
 
 
-def standing_panic(data_dir: pathlib.Path, carried: dict, log: Any) -> str:
+def standing_panic(data_dir: pathlib.Path, carried: dict, log: Any,
+                   stopping: Callable[[], bool] = lambda: False) -> str:
     """What stops a lifecycle's automatic start: ``"panic"`` for an unreceived Panic input other than ``carried``
-    (an accepted Panic whose server died before its exit code 99 included); ``"unreadable"`` for an input that one
-    short re-read cannot read either: fail closed, as for Panic, though no installation sweep follows it; else
-    ``""`` (none, received or carried). One rule for every gate: ``installation_stop.panic_input`` (#5015)."""
-    from ouroboros.installation_stop import panic_input, panic_received
+    (an accepted Panic whose server died before its exit code 99 included); ``"unreadable"`` when the input or the
+    receipt that would name it (``receipt_names``, strict) stays unreadable after one short re-read: unknown, so
+    fail closed, as for Panic, though no installation sweep follows it; else ``""`` (none, received or carried).
+    ``""`` too while ``stopping()``, checked before each read and after them: a Quit or this launcher's own Panic
+    owns the exit, and no read or re-read delays it. One rule for every gate: ``installation_stop.panic_input``. The
+    reads carry no deadline: local files, as every gate reads them (#5015)."""
+    from ouroboros.installation_stop import panic_input, receipt_names
 
     for retry in (False, True):
+        if stopping():
+            return ""
         try:
             identity = panic_input(data_dir)
+            standing = bool(identity) and identity != carried and not receipt_names(data_dir, identity)
             break
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, ValueError):
             if retry:
-                log.error("Panic input unreadable after a re-read: no automatic start (fail closed).", exc_info=True)
-                return "unreadable"
-            time.sleep(0.25)  # a passing error (an antivirus scan, a network share) is not a Panic
-    return "panic" if identity and identity != carried and not panic_received(data_dir, identity) else ""
+                log.error("Panic input or receipt unreadable after a re-read: no automatic start (fail closed).",
+                          exc_info=True)
+                return "" if stopping() else "unreadable"
+            time.sleep(0.25)  # a passing error (an antivirus scan, a network share, a replaced state file) is no Panic
+    return "panic" if standing and not stopping() else ""
 
 
 def carried_panic_input(intent: str, data_dir: pathlib.Path) -> dict:
     """The Panic input an owner's start takes to its first generation ({} for an automatic start or none):
-    the lifecycle's later starts are automatic and stop at any other (``standing_panic``)."""
+    the lifecycle's later starts are automatic and stop at any other (``standing_panic``). One short re-read, as
+    there; an input still unreadable is carried as none, so a later start stops at it once it reads (fail closed)."""
     if intent == "automatic":
         return {}
     from ouroboros.installation_stop import panic_input
 
-    try:
-        return panic_input(data_dir)
-    except (OSError, UnicodeError):
-        return {}
+    for retry in (False, True):
+        try:
+            return panic_input(data_dir)
+        except (OSError, UnicodeError):
+            if retry:
+                return {}
+            time.sleep(0.25)
+    return {}
 
 
 def handed_panic_input() -> dict | None:

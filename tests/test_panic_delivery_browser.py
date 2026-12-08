@@ -80,7 +80,7 @@ def test_real_controls_bridge_first_offline_failure_and_no_successor_replay(pani
             msg = json.loads(raw)
             messages.append({'generation': generation, 'frame': msg})
             if msg.get('cmd') == '/panic':
-                socket.send(json.dumps({'type': 'panic_accepted'}))
+                socket.send(json.dumps({'type': 'panic_accepted', 'persisted': True}))  # saved (#5015)
         socket.on_message(received)
     page.route('**/api/state', lambda r: r.fulfill(json={
         'supervisor_ready': True, 'active_chat_activities': [], 'projects': [], 'sha': ''}))

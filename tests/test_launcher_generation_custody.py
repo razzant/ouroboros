@@ -13,6 +13,7 @@ historical v7.6.0 parser accepts it.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -310,7 +311,8 @@ def _lifecycle(launcher, monkeypatch, generations, events, *, intent="owner"):
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
     monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
     monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: events.append("tray"))
-    monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda **kw: events.append(("orphans", kw["reason"])))
+    monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda **kw: events.append(
+        ("orphans", kw["reason"], *(() if kw.get("ports", True) else ("no ports",)))))
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: events.append(("own", reason)))
     monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: events.append("lock"))
     monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
@@ -333,18 +335,179 @@ def test_panic_saved_by_a_generation_that_died_before_99_is_classified_before_an
     assert events == ["cleanup", "start", ("retire", True), *_PANIC_EXIT]
 
 
-def test_an_unreadable_input_closes_the_launcher_without_an_installation_sweep(launcher_root, monkeypatch):
-    """#5015 R1(c), O5: an input no re-read can read is fail closed (no restart), but it is no evidence of a Panic:
-    the launcher closes acting on its own record only, no installation sweep or orphan discovery."""
+_UNKNOWN_CLOSE = ["tray", ("orphans", "panic_input_unreadable", "no ports"), "lock"]
+
+
+@pytest.mark.parametrize("unreadable", ["input", "receipt"])
+def test_an_unreadable_input_closes_the_launcher_without_an_installation_sweep(launcher_root, monkeypatch, unreadable):
+    """#5015 R1(c), O5, R1/A3, R3: an input, or the receipt that would name it, that no re-read can read is fail
+    closed (no restart), but it is no evidence of a Panic: the launcher closes with a window close's finalizer for
+    its own recorded processes, no installation census and no listener on a recorded port. An unreadable receipt is
+    unknown, never "not received" (that took the installation sweep)."""
+    from ouroboros.installation_stop import write_panic_input
+
     launcher, data = launcher_root
     events = []
-    flag = data / "state/panic_stop.flag"
-    _lifecycle(launcher, monkeypatch, [_Generation(1, flag.mkdir)], events)  # present, and no read gives its bytes
+    flag, receipt = data / "state/panic_stop.flag", data / "state/state.json"
+
+    def dies():  # present, and no read gives its bytes
+        if unreadable == "input":
+            flag.mkdir()
+        else:
+            write_panic_input(data)
+            receipt.mkdir()
+
+    _lifecycle(launcher, monkeypatch, [_Generation(1, dies)], events)
     with pytest.raises(SystemExit) as exited:
         launcher.agent_lifecycle_loop(1)
-    assert exited.value.code == 0 and flag.is_dir()
-    assert events == ["cleanup", "start", ("sleep", 0.25), ("retire", False), "tray",
-                      ("own", "panic_input_unreadable"), "lock"]
+    assert exited.value.code == 0 and (flag if unreadable == "input" else receipt).is_dir()
+    assert events == ["cleanup", "start", ("sleep", 0.25), ("retire", False), *_UNKNOWN_CLOSE]
+
+
+def test_the_unknown_close_stops_recorded_companions_and_sweeps_no_port(launcher_root, monkeypatch):
+    """#5015 R3: the close over an input or receipt it cannot read runs the finalizer a window close runs for this
+    installation's own recorded processes (its server record, recorded companion PIDs, its own children), not
+    only the record ``_retire_agent`` already unlinked; no census, and no listener on a recorded port is killed."""
+    import multiprocessing
+
+    from ouroboros import platform_layer
+
+    launcher, data = launcher_root
+    companions = {"bridge": {"pid": 424242, "ports": [45678]}}
+    (data / "state/extension_companions.json").write_text(json.dumps(companions), encoding="utf-8")
+    events = []
+    monkeypatch.setattr(launcher, "_shutdown_event", threading.Event())
+    monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: events.append("tray"))
+    monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: events.append(("own", reason)))
+    monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: events.append(("pid", pid)))  # nothing signalled
+    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: events.append(("port", port)))
+    monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
+    monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: events.append("lock"))
+    monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    with pytest.raises(SystemExit) as exited:
+        launcher._panic_exit(False)
+    assert exited.value.code == 0 and launcher._shutdown_event.is_set()
+    assert events == ["tray", ("own", "panic_input_unreadable"), ("pid", 424242), "lock"]
+
+
+def test_an_owners_quit_reads_no_panic_input(launcher_root, monkeypatch):
+    """#5015 N-4a: a Quit (or this launcher's own Panic) owns the exit once the latch is set: the generation's exit
+    reads no Panic input, so no re-read delays it and an input it could not read takes no Panic close over it."""
+    launcher, data = launcher_root
+    events = []
+
+    def quit_():
+        (data / "state/panic_stop.flag").mkdir()  # a read would fail, and wait for its re-read
+        launcher._shutdown_event.set()
+
+    _lifecycle(launcher, monkeypatch, [_Generation(0, quit_)], events)
+    launcher.agent_lifecycle_loop(1)
+    assert events == ["cleanup", "start", ("retire",)]
+
+
+@pytest.mark.parametrize("cleanup", ["resolved", "unresolved", "raising"])
+def test_a_later_start_checks_panic_before_its_cleanup(launcher_root, monkeypatch, cleanup):
+    """#5015 W3: every later start reads Panic before its cleanup, and again before each retry of a cleanup that
+    stays unresolved or fails: a Panic saved meanwhile takes the whole Panic exit, never one more cleanup, start or
+    retry. A failing cleanup is unresolved, never a dead lifecycle thread."""
+    from ouroboros.installation_stop import write_panic_input
+
+    launcher, data = launcher_root
+    real_cleanup = launcher._pre_generation_cleanup
+    events, calls = [], []
+    _lifecycle(launcher, monkeypatch, [_Generation(1)], events)
+    pauses = 1 if cleanup == "resolved" else 2  # the crash pause, then the unresolved cleanup's retry pause
+
+    def sleep(seconds):
+        events.append(("sleep", seconds))
+        if seconds == 3 and events.count(("sleep", 3)) == pauses:
+            write_panic_input(data)  # a Panic saved while this launcher waits
+
+    def recorded(reason):
+        calls.append(reason)
+        events.append(("own", reason))
+        if len(calls) > pauses:
+            pytest.fail("a cleanup after the Panic input")
+        if len(calls) == 1 or cleanup == "resolved":
+            return []
+        if cleanup == "raising":
+            raise OSError("server record unreadable")
+        return [4242]
+
+    monkeypatch.setattr(launcher, "_pre_generation_cleanup", real_cleanup)
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", recorded)
+    monkeypatch.setattr(launcher, "_reap_same_install_strays", lambda reason: [])
+    monkeypatch.setattr(launcher.time, "sleep", sleep)
+    with pytest.raises(SystemExit) as exited:
+        launcher.agent_lifecycle_loop(1)
+    retry = [] if cleanup == "resolved" else [("own", "startup"), ("sleep", 3)]
+    assert exited.value.code == 0
+    assert events == [("own", "startup"), "start", ("retire",), ("sleep", 2), ("sleep", 3), *retry, *_PANIC_EXIT]
+
+
+def test_a_received_input_that_still_stands_lets_a_crash_restart_without_a_sweep(launcher_root, monkeypatch):
+    """#5015 R2: an input the receipt names that could not be emptied (here a second link) is no Panic: an
+    automatic start goes ahead, an ordinary crash restarts, and nothing sweeps the installation."""
+    from ouroboros.installation_stop import PANIC_RECEIPT, panic_input, write_panic_input
+
+    launcher, data = launcher_root
+    flag = data / "state/panic_stop.flag"
+    write_panic_input(data)
+    os.link(flag, data / "state/second-link")  # emptying refuses a file with another link
+    (data / "state/state.json").write_text(json.dumps({PANIC_RECEIPT: panic_input(data)}), encoding="utf-8")
+    events = []
+    _lifecycle(launcher, monkeypatch, [_Generation(1), _Generation(0, lambda: launcher._shutdown_event.set())],
+               events, intent="automatic")
+    launcher.agent_lifecycle_loop(1)
+    assert events == ["cleanup", "start", ("retire",), ("sleep", 2), ("sleep", 3), "cleanup", "start", ("retire",)]
+    assert flag.read_bytes() == b"panic"
+
+
+def test_the_owners_mark_survives_a_passing_read_error(launcher_root, monkeypatch):
+    """#5015 Carbon 2b: the owner's start takes its own input as its mark through one short re-read, so a passing
+    read error does not turn that input into a Panic after the first crash. An error that persists carries no mark
+    (fail closed: a later start then stops at the input once it reads)."""
+    from ouroboros import installation_stop
+    from ouroboros.installation_stop import write_panic_input
+
+    launcher, data = launcher_root
+    write_panic_input(data)  # the owner starts over a Panic
+    real, failing = installation_stop.panic_input, [1]
+
+    def flaky(root):
+        if failing:
+            failing.pop()
+            raise PermissionError("held by a scan")
+        return real(root)
+
+    monkeypatch.setattr(installation_stop, "panic_input", flaky)
+    events = []
+    _lifecycle(launcher, monkeypatch, [_Generation(1), _Generation(0, lambda: launcher._shutdown_event.set())],
+               events)
+    launcher.agent_lifecycle_loop(1)
+    assert events == ["cleanup", ("sleep", 0.25), "start", ("retire",), ("sleep", 2), ("sleep", 3),
+                      "cleanup", "start", ("retire",)]
+
+
+def test_a_handed_mark_lets_its_owners_input_start_and_stops_at_another(launcher_root, monkeypatch):
+    """#5015 N-2: the lifecycle takes the mark ``main()`` read off the environment as an argument (it touches no
+    environment): its owner's input starts, any other input takes the Panic exit before the first cleanup."""
+    from ouroboros.installation_stop import panic_input, write_panic_input
+
+    launcher, data = launcher_root
+    write_panic_input(data)
+    owners = panic_input(data)
+    events = []
+    _lifecycle(launcher, monkeypatch, [_Generation(0, lambda: launcher._shutdown_event.set())], events)
+    launcher.agent_lifecycle_loop(1, owners)
+    assert events == ["cleanup", "start", ("retire",)]
+    write_panic_input(data)  # a new input: a new file at the name
+    events.clear()
+    _lifecycle(launcher, monkeypatch, [], events)
+    with pytest.raises(SystemExit) as exited:
+        launcher.agent_lifecycle_loop(1, owners)
+    assert exited.value.code == 0 and events == _PANIC_EXIT
 
 
 def test_a_passing_read_error_is_read_again_and_the_crash_restart_proceeds(launcher_root, monkeypatch):
@@ -405,6 +568,88 @@ def test_a_source_handoff_rechecks_panic_and_hands_on_the_owners_mark(launcher_r
     done = _PANIC_EXIT if panic_during_install else [("exec", owners)]
     assert events == ["cleanup", "start", ("retire",), ("sleep", 2), "install", *done]
     assert exited.value.code == (0 if panic_during_install else "replaced")
+
+
+@pytest.mark.parametrize("verdict", ["", "panic", "unreadable"])
+def test_the_handoff_takes_the_panic_exit_its_post_probe_recheck_returns(launcher_root, monkeypatch, verdict):
+    """#5015 W3: the source handoff reads the handed mark again after its import probe (``exec_source_launcher``)
+    and returns its verdict with the shell untouched; the launcher then takes the matching Panic exit, never a
+    successor and never a silent return into a next generation."""
+    launcher, _data = launcher_root
+    exits, handed = [], []
+    monkeypatch.setattr(launcher, "_bootstrap_context", lambda: None)
+    monkeypatch.setattr(launcher, "exec_source_launcher",
+                        lambda context, argv, **kw: handed.append(kw["carried"]) or verdict)
+    monkeypatch.setattr(launcher, "_panic_exit", lambda sweep=True: exits.append(sweep))
+    launcher._exec_source_launcher(carried={"inode": 1})
+    assert handed == [{"inode": 1}] and exits == {"": [], "panic": [True], "unreadable": [False]}[verdict]
+
+
+class _Booted(Exception):
+    """``check_git``: ``main()`` reached its bootstrap."""
+
+
+def _main_until_bootstrap(launcher, monkeypatch, data, check_git):
+    """``launcher.main`` for an external UI up to its bootstrap (``check_git``): no lock, atexit hook or window."""
+    import atexit
+
+    monkeypatch.setattr(atexit, "register", lambda *a, **kw: None)
+    monkeypatch.setattr(atexit, "unregister", lambda *a, **kw: None)
+    for name in ("_headless", "_external_ui", "_external_host_update", "_external_seed_bundle", "_launch_argv",
+                 "_launch_intent", "_runtime_venv", "EMBEDDED_PYTHON"):
+        monkeypatch.setattr(launcher, name, getattr(launcher, name))
+    for name, value in (("IS_WINDOWS", False), ("DATA_DIR", data), ("_shutdown_event", threading.Event()),
+                        ("acquire_pid_lock", lambda: True), ("release_pid_lock", lambda: None),
+                        ("check_git", check_git)):
+        monkeypatch.setattr(launcher, name, value)
+
+
+def test_main_takes_the_handed_mark_off_the_environment_before_any_child(launcher_root, monkeypatch):
+    """#5015 N-2: ``main()`` reads the handed mark off the environment first, so no child it spawns (Git, the venv,
+    bootstrap, pip, the import probe, a browser) inherits it; the lifecycle thread receives it as an argument."""
+    import inspect
+
+    from ouroboros.launcher_bootstrap import PANIC_CARRIED_ENV
+
+    launcher, data = launcher_root
+    seen = []
+
+    def check_git():  # main()'s first child, a real one, reading the environment it inherited
+        probe = f"import os; print(os.environ.get({PANIC_CARRIED_ENV!r}, '<none>'))"
+        seen.append(subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,
+                                   timeout=60).stdout.strip())
+        raise _Booted
+
+    monkeypatch.setenv(PANIC_CARRIED_ENV, json.dumps({}))
+    _main_until_bootstrap(launcher, monkeypatch, data, check_git)
+    with pytest.raises(_Booted):
+        launcher.main(["--no-ui", "--launch-intent", "owner"])
+    assert seen == ["<none>"] and PANIC_CARRIED_ENV not in os.environ
+    assert "target=agent_lifecycle_loop, args=(port, handed)" in inspect.getsource(launcher.main)
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_a_handed_successor_over_a_standing_panic_exits_before_bootstrap(launcher_root, monkeypatch, unreadable):
+    """#5015 W3: a successor's argv keeps its owner's intent, so its early check alone lets it start; the handed
+    mark gates it with ``standing_panic``: a Panic standing, or an input it cannot read, takes the Panic exit before
+    bootstrap, Git, settings or the lifecycle's stray-reap discovery."""
+    from ouroboros.installation_stop import write_panic_input
+    from ouroboros.launcher_bootstrap import PANIC_CARRIED_ENV
+
+    launcher, data = launcher_root
+    if unreadable:
+        (data / "state/panic_stop.flag").mkdir()
+    else:
+        write_panic_input(data)
+    exits = []
+    monkeypatch.setattr(launcher, "_panic_exit",
+                        lambda sweep=True: exits.append(sweep) or (_ for _ in ()).throw(SystemExit(0)))
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)  # the re-read's pause
+    monkeypatch.setenv(PANIC_CARRIED_ENV, json.dumps({}))
+    _main_until_bootstrap(launcher, monkeypatch, data, lambda: pytest.fail("bootstrap after a standing Panic"))
+    with pytest.raises(SystemExit) as exited:
+        launcher.main(["--no-ui", "--launch-intent", "owner"])
+    assert exited.value.code == 0 and exits == [not unreadable]
 
 
 def _historical_parser():

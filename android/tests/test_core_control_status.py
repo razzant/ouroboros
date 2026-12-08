@@ -122,3 +122,38 @@ def test_panic_reader_failure_falls_back_to_the_file(phone, code, content, pendi
     result = status()
     assert result.returncode == 0, result.stderr
     assert ("Stopped with Panic" in result.stdout) is pending
+
+
+@pytest.mark.parametrize("reader", [None, 2], ids=["old_body", "reader_failed"])
+@pytest.mark.parametrize("kind,pending", [
+    ("absent", False), ("directory", True), ("dangling_link", True), ("unreadable", True),
+])
+def test_the_raw_read_fails_closed(phone, reader, kind, pending):
+    """#5015: only a missing entry reads as no Panic; one the raw read cannot read is Panic."""
+    state, status = phone
+    if reader is not None:
+        _entry(state, success=False)
+        base = state.parents[4]
+        module = base / "rootfs/opt/ouroboros/repo/ouroboros/installation_stop.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        (base / "bin/enter-linux").write_text(
+            '#!/bin/sh\ncase "$*" in *installation_stop.py*) exit %d;; *) exit 1;; esac\n' % reader,
+            encoding="utf-8")
+    flag = state / "panic_stop.flag"
+    if kind == "directory":
+        flag.mkdir()
+    elif kind == "dangling_link":
+        flag.symlink_to(state / "missing")
+    elif kind == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads a mode-000 file")
+        flag.write_text("panic", encoding="utf-8")
+        flag.chmod(0)
+    try:
+        result = status()
+    finally:
+        if kind == "unreadable":
+            flag.chmod(0o600)
+    assert result.returncode == 0, result.stderr
+    assert ("Stopped with Panic" in result.stdout) is pending, result.stdout

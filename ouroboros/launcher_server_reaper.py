@@ -65,12 +65,14 @@ _SETTLE_SEC = 0.05
 _CONFIRM_DEADLINE_SEC = 1.0
 
 
-def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log) -> None:
+def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, ports: bool = True) -> None:
     """Final cleanup shared by close/Panic, separate from the startup stray sweep.
 
     Journal the trigger here: stop_agent usually consumed the server row already.
     Main/Host Service listeners die with their server; companion PIDs/ports remain
     the disclosed legacy exception. Boot-time Quit never calls this cleanup.
+    ``ports=False`` (the launcher's close over a Panic input it cannot read): the
+    recorded PIDs only, no listener on a recorded port is killed (#5015).
     """
     log.info("Tearing down runtime orphans (%s)", reason)
     cleanup_recorded_server(reason)
@@ -84,7 +86,7 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log)
                     _pl.force_kill_pid(int(item.get("pid") or 0))
                 except (TypeError, ValueError, ProcessLookupError, PermissionError, OSError):
                     pass
-                for companion_port in item.get("ports") or []:
+                for companion_port in (item.get("ports") or []) if ports else []:
                     try:
                         _pl.kill_process_on_port(int(companion_port))
                     except (TypeError, ValueError, OSError):

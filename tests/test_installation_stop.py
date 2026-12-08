@@ -157,8 +157,10 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
     import pathlib
 
     from ouroboros import server_control
+    from ouroboros.consciousness import panic_blocks_wake
     from ouroboros.installation_stop import write_panic_input
-    from supervisor import queue_snapshot, worker_chat_lane
+    from supervisor import evolution_lifecycle, queue_snapshot, worker_chat_lane
+    from supervisor.evolution_lifecycle import evolution_stop_reason
     from tests.test_model_sleep import _cold_park
     from tests.test_state_authority import _prior
 
@@ -199,9 +201,12 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
         worker_chat_lane.auto_resume_after_restart()
     after = state.load_state()
     assert PANIC_RECEIPT not in after and flag.read_bytes() == b"panic" and installation_panic(tmp_path)
-    # Any unreceived input still turns the controls Off; an own Panic's stop saves them, a failed
-    # restore's kept queue stops the holds barrier first.
+    # Any unreceived input still turns the controls Off; an own Panic's stop saves them. A restore that kept the
+    # saved queue (it failed, or could not read it) makes the holds barrier stop before that write, so the stored
+    # control stays on. It is no gate then: every boot gate reads the unreceived input as Panic (#5015, Opus).
     assert after["bg_consciousness_enabled"] is (met in {"own_panic", "failed_restore", "unreadable_snapshot"})
+    monkeypatch.setitem(evolution_lifecycle._STOP_LATCH, "stopped", False)
+    assert panic_blocks_wake(tmp_path) and evolution_stop_reason({}) == "panic_flag"
     if met == "unreadable_snapshot":  # the saved queue a later publication can read and that names work is kept
         assert q.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
     assert q.persist_queue_snapshot(reason="next_start") is not False
@@ -212,6 +217,40 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
     worker_chat_lane.auto_resume_after_restart()
     assert state.load_state()[PANIC_RECEIPT] == identity and flag.read_bytes() == b""
     assert not installation_panic(tmp_path) and state.load_state()["bg_consciousness_enabled"] is False
+
+
+def test_a_received_input_that_cannot_be_emptied_lets_later_starts_resume(tmp_path, monkeypatch, caplog):
+    """#5015 R2: an input the receipt names stays when it cannot be emptied (here a second link). The start that
+    took the receipt made its holds durable, so every later start goes on as with none: its recovery step and its
+    restart auto-resume run, no gate reads the file as Panic, and one error per start names the file to remove."""
+    import logging
+
+    from ouroboros.consciousness import panic_blocks_wake
+    from ouroboros.installation_stop import write_panic_input
+    from supervisor import worker_chat_lane
+    from tests.test_state_authority import _prior
+
+    _q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    flag = tmp_path / "state/panic_stop.flag"
+    write_panic_input(tmp_path)
+    os.link(flag, tmp_path / "state/second-link")  # emptying refuses a file with another link
+    identity = panic_input(tmp_path)
+    state.update_state(lambda live: live.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    admitted, recovered = [], []
+    monkeypatch.setattr(workers, "load_state", lambda: {"owner_chat_id": 7})
+    monkeypatch.setattr(worker_chat_lane, "handle_chat_direct",
+                        lambda chat_id, *a, **kw: admitted.append(chat_id) or {})
+    monkeypatch.setattr(worker_chat_lane, "conversation_turn_live", lambda: False)
+    monkeypatch.setattr("ouroboros.server_process.core_loss_recovery_turn",
+                        lambda root, chat_id, *a, **kw: recovered.append(chat_id) or False)
+    with caplog.at_level(logging.ERROR):
+        worker_chat_lane.auto_resume_after_restart()
+    assert recovered == [7] and admitted == [7], "the recovery step and the restart's auto-resume both ran"
+    assert flag.read_bytes() == b"panic" and not installation_panic(tmp_path) and not panic_blocks_wake(tmp_path)
+    named = [record for record in caplog.records if str(flag) in record.getMessage()]
+    assert [record.levelno for record in named] == [logging.ERROR]
 
 
 def test_the_name_holds_panic_before_its_flush(tmp_path, monkeypatch):

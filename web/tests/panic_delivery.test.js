@@ -4,13 +4,13 @@ import { WS } from '../modules/ws.js';
 import { panicWithoutSocket } from '../modules/panic.js';
 import { installDomDouble } from './dom_double.js';
 
-function liveSocket() {
+function liveSocket(frame = { type: 'panic_accepted', persisted: true }) {
     const socket = new EventTarget();
     Object.assign(socket, { readyState: 1, bufferedAmount: 0, sent: [] });
     socket.send = text => {
         socket.sent.push(JSON.parse(text));
         const ack = new Event('message');
-        ack.data = JSON.stringify({ type: 'panic_accepted' });
+        ack.data = JSON.stringify(frame);
         socket.dispatchEvent(ack);
     };
     return socket;
@@ -147,4 +147,31 @@ test('a resolved bridge refusal is not acceptance and does not send again', asyn
         assert.equal(accepted, 0);
         assert.equal(socket.sent.length, 0);
     }
+});
+
+test('only a saved socket acknowledgement is acceptance: a bare panic_accepted is final and never resent', async (t) => {
+    const env = installDomDouble();
+    t.after(env.restore);
+    // A core before #5015 sent the same frame before saving; a page served apart from its core can meet one.
+    const frames = [{ type: 'panic_accepted' }, { type: 'panic_accepted', persisted: 'true' },
+        { type: 'panic_accepted', persisted: false }];
+    for (const frame of frames) {
+        const socket = liveSocket(frame);
+        const listeners = new Map();
+        const add = socket.addEventListener.bind(socket), remove = socket.removeEventListener.bind(socket);
+        socket.addEventListener = (type, fn) => { listeners.set(type, fn); add(type, fn); };
+        socket.removeEventListener = (type, fn) => { listeners.delete(type); remove(type, fn); };
+        let accepted = 0;
+        await panicWithoutSocket({}, socket, () => { accepted++; });
+        assert.equal(accepted, 0, JSON.stringify(frame));
+        assert.equal(socket.sent.length, 1, 'one attempt, nothing resent');
+        assert.equal(listeners.size, 0, 'the answer ends the wait');
+    }
+    assert.equal(env.doc.body.querySelectorAll('.toast').length, 3);
+    assert.match(env.doc.body.textContent, /Panic was not confirmed\. Check Ouroboros on the host computer\./);
+    const socket = liveSocket();
+    let accepted = 0;
+    await panicWithoutSocket({}, socket, () => { accepted++; });
+    assert.equal(accepted, 1, 'persisted: true is the saved stop');
+    assert.equal(env.doc.body.querySelectorAll('.toast').length, 3, 'a saved stop shows no failure');
 });

@@ -23,6 +23,7 @@ import json
 import pathlib
 import stat
 import threading
+import time
 import uuid
 from typing import Any
 from pathlib import Path
@@ -32,6 +33,8 @@ _HELD: dict = {}  # a data folder's real path -> the unreceived input its queue 
 _WINDOWS = os.name == "nt"
 _BINARY = getattr(os, "O_BINARY", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_CHMOD_NOFOLLOW = {"follow_symlinks": False} if os.chmod in os.supports_follow_symlinks else {}
+_CONFIRM_SEC = 2.0  # the writer's bound on confirming the name: the hard exit's own wait (PANIC_INPUT_BOUND_SEC)
 
 
 def confirm_absent(path: Any) -> None:
@@ -62,12 +65,17 @@ def confirm_absent(path: Any) -> None:
     raise FileNotFoundError(errno.ENOENT, "no directory ancestor confirmed", str(path))
 
 
+def panic_input_path(root) -> Path:
+    """The one name Panic's input is published at, under a data folder; this module alone spells it."""
+    return Path(root) / "state" / "panic_stop.flag"
+
+
 def panic_input(root) -> dict:
     """The Panic input's identity, ``{}`` for none: Panic exactly when the file's bytes, stripped, are ``panic``. The
     one rule of every reader (launcher gates and carried mark, boot door and receipt); any other content, an emptied
     file included, is none. A read error other than a confirmed absence raises (``installation_panic`` and the
     launcher's gates fail closed on it)."""
-    path = Path(root) / "state" / "panic_stop.flag"
+    path = panic_input_path(root)
     try:
         os.lstat(path)
         with path.open("rb") as stream:
@@ -95,6 +103,16 @@ def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
     if strict and not isinstance(state, dict):
         raise ValueError("Panic receipt state is not an object")
     return bool(identity and isinstance(state, dict) and state.get(PANIC_RECEIPT) == identity)
+
+
+def receipt_names(root, identity: dict) -> bool:
+    """``panic_received`` for a classification that must not guess (the launcher's gates): a controls store confirmed
+    absent names no receipt; any other read or parse failure raises, unknown, never "not received" (#5015)."""
+    try:
+        return panic_received(root, identity, strict=True)
+    except FileNotFoundError:
+        confirm_absent(Path(root) / "state" / "state.json")
+        return False
 
 
 def installation_panic(root, *, strict: bool = False, strict_receipt: bool = False) -> bool:
@@ -136,45 +154,58 @@ def held_input(root):
     return _HELD.get(os.path.realpath(os.fspath(root)))
 
 
-def extinguish_input(root, identity: dict) -> None:
+def extinguish_input(root, identity: dict) -> bool:
     """Empty the input file in place when it is the regular, singly linked file ``identity`` names (a non-zero device
     and inode), read through the descriptor that empties it: a newer input that replaced the name meanwhile is a
     different file and is never touched. Any other entry is never written through: a link (its target is not this
     input's), a file another name also holds (``st_nlink`` above 1), an identity its filesystem cannot give (a zero
     inode or device), one this process may not open for writing. Its receipt then stays logical only and the file
-    keeps reading Panic to raw readers, as a standing Panic would, until it is removed. An empty file is no input to
-    any reader since 81fd6932, the Android shell included; bodies before it read an empty file as Panic until it is
-    removed (docs/PERSISTENCE.md)."""
-    path = Path(root) / "state" / "panic_stop.flag"
+    keeps reading Panic to raw readers, as a standing Panic would, until it is removed. A hard link another process
+    adds after this check shares the file and so its emptying. An empty file is no input to any reader since
+    81fd6932, the Android shell included; bodies before it read an empty file as Panic until it is removed
+    (docs/PERSISTENCE.md). True when this call emptied it; never raises."""
+    path = panic_input_path(root)
     try:
         entry = os.lstat(path)
         if not stat.S_ISREG(entry.st_mode):
-            return
+            return False
         fd = os.open(path, os.O_RDWR | _BINARY | _NOFOLLOW)
     except OSError:  # gone, a link since its look (ELOOP), or not ours to write: never followed or forced
-        return
+        return False
     try:
         held = os.fstat(fd)
         if (identity and held.st_dev and held.st_ino and held.st_nlink == 1 and stat.S_ISREG(held.st_mode)
                 and (held.st_dev, held.st_ino) == (entry.st_dev, entry.st_ino) and _identity(held) == identity):
             os.ftruncate(fd, 0)
+            return True
+    except OSError:  # an input that cannot be emptied stays as it is: its receipt is logical only
+        pass
     finally:
         os.close(fd)
+    return False
 
 
-def write_panic_input(root, placed=None) -> None:
-    """Publish Panic's input and confirm it durable; raises when it cannot be confirmed.
+def write_panic_input(root, placed=None, *, within: float = _CONFIRM_SEC) -> None:
+    """Publish Panic's input and confirm it durable; raises when it cannot be confirmed: durability unknown (the name
+    may well hold the input; only its flush is not proven), never a proof that the input is absent.
 
     A new file (mode 0o644, whatever an older flag's) takes the name by an atomic rename at once; ``placed`` runs
-    then, before any flush, so nothing that waits for the name waits for the disk. The confirmation is bound to what
-    the name durably holds: the very file this call wrote, flushed through its own descriptor with its folder and
-    still at the name, or else the file another publisher put there meanwhile, read as ``panic`` and flushed the same
-    way. Windows renames no open file: it closes first and confirms through the name. Limits: macOS ``fsync`` is not
-    ``F_FULLFSYNC`` and a Windows folder cannot be synced, and a power loss before the confirmation can leave the
-    name empty or missing (no input to the next start)."""
+    then, before any flush, so nothing that waits for the name waits for the disk. Saved means one regular file with a
+    non-zero device and inode, written by this call or read as ``panic``, flushed through a descriptor held open
+    through its folder's flush, and still at the name after that flush (``_confirm_named_input``). POSIX keeps its
+    written descriptor; when the name moved meanwhile (another publisher), and always on Windows, which renames no
+    open file, the file now at the name is checked and flushed that way, again while the name keeps moving, for at
+    most ``within`` seconds. Unconfirmed: a zero identity (some FUSE, SMB and Windows volumes: nothing binds the
+    name to the flushed file), a name holding anything else, a link or a non-regular file.
+
+    Limits: macOS ``fsync`` is not ``F_FULLFSYNC``. Windows syncs no folder, and a POSIX filesystem refusing a
+    folder ``fsync`` (EINVAL, ENOSYS, ENOTSUP) is not synced either (``fsync_folder``): there the confirmation
+    stands on the file's own flush. A power loss can still leave the name empty or missing: before the
+    confirmation, or after it when another publisher's rename, not yet flushed, replaced the confirmed file."""
     from ouroboros.utils import assert_test_data_path, fsync_folder, replace_atomic
 
-    path = Path(root) / "state" / "panic_stop.flag"
+    deadline = time.monotonic() + max(0.0, within)
+    path = panic_input_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     assert_test_data_path(path)
     temp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
@@ -183,13 +214,15 @@ def write_panic_input(root, placed=None) -> None:
         try:
             view = memoryview(b"panic")
             while view:
-                view = view[os.write(fd, view):]
+                written = os.write(fd, view)
+                if written <= 0:  # no progress: an error, never a silent spin
+                    raise OSError(errno.EIO, "writing Panic's input made no progress", str(temp))
+                view = view[written:]
             if _WINDOWS:
                 os.close(fd)
                 fd = -1
                 with contextlib.suppress(OSError):  # an older read-only flag: Windows replaces no such file
-                    if not os.stat(path).st_mode & stat.S_IWRITE:
-                        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+                    _writable(path, os.lstat(path))
             replace_atomic(temp, path)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -200,38 +233,86 @@ def write_panic_input(root, placed=None) -> None:
         if fd >= 0:
             os.fsync(fd)
             fsync_folder(path.parent)
-            own, named = os.fstat(fd), os.lstat(path)
-            if (named.st_dev, named.st_ino) == (own.st_dev, own.st_ino):
+            if _holds(path, os.fstat(fd)):
                 return  # the very file this call flushed holds the name
-        _confirm_named_input(path)
+        _confirm_named_input(path, deadline)
     finally:
         if fd >= 0:
             os.close(fd)
 
 
-def _confirm_named_input(path: Path) -> None:
-    """Confirm the file now at the name (another publisher's, or this one's reopened on Windows): a regular file
-    reading ``panic``, flushed with its folder. A link is never followed; anything else raises."""
+def _regular(entry) -> bool:
+    """A regular file's own entry: no link and no Windows reparse point (``lstat``)."""
+    reparse = getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISREG(entry.st_mode) and not reparse
+
+
+def _holds(path: Path, held) -> bool:
+    """Whether the name holds the regular file ``held`` (a descriptor's ``fstat``). A zero device or inode binds no
+    name to its file: that raises, unconfirmed (the input stays placed)."""
+    if not (held.st_dev and held.st_ino):
+        raise OSError(errno.EIO, "Panic's input has no identity to bind its name to", str(path))
+    named = os.lstat(path)
+    return _regular(named) and (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
+
+
+def _writable(path: Path, entry) -> None:
+    """Windows: make the regular file ``entry`` (the name's own ``lstat``) writable, only when it is read-only; a
+    link or reparse point is never changed or followed."""
+    if _regular(entry) and not entry.st_mode & stat.S_IWRITE:
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE, **_CHMOD_NOFOLLOW)
+
+
+def _confirm_named_input(path: Path, deadline: float) -> None:
+    """Confirm the file now at the name (another publisher's, or this one's reopened on Windows) until ``deadline``:
+    a name that moved during an attempt is confirmed again, and a Windows ``PermissionError`` (a sharing violation, a
+    scanner, the exit's second writer) retried with backoff, as ``replace_atomic`` does. Anything else raises."""
+    delay = 0.002
+    while True:
+        try:
+            if _flushed_at_name(path):
+                return
+            failure = OSError(errno.EAGAIN, "the name kept moving while Panic's input was confirmed", str(path))
+        except PermissionError as exc:
+            if not _WINDOWS:
+                raise
+            failure = exc
+        if time.monotonic() + delay > deadline:
+            raise failure
+        time.sleep(delay)
+        delay = min(delay * 2, 0.1)
+
+
+def _flushed_at_name(path: Path) -> bool:
+    """One attempt: open the file at the name, never through a link; require a regular file with a non-zero
+    identity whose bytes read ``panic``; flush it through that descriptor, then its folder, with the descriptor still
+    open; True when the name still holds that file afterwards, False when the name moved meanwhile."""
     from ouroboros.utils import fsync_folder
 
-    flags = os.O_RDWR | _BINARY if _WINDOWS else os.O_RDONLY | _NOFOLLOW  # Windows flushes only a writable handle
+    if _WINDOWS:  # no O_NOFOLLOW: the name's own entry is examined before anything opens or changes it
+        entry = os.lstat(path)
+        if not _regular(entry):
+            raise OSError(errno.ELOOP, "the name is not a regular file", str(path))
+        _writable(path, entry)  # another publisher's read-only file: Windows flushes only a writable handle
+        fd = os.open(path, os.O_RDWR | _BINARY)
+    else:  # non-blocking: a FIFO at the name is refused below, never waited on
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     try:
-        fd = os.open(path, flags)
-    except PermissionError:
-        if not _WINDOWS:
-            raise
-        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)  # another publisher's read-only file
-        fd = os.open(path, flags)
-    try:
+        held = os.fstat(fd)
+        if not stat.S_ISREG(held.st_mode) or not (held.st_dev and held.st_ino):
+            raise OSError(errno.EIO, "the name does not hold a regular file with an identity", str(path))
+        if _WINDOWS and (held.st_dev, held.st_ino) != (entry.st_dev, entry.st_ino):
+            return False  # the name moved between its look and the open
         chunks = []
         while chunk := os.read(fd, 65536):
             chunks.append(chunk)
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or b"".join(chunks).strip() != b"panic":
+        if b"".join(chunks).strip() != b"panic":
             raise OSError(errno.EIO, "the name does not hold Panic's input", str(path))
         os.fsync(fd)
+        fsync_folder(path.parent)
+        return _holds(path, held)
     finally:
         os.close(fd)
-    fsync_folder(path.parent)
 
 
 if __name__ == "__main__":  # Android's installation gate, before any product import

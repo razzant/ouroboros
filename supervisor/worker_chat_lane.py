@@ -1317,7 +1317,8 @@ def auto_resume_after_restart() -> None:
     """Consume boot doors only after their work stops and controls are durable."""
     try:
         from ouroboros.delegate_recovery import import_legacy_restart, pending_owner_restart, consume_owner_restart
-        from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
+        from ouroboros.installation_stop import (PANIC_RECEIPT, extinguish_input, held_input, panic_input,
+                                                panic_input_path, panic_received)
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
         import_legacy_restart(root)
@@ -1335,10 +1336,12 @@ def auto_resume_after_restart() -> None:
         except OSError:  # never a receipt, an emptying or an automatic resume over an input it cannot read (#5015)
             log.error("Panic input unreadable at this start; it is kept and nothing resumes.", exc_info=True)
             return
+        if identity and panic_received(root, identity):  # the start that took the receipt made its holds durable
+            if not extinguish_input(root, identity):  # another link, no file identity, not writable (#5015)
+                log.error("Received Panic input %s cannot be emptied, so it stays: remove it. This start goes on.",
+                          panic_input_path(root))
+            identity = {}  # received: this start goes on as with none, its restart and recovery steps included
         if identity:
-            if panic_received(root, identity):
-                extinguish_input(root, identity)
-                return
             from ouroboros.server_control import panic_termination_requested
 
             if panic_termination_requested():  # this process's own Panic: its stop saves its controls (#5015)

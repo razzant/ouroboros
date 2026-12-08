@@ -436,11 +436,11 @@ class Background:
         self._closer_lock = threading.Lock()
         self._setup_notice = None  # exact two-404 window and its readiness-bound close request
         self._terminal = threading.Lock()  # orders the ordinary exit against an accepted Panic; held for no I/O
-        try:  # the data folder's real path, resolved now: never on Panic's path (#5015)
+        try:  # the data folder's real path, pinned now: never resolved on Panic's path (#5015)
             from ouroboros.config import DATA_DIR
-            from ouroboros.server_control import panic_root
+            from ouroboros.server_control import pin_panic_root
 
-            panic_root(DATA_DIR)
+            pin_panic_root(DATA_DIR)
         except Exception:
             log.debug("Panic data folder unresolved at start", exc_info=True)
         self.read_port = read_port

@@ -32,8 +32,9 @@ final class RuntimeClient {
         connection.setConnectTimeout(3000);
         connection.setReadTimeout(5000);
         connection.setRequestMethod(method);
+        boolean command = !method.equals("GET");
         try {
-            if (!method.equals("GET")) {
+            if (command) {
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
                 try (java.io.OutputStream stream = connection.getOutputStream()) {
@@ -41,18 +42,30 @@ final class RuntimeClient {
                 }
             }
             int status;
-            try { status = connection.getResponseCode(); }
-            catch (java.io.IOException dropped) {
-                // A command whose reply never came: the core may have exited after taking it.
-                if (method.equals("GET") || dropped instanceof java.net.ConnectException) throw dropped;
-                throw new Unconfirmed("Sent; no reply arrived", dropped);
+            String body;
+            try {
+                status = connection.getResponseCode();
+                if (status < 0) throw new java.io.IOException("The reply is not HTTP");
+                InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                body = stream == null ? "" : read(stream);
+            } catch (java.io.IOException dropped) {
+                // A command whose reply never came whole: the core may have exited after taking it (#5015).
+                // Its connection was made in getOutputStream, where a connection never made still fails as
+                // before; a refusal here is the HTTP stack's own reconnect after sending (JDK retryPost).
+                if (!command) throw dropped;
+                throw new Unconfirmed("Sent; no complete reply arrived", dropped);
             }
-            String body = read(connection.getErrorStream() != null
-                    ? connection.getErrorStream() : connection.getInputStream());
             if (status == 503 && body.contains("\"panic_unconfirmed\""))
                 throw new Unconfirmed("HTTP 503: " + body, null);
+            JSONObject reply = null;
+            try { reply = new JSONObject(body); }
+            catch (org.json.JSONException incomplete) {
+                // A command's reply cut short confirms nothing, a refusal included (#5015).
+                if (command) throw new Unconfirmed("Sent; the reply was incomplete", incomplete);
+                if (status >= 200 && status < 300) throw incomplete;
+            }
             if (status < 200 || status >= 300) throw new java.io.IOException("HTTP " + status + ": " + body);
-            return new JSONObject(body);
+            return reply;
         } finally { connection.disconnect(); }
     }
 

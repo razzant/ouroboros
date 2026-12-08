@@ -15,7 +15,7 @@ import pathlib
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from typing import Any, Callable, Deque, Dict, Optional
 
 from starlette.applications import Starlette
@@ -29,7 +29,7 @@ from ouroboros.deployment_extensions import admission_refusal
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
-from ouroboros.server_control import dispatch_accepted_restart
+from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
 from ouroboros import chat_uploads
 from ouroboros.chat_uploads import store_upload
 from ouroboros.presence_delivery import (
@@ -209,6 +209,8 @@ class HostServiceContext:
         managed_queue: bool = False,
     ):
         self.data_dir = pathlib.Path(data_dir)
+        with suppress(Exception):  # Panic's data folder, pinned before this door serves (#5015)
+            pin_panic_root(self.data_dir)
         self.managed_queue = managed_queue
         self.bridge_getter = bridge_getter or self._default_bridge
         self.tool_schemas_getter = tool_schemas_getter or self._default_tool_schemas

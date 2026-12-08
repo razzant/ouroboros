@@ -103,9 +103,10 @@ class CommandInbound(TypedDict):
 
 
 class PanicAcceptedOutbound(TypedDict):
-    """The emergency owner accepted this connection's request and saved its stop for the next start; exit is unproved."""
+    """Accepted and its stop saved for the next start; exit is unproved. Without ``persisted`` no save is confirmed."""
 
     type: Literal["panic_accepted"]
+    persisted: Literal[True]  # #5015: a core before it sent this frame before saving
 
 
 class ExtensionInbound(TypedDict, total=False):
@@ -1489,8 +1490,7 @@ from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (
     "conversation_finished", "connection_profile", "chat", "command",
-    "panic_accepted",  # latched and saved for the next start (#5015), not proof of process exit
-    "photo", "video", "document", "links",
+    "panic_accepted", "photo", "video", "document", "links",  # panic_accepted: a saved stop, not process exit
     "quiz", "quiz_state",
     "card", "card_state",  # gateway/card_contracts.py frames
     "typing",

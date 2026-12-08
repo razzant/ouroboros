@@ -68,7 +68,9 @@ def _exercise(surface):
 
     def acknowledged(socket):
         for _ in range(10):
-            if socket.receive_json().get("type") == "panic_accepted":
+            frame = socket.receive_json()
+            if frame.get("type") == "panic_accepted":
+                assert frame.get("persisted") is True, frame  # a page trusts only a frame that says it saved
                 assert written.is_set(), "acknowledged before its stop was saved for the next start (#5015)"
                 return
         raise AssertionError("missing immediate Panic acceptance")
@@ -459,16 +461,19 @@ def test_an_acknowledgement_waits_for_the_flush_the_exit_does_not(tmp_path, monk
 
 
 _BARRIERS = {"before_write": "BEFORE_WRITE", "after_write": "AFTER_WRITE", "after_ack": "AFTER_ACK", "flush_held": None}
+_ANSWERS = {"before_write": "ANSWER 503", "after_write": "ANSWER 503", "after_ack": "ANSWER 200"}
 
 
 @pytest.mark.parametrize("barrier", list(_BARRIERS))
 def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, monkeypatch, barrier):
     """A real authenticated POST /api/command in this test's own child, killed by its handle at a barrier; then
     the next start's restore and resume in this process. An acknowledged Panic survives; one killed after its write
-    but before any answer does too; one killed before its write was never acknowledged (#5015). ``flush_held``: nothing
+    but before its flush does too; one killed before its write was never acknowledged (#5015). ``flush_held``: nothing
     kills it; its flush held for good, its own hard exit ends it with 99, never acknowledged, the input in place.
-    A killed child's stop is held at its start, so nothing its exit writes races the barrier; an answer before a
-    barrier that must precede it ends the wait at once (a door that acknowledged before saving fails here, fast)."""
+    Deterministic (W7): the writer stays at its barrier through the door's decision, and the parent kills only after
+    the client printed the door's answer: unconfirmed (503) at a write or flush held for good. At ``after_ack`` and
+    ``flush_held`` no byte is written before the door waits for it, so a door that answers before its save answers
+    with nothing saved. A killed child's stop is held at its start, so nothing its exit writes races the barrier."""
     import threading
     from ouroboros.control_actor import mind_control
     from ouroboros.installation_stop import PANIC_RECEIPT, installation_panic, panic_input
@@ -496,22 +501,27 @@ def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, mon
     def read():
         for line in child.stdout:
             lines.append(line.strip())
-            if line.strip() == _BARRIERS[barrier] or line.startswith("ANSWER 200") and barrier != "after_ack":
-                reached.set()  # its barrier, or an acknowledgement that came first: the parent looks now
-        reached.set()  # the child ended without either
+            answered = any(seen.startswith("ANSWER") for seen in lines)
+            if answered and _BARRIERS[barrier] in lines or "ANSWER 200" in lines and barrier != "after_ack":
+                reached.set()  # its barrier and the door's answer, or an acknowledgement that must not come
+        reached.set()  # the child ended
 
     reader = threading.Thread(target=read, name="fixture-child-output", daemon=True)
     reader.start()
     try:
         if _BARRIERS[barrier]:
-            assert reached.wait(60) and (_BARRIERS[barrier] in lines or "ANSWER 200" in lines), "\n".join(lines)
+            assert reached.wait(60), "\n".join(lines)
         else:
             assert child.wait(60) == 99, "\n".join(lines)  # its own Panic exit, the flush still held
     finally:
         child.kill()  # this test's own child, by its own handle (nothing once it was reaped)
         child.wait(10)
         reader.join(5)
-    assert ("ANSWER 200" in lines) is (barrier == "after_ack"), lines
+    answers = [line for line in lines if line.startswith("ANSWER")]  # all read before the kill was decided
+    if barrier == "flush_held":  # its own exit ends the door's wait; a 503 that came first acknowledges nothing either
+        assert answers in ([], ["ANSWER 503"]), lines
+    else:
+        assert answers == [_ANSWERS[barrier]] and _BARRIERS[barrier] in lines, lines
     workers.PENDING.clear()
     assert q.restore_pending_from_snapshot() == 1
     identity = panic_input(root)
@@ -551,8 +561,13 @@ def _durable(barrier):
     bridge.panic = server_control.PanicIngress(server._startup_owner_command("/panic"))
     message_bus.init(drive_root=root, chat_bridge=bridge)
     server._supervisor_thread = SimpleNamespace(is_alive=lambda: True)
-    forever = threading.Event()
+    forever, deciding = threading.Event(), threading.Event()  # deciding: the door waits for the saved stop
     mp = pytest.MonkeyPatch()
+    real_confirmed = server_control.panic_input_confirmed
+
+    async def confirmed(*args, **kwargs):
+        deciding.set()
+        return await real_confirmed(*args, **kwargs)
 
     def held(marker):
         print(marker, flush=True)
@@ -571,8 +586,11 @@ def _durable(barrier):
 
         @staticmethod
         def open(path, flags, mode=0o777, **kwargs):  # the input's own new file, before any byte of it
-            if barrier == "before_write" and pathlib.Path(path).name.startswith(".panic_stop.flag.tmp"):
-                held("BEFORE_WRITE")
+            if pathlib.Path(path).name.startswith(".panic_stop.flag.tmp"):
+                if barrier == "before_write":
+                    held("BEFORE_WRITE")
+                if barrier in ("after_ack", "flush_held"):
+                    deciding.wait()  # nothing saved before the door waits: one answering first answers unsaved
             return os.open(path, flags, mode, **kwargs)
 
         @staticmethod
@@ -602,6 +620,7 @@ def _durable(barrier):
         mp.setattr(server_control.os, "_exit", lambda *_a: forever.wait())
     mp.setattr(utils, "write_bytes_atomic", write)
     mp.setattr(installation_stop, "os", _Os())
+    mp.setattr(server_control, "panic_input_confirmed", confirmed)
     mp.setattr(server_auth, "get_configured_network_password", lambda: "test-only-password")
     app = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/command", control.api_command, methods=["POST"])]))
     with TestClient(app) as client:

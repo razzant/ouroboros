@@ -650,10 +650,11 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                         root = request_drive_root(websocket)  # the folder this door's publication is saved in
                         if request_panic(bridge, payload, evidence=evidence, data_dir=root,
                                          startup_owner_command=getattr(websocket.app.state, "startup_owner_command", None)):
-                            # Acknowledged once the stop is saved for the next start; unconfirmed, no frame:
-                            # the page's own wait reports it, and nothing resends (#5015).
+                            # Acknowledged once the stop is saved for the next start, saying so (``persisted``: a core
+                            # before #5015 sent this frame unsaved); unconfirmed, no frame: the page's own wait reports
+                            # it, and nothing resends.
                             if await panic_input_confirmed(data_dir=root):
-                                await websocket.send_text(json.dumps({"type": "panic_accepted"}))
+                                await websocket.send_text(json.dumps({"type": "panic_accepted", "persisted": True}))
                         else:
                             await websocket.send_text(json.dumps({"type": "log", "data": {
                                 "level": "warning", "message": "Panic emergency owner is unavailable."}}))

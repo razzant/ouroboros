@@ -21,8 +21,8 @@ PANIC_INPUT_BOUND_SEC = 2.0  # the hard exit's wait for the name to hold it: the
 PANIC_ACK_BOUND_SEC = 1.5  # an acknowledgement's wait for it to be flushed: inside the clients' own 2-second waits
 PANIC_DRAIN_SEC = (0.3, 0.1)  # the exit's wait, only while an acknowledgement asks: for the flush, then for replies
 PANIC_UNCONFIRMED = "Panic is stopping Ouroboros, but its saved stop was not confirmed. Check Ouroboros on the host computer."
-_PANIC_INPUTS: dict = {}  # a data folder's real path -> its publication
-_PANIC_ROOTS: dict = {}  # a data folder's absolute path -> its real path, resolved once, before any stop needs it
+_PANIC_INPUTS: dict = {}  # a data folder's pinned path (``panic_root``) -> its publication
+_PANIC_ROOTS: dict = {}  # a data folder's spelling -> its real path, pinned before any request is served
 _PANIC_INPUTS_LOCK = threading.Lock()
 _PANIC_PUBLISHED = threading.Condition(_PANIC_INPUTS_LOCK)  # wakes an acknowledgement asking before its publication
 
@@ -74,28 +74,40 @@ class _PanicInput:
             self.answered = time.monotonic()
 
 
-def panic_root(data_dir=None) -> str:
-    """The real path of ``data_dir`` (default: this process's), which keys its publication. Resolved once per
-    spelling, at the first look (a door's construction, a boot), so no later stop resolves it on the disk."""
-    if data_dir is None:
-        from ouroboros.config import resolve_data_dir
-        data_dir = resolve_data_dir()
-    spelled = os.path.abspath(os.fspath(data_dir))
+def pin_panic_root(data_dir) -> str:
+    """Resolve ``data_dir`` once as spelled, by the kernel's own walk (a link first, then its ``..``), and pin it for
+    every later look: the server before it serves any request (``server_entrypoint.admit_data_root``), the launcher's
+    and the Host Service's door when they are built. The only disk walk of Panic's data folder; no Panic runs it."""
+    spelled = _spelling(data_dir)
     root = _PANIC_ROOTS.get(spelled)
     if root is None:
-        root = _PANIC_ROOTS[spelled] = os.path.realpath(spelled)
+        root = os.path.realpath(spelled)
+        _PANIC_ROOTS.setdefault(root, root)
+        _PANIC_ROOTS[spelled] = root
     return root
 
 
-def publish_panic_input(data_dir=None, *, again: bool = False) -> None:
-    """Start writing Panic's installation input once per data folder (default: this process's), on its own
-    thread. No stop, exit or acknowledgement waits here; a thread that cannot start leaves it unconfirmed.
-    ``again``: the hard exit's one more write while the name does not hold it yet: beside a write still running,
-    or in place of a publication that ended without placing it."""
+def panic_root(data_dir=None) -> str:
+    """Where Panic's input of ``data_dir`` (default: this process's) is written, confirmed and keyed: its pinned real
+    path (``pin_panic_root``), else the spelling itself. A look never walks the disk, so neither an acceptance before
+    its stop latches nor the exit waits on a hung mount. An unpinned spelling keys a publication of its own: confirmed
+    through another spelling, it reads unconfirmed, never saved."""
     if data_dir is None:
         from ouroboros.config import resolve_data_dir
         data_dir = resolve_data_dir()
-    data_dir = pathlib.Path(data_dir)
+    spelled = _spelling(data_dir)
+    return _PANIC_ROOTS.get(spelled, spelled)
+
+
+def _spelling(data_dir) -> str:
+    return os.fspath(pathlib.Path(data_dir))  # lexical only: ``.`` and repeated separators, never a ``..``
+
+
+def publish_panic_input(data_dir=None, *, again: bool = False) -> None:
+    """Start writing Panic's installation input once per data folder (default: this process's), at its pinned path,
+    on its own thread. No stop, exit or acknowledgement waits here; a thread that cannot start leaves it unconfirmed.
+    ``again``: the hard exit's one more write while the name does not hold it yet: beside a write still running,
+    or in place of a publication that ended without placing it."""
     root = panic_root(data_dir)
     with _PANIC_PUBLISHED:
         publication = _PANIC_INPUTS.get(root)
@@ -108,7 +120,7 @@ def publish_panic_input(data_dir=None, *, again: bool = False) -> None:
 
     def run() -> None:
         try:
-            _write_panic_flag(data_dir)
+            _write_panic_flag(pathlib.Path(root))  # the pinned path: the file the doors confirm is the file written
         except Exception:
             publication.finish(False)
         else:
@@ -268,12 +280,13 @@ class PanicIngress:
     def __init__(self, stop=None, data_dir=None):
         self._stop = stop
         self._owner = [True, None]
-        self._data_dir = data_dir
-        if stop is not None:  # the server's data folder, captured once: its publication is what the doors confirm
+        self._data_dir = None if data_dir is None else pathlib.Path(data_dir)
+        if stop is not None and data_dir is None:  # the server's data folder, captured once from its environment
             with contextlib.suppress(Exception):
                 from ouroboros.config import resolve_data_dir
-                self._data_dir = pathlib.Path(resolve_data_dir() if data_dir is None else data_dir)
-                panic_root(self._data_dir)  # resolved now, never on a stop's path
+                self._data_dir = pathlib.Path(resolve_data_dir())
+        # No disk here: the bridge-less startup door is built on the press itself. The server pinned the folder's
+        # path before serving any request (``pin_panic_root``); a press only looks it up (#5015).
 
     def observe_owner(self, state: dict) -> None:
         from supervisor.state import control_value
@@ -291,9 +304,11 @@ class PanicIngress:
     def invalidate_owner(self) -> None:
         self._owner = [False, None]
 
-    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None) -> bool:
+    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None, data_dir=None) -> bool:
+        """``data_dir``: the door's data folder, whose publication it confirms (default: this door's)."""
         if self._stop is None or not str(text).strip().lower().startswith("/panic"):
             return False
+        root = self._data_dir if data_dir is None else pathlib.Path(data_dir)
         pair = self._owner[1]
         if source != "web":
             positive = type(user_id) is int and type(chat_id) is int and user_id > 0 and chat_id > 0
@@ -314,14 +329,14 @@ class PanicIngress:
             started = False
         # The saved input and the source evidence start beside the stop, never ahead of it (#5015).
         try:
-            publish_panic_input(self._data_dir)
+            publish_panic_input(root)
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Panic input publication unavailable")
         try:
             from ouroboros.config import resolve_data_dir
             from ouroboros.panic_source import record_source
-            record_source(self._data_dir or resolve_data_dir(), **(evidence or {
+            record_source(root or resolve_data_dir(), **(evidence or {
                 "ingress": "chat_command" if source == "web" else "host_service",
                 "owner_surface": "unknown", "skill_name": source.removeprefix("skill:") if source != "web" else None}))
         except Exception:
@@ -340,11 +355,12 @@ def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=Non
     Only authenticated web ingress may use the startup callback. External
     senders need the bridge's positively bound owner pair even during startup,
     or a slot the door observed positively free (``PanicIngress``).
-    ``data_dir``: the door's data folder, whose publication it confirms (the startup callback's too).
+    ``data_dir``: the door's data folder, whose publication it confirms (the bridge's door's and the startup
+    callback's).
     """
     panic = getattr(bridge, "panic", None)
     identity = {"source": source, "user_id": user_id, "chat_id": chat_id}
-    if panic is not None and panic.request(text, evidence=evidence, **identity):
+    if panic is not None and panic.request(text, evidence=evidence, data_dir=data_dir, **identity):
         return True
     if source != "web" or not callable(startup_owner_command):
         return False

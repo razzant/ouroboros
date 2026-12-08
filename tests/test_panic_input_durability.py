@@ -1,9 +1,10 @@
-"""Panic's saved input (#5015, round 1): its writer, boot's emptying, the hard exit's waits, the data folder.
+"""Panic's saved input (#5015, rounds 1 and 2): its writer, boot's emptying, the hard exit's waits, the data folder.
 
 Every write here is a real one in the test's own data folder; no stop runs and no process is signalled.
 """
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import threading
@@ -106,6 +107,107 @@ def _zero_identity(result):
     return SimpleNamespace(**{**fields, "st_dev": 0, "st_ino": 0})
 
 
+def _windows_shape(monkeypatch):
+    monkeypatch.setattr(installation_stop, "_WINDOWS", True)
+    monkeypatch.setattr(installation_stop, "_NOFOLLOW", 0)  # Windows has no O_NOFOLLOW
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_a_name_replaced_after_the_held_flush_is_never_confirmed(tmp_path, monkeypatch, windows):
+    """W1 (Astra's race): the confirmation flushed the file it read, then an empty file took the name before the
+    check. Success is only for the flushed file still at the name: the moved name is read again, holds no input, and
+    the write is unconfirmed. POSIX: another publisher's Panic first took the name from this write's own file."""
+    real_sync, swaps = utils.fsync_folder, [b"panic", b""] if not windows else [b""]
+    if windows:
+        _windows_shape(monkeypatch)
+
+    def replace_after_flush(folder):
+        real_sync(folder)
+        if swaps:
+            other = folder / f"other-{len(swaps)}"
+            other.write_bytes(swaps.pop(0))
+            os.replace(other, folder / "panic_stop.flag")
+
+    monkeypatch.setattr(utils, "fsync_folder", replace_after_flush)
+    placed = []
+    with pytest.raises(OSError):
+        write_panic_input(tmp_path, placed=lambda: placed.append(True))
+    assert placed == [True] and not swaps and _flag(tmp_path).read_bytes() == b""
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_a_filesystem_without_identities_leaves_the_input_unconfirmed(tmp_path, monkeypatch, windows):
+    """W1: a zero device and inode (some FUSE, SMB, Windows volumes) bind no name to the file flushed; the input is
+    placed, its durability unconfirmed."""
+    if windows:
+        _windows_shape(monkeypatch)
+    real_lstat, real_fstat = os.lstat, os.fstat
+    with monkeypatch.context() as m:
+        m.setattr(os, "lstat", lambda path, *a, **kw: _zero_identity(real_lstat(path, *a, **kw)))
+        m.setattr(os, "fstat", lambda fd: _zero_identity(real_fstat(fd)))
+        with pytest.raises(OSError):
+            write_panic_input(tmp_path)
+    assert _flag(tmp_path).read_bytes() == b"panic"
+
+
+def test_the_windows_shape_never_changes_or_confirms_through_a_link(tmp_path, monkeypatch):
+    """W1, Windows simulated (no O_NOFOLLOW): an older flag that is a link to a read-only file is replaced, never
+    made writable; a link that takes the name after the rename is refused, its target untouched."""
+    _windows_shape(monkeypatch)
+    target, flag = tmp_path / "elsewhere", _flag(tmp_path)
+    target.write_bytes(b"panic")
+    target.chmod(0o444)
+    flag.parent.mkdir()
+    try:
+        flag.symlink_to(target)
+    except OSError:
+        pytest.skip("this account cannot create a symbolic link")
+    write_panic_input(tmp_path)  # the rename replaces the link itself
+    assert not flag.is_symlink() and flag.read_bytes() == b"panic"
+    assert not target.stat().st_mode & stat.S_IWUSR
+
+    def link_after_rename():
+        flag.unlink()
+        flag.symlink_to(target)
+
+    with pytest.raises(OSError):
+        write_panic_input(tmp_path, placed=link_after_rename)
+    assert flag.is_symlink() and not target.stat().st_mode & stat.S_IWUSR
+
+
+def test_a_transient_windows_sharing_violation_is_retried_until_saved(tmp_path, monkeypatch):
+    """W1, Windows simulated: a scanner or the exit's second writer holds the file for a moment. The confirmation
+    retries with backoff inside its bound, as ``replace_atomic`` does, instead of one immediate retry."""
+    _windows_shape(monkeypatch)
+    real_open, refused, flag = os.open, [], _flag(tmp_path)
+
+    def sharing_violation(path, flags, *args, **kwargs):
+        if os.fspath(path) == os.fspath(flag) and flags & os.O_RDWR and len(refused) < 3:
+            refused.append(flags)
+            raise PermissionError(errno.EACCES, "sharing violation (simulated)", os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", sharing_violation)
+    write_panic_input(tmp_path)
+    assert len(refused) == 3 and flag.read_bytes() == b"panic"
+
+
+def test_a_write_that_makes_no_progress_fails_instead_of_spinning(tmp_path, monkeypatch):
+    """W1: ``os.write`` answering 0 is an error, never a silent retry of the same bytes; nothing takes the name."""
+    real_write, stalled = os.write, []
+
+    def no_progress(fd, data):
+        if bytes(data) == b"panic" and len(stalled) < 3:
+            stalled.append(fd)
+            return 0
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", no_progress)
+    with pytest.raises(OSError):
+        write_panic_input(tmp_path)
+    assert len(stalled) == 1 and not list((tmp_path / "state").iterdir())
+
+
 @pytest.mark.parametrize("shape", ["hard_link", "zero_identity", "other_identity"])
 def test_boot_empties_only_the_singly_linked_file_its_receipt_names(tmp_path, monkeypatch, shape):
     """R6: emptying in place needs a regular, singly linked file with a real identity, the one its receipt names.
@@ -155,7 +257,8 @@ def test_the_exits_second_write_starts_beside_a_hung_first(tmp_path, monkeypatch
 
 
 def test_every_spelling_of_one_data_folder_names_one_publication_and_one_hold(tmp_path):
-    """R8: a link, a ``..`` or the real path of one data folder key one publication and one held input."""
+    """R8: a link, a ``..`` or the real path of one data folder, each pinned before serving (as the server pins its
+    folders), key one publication and one held input."""
     real = tmp_path / "real"
     (real / "state").mkdir(parents=True)
     link = tmp_path / "link"
@@ -164,6 +267,8 @@ def test_every_spelling_of_one_data_folder_names_one_publication_and_one_hold(tm
     except OSError:
         pytest.skip("this account cannot create a symbolic link")
     dotted = real / "state" / ".."
+    for spelling in (link, dotted):
+        server_control.pin_panic_root(spelling)
     try:
         server_control.publish_panic_input(link)
         assert server_control.panic_input_written(5, dotted) is True  # confirmed through another spelling
@@ -193,6 +298,114 @@ def test_the_door_publishes_where_the_server_was_started_never_a_later_resolutio
             if thread.name == "panic-ingress":
                 thread.join(5)
     assert _flag(started).read_bytes() == b"panic" and not _flag(later).exists()
+
+
+def _join_ingress():
+    for thread in threading.enumerate():
+        if thread.name in ("panic-ingress", "panic-source"):
+            thread.join(5)
+
+
+def test_a_press_latches_its_stop_before_the_data_folder_is_walked(tmp_path, monkeypatch):
+    """W2: the bridge-less startup door is built on the press itself. With the disk hung (resolving the folder
+    blocks), the stop still latches at once; nothing resolves or examines the folder before the latch. Spied: the
+    folder's resolution and the direct ``os`` look-ups; the writer's later disk work is the publication thread's."""
+    release, stopped, seen, answer = threading.Event(), threading.Event(), [], []
+    real = {"realpath": os.path.realpath, "lstat": os.lstat, "stat": os.stat, "open": os.open}
+
+    def spy(name, block=False):
+        def look(path, *args, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)) and os.fspath(path).startswith(os.fspath(tmp_path)):
+                seen.append((name, server_control._restart_stop_requested))
+                if block:
+                    release.wait(10)  # a hung mount
+            return real[name](path, *args, **kwargs)
+        return look
+
+    monkeypatch.setattr(os.path, "realpath", spy("realpath", block=True))
+    for name in ("lstat", "stat", "open"):
+        monkeypatch.setattr(os, name, spy(name))
+    press = threading.Thread(target=lambda: answer.append(server_control.request_panic(
+        None, "/panic", startup_owner_command=lambda *_a, **_k: stopped.set, data_dir=tmp_path)),
+        name="fixture-press", daemon=True)
+    try:
+        press.start()
+        assert stopped.wait(5) and server_control._restart_stop_requested  # latched with the disk hung
+        press.join(5)
+        assert answer == [True]
+        assert all(latched for _name, latched in seen), seen  # every look at the folder followed the latch
+    finally:
+        release.set()
+        press.join(10)
+        _join_publications()
+        _join_ingress()
+
+
+def test_the_bridge_door_writes_and_confirms_the_doors_own_folder(tmp_path):
+    """W2 (Carbon C-1): an embedded Host Service or a custom drive root passes its folder through the bridge's door,
+    which writes there and nowhere else; that is what the door confirms."""
+    server_folder, door_folder = tmp_path / "server", tmp_path / "door"
+    bridge = SimpleNamespace(panic=server_control.PanicIngress(lambda: None, server_folder))
+    try:
+        assert server_control.request_panic(bridge, "/panic", data_dir=door_folder) is True
+        assert server_control.panic_input_written(2, door_folder) is True
+    finally:
+        _join_publications()
+        _join_ingress()
+    assert _flag(door_folder).read_bytes() == b"panic" and not _flag(server_folder).exists()
+
+
+def test_the_servers_bridge_door_is_bound_to_its_lifespan_drive_root(tmp_path, monkeypatch):
+    """W2 (Carbon C-1): the dialogue the lifespan opens binds the bridge's door to the lifespan's drive root, not the
+    process's configured folder. Everything else ``_open_dialogue`` builds is stubbed; no stop runs."""
+    import server
+    from supervisor import events, message_bus, state
+
+    started, custom = tmp_path / "started", tmp_path / "custom"
+    monkeypatch.setattr(server, "DATA_DIR", started)
+    monkeypatch.setattr(server, "_dialogue_bridge", None)
+    monkeypatch.setattr(server, "BOOT", SimpleNamespace(dialogue_ready=lambda: None))
+    monkeypatch.setattr(server, "_initialize_runtime_state", lambda *_a, **_k: None)
+    monkeypatch.setattr(server, "_startup_owner_command", lambda *_a, **_k: (lambda: None))
+    monkeypatch.setattr(message_bus, "LocalChatBridge", lambda _settings: SimpleNamespace())
+    monkeypatch.setattr(message_bus, "init", lambda **_kw: None)
+    monkeypatch.setattr(message_bus, "try_get_bridge", lambda: None)
+    monkeypatch.setattr(state, "load_state", lambda: {})
+    monkeypatch.setattr(utils, "set_log_sink", lambda _sink: None)
+    monkeypatch.setattr(events, "make_server_log_sink", lambda *_a: None)
+    bridge = server._open_dialogue({}, drive_root=custom)
+    try:
+        assert server_control.request_panic(bridge, "/panic", data_dir=custom) is True
+        assert server_control.panic_input_written(2, custom) is True
+    finally:
+        _join_publications()
+        _join_ingress()
+    assert _flag(custom).read_bytes() == b"panic" and not _flag(started).exists()
+
+
+def test_a_link_dotdot_spelling_writes_and_confirms_the_folder_the_kernel_resolves(tmp_path):
+    """W2 (Astra): for the kernel ``link/..`` is the link target's parent; lexically it is the link's own folder.
+    Pinned once as spelled, it keys, writes and confirms the kernel's folder; the lexical folder is never saved."""
+    kernel, lexical = tmp_path / "a", tmp_path / "b"
+    (kernel / "real").mkdir(parents=True)
+    lexical.mkdir()
+    link = lexical / "link"
+    try:
+        link.symlink_to(kernel / "real", target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot create a symbolic link")
+    spelled = link / ".."
+    pin = getattr(server_control, "pin_panic_root", server_control.panic_root)  # fd44eb7b resolved at a first look
+    for spelling in (spelled, kernel, lexical):
+        pin(spelling)
+    try:
+        server_control.publish_panic_input(spelled)
+        assert server_control.panic_input_written(2, spelled) is True
+        assert server_control.panic_input_written(2, kernel) is True
+        assert server_control.panic_input_written(0.2, lexical) is False
+    finally:
+        _join_publications()
+    assert _flag(kernel).read_bytes() == b"panic" and not _flag(lexical).exists()
 
 
 class _Clock:

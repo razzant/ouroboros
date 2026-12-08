@@ -50,7 +50,11 @@ export async function panicWithoutSocket(surface, socket = null, onAccepted) {
     const received = event => {
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
-        if (message?.type === 'panic_accepted') { dispose(); onAccepted?.(); }
+        if (message?.type !== 'panic_accepted') return;
+        // Saved for the next start only with ``persisted`` (#5015): a core before it sent this frame before
+        // saving. A bare frame is that core's final answer, unconfirmed like the bridge's bare ``stopping``.
+        dispose();
+        if (message.persisted === true) onAccepted?.(); else failed();
     };
     socket.addEventListener('message', received);
     socket.addEventListener('close', closed);

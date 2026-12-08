@@ -194,7 +194,7 @@ def test_only_the_launchers_observed_panic_exit_requests_installation_completion
     assert exits and all(not node.keywords and [ast.unparse(arg) for arg in node.args] == ["standing == 'panic'"]
                          for node in exits), [ast.unparse(node) for node in exits]
     assert any(ast.unparse(node) == "standing = 'panic' if exit_code == PANIC_EXIT_CODE "
-               "else standing_panic(DATA_DIR, carried, log)"
+               "else standing_panic(DATA_DIR, carried, log, stopping)"
                for node in ast.walk(launcher) if isinstance(node, ast.Assign))
     for path in (REPO / "server.py", REPO / "ouroboros" / "process_scope.py"):
         for node in ast.walk(ast.parse(path.read_text())):

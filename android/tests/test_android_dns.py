@@ -21,7 +21,10 @@ def dns_java(tmp_path):
     stub = tmp_path / "org/json/JSONObject.java"
     stub.parent.mkdir(parents=True)
     stub.write_text('package org.json; public class JSONObject { public JSONObject() {} '
-                    'public JSONObject(String s) {} public String toString() { return "{}"; } }')
+                    'public JSONObject(String s) throws JSONException {} public String toString() { return "{}"; } }')
+    checked = stub.parent / "JSONException.java"  # Android's checked parse error, which request() catches
+    checked.write_text('package org.json; public class JSONException extends Exception {'
+                       ' public JSONException(String m) { super(m); } }')
     package = tmp_path / "ai/ouroboros/android"
     package.mkdir(parents=True)
     client = Path(__file__).resolve().parents[1] / "host/src/ai/ouroboros/android/RuntimeClient.java"
@@ -45,7 +48,8 @@ public class DnsTest {
     }
 }
 ''')
-    subprocess.run([javac, "-encoding", "UTF-8", "-d", str(tmp_path), str(stub), str(package / client.name), str(harness)],
+    subprocess.run([javac, "-encoding", "UTF-8", "-d", str(tmp_path), str(stub), str(checked), str(package / client.name),
+                    str(harness)],
                    check=True, capture_output=True)
 
     def invoke(*args):

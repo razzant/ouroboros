@@ -231,7 +231,7 @@ def hand_over(native_guard, tmp_path, monkeypatch):
         monkeypatch.setattr(bootstrap_module.sys, "frozen", frozen, raising=False)
         ctx = context(tmp_path)
         run.log = ctx.log
-        bootstrap_module.exec_source_launcher(
+        run.standing = bootstrap_module.exec_source_launcher(
             ctx, argv, release_lock=lambda: (note("release"), on_release()),
             acquire_lock=lambda: note("acquire", acquired),
             before_release=lambda: note("remove icon"), on_failure=lambda: note("restore shell"),
@@ -329,6 +329,35 @@ def test_posix_replaces_the_process_image_with_the_marked_environment(hand_over)
     assert release == "release" and kind == "exec" and executable == args[0]
     assert args[2:] == ["--no-ui", "--seed-bundle", "/opt/ouroboros/seed"], "a seed copy's argv, unchanged"
     assert env[MARK] == "1"
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("new_input", [False, True])
+def test_the_handed_mark_is_read_again_after_the_import_probe(hand_over, monkeypatch, windows, new_input):
+    """#5015 W3: the import probe can take ~30 s. The mark is read again after it, right before the icon, the lock,
+    the exec or the spawn: a Panic saved while the probe ran returns ``"panic"`` with the shell untouched (the caller
+    takes the Panic exit); the owner's own input, the mark itself, still hands over."""
+    from ouroboros.installation_stop import panic_input, write_panic_input
+
+    data = context(hand_over.tmp_path).data_dir
+    (data / "state").mkdir(parents=True)
+    write_panic_input(data)  # the owner started over a Panic: the lifecycle carries that input
+    owners = panic_input(data)
+
+    def probe(*_args, **_kwargs):
+        if new_input:
+            write_panic_input(data)  # a new file at the name, saved while the probe ran
+        return True
+
+    monkeypatch.setattr(bootstrap_module, "source_launcher_importable", probe)
+    if new_input:
+        hand_over(["--no-ui"], windows=windows, carried=owners)
+        assert hand_over.standing == "panic" and hand_over.calls == [], "no icon, lock, exec or spawn over it"
+        return
+    with pytest.raises(Exited if windows else Handover):
+        hand_over(["--no-ui"], windows=windows, carried=owners)
+    steps = [call if isinstance(call, str) else call[0] for call in hand_over.calls]
+    assert steps == (["remove icon", "release", "popen", "exit"] if windows else ["remove icon", "release", "exec"])
 
 
 @pytest.mark.parametrize("carried", [None, {}, {"dev": 1, "inode": 2, "mtime_ns": 3, "ctime_ns": 4, "size": 5}])
@@ -517,7 +546,8 @@ def boot(monkeypatch):
                 launcher._shutdown_event.set()
             return True
 
-        def handover():
+        def handover(carried=None):
+            assert carried is None, "a cold start hands on only a mark it was handed (#5015)"
             events.append(("handover", list(launcher._launch_argv)))
             raise Handover()
 

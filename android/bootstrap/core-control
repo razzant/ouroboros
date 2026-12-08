@@ -25,7 +25,11 @@ panic_pending() {
       [ "$?" -ne 1 ] || return 1
     fi
   fi
-  [ -f "$data/state/panic_stop.flag" ] && [ "$(cat "$data/state/panic_stop.flag")" = panic ]
+  # The raw read: no entry at all is no Panic; one it cannot read is Panic (fail closed, #5015).
+  flag="$data/state/panic_stop.flag"
+  [ -e "$flag" ] || [ -L "$flag" ] || return 1
+  content=$(cat "$flag" 2>/dev/null) || return 0
+  [ "$content" = panic ]
 }
 case "$action" in
   port) echo "$port" ;;
