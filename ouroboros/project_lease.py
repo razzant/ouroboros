@@ -8,9 +8,10 @@ body work edits it in place. Works with no shared folder run at the same time; o
 among its running works and can wait for it itself. Spending limits are not a lane's concern.
 
 Only top-level rows hold a lane, as their tree's (``lane_holders``): a subagent's tree holds it through its root,
-so a swarm never deadlocks against itself, and a queued subagent of another tree waits for the folder its tree
-works in (``wait_folder``). A conversation-lane turn (an owner's room turn, a wake, a Presence body) holds none:
-it answers beside the room's work, so a Resume or Continue it grants starts at once.
+so a swarm never deadlocks against itself, and a queued writing subagent of another tree waits for the folder its
+tree works in (``wait_folder``); a read-only one writes nothing and waits for none. A conversation-lane turn (an
+owner's room turn, a wake, a Presence body) holds none: it answers beside the room's work, so a Resume or Continue
+it grants starts at once.
 
 A lane compares the string a row records, as admission normalized it: the ``workspace_root`` its tools bind to
 (a pending move's ``_placement_folder`` stands for the one its readmission selects), else, for a row admitted with
@@ -83,10 +84,11 @@ def _tree(task: Any) -> str:
     return str(task.get("root_task_id") or task.get("id") or "") if isinstance(task, dict) else ""
 
 
-def _recorded_folder(task: Dict[str, Any]) -> str:
+def recorded_folder(task: Dict[str, Any]) -> str:
     """The shared root a row's tools bind to: a top-level row's ``workspace_root`` beside any mode, as
     ``ToolContext.is_workspace_mode`` binds it (every door but ``/api/tasks``'s free string records ``external``); a
-    subagent's only in ``external`` mode (its copies and read-only focuses are task-owned)."""
+    subagent's only in ``external`` mode (its copies and read-only focuses are task-owned). A pending move reads its
+    kept folder here too (``project_placement.placement_folder``)."""
     mode = str(task.get("workspace_mode") or "").strip()
     bound = mode == "external" or bool(mode) and _is_lane_occupant(task)
     return str(task.get("workspace_root") or "") if bound else ""
@@ -109,23 +111,28 @@ def lane_folder(task: Any) -> str:
     task = _as_task(task)
     if not _is_lane_occupant(task):
         return ""
-    folder = str(task.get("_placement_folder") or "") if "_placement_folder" in task else _recorded_folder(task)
+    folder = str(task.get("_placement_folder") or "") if "_placement_folder" in task else recorded_folder(task)
     return folder or _body_lane(task)
 
 
 def wait_folder(task: Any) -> str:
     """The folder ``task`` waits for before it starts: a top-level row's own lane (``lane_folder``). A subagent holds
-    none and waits for its tree's: its own recorded folder, else the one its admission inherited from the work that
-    scheduled it (an ``explicit_resource`` intent's root), else the in-place checkout an inherited ``system_repo``
-    intent names."""
+    none. A read-only one (``headless.task_is_readonly_subagent``, the floor every child not admitted to act is
+    held to) writes nothing, so it waits for no folder, the one it reads included. A writing one waits for its tree's:
+    its own recorded folder, else the one its admission inherited from the work that scheduled it (an
+    ``explicit_resource`` intent's root), else the in-place checkout an inherited ``system_repo`` intent names."""
+    from ouroboros.headless import task_is_readonly_subagent
+
     task = _as_task(task)
     if not isinstance(task, dict):
         return ""
     if _is_lane_occupant(task):
         return lane_folder(task)
+    if task_is_readonly_subagent(task):
+        return ""
     intent = _intent(task)
     inherited = str(intent.get("root") or "") if intent.get("kind") == "explicit_resource" else ""
-    return _recorded_folder(task) or inherited or _body_lane(task)
+    return recorded_folder(task) or inherited or _body_lane(task)
 
 
 def _lanes(task: Any) -> tuple:
@@ -287,6 +294,7 @@ __all__ = [
     "lane_wait",
     "mark_task_project",
     "note_serving_body",
+    "recorded_folder",
     "serving_body",
     "task_lane_project_state",
     "wait_folder",

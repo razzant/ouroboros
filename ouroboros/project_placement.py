@@ -397,9 +397,12 @@ def pending_placement(drive_root: Any, task: dict, *, bindings_snapshot: dict | 
 def placement_folder(drive_root: Any, task: dict, project: dict | None, *, own: bool | None = None) -> str:
     """The folder a moved work's readmission selects, as its lane reads it until then (``project_lease.lane_folder``):
     its own recorded one when it keeps its resource (``own``, else ``keeps_own_resource``: an explicit folder or
-    opt-out, or body work), else the room's recorded one (``project``: that room's registry row)."""
+    opt-out, or body work; read as the lane reads a top-level row, any mode beside a root:
+    ``project_lease.recorded_folder``), else the room's recorded one (``project``: that room's registry row)."""
+    from ouroboros.project_lease import recorded_folder
+
     if keeps_own_resource(drive_root, task)[0] if own is None else own:
-        return str(task.get("workspace_root") or "") if task.get("workspace_mode") == "external" else ""
+        return recorded_folder(task)
     return str((project or {}).get("working_dir") or "").strip()
 
 
@@ -522,7 +525,7 @@ def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: An
     ``running``: what holds lanes now, RUNNING with the launches claimed beside it
     (``worker_assignment._started_projection``); a mapping is read by its values."""
     from ouroboros.project_admission import project_admission_basis, project_admission_guard
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders, recorded_folder
     from ouroboros.workspace_admission import validate_workspace_root
     from supervisor.conversation_lane import resumes_on_lane
 
@@ -546,7 +549,7 @@ def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: An
         if not pinned:
             folder = validate_workspace_root(project.get("working_dir"), system_repo_dir=repo_dir, drive_root=drive_root)
             workspace = {"root": str(folder or ""), "mode": "external" if folder else ""}
-        selected = workspace["root"] if workspace["mode"] == "external" else ""
+        selected = recorded_folder({**task, "workspace_root": workspace["root"], "workspace_mode": workspace["mode"]})
         if pooled and not candidate_is_leasable({**task, "_placement_folder": selected}, holders):
             # The folder it would select is held: nothing of this work changed; the chooser waits for that folder.
             task["_placement_folder"] = placement_folder(drive_root, task, project, own=pinned)

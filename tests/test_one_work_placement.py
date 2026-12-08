@@ -178,6 +178,42 @@ def test_a_move_into_a_folder_another_room_holds_waits_before_selection_and_chan
     assert work["workspace_root"] == str(shared) and "_placement_folder" not in work
 
 
+@pytest.mark.parametrize("mode", ["external", "External"])
+def test_a_moved_work_that_keeps_its_own_folder_waits_for_it_whatever_its_mode_string(tmp_path, monkeypatch, mode):
+    """A pending move of work that keeps its own folder (an explicit resource) waits for that folder's lane, read as the
+    lane reads a top-level row: any mode beside a root (``/api/tasks`` takes a free mode string), at the chooser and at
+    readmission, which keeps the folder and its mode; with the folder free it starts."""
+    from supervisor import dispatch_choice, evolution_lifecycle, state
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    data = tmp_path / "data"
+    data.mkdir()
+    queue, _state, workers = _install_queue(data, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 100)
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "")
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
+    kept, room_folder, repo = ((tmp_path / name).resolve() for name in ("kept", "room-folder", "repo"))
+    for folder in (kept, room_folder, repo):
+        folder.mkdir()
+    create_project(data, "room")
+    update_project(data, "room", working_dir=str(room_folder))
+    work = {"id": "one", "type": "task", "chat_id": 0, "_attempt": 1, "project_id": "", "root_task_id": "one",
+            "workspace_root": str(kept), "workspace_mode": mode,
+            "metadata": {"resource_intent": {"kind": "explicit_resource", "root": str(kept)}}}
+    workers.PENDING.append(work)
+    place(data, "one", "room", workers)
+    workers.RUNNING["other"] = {"task": {"id": "other", "type": "task", "project_id": "elsewhere",
+                                         "root_task_id": "other", "workspace_root": str(kept),
+                                         "workspace_mode": "external"}, "worker_id": 0}
+    assert dispatch_choice.choose(queue, 5.0, ()) == [] and work["_placement_folder"] == str(kept)
+    assert not readmit_placement(data, work, repo_dir=repo, running=workers.RUNNING, pending=workers.PENDING)
+    assert "placement_applied_at" not in work, "a refusal changes nothing"
+    del workers.RUNNING["other"]
+    assert dispatch_choice.choose(queue, 5.0, ()) == [work], "nothing else holds its folder"
+    assert readmit_placement(data, work, repo_dir=repo, running=[], pending=workers.PENDING)
+    assert (work["workspace_root"], work["workspace_mode"], work["project_id"]) == (str(kept), mode, "room")
+
+
 @pytest.mark.parametrize("own_body", [True, False])
 def test_a_moved_body_work_keeps_its_own_resource_and_never_waits_for_the_rooms_busy_folder(tmp_path, monkeypatch,
                                                                                           own_body):

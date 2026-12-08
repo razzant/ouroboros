@@ -97,6 +97,41 @@ def test_works_wait_for_each_other_only_over_a_shared_folder():
         assert lane_wait(foreign, holders, {}) == {}, "a helper waits with its tree and names nobody"
 
 
+def test_a_read_only_helper_waits_for_no_folder_and_a_writing_one_waits_for_its_trees():
+    """A read-only helper writes nothing, so no folder keeps it waiting, the one it reads included: two trees whose
+    helpers read each other's folders both start (no deadlock between their waiting roots), as does a reader in its
+    tree's folder that another tree now holds and one on an in-place checkout. A writing helper of another tree, in
+    place or in a copy of the held folder, still waits for it; one of the holding tree starts (Neon's catch)."""
+    from ouroboros import project_lease
+
+    readonly = {"mode": "local_readonly_subagent", "allow_enable": False, "allow_review": False}
+
+    def kid(tid, tree, folder, mode, constraint, intent=None):
+        return {"id": tid, "type": "task", "root_task_id": tree, "parent_task_id": tree, "delegation_role": "subagent",
+                "workspace_root": folder, "workspace_mode": mode, "task_constraint": constraint,
+                "metadata": {"resource_intent": intent or {"kind": "explicit_resource", "root": folder}}}
+
+    f, g = "/work/project-f", "/work/project-g"
+    holders = lane_holders([_meta(_in("pf", "x", f)), _meta(_in("pg", "y", g))], [])
+    for reader in (kid("x-reader", "x", g, "read_only", readonly), kid("y-reader", "y", f, "read_only", readonly)):
+        assert wait_folder(reader) == "" and candidate_is_leasable(reader, holders), reader["id"]
+    inherits = kid("x-inherits", "x", f, "external", readonly)  # x's root slept cold and z took its folder
+    assert candidate_is_leasable(inherits, lane_holders([_meta(_in("pz", "z", f))], [])), "it reads beside z"
+    body = kid("x-body", "x", "", "", readonly, {"kind": "system_repo"})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(project_lease, "_SERVING_BODY", ["/srv/body"])
+        assert candidate_is_leasable(body, lane_holders([_meta({**_in("", "b1"), "metadata": {
+            "resource_intent": {"kind": "system_repo"}}})], [])), "an in-place reader waits for no checkout"
+    writer = {"mode": "acting_subagent", "surface": "external_workspace", "write_root": g}
+    copier = {"mode": "acting_subagent", "surface": "self_worktree"}
+    for foreign in (kid("x-writes-g", "x", g, "external_workspace", writer),
+                    kid("x-copies-g", "x", "/copies/x-copy", "self_worktree", copier, {"kind": "explicit_resource",
+                                                                                       "root": g})):
+        assert wait_folder(foreign) == g and not candidate_is_leasable(foreign, holders), foreign["id"]
+        assert lane_wait(foreign, holders, {}) == {}, "a helper waits with its tree and names nobody"
+    assert candidate_is_leasable(kid("y-writes-g", "y", g, "external_workspace", writer), holders), "its own tree's"
+
+
 @pytest.mark.parametrize("mode", ["external", "read_only", "self_worktree", "External"])
 def test_a_top_level_rows_lane_is_the_root_its_tools_bind_whatever_the_mode_string(mode):
     """The lane folder is read from the row only (#4538), and it is the root a top-level row's tools bind to:

@@ -441,22 +441,26 @@ def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder
 
 def test_a_sleepers_queued_selections_wait_for_their_trees_folder_and_the_in_place_body(tmp_path):
     """#4538, as the chooser reads it (``tree_folder_waits``): another tree's queued helper waits for its tree's
-    folder, not for nothing, and a root admitted with an explicit ``system_repo`` intent waits for the serving
-    checkout where body work edits it in place, which this worker reads once, at its first lane read."""
+    folder, not for nothing, a read-only one for none (it writes nothing), and a root admitted with an explicit
+    ``system_repo`` intent waits for the serving checkout where body work edits it in place, which this worker reads
+    once, at its first lane read."""
     from ouroboros import project_lease
     from ouroboros.native_task_wait import tree_folder_waits
 
     shared, body = str(tmp_path / "shared"), tmp_path / "wheel-body"  # no Git: body work edits this in place
     body.mkdir()
     _child(tmp_path, "f-kid", "scheduled", parent="f1")
+    _child(tmp_path, "f-reader", "scheduled", parent="f1")
     _child(tmp_path, "b2", "scheduled", parent="")
-    _queue(tmp_path, {"id": "f-kid", "root_task_id": "f1", "parent_task_id": "f1", "delegation_role": "subagent",
-                      "workspace_root": shared, "workspace_mode": "external", "metadata": {}},
+    kid = {"root_task_id": "f1", "parent_task_id": "f1", "delegation_role": "subagent", "workspace_root": shared,
+           "workspace_mode": "external", "metadata": {}}
+    _queue(tmp_path, {**kid, "id": "f-kid"},
+           {**kid, "id": "f-reader", "task_constraint": {"mode": "local_readonly_subagent"}},
            {"id": "b2", "root_task_id": "b2", "metadata": {"resource_intent": {"kind": "system_repo"}}})
     ctx = _ctx(tmp_path, "sleeper")
     ctx.repo_dir = body
-    assert tree_folder_waits(ctx, "sleeper", shared, ["f-kid", "b2"]) == (
-        shared, {"f-kid": shared, "b2": str(body.resolve())})
+    assert tree_folder_waits(ctx, "sleeper", shared, ["f-kid", "f-reader", "b2"]) == (
+        shared, {"f-kid": shared, "f-reader": "", "b2": str(body.resolve())})
     assert project_lease.serving_body() == str(body.resolve())
 
 
