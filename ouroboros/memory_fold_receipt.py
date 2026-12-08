@@ -2,9 +2,9 @@
 
 A fold's receipt prints only what the committed record holds or a typed fact the store returned: the outcome, what
 the record covers, its own words beside its members' or sources' own words, then what later integrating starts hold
-of my story and where the effect is read. It measures nothing of the writer's view, which was captured at its start.
-It reads chronicle records by id, one lookup each; it stores nothing and calls no model. Measures only: no threshold,
-no verdict, no advice.
+of my story and where the effect is read. It measures nothing of the writer's view, which was captured before the
+write. It reads chronicle records by id, one lookup each; it stores nothing and calls no model. Measures only: no
+threshold, no verdict, no advice.
 """
 from __future__ import annotations
 
@@ -13,10 +13,12 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import memory_floor as floor, memory_view as mv
 
-CLOSE = ("Later integrating starts hold my story with this write's effect, each telling in place of what it tells at "
-         "the form their mode and window allow; originals remain readable by address; this task's own view was captured "
-         "at its start; memory_read(story=true) shows my story as it stands now; an integrating start whose gate prices "
-         "a shortest telling shows it in its facts.")
+_HELD = ("each telling in place of what it tells at the form their mode and window allow; originals remain readable by "
+         "address; this task's own view was captured before this write; memory_read(story=true) shows my story as it "
+         "stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
+CLOSE = "Later integrating starts hold my story with this write's effect, " + _HELD
+# A selection another one displaced before its readback never acts again (the latest selection of an account acts).
+SUPERSEDED = "Later integrating starts hold my story with the acting selection's effect, not this one's, " + _HELD
 
 
 UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
@@ -31,17 +33,18 @@ def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
     return [UNMARKED] if record.get("kind") in ("page", "part", "note") and "lead_rule" not in meta else []
 
 
-def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]]) -> str:
+def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],
+                 close: Callable[[], str] = lambda: CLOSE) -> str:
     """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), the committed
-    record's unmarked fact, then where the effect is read. A receipt that cannot be read back still answers saved, with
-    the record's id."""
+    record's unmarked fact, then ``close()``, asked after ``build``: what later starts hold and where the effect is read.
+    A receipt that cannot be read back still answers saved, with the record's id."""
     try:
         lines = build()
     except Exception as exc:  # the write is saved: its receipt says so, never an error
         saved = saved or {}
         lines = [f"saved: {saved.get('kind') or 'record'} {saved.get('id')}; the rest of this receipt could not be read "
                  f"back ({type(exc).__name__})"]
-    return "\n".join([*lines, *unmarked_fact(saved or {}), CLOSE])
+    return "\n".join([*lines, *unmarked_fact(saved or {}), close()])
 
 
 def _n(count: int, noun: str) -> str:
@@ -173,13 +176,15 @@ def selection_lines(store: Any, selection: Mapping[str, Any], back: Mapping[str,
 def selection_receipt(store: Any, selection: Mapping[str, Any],
                       readback: Callable[[], Tuple[str, Mapping[str, Any]]]) -> Tuple[str, str]:
     """``(effect, receipt)`` of a saved selection: ``readback`` (the tool's one typed readback and its receipt text)
-    and the formatting of both run inside the receipt's guard, so a saved selection never answers as an error."""
-    held = {"receipt": f"Selection saved as {selection.get('id')}; its readback could not be read."}
+    and the formatting of both run inside the receipt's guard, so a saved selection never answers as an error; one
+    the readback found superseded closes on the acting selection's effect (``SUPERSEDED``), never its own."""
+    held = {"receipt": f"Selection saved as {selection.get('id')}; its readback could not be read.", "close": CLOSE}
 
     def build() -> List[str]:
         held["receipt"], back = readback()
+        held["close"] = SUPERSEDED if back["state"] == "superseded" else CLOSE
         return selection_lines(store, selection, back)
-    return fold_receipt(selection, build), held["receipt"]
+    return fold_receipt(selection, build, lambda: held["close"]), held["receipt"]
 
 
 def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:

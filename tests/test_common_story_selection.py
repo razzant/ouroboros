@@ -16,7 +16,7 @@ import pytest
 
 from ouroboros import chat_chain, memory_floor as mf, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore, body_sha256
-from ouroboros.memory_fold_receipt import CLOSE
+from ouroboros.memory_fold_receipt import CLOSE, SUPERSEDED
 from ouroboros.memory_reader import read_memory
 from ouroboros.tools import chronicle as tools
 from ouroboros.tools.chronicle import _memory_read
@@ -124,7 +124,15 @@ def test_receipt_does_not_attribute_a_later_selection_to_this_write(tmp_path, mo
     assert result["ok"] is True and later[0] != result["node_id"]
     assert "another selection is now acting" in result["receipt"]
     assert "leave my story" not in result["receipt"]
-    assert result["effect"] == "\n".join([f"superseded: selection {later[0]} acts now, not this one", CLOSE])
+    # Superseded, it never acts again: its close names the acting selection's effect, never this write's, and my story
+    # still holds the page this write would have replaced (the acting selection replaces nothing).
+    assert result["effect"] == "\n".join([f"superseded: selection {later[0]} acts now, not this one", SUPERSEDED])
+    assert "this write's effect" not in result["effect"] and "Alpha asked again and I counted." in _story(tmp_path)
+    # Acting, it closes on its own effect, and my story holds it: the account tells the page in its place.
+    monkeypatch.setattr(tools, "_selection_receipt", original)
+    acting = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen again")
+    assert acting["effect"].endswith("\n" + CLOSE) and "with this write's effect" in CLOSE
+    assert SUPERSEDED not in acting["effect"] and "Alpha asked again and I counted." not in _story(tmp_path)
 
 
 def test_receipt_reads_teller_relations_and_claims_no_displacement_another_accounts_choice_made(tmp_path, monkeypatch):

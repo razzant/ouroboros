@@ -1381,10 +1381,10 @@ def test_a_notes_only_page_prints_no_rows_figure_and_no_receipt_promises_a_figur
     # A roomy Max, Low, Nano or an unknown window prices no telling: the closing clause names its condition.
     assert "an integrating start whose gate prices a shortest telling shows it in its facts" in CLOSE
     assert "the next integrating start's facts show" not in CLOSE
-    # It says in story terms what later starts hold, and that this task's own view came before the write; it no longer
-    # closes on "unchanged".
+    # It says in story terms what later starts hold, and that this task's own view came before the write (a restored
+    # task's too, whose view its restore captured); it no longer closes on "unchanged".
     assert ("Later integrating starts hold my story with this write's effect, each telling in place of what it tells"
-            in CLOSE and "this task's own view was captured at its start" in CLOSE)
+            in CLOSE and "this task's own view was captured before this write" in CLOSE)
     assert "this task's view is unchanged by it" not in CLOSE
 
 
