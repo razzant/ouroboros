@@ -413,31 +413,45 @@ def _owed_floor_rows(data_dir: pathlib.Path) -> list:
     return [row for row in pending_deliveries(data_dir) if row.get("system_type") == "engine_floor_notice"]
 
 
-@pytest.mark.parametrize("main", [True, False], ids=["Main on this engine", "Main elsewhere"])
-def test_a_floor_refusal_tells_the_owner_once_and_only_when_no_mind_can_speak(monkeypatch, tmp_path, main):
-    """Item 28d (DESIGN "Chat authorship and System rows"): this pin's start refused on newer data is a standalone
-    Main row only when Main's route runs on this engine, one typed notice (phrase, step, details) owed under one id
-    per pin: a status read, the latch's refusals and the sweep's retries of that pin add none. When Main runs
-    elsewhere the mind's runtime facts carry it and the host writes nothing. The class only words it: the latch,
-    spawn and retry stay exactly as for any other class."""
+def _floor_stand(monkeypatch, tmp_path, *, main=True):
+    """A stand whose every spawn this pin refuses on newer data, with the server's bus and Main's chat route fixed."""
     import queue
 
     from ouroboros import engine_pin_policy
     from supervisor import schedule_notes, workers
-    from supervisor.terminal_delivery import register_delivery
 
     stand = _Stand(monkeypatch, tmp_path, returncode=1, banner=_FLOOR_BELOW)
-    events = queue.Queue()
-    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: events)
+    stand.events = queue.Queue()
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: stand.events)
     monkeypatch.setattr(schedule_notes, "owner_chat_id", lambda root: 42)
     monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: main)
+    return stand
+
+
+@pytest.mark.parametrize("main", [True, False, None], ids=["Main chat on this engine", "Main chat elsewhere", "unknown"])
+def test_a_floor_refusal_tells_the_owner_once_and_only_when_no_mind_can_speak(monkeypatch, tmp_path, main):
+    """Item 28d (DESIGN "Chat authorship and System rows"): this pin's start refused on newer data is a standalone
+    Main row only when the Main chat positively runs on this engine, one typed notice (phrase, step, details) owed once
+    per episode: a status read, the latch's refusals and the sweep's retries of that pin add none. When the Main chat
+    runs elsewhere, or its route is unreadable, the mind's runtime facts carry it and the host writes nothing. The
+    class only words it: the latch, spawn and retry stay exactly as for any other class. Without a descriptor the
+    status is ``not_provisioned`` and carries the refusal Accounts says (item 6: the Node lane's payload)."""
+    from supervisor.terminal_delivery import register_delivery
+
+    stand = _floor_stand(monkeypatch, tmp_path, main=main)
+    events = stand.events
     first = stand.fail_once()
     assert "startup_failure=engine_floor" in str(first) and stand.manager._last_start_failure is not None
-    if not main:
+    status = stand.manager.status_dict()
+    assert status["state"] == "not_provisioned" and status["last_exit"]["classification"] == "engine_floor"
+    assert status["floor_refusal"] == ("Claudexor 3.11.0, which this version pins, could not open its data: a newer "
+                                       "Claudexor already used it. Nothing runs on this engine until an update to a "
+                                       "version that pins a newer Claudexor.")
+    if main is not True:
         assert _owed_floor_rows(stand.data_dir) == [] and events.empty()
         return
     [row] = _owed_floor_rows(stand.data_dir)
-    assert row["delivery_id"] == "engine_floor:3.11.0:" + "b" * 40
+    assert row["delivery_id"] == "engine_floor:3.11.0:" + "b" * 40 + ":none", "the episode: no descriptor beside it"
     assert (row["chat_id"], row["task_id"], row["role"], row["system_type"]) == (42, "", "system", "engine_floor_notice")
     assert row["text"] == ("Main cannot answer: Claudexor 3.11.0, which this version of Ouroboros uses, cannot open "
                            "data a newer Claudexor already used.")
@@ -445,17 +459,72 @@ def test_a_floor_refusal_tells_the_owner_once_and_only_when_no_mind_can_speak(mo
     assert (notice["code"], notice["step"], notice["values"]) == ("engine_floor_notice", "update_ouroboros",
                                                                    {"version": "3.11.0"})
     assert "startup_failure=engine_floor" in notice["details"] and "selected_version=3.11.0" in notice["details"]
-    stand.manager.status_dict()
     stand.fail_once()  # latched: refused at once, no spawn, nothing recorded
     assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
-    stand.fail_once()  # the sweep's one retry spawns and is refused again on the same pin
+    stand.fail_once()  # the sweep's one retry spawns and is refused again: the same episode
     assert len(stand.spawned) == 2 and len(_owed_floor_rows(stand.data_dir)) == 1
     sent = [events.get_nowait() for _ in range(events.qsize())]
-    assert sent and {event["delivery_id"] for event in sent} == {row["delivery_id"]}
+    assert [event["delivery_id"] for event in sent] == [row["delivery_id"]], "one row for the episode, not per retry"
     register_delivery(stand.data_dir, row["delivery_id"], emitted=sent[0])  # the supervisor's send landed
     assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
     stand.fail_once()
     assert len(stand.spawned) == 3 and _owed_floor_rows(stand.data_dir) == [] and events.empty()
+
+
+def test_a_later_outage_of_the_same_build_is_said_again_once_a_start_ended_the_episode(monkeypatch, tmp_path):
+    """Astra C7: the row's id names the episode, not the build. A start that published control ends it, and a later
+    refusal of the identical build is said again even while the earlier id is remembered as delivered; that later
+    episode's own retries stay silent, whatever the delivered registry has forgotten meanwhile."""
+    from supervisor import terminal_delivery
+    from supervisor.terminal_delivery import register_delivery
+
+    stand = _floor_stand(monkeypatch, tmp_path)
+    stand.fail_once()
+    [first] = _owed_floor_rows(stand.data_dir)
+    register_delivery(stand.data_dir, first["delivery_id"], emitted=stand.events.get_nowait())
+    descriptor = stand.config_dir / "daemon" / "control-api.json"  # a start published control: the episode ended
+    descriptor.parent.mkdir(parents=True, exist_ok=True)
+    descriptor.write_text("{}", encoding="utf-8")
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()  # the identical build refused again: a new episode
+    [second] = _owed_floor_rows(stand.data_dir)
+    assert second["delivery_id"] != first["delivery_id"]
+    assert second["delivery_id"].startswith("engine_floor:3.11.0:" + "b" * 40 + ":")
+    register_delivery(stand.data_dir, second["delivery_id"], emitted=stand.events.get_nowait())
+    monkeypatch.setattr(terminal_delivery, "already_delivered", lambda *_a, **_k: False)  # the registry forgot it
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()
+    assert _owed_floor_rows(stand.data_dir) == [] and stand.events.empty(), "the episode's retry says nothing again"
+
+
+def test_a_refusal_first_met_in_a_worker_goes_out_on_the_workers_own_bus(monkeypatch, tmp_path, caplog):
+    """Neon SHOULD-FIX 4: a carrier has no server bus; its refusal rides the queue that worker owns, at once, with
+    no traceback, and the supervisor sends it as any owed row."""
+    import logging
+    import queue
+
+    from supervisor import worker_chat_lane, workers
+
+    stand = _floor_stand(monkeypatch, tmp_path)
+    worker_bus = queue.Queue()
+    monkeypatch.setattr(worker_chat_lane, "_WORKER_BUS", worker_bus)
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: pytest.fail("a worker never reaches for the server bus"))
+    with caplog.at_level(logging.WARNING):
+        stand.fail_once()
+    [row] = _owed_floor_rows(stand.data_dir)
+    assert worker_bus.get_nowait()["delivery_id"] == row["delivery_id"] and worker_bus.empty()
+    assert "enqueue failed" not in caplog.text and "was not queued" not in caplog.text
+
+
+def test_a_managed_deployment_is_told_to_ask_for_a_newer_deployment(monkeypatch, tmp_path):
+    """Opus C5: where the administrator replaces the program (the deployment policy's fact), the step is theirs."""
+    from ouroboros import deployment_policy
+
+    stand = _floor_stand(monkeypatch, tmp_path)
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "managed by this deployment")
+    stand.fail_once()
+    [row] = _owed_floor_rows(stand.data_dir)
+    assert row["progress_meta"]["notice"]["step"] == "deploy_newer_ouroboros"
 
 
 def test_other_start_failures_write_no_floor_row(monkeypatch, tmp_path):

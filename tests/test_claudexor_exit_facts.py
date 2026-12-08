@@ -141,6 +141,51 @@ def test_saved_window_is_bounded_and_malformed_rows_are_fail_soft(tmp_path):
     assert partial['atAdmission'] is None and partial['nodeHeapArgs'] is None
 
 
+def test_a_refusal_stands_until_a_later_start_or_attach_ends_its_episode(tmp_path, monkeypatch):
+    """The one episode the mind, Accounts and Main's row share (``saved_facts``): the newest start failure stands while
+    it published no control, no live attach released it (its matched release) and no start has published control on
+    the home since; the sweep's own release is a retry, not an end, and a new refusal starts a new episode."""
+    descriptor = tmp_path / 'claudexor/daemon/control-api.json'
+    monkeypatch.setattr(daemon, 'owned_descriptor_path', lambda: descriptor)
+    refusal = {'type': 'claudexor_daemon_start_failed', 'classification': 'engine_floor', 'pin_version': '6.6.3',
+               'pin_build': 'c' * 40, 'descriptor_written': False, 'descriptor': None, 'at': '2026-12-08T02:00:00Z'}
+    log = tmp_path / 'logs/supervisor.jsonl'
+
+    def standing():
+        return (facts.saved_facts(tmp_path)['refusal'] or {}).get('at')
+
+    def released(by, at):
+        append_jsonl(log, {'type': 'claudexor_daemon_start_latch_cleared', 'cleared_by': by, 'failed_at': at})
+
+    assert standing() is None
+    append_jsonl(log, refusal)
+    assert standing() == '2026-12-08T02:00:00Z'
+    saved = facts.saved_facts(tmp_path)
+    assert facts.floor_refusal(saved, SimpleNamespace(version='6.6.3'))['pin_build'] == 'c' * 40
+    for pin in (SimpleNamespace(version='6.6.4'), None):  # another pin's refusal, or no pin: not this pin's floor
+        assert facts.floor_refusal(saved, pin) is None
+    released('supervisor_sweep', refusal['at'])
+    assert standing() == refusal['at'], "the sweep's release only retries"
+    released('live_daemon_attached', '2026-12-08T01:00:00Z')
+    assert standing() == refusal['at'], 'a release matched to another failure ends nothing here'
+    released('live_daemon_attached', refusal['at'])
+    assert standing() is None, 'a live attach ended the episode'
+    append_jsonl(log, {**refusal, 'at': '2026-12-08T02:30:00Z'})
+    assert standing() == '2026-12-08T02:30:00Z', 'a new refusal is a new episode'
+    descriptor.parent.mkdir(parents=True)
+    descriptor.write_text('{}', encoding='utf-8')
+    assert standing() is None, 'a start published control since'
+    append_jsonl(log, {**refusal, 'at': '2026-12-08T03:00:00Z', 'descriptor': list(daemon._descriptor_identity())})
+    assert standing() == '2026-12-08T03:00:00Z', 'it began beside this very descriptor, still unchanged'
+    append_jsonl(log, {**refusal, 'at': '2026-12-08T03:30:00Z', 'descriptor_written': True})
+    assert standing() is None, 'a failure beside a start that published control is no standing refusal'
+    facts_with_class = {**refusal, 'at': '2026-12-08T04:00:00Z', 'classification': 'heap_exhausted',
+                        'descriptor': list(daemon._descriptor_identity())}
+    append_jsonl(log, facts_with_class)
+    assert standing() == '2026-12-08T04:00:00Z' and facts.floor_refusal(
+        facts.saved_facts(tmp_path), SimpleNamespace(version='6.6.3')) is None, 'another class stands, but is no floor'
+
+
 def runtime_status():
     return {
         'memory': memory(), 'servingMode': 'normal',

@@ -66,6 +66,7 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_label,
     start_failure_row,
 )
+from ouroboros.claudexor_served_engine import record_served_engine
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
@@ -494,6 +495,7 @@ class OwnedClaudexorDaemon:
             self._proven_engine_version = str(gateway.engine_version or "")
             engine = handshake.get("engine") if isinstance(handshake.get("engine"), dict) else {}
             self._engine_build_sha = str(engine.get("sha") or "")
+            record_served_engine(handshake)  # the build that served this data, for every process (normal mode only)
             # Reachable-recovering is still "running" (the handshake proves identity and
             # liveness); admission is the attaching caller's later question on this same gateway.
             if sink is not None:
@@ -665,7 +667,7 @@ class OwnedClaudexorDaemon:
             pending = build_start_failure_record(
                 pin_version=str(attempt.get("version") or "unknown"),
                 pin_build=str(attempt.get("build_sha") or "unknown"), exit_status=exit_status,
-                log_path=str(owned_config_dir() / "daemon.log"), at=utc_now_iso(),
+                log_path=str(owned_config_dir() / "daemon.log"), at=utc_now_iso(), descriptor=attempt.get("descriptor"),
             )
             if exit_status.failed_without_control:
                 self._last_start_failure = pending
@@ -884,11 +886,11 @@ class OwnedClaudexorDaemon:
             if latched and self._last_start_failure is pending:
                 self._last_start_failure = record
         log.warning("Owned Claudexor start failed (latched=%s): %s", latched, start_failure_detail(record))
-        self._supervisor_row(start_failure_row(record, latched=latched))
-        if latched:  # a refusal on newer data: the owner's row only when no mind can speak (said, never selected)
+        if latched:  # Main's row for a refusal on newer data, judged before this row (said, never selected)
             from ouroboros.engine_pin_policy import say_floor_refusal
 
             say_floor_refusal(record)
+        self._supervisor_row(start_failure_row(record, latched=latched))
         return record
 
     def _startup_diagnostic(self, pids: set[int]) -> str:
@@ -1318,6 +1320,7 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
             engine_ready(gateway)
         if home is None:
             get_owned_daemon()._remember_stop_targets(endpoint)
+            record_served_engine(body)
     except Exception:
         gateway.close()
         raise
@@ -1454,6 +1457,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     if home is not None:  # the proven version feeds request-shape floors; host engine settings stay untouched
         daemon._proven_engine_version = str(gateway.engine_version or "")
         return gateway
+    record_served_engine(body)  # admitted: the build that served this data, past any recovery-only wait
     daemon.reconcile_rotation(gateway)
     return gateway
 

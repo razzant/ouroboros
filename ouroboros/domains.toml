@@ -260,6 +260,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/remote_identity.py" = "D07"  # which installation started remote work
 "ouroboros/remote_ssh.py" = "D07"  # the one OpenSSH session a remote tunnel holds and the principal it proves
 "ouroboros/claudexor_exit_facts.py" = "D07"
+"ouroboros/claudexor_served_engine.py" = "D07"  # the build that served this engine data, recorded forward; the mind's off-pin fact
 "ouroboros/claudexor_runtime.py" = "D07"
 "ouroboros/claudexor_runtime_retention.py" = "D07"
 "ouroboros/claudexor_node_seed.py" = "D07"  # the daemon's kept copy of the bundled Node

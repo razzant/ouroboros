@@ -287,13 +287,6 @@ export function runtimeActionLabel(payload) {
     return 'Connect';
 }
 
-// The facets the status contract declares, restated here for this module's
-// own iteration order. The AUTHORITY is the store's `STATUS_FACETS` — that is
-// the literal tests/test_gateway_parity.py greps and compares with
-// `ClaudexorStatusReads` — and a node pin welds this spelling to the store's,
-// so the two cannot drift and this list inherits the contract transitively.
-export const READ_FACETS = ['catalog', 'accounts', 'quota'];
-
 export function unreadFacets(payload) {
     // Which facets did NOT answer, in contract order. Empty means everything
     // this payload promises was actually read. Derived through the STORE's one
@@ -514,6 +507,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
             version: `engine ${daemon.engine_version || '?'}` };
     }
     const version = runtime.version ? ` ${runtime.version}` : '';
+    // This pin's standing start refusal on newer engine data (the server's sentence, `floor_refusal`) is why nothing
+    // runs, whatever liveness says: it outranks the setup and automatic-start copy below.
+    if (daemon.floor_refusal) return { tone: 'error', explainsUnread: true, text: String(daemon.floor_refusal) };
     if (status === 'not_provisioned') {
         if (runtimeState === 'ready') {
             return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is ready. Connect an account to start Ouroboros’s own agent daemon.` };
@@ -521,10 +517,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         return { tone: 'muted', explainsUnread: true, text: 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
     }
     if (status === 'stale') {
-        // An idle owned home and an observed crash share this liveness state; daemonStatusLine appends any saved exit fact. The next
-        // wake or delegated run owns restart policy, but this pin's start refused on newer data (engine_floor, a diagnostic name) promises none.
-        const floor = daemon.last_exit?.classification === 'engine_floor' && daemon.last_exit.engine_version === runtime.target_version;
-        if (floor) return { tone: 'error', explainsUnread: true, text: `Claudexor ${runtime.target_version}, which this Ouroboros version pins, could not open its data: a newer Claudexor already used it. Update Ouroboros to a version that pins a newer Claudexor.` };
+        // An idle owned home and an observed crash share this liveness state.
+        // daemonStatusLine appends any saved exit fact without changing tone;
+        // the next explicit wake or delegated run still owns restart policy.
         return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. It starts automatically on the next login or delegated run.` };
     }
     if (status === 'foreign_daemon') {

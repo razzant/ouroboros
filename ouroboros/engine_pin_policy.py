@@ -1,5 +1,5 @@
 """The pure engine-pin rule and its sentence, shared by Apply disclosure, the Restart Claudexor preview, every restart
-teardown, Restore's dialog, ``vcs_rollback`` and the mind's runtime facts.
+teardown, Restore's dialog, ``vcs_rollback``, Accounts and the mind's runtime facts.
 
 One rule for every restart door, the owner's Restart included (owner 3A, 2026-11-06): a forward
 pin replaces the serving engine, a lower pin keeps the newer live one, an unknown comparison
@@ -8,12 +8,13 @@ engine's own restart is the Accounts action (``claudexor_restart``).
 
 Keeping the newer engine does not make its forward-only data readable by the lower pin on a later cold start
 (docs/PERSISTENCE.md). Going back to such a pin stays the owner's choice, said loudly and concretely and never
-refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move and to the mind after
-it, ``floor_refusal_lines`` once the lower pin's engine refused the data, ``unchecked_lines`` when the effect could not
-be checked. Two readers of live facts sit beside them: ``main_on_owned_engine`` (whether new work in the Main chat
-runs on this computer's engine) and ``_explicit_clause`` (``OUROBOROS_CLAUDEXOR_BIN`` overrides the pin at a cold
-start). Only when the Main chat positively runs on that engine does the host write a Main row (``say_floor_refusal``,
-DESIGN "Chat authorship and System rows": no mind can speak); otherwise the mind's runtime facts and Accounts carry it.
+refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move (a live handshake) and to
+the mind after it (the durable record of what served, ``claudexor_served_engine``), ``floor_refusal_lines`` once the
+lower pin's engine refused the data, ``unchecked_lines`` when the effect could not be checked. Two readers of live
+facts sit beside them: ``main_on_owned_engine`` (whether new work in the Main chat runs on this computer's engine) and
+``_explicit_clause`` (``OUROBOROS_CLAUDEXOR_BIN`` overrides the pin at a cold start). Only when the Main chat positively
+runs on that engine does the host write a Main row (``say_floor_refusal``, DESIGN "Chat authorship and System rows":
+no mind can speak); otherwise the mind's runtime facts and Accounts carry it.
 """
 
 import logging
@@ -63,21 +64,24 @@ def _explicit_clause() -> str:
 
 
 def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = None,
-                     subject: str = "The selected version") -> list:
+                     subject: str = "The selected version", served_at: str = "") -> list:
     """What moving to ``transition``'s target pin does to this computer's engine, in owner words; never a refusal.
 
     A lower pin beside the serving newer engine: both versions, that the newer one keeps serving, what stops it,
-    what the lower pin cannot do then, and the way out. An engine that did not answer: only what the pins show
-    against ``current_pin`` (this process's), never a version that was not read and never "stopped" from a failed
-    probe. ``main`` is whether the Main chat runs on this engine (``None``: unknown, unsaid); ``subject`` names the
-    pinned side (the selected version before a move, this version after it). Nothing for an unchanged, forward,
-    unordered or unknown pin."""
+    what the lower pin cannot do then, and the way out. ``served_at``: the newer side is the durable record's, recorded
+    then (``claudexor_served_engine``), said as what served this data, never as serving now. An engine that did not
+    answer: only what the pins show against ``current_pin`` (this process's), never a version that was not read and
+    never "stopped" from a failed probe. ``main`` is whether the Main chat runs on this engine (``None``: unknown,
+    unsaid); ``subject`` names the pinned side (the selected version before a move, this version after it). Nothing
+    for an unchanged, forward, unordered or unknown pin."""
     target = (transition.get("target") or {}).get("version")
     serving = (transition.get("serving") or {}).get("version")
     if transition.get("action") == "keep" and transition.get("direction") == "backward":
-        return [f"Claudexor {serving} is serving now. {subject} pins the older {target}, so {serving} keeps serving.",
-                f"Once it stops ({_STOPS}), {target} cannot start with the data {serving} used, and nothing runs on "
-                f"this engine until an update to a version that pins {serving} or newer.{_explicit_clause()}",
+        first = (f"Claudexor {serving} served this computer's engine data (recorded {served_at}). {subject} pins the "
+                 f"older {target}; a restart keeps {serving} serving while it runs." if served_at else
+                 f"Claudexor {serving} is serving now. {subject} pins the older {target}, so {serving} keeps serving.")
+        return [first, f"Once it stops ({_STOPS}), {target} cannot start with the data {serving} used, and nothing "
+                f"runs on this engine until an update to a version that pins {serving} or newer.{_explicit_clause()}",
                 *_main_clause(main)]
     current = str(getattr(current_pin, "version", "") or "")
     if serving is None and target and current and release_below(target, current):
@@ -125,27 +129,41 @@ def main_on_owned_engine() -> bool | None:
 
 def say_floor_refusal(record: dict) -> str:
     """The owner's one Main row when this version's engine refused data a newer engine used (``record``: the classified
-    start failure) and no mind can speak: the Main chat positively runs on this engine (unknown or unreadable writes
-    none; the mind's runtime facts still carry it). One typed notice (``host_notice``: phrase, step, details) through
-    the owed outbox under one id per pin, so the latch's release retries, a status read and every other process's
-    refusal of the same pin add none. The diagnostic class decides only what is said, never a spawn, stop or retry.
-    The outbox's word, "" when nothing is said; never raises."""
+    start failure, judged before its own row is written) and no mind can speak: the Main chat positively runs on this
+    engine (unknown or unreadable writes none; the mind's runtime facts still carry it). Once per episode: a refusal
+    that continues the standing one (``claudexor_exit_facts.saved_facts``: the same pin, build and control descriptor,
+    so the latch's ten-minute retries and other processes' refusals) adds none, and the delivery id names the episode,
+    so a later outage of the same build is said again once a start or attach ended this one. One typed notice
+    (``host_notice``: phrase, step, details) through the owed outbox, put on the worker's own bus in a worker process.
+    The diagnostic class decides only what is said, never a spawn, stop or retry. The outbox's word, "" when nothing
+    is said; never raises."""
     try:
         if record.get("classification") != "engine_floor" or main_on_owned_engine() is not True:
             return ""
+        from ouroboros.claudexor_exit_facts import saved_facts
         from ouroboros.claudexor_startup_failure import start_failure_detail
         from ouroboros.config import DATA_DIR
+        from ouroboros.deployment_policy import body_replacement_refusal
         from ouroboros.host_notice import phrase
+        from supervisor import worker_chat_lane
         from supervisor.schedule_notes import owner_chat_id
         from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
 
+        episode = (record["pin_version"], record["pin_build"], record.get("descriptor"))
+        standing = saved_facts(DATA_DIR)["refusal"] or {}
+        if standing.get("classification") == "engine_floor" and episode == (
+                standing.get("pin_version"), standing.get("pin_build"), standing.get("descriptor")):
+            return ""  # this episode already owed its row
         text, said = phrase("engine_floor_notice", "Main cannot answer: Claudexor {version}, which this version of "
-                            "Ouroboros uses, cannot open data a newer Claudexor already used.", step="update_ouroboros",
+                            "Ouroboros uses, cannot open data a newer Claudexor already used.",
+                            step="deploy_newer_ouroboros" if body_replacement_refusal() else "update_ouroboros",
                             details=start_failure_detail(record), version=record["pin_version"])
+        published = ".".join(str(part) for part in record.get("descriptor") or ()) or "none"
         return enqueue_terminal_delivery_outcome(DATA_DIR, {
             "type": "send_message", "chat_id": owner_chat_id(DATA_DIR), "task_id": "", "text": text, "role": "system",
             "system_type": "engine_floor_notice", "progress_meta": said,
-            "delivery_id": f"engine_floor:{record['pin_version']}:{record['pin_build']}"})
+            "delivery_id": f"engine_floor:{record['pin_version']}:{record['pin_build']}:{published}"},
+            event_queue=worker_chat_lane._WORKER_BUS)  # None outside a worker: the server's own bus
     except Exception:
         log.warning("The engine floor notice was not queued", exc_info=True)
         return ""

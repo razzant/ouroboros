@@ -587,8 +587,8 @@ def _stall_key(row: Dict[str, Any]) -> tuple:
 
 
 def _supervisor_tail(root: pathlib.Path) -> Dict[str, Any]:
-    """One pass over the journal's bounded tail: the newest boot, ``supervisor_load`` and engine start-failure rows, the
-    newest ``direct_turn`` receipts (a pooled worker has no ring), stall onsets whose end is not in the window
+    """One pass over the journal's bounded tail: the newest boot and ``supervisor_load`` rows, the newest
+    ``direct_turn`` receipts (a pooled worker has no ring), stall onsets whose end is not in the window
     (an onset's ``_end`` row with the same identity closes it; a closed episode's ``top_frames`` is kept
     by execution for the receipts). The tail is the one the health block reads, memoized on the file's
     identity (``jsonl_tail.cached_tail_objects``): one read per context build serves both. An
@@ -612,8 +612,6 @@ def _supervisor_tail(root: pathlib.Path) -> Dict[str, Any]:
             found["turns"] = [*found["turns"], row][-_OWNER_TURNS_SHOWN:]
         elif kind == "conversation_inline_executor":  # a turn that ran on a thread of the server (2A)
             found["inline"] = [*found.get("inline", []), row][-_OWNER_TURNS_SHOWN:]
-        elif kind == "claudexor_daemon_start_failed":  # the newest one: what Accounts reads (``saved_facts``)
-            found["start_failed"] = row
         elif kind in _STALL_ENDS:
             found["open"][(kind, _stall_key(row))] = row
         elif kind in _STALL_ENDS.values():
@@ -752,25 +750,14 @@ def _route_health_line(root: pathlib.Path, today: Any) -> str:
         return ""
 
 
-def _engine_pin_line(start_failed: Any) -> str:
-    """This computer's engine off this version's pin, in the words Restore's dialog used (``engine_pin_policy``), with
-    whether Main goes silent with it, from what this process already holds (no engine call): the journal's newest start
-    failure when it refused this pin's start on data a newer engine used, else a newer version than the pin that this
-    process last proved serving by handshake (the owned engine's ``engine_version``); "" otherwise or unreadable."""
-    from ouroboros import engine_pin_policy as policy
-    from ouroboros.claudexor_daemon import get_owned_daemon
-    from ouroboros.claudexor_runtime import get_runtime_manager
-
+def _engine_pin_line(root: pathlib.Path) -> str:
+    """This computer's engine off this version's pin, for every process and without an engine call
+    (``claudexor_served_engine.off_pin_line``: this pin's standing start refusal on newer data, else the durable record
+    of a newer release that served this data); "" otherwise or unreadable."""
     try:
-        pin, row = get_runtime_manager().pin, start_failed if isinstance(start_failed, dict) else {}
-        if pin is not None and row.get("classification") == "engine_floor" and row.get("pin_version") == pin.version:
-            return " ".join(policy.floor_refusal_lines(pin.version, main=policy.main_on_owned_engine())) + (
-                f" (start refused, observed {row.get('at') or row.get('ts') or 'at an unknown time'})")
-        daemon = get_owned_daemon(create=False)
-        serving = daemon.engine_version if daemon is not None and pin is not None else ""
-        said = policy.engine_pin_lines(policy.engine_pin_transition(pin, (serving, "") if serving else None),
-                                       main=policy.main_on_owned_engine(), subject="This version")
-        return " ".join(said) + f" ({serving}: as this process last proved it by handshake)" if said else ""
+        from ouroboros.claudexor_served_engine import off_pin_line
+
+        return off_pin_line(root)
     except Exception:
         log.debug("engine pin fact unreadable for the body fact", exc_info=True)
         return ""
@@ -841,8 +828,8 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
     the engine's per-route failure shares (the newest ``claudexor_route_health`` row, kept
     in its own file, which the custody sweep replaces only when they change: failed/runs and the top
     cause per route, most failed first, or a window without runs; no row, no key),
-    the engine off this version's pin (``_engine_pin_line``: a newer engine kept serving or this pin's start refused
-    on its data, in Restore's words; no engine call; otherwise no key),
+    the engine off this version's pin (``_engine_pin_line``: a newer release recorded as having served this data, or
+    this pin's start refused on it, in Restore's words; no engine call; otherwise no key),
     the runtime (CPython, SQLite, journal per store, the WAL gate while a store runs a
     rollback journal), the retained update's before/after, the boot row, and a note that names the
     journal's reader. ``observed_at`` is the fact's own instant (the clocks' day); it is written only
@@ -890,7 +877,7 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
         routes = _route_health_line(root, observed_at)
         if routes:
             fact["route_health"] = routes
-        if engine := _engine_pin_line(tail.get("start_failed")):
+        if engine := _engine_pin_line(root):
             fact["engine_pin"] = engine
         fact["runtime"], gate = _runtime_facts(root)
         if gate:

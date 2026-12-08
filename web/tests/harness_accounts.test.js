@@ -4,14 +4,12 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
-    STATUS_FACETS,
     accountLoginConfirmed,
     accountRows,
     createClaudexorStatusStore,
     statusUnavailableNote,
 } from '../modules/claudexor_status_store.js';
 import {
-    READ_FACETS,
     accountRowFacts,
     bareRowStatusText,
     daemonAnswered,
@@ -1729,16 +1727,6 @@ test('Settings explicit Connect recreates a cached controller disposed by recove
 // generation bookkeeping the old panel needed is now structural.
 // ---------------------------------------------------------------------------
 
-test('READ_FACETS mirrors the store facet list, so the parity literal cannot drift', () => {
-    // The store's STATUS_FACETS is the literal the backend parity test greps
-    // (tests/test_gateway_parity.py ↔ ClaudexorStatusReads); READ_FACETS is
-    // this module's restatement, welded here so it inherits that transitively;
-    // the store's STATUS_FACETS is the one runtime reader. This pin welds the
-    // two spellings together.
-    assert.deepEqual(READ_FACETS, ['catalog', 'accounts', 'quota']);
-    assert.deepEqual(READ_FACETS, [...STATUS_FACETS]);
-});
-
 test('a daemon that answered some reads is not called dead by the aggregate', () => {
     // The partial refusal this whole surface exists for: quota times out while
     // the catalog and the account store both land, and the backend still
@@ -2317,24 +2305,33 @@ test('daemon status appends observed stop and measured heap without changing rea
     assert.match(daemonStatusLine(payload).text, /seen 2026-10-08 13:55 UTC/);
 });
 
-test('a start this pin lost to newer engine data promises no automatic start and names the way out', () => {
-    // Item 28d: the engine this version pins refused data a newer engine already used (engine_floor in the saved
-    // start-failure record, a diagnostic name): "starts automatically" would be false until an update.
-    const floor = { classification: 'engine_floor', phase: 'startup', exit_code: 1, engine_version: '4.3.0' };
-    const payload = (last_exit) => ({ daemon: { state: 'stale', last_exit,
-        runtime: { state: 'ready', version: '4.3.0', target_version: '4.3.0' } } });
-    const refused = daemonStatusLine(payload(floor));
-    assert.equal(refused.tone, 'error');
-    assert.match(refused.text, /^Claudexor 4\.3\.0, which this Ouroboros version pins, could not open its data: a newer Claudexor already used it\. Update Ouroboros to a version that pins a newer Claudexor\./);
-    assert.doesNotMatch(refused.text, /starts automatically/);
-    assert.match(refused.text, /Last stop: engine floor during startup \(exit code 1\) · engine 4\.3\.0/);
-    // Silent where it does not hold: another class, an earlier pin's refusal (an update since), no record.
-    for (const other of [{ ...floor, classification: 'heap_exhausted' }, { ...floor, engine_version: '4.2.0' }, null]) {
-        const idle = daemonStatusLine(payload(other));
-        assert.equal(idle.tone, 'muted');
-        assert.match(idle.text, /starts automatically on the next login or delegated run/);
-        assert.doesNotMatch(idle.text, /could not open its data/);
+test('a start this pin lost to newer engine data outranks setup and automatic-start copy, without a descriptor too', () => {
+    // Item 28d (Astra C6): the server's standing refusal of this pin (`floor_refusal`, ouroboros/claudexor_exit_facts.py,
+    // worded by engine_pin_policy.py) is why nothing runs, whatever liveness says. The payload is the one the
+    // no-descriptor stand of tests/test_claudexor_startup_failure.py produces: `not_provisioned`, a runtime without a state.
+    const refusal = 'Claudexor 3.11.0, which this version pins, could not open its data: a newer Claudexor already used it. '
+        + 'Nothing runs on this engine until an update to a version that pins a newer Claudexor.';
+    const lastExit = { classification: 'engine_floor', phase: 'startup', exit_code: 1, exit_signal: null,
+        engine_version: '3.11.0', observed_at: '2026-12-08T02:00:00+00:00' };
+    const payload = (state, { daemon = {}, runtime = {} } = {}) => ({ daemon: { state, engine_version: '', ownership_problem: null,
+        runtime: { source: 'download', version: '3.11.0', build_sha: 'b'.repeat(40), ...runtime },
+        last_exit: lastExit, floor_refusal: refusal, ...daemon } });
+    for (const state of ['not_provisioned', 'stale', 'unreachable', 'foreign_daemon']) {
+        const line = daemonStatusLine(payload(state));
+        assert.equal(line.tone, 'error', state);
+        assert.ok(line.text.startsWith(refusal), `${state}: ${line.text}`);
+        assert.doesNotMatch(line.text, /Connect|starts automatically|restarts our own daemon/, state);
+        assert.match(line.text, /Last stop: engine floor during startup \(exit code 1\) · engine 3\.11\.0/);
     }
+    // Where none stands, a new install keeps its Connect and an idle home its automatic start; a serving engine is
+    // never told it cannot start, and no comparison of absent versions makes one up.
+    const none = { floor_refusal: null };
+    assert.match(daemonStatusLine(payload('not_provisioned', { daemon: { ...none, last_exit: null }, runtime: { state: 'ready' } })).text,
+        /^Claudexor 3\.11\.0 is ready\. Connect an account to start/);
+    assert.match(daemonStatusLine(payload('stale', { daemon: none })).text, /starts automatically on the next login or delegated run/);
+    assert.match(daemonStatusLine(payload('stale', { daemon: { ...none, last_exit: { ...lastExit, engine_version: undefined } },
+        runtime: { version: undefined } })).text, /starts automatically/);
+    assert.equal(daemonStatusLine(payload('running', { runtime: { state: 'ready' } })).text.startsWith('Claudexor ready'), true);
 });
 
 // ---------------------------------------------------------------------------
