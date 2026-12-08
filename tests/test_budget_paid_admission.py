@@ -793,12 +793,14 @@ _SESSION_ROW = {"kind": "agent_session", "target_id": "codex=gpt-6-astra"}
     (SUBSCRIPTION, ({"kind": "api_model", "target_id": SUBSCRIPTION}, _SESSION_ROW), True),  # every actor is free
     (SUBSCRIPTION, ({"kind": "api_model", "target_id": "openai/gpt-test"}, _SESSION_ROW), False),  # a paid seat
     ("openai/gpt-test", (_SESSION_ROW,), False),  # its resolver opens on a paid Main
+    (SUBSCRIPTION, (_SESSION_ROW,), None),  # F4: Main's one question cannot read the ledger
 ])
 def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(data_root, monkeypatch, main, pool,
                                                                               admitted):
     """The update's resolver and every seat of its commit-review wave are the actors it starts: all free, it goes
     on at the reached limit (the wave answered by the reservation's own ``review_wave_admission``); a paid one keeps
-    the refusal before anything is changed."""
+    the refusal before anything is changed; a ledger the one question cannot read (``admitted`` None) is the door's
+    own answer that the budget authority is unavailable, never a spent budget."""
     import json
     import ouroboros.pricing as pricing
     import supervisor.git_ops as git_ops
@@ -826,6 +828,12 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
     (data_root / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    if admitted is None:
+        from ouroboros import usage_admission
+
+        def unreadable(_root, _decide):  # the deciding read's own typed answer at its deadline
+            raise ua.UsageLockUnavailable("usage store busy", reason="contention")
+        monkeypatch.setattr(usage_admission, "_deciding_read", unreadable)
     plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
     tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
     if admitted:
@@ -833,7 +841,8 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
             control._start_assisted_merge_fenced(plan, tx)
     else:
         response = control._start_assisted_merge_fenced(plan, tx)
-        assert response.status_code == 409 and "needs model budget" in json.loads(response.body)["error"]
+        said = "budget authority is unavailable" if admitted is None else "needs model budget"
+        assert response.status_code == 409 and said in json.loads(response.body)["error"]
 
 
 @pytest.mark.parametrize("member_routes, refused", [

@@ -133,6 +133,34 @@ class TestGlobalBudgetGuard:
         model_call.assert_not_called()
         assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)]
 
+    @pytest.mark.parametrize("model, readable, stops", [
+        ("claudexor::codex=gpt-6-astra", False, False),  # its money cannot be read: no budget stop
+        ("test-model", True, True),  # a paid route on a readable reached limit still stops
+    ])
+    def test_an_unreadable_ledger_is_no_spent_budget(self, tmp_path, monkeypatch, model, readable, stops):
+        """F4 (#5062): the loop's paid question raises typed on a ledger it cannot read; the loop leaves that to the
+        reservation every send meets, so neither the round gate nor an authored stop says the budget is spent."""
+        from types import SimpleNamespace
+        from ouroboros import usage_admission
+        from ouroboros.loop_budget import authored_completion_budget_exhausted
+        from tests._usage_store_testing import fresh_tariff_reads
+
+        fresh_tariff_reads(monkeypatch)
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+        if not readable:
+            def held(_root, _decide):  # the deciding read's own typed answer at its deadline
+                raise usage_admission.UsageLockUnavailable("usage store busy", reason="contention")
+            monkeypatch.setattr(usage_admission, "_deciding_read", held)
+        args = _make_args(budget_remaining_usd=0.0, accumulated_usage={"cost": 0.01}, drive_logs=tmp_path,
+                          active_model=model,
+                          cost_ceiling=task_pacing.resolve_cost_ceiling(0.0, normalize_budget_profile({})))
+        with patch("ouroboros.loop.call_llm_with_retry") as model_call:
+            assert (_check_budget_limits(**args) is not None) is stops
+        model_call.assert_not_called()
+        monkeypatch.setattr("ouroboros.loop_budget._wrapup_global_remaining", lambda: 0)
+        ctx = SimpleNamespace(active_use_local=False, active_model=model, accumulated_usage={"cost": 0.0})
+        assert authored_completion_budget_exhausted(ctx, 0, None) is stops
+
     def test_under_50pct_passes(self, tmp_path):
         """Task cost < 50% of remaining → no stop."""
         args = _make_args(

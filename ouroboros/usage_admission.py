@@ -1125,17 +1125,15 @@ def global_limit_refuses(work: Any, *, root: Any = None, read: str = "cache") ->
 
 def needs_paid_admission(work: Any, *, root: Any = None) -> bool:
     """The one question for one work (a task row, on its payer root, or a ``task_route`` tuple) on a thread that may
-    read its tariff: the worker's start gate (``agent._prepare_task_start``, through ``supervisor.worker_assignment``),
-    the loop's next round, the assisted update. An answer that cannot be read keeps the money stop (True). The
-    supervisor loop's own doors never call it: they answer off the queue lock and read no network."""
+    read its tariff: the worker's start gate (``agent._prepare_task_start``, through ``supervisor.worker_assignment``,
+    inside its before-start retry owner), the loop's next round, the assisted update. An unreadable ledger raises typed
+    (``UsageAccountingError``), never a spent budget: each caller keeps its own outcome for it (the start gate waits
+    out contention or ends on the error, the loop leaves it to the reservation every send meets, the update door says
+    its budget authority is unavailable). The supervisor loop's own doors never call it: they answer off the queue
+    lock and read no network."""
     if root is None and isinstance(work, Mapping):
         root = work.get("budget_drive_root")
-    try:
-        return global_limit_refuses(work, root=root, read="fetch") is not False
-    except Exception:
-        log.warning("The money of %s could not be read; the money stop holds it",
-                    work.get("id") if isinstance(work, Mapping) else work, exc_info=True)
-        return True
+    return global_limit_refuses(work, root=root, read="fetch") is not False
 
 
 def _task_money_snapshot_in_txn(txn: Any, fields: Dict[str, Any], root_id: str) -> Dict[str, Any]:

@@ -1066,6 +1066,43 @@ def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, mon
     assert lane.body == [lane.task] and lane.errors == []
 
 
+@pytest.mark.parametrize("model, starts", [("claudexor::codex=gpt-6-astra", True), ("openai/gpt-5.2", False)],
+                         ids=["subscription", "paid"])
+def test_a_transient_money_hold_in_the_one_question_waits_inside_the_before_start_owner(lane, monkeypatch, model,
+                                                                                      starts):
+    """F4 (#5062): at the reached limit the inline gate asks the one question inside the turn's before-start retry
+    owner, so one transient typed contention on its deciding read waits like the rest of the unstarted preparation:
+    a subscription turn then starts once with no budget notice, and a paid route still ends ``budget_exhausted``."""
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from supervisor import state
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    fresh_tariff_reads(monkeypatch)  # no catalog answers a tariff
+    hold, held = usage_store.hold, []
+
+    def busy_once(root, **kwargs):
+        if kwargs.get("remaining_sec") is not None and not held:  # the deciding read meets a hold, once
+            held.append(root)
+            error = UsageLockUnavailable("usage store busy", reason="contention")
+            error.rollback_confirmed = True
+            raise error
+        return hold(root, **kwargs)
+
+    monkeypatch.setattr(usage_store, "hold", busy_once)
+    assert lane.run() is starts
+    assert len(held) == 1 and len(lane.sleeps) == 1  # one wait inside the before-start owner, then one decision
+    assert lane.body == ([lane.task] if starts else []) and lane.replies == []
+    if starts:
+        assert lane.errors == []
+    else:
+        [error] = lane.errors
+        assert error.before_task_start is True and error.control_reason == "budget_exhausted"
+
+
 @pytest.mark.parametrize("extra, gated", [
     ({"_presence_turn": True}, False),  # its door and its carrier asked before the RUNNING write: no second gate
     ({"_presence_turn": True, "_working_recovery": {"source_ref": "saved"}}, True),  # a moved turn's saved work
