@@ -199,7 +199,7 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
 def paged_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], tools: Any,
                        max_tokens: int) -> List[Dict[str, Any]]:
     """``project_route_system`` for a send: a local server's paged form (``local_request_pages``) where the send may
-    take it (``pages_allowed``: no strict template, no single send, no size recovery's retry) and the admission's own
+    take it (``pages_allowed``: no strict template, no size recovery's retry) and the admission's own
     check passes it (``llm_attempt.pages_fit``), else the one notice."""
     from ouroboros.llm_attempt import pages_fit
     from ouroboros.local_request_pages import pages_allowed

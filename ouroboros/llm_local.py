@@ -339,8 +339,8 @@ class _LocalLaneMixin:
             return clean, moved, notice
 
         clean_messages, moved, notice = projected(paged and pages_allowed(strict))
-        if "pieces" in (notice or {}) and not pages_fit(
-                target, {"messages": clean_messages, "tools": clean_tools or [], "max_tokens": local_max}):
+        if "pieces" in (notice or {}) and not pages_fit(  # the whole ceiling beside it: its exact count has no slack
+                target, {"messages": clean_messages, "tools": clean_tools or [], "max_tokens": local_max}, whole=True):
             clean_messages, moved, notice = projected(False)
         kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
         if clean_tools:
@@ -441,18 +441,23 @@ class _LocalLaneMixin:
             return stamp_clock_note(payload, alternating=alternating_layout(target), joined=joined_tail_layout(target),
                                     fresh_source=True)
 
-        target, payload = prepared(alternating)
-        # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
-        with nullcontext(True) if held else measurement_slot(target, wait=queued) as admitted:
+        def finalized(alternating, measure=True, built=None):
+            target, payload = built or prepared(alternating)
             try:
-                candidate = self._finalize_local_candidate(target, stamped(target, payload), measure=admitted)
+                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
             except LocalContextTooLargeError:
                 if "pieces" not in ((target.get("wire_layout") or {}).get("notice") or {}):
                     raise
-                # The exact count left the paged copy's frames no room above the reply's floor: the one notice,
-                # counted again, before any memory is changed (``local_request_pages``).
+                # The exact count left the paged copy's frames no room beside the whole reply ceiling, or the reply
+                # none at all: the one notice, counted again in the same slot, so no frame takes reply room and a
+                # refusal's facts carry none, before any memory is changed (``local_request_pages``).
                 target, payload = prepared(alternating, paged=False)
-                candidate = self._finalize_local_candidate(target, stamped(target, payload), measure=admitted)
+                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
+
+        built = prepared(alternating)
+        # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
+        with nullcontext(True) if held else measurement_slot(built[0], wait=queued) as admitted:
+            target, candidate = finalized(alternating, admitted, built)
             if alternating is not None:  # the copy its caller named, counted alone: no other copy, no record
                 return target, candidate
             # A formatter that refused the counted copy, whose turns a strict template refuses side by side: the
@@ -465,8 +470,7 @@ class _LocalLaneMixin:
                 if counted_by(strict_target) != counted_by(target):
                     # Another process answered the second count: both counts and the record bind to one
                     # instance, so its own ordinary copy is counted before the choice.
-                    target, payload = prepared(alternating=False)
-                    candidate = self._finalize_local_candidate(target, stamped(target, payload))
+                    target, candidate = finalized(False)
                     if counted_by(strict_target) != counted_by(target) or not str(
                             target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed"):
                         return target, candidate

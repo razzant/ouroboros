@@ -95,6 +95,15 @@ def _instance(monkeypatch, measure, *, window=2_000_000):
         serving_context_evidence=lambda **_kw: evidence, measure_prepared_input=measure))
 
 
+def _one_notice(monkeypatch):
+    """Every copy in the one notice (``local_request_pages``): a test counting each request the instance counts, one
+    per route's ask, where a cold estimate would let a paged copy through to its exact count and its one notice be
+    counted after it (``test_local_request_pages``)."""
+    from ouroboros import local_request_pages
+
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
+
+
 def _exact(tokens, window=2_000_000):
     from ouroboros.local_model_server import input_fingerprint
 
@@ -2087,6 +2096,7 @@ def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, mon
     for name, value in configured.items():
         monkeypatch.setenv(name, value)
     fallback_cooldown.reset_for_tests()
+    _one_notice(monkeypatch)
     env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
     text, said = _later_words(2_000)
@@ -2109,6 +2119,7 @@ def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(rout
     with nothing sent, where the development branch delivered its pointer (64 208 in, 15 792 for the reply). The
     unread start's right to the last pointer is kept apart from any density: both routes asked with the whole task
     first, then one send carries the pointer, my human's words whole."""
+    _one_notice(monkeypatch)
     env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
     text, said = _later_words(2_000)

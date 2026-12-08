@@ -758,9 +758,10 @@ def _indexed_contributions(candidate, notice=None, joined=()):
     field = 'messages' if 'messages' in candidate else 'input'
     rows = candidate.get(field)
     index, opened = defaultdict(list), None
-    if not isinstance(rows, list) or len(rows) > _CONTRIBUTION_ROWS + 8:
+    paged = _paged_rows(rows, notice, joined, field) if isinstance(rows, list) else None
+    if not isinstance(rows, list) or len(rows) - (paged[0] - 1 if paged else 0) > _CONTRIBUTION_ROWS + 8:  # pages: no rows
         return index, False, len(rows) if isinstance(rows, list) else None, opened
-    omitted_parts, paged = 0, _paged_rows(rows, notice, joined, field)
+    omitted_parts = 0
     skip = range(1, paged[0] + 1) if paged is not None else range(0)  # a paged send's host messages carry no row whole
     if paged is not None:
         opened = paged[1]

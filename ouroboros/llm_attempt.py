@@ -868,13 +868,16 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     return priced_for(candidate, context) if helper else candidate
 
 
-def pages_fit(target: Dict[str, Any], payload: Dict[str, Any]) -> bool:
+def pages_fit(target: Dict[str, Any], payload: Dict[str, Any], *, whole: bool = False) -> bool:
     """Whether ``payload``, a local server's paged copy (``local_request_pages``), passes the check Main's admission makes
     of a candidate (``main_context_fit_refusal``): the window, less the reply's reserve at its floor and the clock line
     still to come, holds its input by the same count (an exact one where the candidate has it), with no estimate slack.
-    Above the floor a reply follows the window down, so the pages' frames take room the window leaves there, never the
-    floor, and never turn a send the one notice's copy would make into a refusal; the fit priced the one notice, so no
-    frame is ever paid by memory. Without a Main view, a known window or a reply field the paged copy stays."""
+    Above the floor the reply is sized as the one notice's (``bound_reply_allowance``), the frames held by the
+    estimate's slack, so they never turn a send the one notice's copy would make into a refusal; the fit priced the one
+    notice, so no frame is ever paid by memory. ``whole``: the built-in model's copy, whose exact count leaves no slack,
+    is checked with the whole reply ceiling instead of the floor, by its calibrated estimate before it is counted, so a
+    copy the frames would cost reply room is not counted twice. Without a Main view, a known window or a reply field the
+    paged copy stays."""
     from types import SimpleNamespace
 
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, NANO_MIN_HEADROOM_TOKENS
@@ -891,7 +894,8 @@ def pages_fit(target: Dict[str, Any], payload: Dict[str, Any]) -> bool:
     measured = _exact_local_measurement(target, payload)
     size = int(measured["input_tokens"]) if measured else math.ceil(
         bounded_prompt_tokens_for_payload(payload, 0) * float(context.measurement_density or 1.0))
-    floor = min(NANO_MIN_HEADROOM_TOKENS if context.rendered_mode == "nano" else MAIN_REPLY_RESERVE_TOKENS, payload[field])
+    floor = payload[field] if whole else min(
+        NANO_MIN_HEADROOM_TOKENS if context.rendered_mode == "nano" else MAIN_REPLY_RESERVE_TOKENS, payload[field])
     reserve = main_context_response_reserve(SimpleNamespace(  # the admission's own reserve, at the reply's floor
         physical_context=context, max_completion_tokens=floor, working_reserve_tokens=0,
         provider=str(target.get("provider") or ""), candidate_measurement_kind="canonical_json_v1"))

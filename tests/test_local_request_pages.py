@@ -511,3 +511,29 @@ def test_a_views_price_leaves_out_its_pages_declaration():
     declared, plain = (json.dumps(_system(room, page)["content"], ensure_ascii=False, sort_keys=True)
                        for page in (pages, None))
     assert len(declared) > len(plain) and visible_json_chars(declared) == len(plain) == visible_json_chars(plain)
+
+
+def test_a_paged_copy_its_exact_count_finds_short_is_counted_again_as_its_one_notice(monkeypatch):
+    """The built-in model chooses the form by its estimate before counting; a cold estimate can let through a paged
+    copy whose exact count leaves the reply less than its ceiling. Its sender then counts the one notice in the same
+    slot and sends that, its reply whole: no frame takes reply room, and a refusal's facts would carry no frame."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from tests.test_context_local_density import _exact, _instance
+
+    counted = []
+
+    def tokens(payload):
+        counted.append(any("[SYSTEM NOTICE continues" in json.dumps(row.get("content"), ensure_ascii=False)
+                           for row in payload["messages"]))
+        return 70_000 if counted[-1] else 55_000  # the paged copy leaves 10 000 of a 20 000 ceiling; the one notice all
+
+    _instance(monkeypatch, _exact(tokens, window=80_000), window=80_000)
+    room, pages = _room()
+    canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST, HANDLES, FACTS]
+    with ua.bind_physical_attempt_context(_nano(80_000)):
+        target, candidate = LLMClient()._prepared_local_candidate(
+            copy.deepcopy(canonical), None, 65_536, "auto", None, "", held=True, base_url="http://127.0.0.1:1/v1",
+            paged=True)
+    assert counted == [True, False] and "pieces" not in target["wire_layout"]["notice"]
+    assert candidate["max_tokens"] == 20_000 and local_model_server.TURN_START_FIELD not in json.dumps(candidate)
