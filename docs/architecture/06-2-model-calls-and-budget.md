@@ -90,7 +90,7 @@ Receipts bind sleep/pause identity, generation, attempt, source, runs and worksp
 
 Ready tools and wakes expose exact question refs and update retained exposure after delivery (cold retries roll back); `dependency_held` shows once per stop/`root_resume_basis` without waking; `sleep_wake.py` records readiness off Q without HTTP. A cold return's wake notice says when that readiness was observed, when the wake was granted and when the work started, each only when known; the sleep is measured to readiness and the wait for a turn after it is named apart (`model_sleep.wake_notice`). Returns observe without stopping (exact body custody keeps the actor over live/unsettled runs, granting no stopped-work resume or external-exit proof; untransferred writers hold; independent critics keep their controller), while money, fences, time, capacity and grants still bind.
 
-Warm and lane-retaining cold sleeps refuse queued roots needing their lane; manual Restart/Panic hold sleep for Resume, ordinary cold sleep drops stale handoffs, ready cold sleep wakes unless held, and clock recovery matches task/attempt/grant/source without granting execution.
+Warm and lane-retaining cold sleeps refuse queued work needing their folder (who answers for each named task; every folder a writing helper waits for); manual Restart/Panic hold sleep for Resume, ordinary cold sleep drops stale handoffs, ready cold sleep wakes unless held, and clock recovery matches task/attempt/grant/source without granting execution.
 
 #### Owner Pause of a whole tree
 

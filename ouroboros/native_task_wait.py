@@ -170,14 +170,14 @@ def lane_rows(ctx: Any, task_ids: Any) -> Dict[str, Dict[str, Any]]:
     return facts
 
 
-def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any) -> Tuple[str, Dict[str, str]]:
+def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any) -> Tuple[str, Dict[str, tuple]]:
     """``(folder, waits)``: the folder whose lane ``tree_id`` holds (``own``, a root's own recorded folder, as its
     RUNNING row records it; for a helper or retry, its tree's current lane holder in the queue, ``project_lease``)
-    and, when it holds one, the folder each selected queued id will wait for at its own selection (a queued row's
-    pending move's, ``project_placement.queued_lane_folder``; a RUNNING one's recorded). A queue that cannot say,
-    or an id its record calls queued that the queue does not list yet, keeps the sleep from arming."""
+    and, when it holds one, the folders each selected queued id will wait for at its own selection (a queued row's,
+    a pending move's included, ``project_placement.queued_lane_folders``; a RUNNING one's recorded). A queue that
+    cannot say, or an id its record calls queued that the queue does not list yet, keeps the sleep from arming."""
     from ouroboros.project_lease import lane_folder, lane_holders, note_serving_body
-    from ouroboros.project_placement import queued_lane_folder
+    from ouroboros.project_placement import queued_lane_folders
     from ouroboros.store_bindings import projection
     from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
@@ -210,8 +210,9 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
         if status not in {STATUS_RUNNING, STATUS_SCHEDULED}:
             raise ValueError("a selected task is queued by its record but not yet listed by the queue, so whether it "
                              "waits for this tree's folder is unknown; wait in the slot or retry the sleep")
-        waits[task_id] = (queued_lane_folder(root, {**task, "id": task.get("id") or task_id}, bindings_snapshot=bindings)
-                          if status == STATUS_SCHEDULED else lane_folder(task))
+        row = {**task, "id": task.get("id") or task_id}
+        waits[task_id] = (queued_lane_folders(root, row, bindings_snapshot=bindings) if status == STATUS_SCHEDULED
+                          else tuple(filter(None, (lane_folder(task),))))
     return held, waits
 
 

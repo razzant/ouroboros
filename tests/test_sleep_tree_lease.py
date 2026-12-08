@@ -49,14 +49,17 @@ def _folder(root) -> str:
 
 def _task(root, task_id, *, tree="", status="running", project="room", **stored):
     """A root (no ``tree``) or ``tree``'s subagent working in the room's folder: its stored result and the task
-    its queue row carries."""
+    its queue row carries. A subagent here writes that folder in place, as its admitted constraint says (a
+    read-only one keeps its tree no lane, ``project_lease._reads_only``)."""
     from ouroboros.task_results import write_task_result
 
     lineage = ({"root_task_id": tree, "parent_task_id": tree, "delegation_role": "subagent"} if tree
                else {"root_task_id": task_id})
     write_task_result(root, task_id, status, chat_id=0, project_id=project, **lineage, **stored)
+    writes = {"task_constraint": {"mode": "acting_subagent", "surface": "external_workspace",
+                                  "write_root": _folder(root)}} if tree else {}
     return {"id": task_id, "type": "task", "chat_id": 0, "_attempt": 1, "project_id": project,
-            "workspace_root": _folder(root), "workspace_mode": "external",
+            "workspace_root": _folder(root), "workspace_mode": "external", **writes,
             "budget_drive_root": str(root), **lineage, **({} if status == "running" else {"admitted_dispatch": "none"})}
 
 

@@ -688,7 +688,7 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     Only exact bound ordinary external runs can be handed to the body. Local
     producers, services and unknown starts still keep the actor. A queued or running
     member of its tree never does: a sleep is this actor's wait, the member's own actor
-    watches its custody and the tree keeps its folder's lane (``project_lease.lane_holders``).
+    watches its custody and a writing one keeps its tree's folder lane (``project_lease.lane_holders``).
     An ended member's open custody, which no queued row carries to that lane, still holds a
     root (its retry too) that holds a folder's lane (the one whose cold sleep releases it), never a helper.
     Arming may propose a transfer; release needs its exact accepted pairs.
@@ -852,8 +852,8 @@ def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
         return ("If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
                 "name your parent's task or set a wake time to be woken instead.")
     folder = _own_lane_folder(ctx)
-    return (f"The turn in your folder {folder} goes with this process unless a helper of yours still runs: another "
-            "work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
+    return (f"The turn in your folder {folder} goes with this process unless a writing helper of yours still runs: "
+            "another work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
 
 
 def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]:
@@ -906,7 +906,7 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
     retains_lane = mode == MODE_WARM and execution_owner(ctx).get("lane") != LANE_CONVERSATION  # a turn holds none
     if mode == MODE_COLD:  # accepted custody of work with a Project keeps the lane until it wakes (``sleep_custody``);
-        try:  # members keep it only while they live
+        try:  # writing members keep it only while they live
             retains_lane = bool(custody_project(ctx) and transferable_pairs(_canonical_root(ctx), str(ctx.task_id)))
         except Exception:
             retains_lane = False  # cold_blockers reports the actual unavailable custody
@@ -924,10 +924,11 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         # own, a helper's root's as the queue lists it.
         own = _own_lane_folder(ctx) if tree_id == str(ctx.task_id) else None
         folder, waits = tree_folder_waits(ctx, tree_id, own, queued.values()) if queued else ("", {})
-        if folder and any(waits.get(answer) == folder for answer in queued.values()):
-            raise ValueError(f"this sleep keeps the lane of your folder {folder}, which the selected queued root waits "
+        if folder and any(folder in waits.get(answer, ()) for answer in queued.values()):  # each folder it waits for
+            raise ValueError(f"this sleep keeps the lane of your folder {folder}, which the selected queued work waits "
                              "for, so it cannot start while you wait for it here: wait on another source or end this "
-                             "turn; a cold sleep releases the lane unless your bound external runs or live members keep it")
+                             "turn; a cold sleep releases the lane unless your bound external runs or live writing "
+                             "members keep it")
     gaps: List[Dict[str, str]] = []
     if mode == MODE_COLD:
         blockers = cold_blockers(ctx, chosen=chosen, allow_transfer=True, gaps=gaps)

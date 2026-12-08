@@ -449,21 +449,21 @@ def settle_resource(task: dict, basis: dict, own: bool, body: bool) -> bool:
     return True
 
 
-def queued_lane_folder(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> str:
-    """Off Q, for a queued row as a queue publication shows it: the folder lane it holds or waits for, as the
-    chooser reads it (a pending move's ``placement_folder`` from its durable binding and that room's row, else
-    its recorded folder; a subagent's, its tree's). A readmitted or RUNNING row's lane is its recorded folder
-    (``project_lease.lane_folder``)."""
-    from ouroboros.project_lease import wait_folder
+def queued_lane_folders(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> tuple:
+    """Off Q, for a queued row as a queue publication shows it: the folder lanes it holds or waits for, as the
+    chooser reads them (``project_lease.wait_folders``: a pending move's ``placement_folder`` from its durable binding
+    and that room's row, else its recorded folder; a writing subagent's in-place one and its tree's). A readmitted or
+    RUNNING row's lane is its recorded folder (``project_lease.lane_folder``)."""
+    from ouroboros.project_lease import wait_folders
     from ouroboros.projects_registry import get_project
 
     task = {key: value for key, value in task.items() if key != "_placement_folder"}
     binding = pending_placement(drive_root, task, bindings_snapshot=bindings_snapshot)
     if not binding:
-        return wait_folder(task)
+        return wait_folders(task)
     moved = {**task, "project_id": binding["project_id"]}
     room = get_project(drive_root, binding["project_id"], strict=True)
-    return wait_folder({**moved, "_placement_folder": placement_folder(drive_root, moved, room)})
+    return wait_folders({**moved, "_placement_folder": placement_folder(drive_root, moved, room)})
 
 
 def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | None = None,

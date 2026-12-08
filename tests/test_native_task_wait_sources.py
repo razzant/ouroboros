@@ -444,9 +444,11 @@ def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder
     _child(tmp_path, "queued-kid", "scheduled", parent="root")
     root_row = {"id": "root", "root_task_id": "root", "project_id": "room-a", "workspace_root": shared,
                 "workspace_mode": "external"}
+    copy = {"mode": "acting_subagent", "surface": "self_worktree"}  # writing helpers: a reader keeps its root no lane
     kid_rows = ({"id": "queued-kid", "root_task_id": "root", "parent_task_id": "root", "delegation_role": "subagent",
-                 "project_id": "room-a"},
-                {"id": "kid", "root_task_id": "root", "parent_task_id": "root", "delegation_role": "subagent"})
+                 "project_id": "room-a", "task_constraint": copy},
+                {"id": "kid", "root_task_id": "root", "parent_task_id": "root", "delegation_role": "subagent",
+                 "task_constraint": copy})
     _queue(tmp_path, _queued_root("queued-b", shared), kid_rows[0],
            *([{**root_row, "_budget_pause": {"reason": "sleep"}}] if root_asleep else []),
            running=([kid_rows[1]] if root_asleep else [root_row, kid_rows[1]]))
@@ -465,28 +467,64 @@ def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder
 
 
 def test_a_sleepers_queued_selections_wait_for_their_trees_folder_and_the_in_place_body(tmp_path):
-    """#4538, as the chooser reads it (``tree_folder_waits``): another tree's queued helper waits for its tree's
-    folder, not for nothing, a read-only one for none (it writes nothing), and a root admitted with an explicit
-    ``system_repo`` intent waits for the serving checkout where body work edits it in place, which this worker reads
-    once, at its first lane read."""
+    """#4538, as the chooser reads it (``tree_folder_waits``): another tree's queued helper that writes waits for each
+    shared folder it writes, the one it writes in place first, then its tree's (Astra r2 #7), not for nothing; a
+    read-only one, a child with no valid constraint included (its tools read only), for none; and a root admitted
+    with an explicit ``system_repo`` intent waits for the serving checkout where body work edits it in place, which
+    this worker reads once, at its first lane read."""
     from ouroboros import project_lease
     from ouroboros.native_task_wait import tree_folder_waits
 
     shared, body = str(tmp_path / "shared"), tmp_path / "wheel-body"  # no Git: body work edits this in place
+    sub = str(tmp_path / "shared" / "sub")
     body.mkdir()
-    _child(tmp_path, "f-kid", "scheduled", parent="f1")
-    _child(tmp_path, "f-reader", "scheduled", parent="f1")
+    for task_id in ("f-kid", "f-sub", "f-reader", "f-restored"):
+        _child(tmp_path, task_id, "scheduled", parent="f1")
     _child(tmp_path, "b2", "scheduled", parent="")
     kid = {"root_task_id": "f1", "parent_task_id": "f1", "delegation_role": "subagent", "workspace_root": shared,
            "workspace_mode": "external", "metadata": {}}
-    _queue(tmp_path, {**kid, "id": "f-kid"},
+
+    def writes(folder):
+        return {"workspace_root": folder, "workspace_mode": "external_workspace", "task_constraint": {
+            "mode": "acting_subagent", "surface": "external_workspace", "write_root": folder}}
+
+    _queue(tmp_path, {**kid, "id": "f-kid", **writes(shared)},
+           {**kid, "id": "f-sub", **writes(sub), "metadata": {"resource_intent": {"kind": "explicit_resource",
+                                                                                 "root": shared}}},
            {**kid, "id": "f-reader", "task_constraint": {"mode": "local_readonly_subagent"}},
+           {**kid, "id": "f-restored"},
            {"id": "b2", "root_task_id": "b2", "metadata": {"resource_intent": {"kind": "system_repo"}}})
     ctx = _ctx(tmp_path, "sleeper")
     ctx.repo_dir = body
-    assert tree_folder_waits(ctx, "sleeper", shared, ["f-kid", "f-reader", "b2"]) == (
-        shared, {"f-kid": shared, "f-reader": "", "b2": str(body.resolve())})
+    assert tree_folder_waits(ctx, "sleeper", shared, ["f-kid", "f-sub", "f-reader", "f-restored", "b2"]) == (
+        shared, {"f-kid": (shared,), "f-sub": (sub, shared), "f-reader": (), "f-restored": (),
+                 "b2": (str(body.resolve()),)})
     assert project_lease.serving_body() == str(body.resolve())
+
+
+def test_a_root_never_sleeps_on_another_trees_writer_that_waits_for_its_folder_among_others(tmp_path):
+    """Astra r2 #7 from the sleeper's side: another tree's queued helper writing a subfolder in place also waits for
+    its tree's folder, so a root holding that folder is refused a warm sleep on it (every folder it waits for is
+    compared, not only the one it is shown by); one whose folders are all elsewhere keeps the sleep."""
+    from ouroboros import model_sleep
+
+    shared, other = str(tmp_path / "shared"), str(tmp_path / "other")
+    _child(tmp_path, "sleeper", parent="")
+
+    def writer(task_id, folder):
+        _child(tmp_path, task_id, "scheduled", parent="f1")
+        return {"id": task_id, "root_task_id": "f1", "parent_task_id": "f1", "delegation_role": "subagent",
+                "workspace_root": folder + "/sub", "workspace_mode": "external_workspace", "task_constraint": {
+                    "mode": "acting_subagent", "surface": "external_workspace", "write_root": folder + "/sub"},
+                "metadata": {"resource_intent": {"kind": "explicit_resource", "root": folder}}}
+
+    _queue(tmp_path, writer("in-sub", shared), writer("elsewhere", other))
+    ctx = _folder_sleeper(tmp_path, "sleeper", shared)
+    with pytest.raises(ValueError, match=r"keeps the lane of your folder"):
+        model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=["in-sub"]), model_sleep.MODE_WARM)
+    free = _folder_sleeper(tmp_path, "sleeper", shared)
+    assert model_sleep.request_sleep(free, model_sleep.selectors(free, tasks=["elsewhere"]),
+                                     model_sleep.MODE_WARM)["reason"] == "sleep_armed"
 
 
 @pytest.mark.parametrize("pinned", [False, True])

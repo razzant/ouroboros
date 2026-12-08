@@ -517,8 +517,10 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     shared = str((tmp_path / "shared").resolve())
 
     def root(tid, project="p", **fields):  # every work here records the shared folder unless it says otherwise
+        writes = {"task_constraint": {"mode": "acting_subagent", "surface": "external_workspace", "write_root": shared}}
         return {"id": tid, "type": "task", "chat_id": 0, "_attempt": 1, "project_id": project, "root_task_id": tid,
-                "metadata": {}, "workspace_root": shared, "workspace_mode": "external", **fields}
+                "metadata": {}, "workspace_root": shared, "workspace_mode": "external",
+                **(writes if fields.get("delegation_role") == "subagent" else {}), **fields}  # a helper here writes
 
     def waits(running=(), pending=()):
         workers.RUNNING.clear()

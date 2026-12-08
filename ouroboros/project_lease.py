@@ -8,8 +8,9 @@ body work edits it in place. Works with no shared folder run at the same time; o
 among its running works and can wait for it itself. Spending limits are not a lane's concern.
 
 Only top-level rows hold a lane, as their tree's (``lane_holders``): a subagent's tree holds it through its root,
-so a swarm never deadlocks against itself, and a queued writing subagent of another tree waits for the folder its
-tree works in (``wait_folder``); a read-only one writes nothing and waits for none. A conversation-lane turn (an
+so a swarm never deadlocks against itself, and a queued writing subagent of another tree waits for every shared
+folder it writes, the one it writes in place and the one its tree works in (``wait_folders``); a read-only one, as
+its tools resolve it, writes nothing, so it waits for none and keeps none for its tree. A conversation-lane turn (an
 owner's room turn, a wake, a Presence body) holds none: it answers beside the room's work, so a Resume or Continue
 it grants starts at once.
 
@@ -87,10 +88,11 @@ def _tree(task: Any) -> str:
 def recorded_folder(task: Dict[str, Any]) -> str:
     """The shared root a row's tools bind to: a top-level row's ``workspace_root`` beside any mode, as
     ``ToolContext.is_workspace_mode`` binds it (every door but ``/api/tasks``'s free string records ``external``); a
-    subagent's only in ``external`` mode (its copies and read-only focuses are task-owned). A pending move reads its
-    kept folder here too (``project_placement.placement_folder``)."""
+    subagent's only where it works in place, ``external`` or ``external_workspace`` mode (its copies, genesis projects
+    and read-only focuses are task-owned). A pending move reads its kept folder here too
+    (``project_placement.placement_folder``)."""
     mode = str(task.get("workspace_mode") or "").strip()
-    bound = mode == "external" or bool(mode) and _is_lane_occupant(task)
+    bound = mode in ("external", "external_workspace") or bool(mode) and _is_lane_occupant(task)
     return str(task.get("workspace_root") or "") if bound else ""
 
 
@@ -115,24 +117,33 @@ def lane_folder(task: Any) -> str:
     return folder or _body_lane(task)
 
 
-def wait_folder(task: Any) -> str:
-    """The folder ``task`` waits for before it starts: a top-level row's own lane (``lane_folder``). A subagent holds
-    none. A read-only one (``headless.task_is_readonly_subagent``, the floor every child not admitted to act is
-    held to) writes nothing, so it waits for no folder, the one it reads included. A writing one waits for its tree's:
-    its own recorded folder, else the one its admission inherited from the work that scheduled it (an
-    ``explicit_resource`` intent's root), else the in-place checkout an inherited ``system_repo`` intent names."""
-    from ouroboros.headless import task_is_readonly_subagent
+def _reads_only(task: Any) -> bool:
+    """A subagent whose tools resolve to the read-only preset as execution binds them
+    (``tool_access_roots.task_tool_profile``: its frozen ``tool_profile``, else its constraint, else the read-only floor
+    of a child with no valid one): it writes nothing, so it waits for no folder and keeps none for its tree."""
+    from ouroboros.tool_access_roots import task_tool_profile
 
     task = _as_task(task)
+    return (isinstance(task, dict) and not _is_lane_occupant(task)
+            and task_tool_profile(task) == "local_readonly_subagent")
+
+
+def wait_folders(task: Any) -> tuple:
+    """The folders ``task`` waits for before it starts, the one it is shown by first: a top-level row's own lane
+    (``lane_folder``). A subagent holds none. A read-only one (``_reads_only``) writes nothing, so it waits for no
+    folder, the one it reads included. A writing one waits for every shared folder it writes: the one it writes in
+    place (``recorded_folder``), then its tree's, the one its admission inherited from the work that scheduled it (an
+    ``explicit_resource`` intent's root), else the in-place checkout an inherited ``system_repo`` intent names."""
+    task = _as_task(task)
     if not isinstance(task, dict):
-        return ""
+        return ()
     if _is_lane_occupant(task):
-        return lane_folder(task)
-    if task_is_readonly_subagent(task):
-        return ""
+        return tuple(filter(None, (lane_folder(task),)))
+    if _reads_only(task):
+        return ()
     intent = _intent(task)
     inherited = str(intent.get("root") or "") if intent.get("kind") == "explicit_resource" else ""
-    return recorded_folder(task) or inherited or _body_lane(task)
+    return tuple(dict.fromkeys(filter(None, (recorded_folder(task), inherited or _body_lane(task)))))
 
 
 def _lanes(task: Any) -> tuple:
@@ -154,7 +165,8 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any]) -> Dict[tuple, 
     custody, or, asleep (a sleep is its wait), a running or claimed member. A tree whose members are only queued
     takes its lanes back together or not at all, the first queued such tree first: only when no other tree holds any
     of them, so a tree that released its lanes takes them back only once all are free and no two trees wait on each
-    other."""
+    other. A read-only helper (``_reads_only``) holds and needs no lane, so, running or queued, it neither keeps nor
+    takes back its tree's."""
     from ouroboros.sleep_custody import carrier_receipt
 
     running, pending = list(running or ()), [task for task in pending or () if isinstance(task, dict)]
@@ -166,9 +178,11 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any]) -> Dict[tuple, 
                 holders.setdefault(lane + ("acting",), set()).add(_tree(item))
     sleepers = [task for task in pending if _lanes(task)
                 and (_asleep(task) or carrier_receipt(task).get("retains_project_lane"))]
-    acting, queued, returning = {_tree(item) for item in running}, {}, []  # returning: queued-only trees, in order
+    acting = {_tree(item) for item in running if not _reads_only(item)}
+    queued, returning = {}, []  # returning: queued-only trees, in order
     for task in pending if sleepers else ():
-        queued.setdefault(_tree(task), set()).add(str(task.get("id") or ""))
+        if not _reads_only(task):
+            queued.setdefault(_tree(task), set()).add(str(task.get("id") or ""))
     for task in sleepers:
         tree = _tree(task)
         if carrier_receipt(task).get("retains_project_lane") or tree in acting:
@@ -183,14 +197,16 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any]) -> Dict[tuple, 
 
 
 def _folder_holders(candidate: Any, holders: Dict[tuple, Set[str]]) -> Set[str]:
-    """The other trees ``candidate`` waits for in the folder it waits on (``wait_folder``). A tree that does not hold
-    the folder waits for every holder, a cold one included; one already holding it (a sleeper returning, a member
-    of its tree) waits only for those acting in it now, never for another merely cold holder, so earlier holders of
-    one folder never lock each other."""
-    folder, tree = wait_folder(candidate), _tree(candidate)
-    held = holders.get(("folder", folder), set()) if folder else set()
-    others = held - {tree}
-    return others & holders.get(("folder", folder, "acting"), set()) if tree in held else others
+    """The other trees ``candidate`` waits for in the folders it waits on (``wait_folders``), each read alone. A tree
+    that does not hold a folder waits for every holder of it, a cold one included; one already holding it (a sleeper
+    returning, a member of its tree) waits only for those acting in it now, never for another merely cold holder, so
+    earlier holders of one folder never lock each other."""
+    tree, blockers = _tree(candidate), set()
+    for folder in wait_folders(candidate):
+        held = holders.get(("folder", folder), set())
+        others = held - {tree}
+        blockers |= others & holders.get(("folder", folder, "acting"), set()) if tree in held else others
+    return blockers
 
 
 def candidate_is_leasable(candidate: Dict[str, Any], holders: Dict[tuple, Set[str]]) -> bool:
@@ -297,5 +313,5 @@ __all__ = [
     "recorded_folder",
     "serving_body",
     "task_lane_project_state",
-    "wait_folder",
+    "wait_folders",
 ]
