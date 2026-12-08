@@ -701,14 +701,15 @@ def test_registry_virtual_read_search_unlink_retry_and_corrupt_xz_repair(tmp_pat
     fake_db.write_bytes(b"x")
     assert tsv.container_has_packable_rows(data, "t-gone") is False
 
-    # 4. strict _iter_task_containers raises on PermissionError.
+    # 4. strict _iter_task_containers yields a task folder it cannot enter (its caller skips and records it);
+    #    the non-strict walk passes over it.
     if os.name != "nt" and os.geteuid() != 0:
         sh_p = artifacts.task_artifacts_dir(data, "t-perm") / "source_handles"
         sh_p.mkdir(parents=True)
         sh_p.chmod(0o000)
         try:
-            with pytest.raises(PermissionError):
-                list(tse._iter_task_containers((data,), strict=True))
+            assert "t-perm" in [tid for _r, tid, _p in tse._iter_task_containers((data,), strict=True)]
+            assert "t-perm" not in [tid for _r, tid, _p in tse._iter_task_containers((data,))]
         finally:
             sh_p.chmod(0o755)
 
