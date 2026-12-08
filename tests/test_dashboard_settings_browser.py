@@ -1118,13 +1118,16 @@ def test_the_chosen_row_pressed_again_withdraws_the_row_a_door_named_while_its_p
         and saves == [], "nothing is saved"
 
 
-@pytest.mark.parametrize("meanwhile", [False, True], ids=["the-return-alone", "another-page-chosen-meanwhile"])
+@pytest.mark.parametrize("meanwhile", ["", "storage", "costs"],
+                         ids=["the-return-alone", "another-page-chosen-meanwhile", "the-selected-tab-pressed-again"])
 def test_back_from_settings_costs_returns_to_the_control_that_opened_settings_when_its_page_has_arrived(ui, meanwhile):
     """Dashboard › Costs with a skill's frame running: "Accounts and keys" opens Settings from the keyboard, and Settings'
     own Costs row takes the page there. Escape on "Back to Dashboard › Costs" shows the Dashboard at once while the body
     waits for its frame to stop, the button that opened Settings still under hidden Settings. The return rides with the
     body's move: the same button has the focus when the page has arrived. A navigation made meanwhile ends it: when the
-    frame has stopped, and when the page is shown again later, nothing takes the focus from where the person put it."""
+    frame has stopped, and when the page is shown again later, nothing takes the focus from where the person put it.
+    The Dashboard's selected tab pressed again meanwhile is no navigation, so the page still arrives with its reading:
+    the tab keeps the focus the person gave it, and the next arrow key moves the tabs."""
     page, _ = _open(ui, width=1087, height=600)
     page.route("**/api/widgets", lambda route: route.fulfill(content_type="application/json", body=json.dumps(SLOW_STOP)))
     page.route("**/api/extensions/slowstop/module/widget.js*", lambda route: route.fulfill(
@@ -1155,7 +1158,7 @@ def test_back_from_settings_costs_returns_to_the_control_that_opened_settings_wh
         const shown = new Promise((done) => window.addEventListener('ouro:page-shown', done, { once: true }));
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         await shown;
-        if (meanwhile) { window.__later = document.querySelector('[data-dashboard-tab="storage"]'); window.__later.focus(); window.__later.click(); }
+        if (meanwhile) { window.__later = document.querySelector(`[data-dashboard-tab="${meanwhile}"]`); window.__later.focus(); window.__later.click(); }
         return [document.querySelector('.page.active').id, document.querySelector('#page-costs').closest('.page').id,
             window.__opener.isConnected, document.activeElement === window.__opener]; }""", meanwhile)
     assert left == ["page-dashboard", "page-settings", True, False], "the Dashboard is on screen before its page: the opener is still under Settings"
@@ -1166,6 +1169,16 @@ def test_back_from_settings_costs_returns_to_the_control_that_opened_settings_wh
         page.evaluate(SETTLED)
         assert focus() == [True, False, "page-dashboard"], "the page has arrived: the button that opened Settings has the focus again"
         assert page.evaluate("() => window.__opener.dataset.returnFocus") == "keyboard", "a keyboard's return shows its ring"
+        return
+    if meanwhile == "costs":
+        # The selected tab pressed again names the page that is already on its way: the move goes on and the page arrives.
+        running("dashboard")
+        page.evaluate(SETTLED)
+        assert focus() == [False, True, "page-dashboard"], "the page has arrived: the tab the person pressed keeps the focus"
+        assert page.evaluate("() => window.__opener.dataset.returnFocus") is None, "and no return is marked on a control that took no focus"
+        page.keyboard.press("ArrowDown")
+        assert page.evaluate("() => [document.querySelector('[data-dashboard-tab][aria-selected=\"true\"]').dataset.dashboardTab,"
+                             " document.activeElement?.dataset.dashboardTab]") == ["updates", "updates"], "the next arrow key selects the next tab"
         return
     # Storage was chosen before the body arrived: the move ended, and the return with it.
     page.wait_for_selector("#dashboard-panel-storage.active")

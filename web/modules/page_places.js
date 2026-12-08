@@ -194,7 +194,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
                 if (box.scrollTop < fade) { box.scrollTop = 0; remember(box); }
             }
         };
-        const back = ({ keyboard = false } = {}) => {
+        const back = ({ keyboard = false } = {}, placed = false) => {
             for (const [box, top, left] of saved) {
                 if (!box.isConnected) continue;
                 box.scrollTop = top;
@@ -220,7 +220,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
                 }
                 remember(box);
             }
-            if (!anchor || !anchor.isConnected) { settle(); return; }
+            if (!anchor || !anchor.isConnected || placed) { settle(); return; }
             if (!anchor.matches('button, a, input, select, textarea, [tabindex]')) anchor.tabIndex = -1;
             anchor.setAttribute?.('data-return-focus', keyboard ? 'keyboard' : 'pointer');
             const clear = () => {
@@ -235,8 +235,13 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
         };
         // A page two lists show that is still on its way into this place (live_pages.js) holds what the return goes
         // back to: its reading and the control that opened the jump. The return rides with that move: it is made when
-        // the page has arrived, and a navigation that ends the move, or a later word to that page, ends it too.
-        return (input) => { if (!landLivePages(root, () => back(input))) back(input); };
+        // the page has arrived, and a navigation that ends the move, or a later word to that page, ends it too. Arriving,
+        // it takes the keyboard only from where the jump left it: a focus the person has placed since stays where it is
+        // (the selected tab pressed again, a Tab), as the entry of such a page under Settings does (settings.js).
+        return (input) => {
+            const left = doc.activeElement;
+            if (!landLivePages(root, () => back(input, doc.activeElement !== left))) back(input);
+        };
     };
     return restore;
 }
