@@ -2414,11 +2414,13 @@ def test_under_a_start_kept_from_before_a_sleep_the_receipt_names_the_level_my_m
     """A work back from a cold sleep can hold its start from before it (``start_lease.KeptStart``) while the view this
     process captured, from which a later redraw begins (``section_floor.own_view``), holds my story otherwise. A
     default child carries that view's level and the receipt names it as such: the level my memory fits at now, the
-    start I hold kept from before my sleep. The same plan without the kept start says my level."""
+    start I hold kept from before my sleep. ``memory_view``, read before the call, names the same level. The same
+    plan without the kept start says my level."""
     import dataclasses
 
     from ouroboros import memory_floor, start_lease
     from ouroboros.tools import control
+    from ouroboros.tools.control_subagent_spec import schedule_subagent_properties
     from tests import _memory_view_synthetic as syn
     from tests.test_section_floor import _core, _plan
 
@@ -2433,9 +2435,11 @@ def test_under_a_start_kept_from_before_a_sleep_the_receipt_names_the_level_my_m
                                        "own": shown, "own_marks_at": 104}))
     held = memory_floor.story_tokens_held(fresh, "max")
     assert held > before.projection("max").memory_facts["blocks"]["story_tokens"]  # the start in view holds less
+    level = "my story at the level my memory fits at now, "
+    assert level in schedule_subagent_properties()["memory_view"]["description"]
     for n, (plan, line) in enumerate((
             (dataclasses.replace(fresh, max_projection=kept),
-             f"my story at the level my memory fits at now, about {held:,} tokens estimated from characters; the "
+             f"{level}about {held:,} tokens estimated from characters; the "
              "start I hold was kept from before my sleep (story=true sends it whole, false none)"),
             (fresh, f"my story at my level, about {held:,} tokens as I hold it, estimated from characters"))):
         assert memory_floor.story_tokens_held(plan, "max") == held and memory_floor.story_floor_of(plan, "max") == {}

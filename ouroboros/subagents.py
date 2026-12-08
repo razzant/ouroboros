@@ -668,7 +668,7 @@ SUBAGENT_INTENT_FIELDS: tuple[str, ...] = (
     ORIGINAL_INPUTS_FACT,
     # A parent's widening of its child's memory view by field (``schedule_subagent(memory_view=…)``); the child's start checks it.
     "memory_view",
-    # The story level a default API child's parent held when scheduling it (``memory_floor.story_floor_of``, owner,
+    # The story level a default API child's parent sent when scheduling it (``memory_floor.story_floor_of``, owner,
     # 6 Dec 2026): places and ids only, read at the child's start (``memory_floor.inherited_pairs``).
     "story_floor",
     # The first actual session start defaults to saved ``knowledge_notes``; later new starts send

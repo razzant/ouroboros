@@ -694,7 +694,7 @@ def kept_level(snapshot: mv.MemoryViewSnapshot, facts: Mapping[str, Any]) -> mv.
 # held on its captured view (``MemoryViewSnapshot.story_floor``), where every start walk reads them
 # (``inherited_pairs``). A default, never a ceiling: ``memory_view`` story true sends the story whole, false none.
 PLACED_STEPS = ("F5l", "F5", "F7")  # found again by their records' places; a retold room (F3) by id, F5a as a flag
-PARENT_LEVEL = "the level my parent held my story at"  # what a child's floor note names for those forms
+PARENT_LEVEL = "the level my parent sent my story at"  # what a child's floor note names for those forms
 
 
 def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[int]]:
@@ -718,7 +718,7 @@ def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List
 
 
 def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
-    """My story's forms in the view I hold now in ``mode``, as each placed step's runs of its order named by their
+    """My story's forms in my own view (``own_view``) in ``mode``, as each placed step's runs of its order named by their
     first and last places (``_story_places``), each retold room shown as one line by its id and the story list as a
     flag, with ``sequence``, the newest chronicle record my capture read: the level a default child starts from
     (``inherited_pairs``). Places and ids only, no text or revision. ``{}`` where I hold my story whole, hold none,
@@ -762,11 +762,11 @@ def carried_story_floor(value: Any) -> Dict[str, Any]:
 
 
 def inherited_pairs(snapshot: Optional[mv.MemoryViewSnapshot]) -> frozenset:
-    """The story forms my parent held when it scheduled me (``MemoryViewSnapshot.story_floor``), found again in this
+    """The story forms my parent sent when it scheduled me (``MemoryViewSnapshot.story_floor``), found again in this
     capture: each form whose place lies in a carried range and whose record my parent's capture had read (its
-    ``sequence``), each retold room it held as one line (by id: a transfer published there since joins its line), and
+    ``sequence``), each retold room it sent as one line (by id: a transfer published there since joins its line), and
     the story list with them. A page or part sealed since and every form no range names stay whole, so nothing is finer
-    than my parent held. Empty for any other view. These forms are the slice my role names (BIBLE P1), never the
+    than my parent sent. Empty for any other view. These forms are the slice my role names (BIBLE P1), never the
     window's cut: every start walk begins from them."""
     floor = getattr(snapshot, "story_floor", None)
     if not floor:
@@ -791,7 +791,7 @@ def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
 
 
 def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
-    """My story's tokens as the view I hold now in ``mode`` draws it (that projection's receipt, ``view_receipt``): 0
+    """My story's tokens as my own view (``own_view``) in ``mode`` draws it (that projection's receipt, ``view_receipt``): 0
     where my view holds no story, None where no captured view of mine gives a level (none says, or its capture read no
     chronicle sequence: ``story_floor_of`` carries none). What a schedule receipt names beside a default child's story
     (owner, 6 Dec 2026), never an estimate of the child's own start."""
@@ -1009,7 +1009,7 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
         inherited = form_counts(snapshot, _elements(snapshot).level(held & parent)) if held & parent else {}
         kept = ", ".join(f"{label}: {form_fact(fact)}" for kind in ("retold", "host", "emergency")
                          for label, fact in inherited.get(kind, {}).items())
-        shown = ((f"my parent's level: {kept}; " if kept else "") + forms_text(forms)) if forms else addressed_text(counts)
+        shown = ((f"sent by my parent: {kept}; " if kept else "") + forms_text(forms)) if forms else addressed_text(counts)
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
             lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")

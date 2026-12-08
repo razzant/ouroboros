@@ -527,7 +527,7 @@ def test_a_childs_floor_note_files_only_its_own_cuts_as_the_windows_and_as_emerg
     seeded = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
     roomy = mf.render_view_for_mode(seeded, mode="max", owner_mode="max", window_tokens=10**7, known_window=True,
                                     output_reserve=0, ratio=1.0, non_memory_tokens=0).note
-    assert f"for {mf.PARENT_LEVEL}. Reduced forms — my parent's level: story pointers: 10 lines/10 sources;" in roomy
+    assert f"for {mf.PARENT_LEVEL}. Reduced forms — sent by my parent: story pointers: 10 lines/10 sources;" in roomy
     assert "emergency without my telling: none" in roomy and "Holding the room" not in roomy, roomy
     more = mf._elements(seeded).level({*((step, ident) for step, ids in level.addressed for ident in ids),
                                        ("F5", story[10]["id"])})
