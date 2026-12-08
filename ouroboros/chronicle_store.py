@@ -108,7 +108,7 @@ _RESET = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DEL
 
 
 class PublishResult(NamedTuple):
-    """Outcome of one publication; ``reason`` is ``saved``, ``unchanged``, ``proposed`` (nothing written) or a typed refusal.
+    """Outcome of one publication; ``reason`` is ``saved``, ``unchanged`` or a typed refusal.
 
     Refusals: ``revision_required``, ``revision_conflict``, ``already_sealed``,
     ``already_folded``, ``quote_mismatch``, ``target_missing``, ``not_integrator``, ``invalid``. A
@@ -316,7 +316,6 @@ _SNAPSHOT_SQL = ("SELECT json_group_array(json_array(sequence,id,kind,room,targe
                  "SELECT json_group_array(json_array(sequence,room,scope,body)) FROM active_marks",
                  "SELECT json_group_array(json_array(key,value)) FROM state", _ACTING_PAGES, _ACTING_PARTS)
 _TAIL_SCOPES = {"all": False, "terminal": True, "none": None}  # a view's tail: every row, terminal rows only, none
-_SELECTION_FREE = ("membership", "tail", "terminal_tail", "legacy_pointers")  # memo facts a selection never changes
 
 
 def _page_refs(record: Mapping[str, Any]) -> List[Tuple[str, str, str]]:
@@ -350,11 +349,10 @@ class _Snapshot:
     transaction closed, and the stored tail facts its view reads, ``_tail_rows``): the same filters and order
     and no statement. A record's stored text is parsed once for this snapshot (``body``), every reader of it takes
     a copy of its top level, and none of them changes what is nested inside (tests/test_chronicle_read_path.py);
-    ``memo`` holds facts one capture derives once. A proposal's capture extends its ``tables``."""
-    proposed = False  # a proposal's capture: it reads an unsaved record as published (``stored_state``)
+    ``memo`` holds facts one capture derives once."""
 
     def __init__(self, tables, tail_scope, memo=()):
-        records, folded, sealed, marks, state, acting, self.parts, *tail = self.tables = tables
+        records, folded, sealed, marks, state, acting, self.parts, *tail = tables
         self.acting, self.tail_scope, self.acting_by_room = sorted(acting), tail_scope, {}
         for row in self.acting:
             self.acting_by_room.setdefault(row[1], []).append(row)
@@ -438,7 +436,7 @@ _CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot]]] = ContextVar("chronicle_ca
 
 
 @contextmanager
-def capture(data_root: Any, *, tail: str = "all", proposed: Optional[Mapping[str, Any]] = None):
+def capture(data_root: Any, *, tail: str = "all"):
     """One state of this installation's chronicle for every reader inside the block (one capture).
 
     The index is read once (``_SNAPSHOT_SQL`` and, page by page, the stored tail facts its view reads, in one
@@ -447,23 +445,14 @@ def capture(data_root: Any, *, tail: str = "all", proposed: Optional[Mapping[str
     facts it reads what its view reads (``tail``: every row, ``"terminal"`` rows or ``"none"``); a reader
     asking for more reads the index. It yields the facts its readers derive once (``capture_memo``);
     without a journal nothing is pinned and it yields None. A publication inside the block is not seen
-    by its readers. With ``proposed`` (a checked, unsaved selection) it is a capture of its own where
-    every reader reads that selection as acting: inside a capture, of that state and the memo facts no
-    selection changes (``_SELECTION_FREE``), never read anew.
+    by its readers.
     """
     store = ChronicleStore(data_root)
     snapshot = store._pinned()
-    if snapshot is not None and proposed is None or snapshot is None and not store.log_path.exists():
+    if snapshot is not None or not store.log_path.exists():
         yield None if snapshot is None else snapshot.memo
         return
-    if snapshot is None:
-        snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail)
-    if proposed is not None:  # read as published after every record: [sequence, id, kind, room, target, body]
-        rows, kept = snapshot.tables[0], {key: snapshot.memo[key] for key in _SELECTION_FREE if key in snapshot.memo}
-        snapshot = _Snapshot([[*rows, [max((row[0] for row in rows), default=0) + 1, proposed["id"], proposed["kind"],
-                                       proposed["room_id"], proposed.get("target_id", ""), _json(proposed)]],
-                              *snapshot.tables[1:]], snapshot.tail_scope, kept)
-        snapshot.proposed = True
+    snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail)
     token = _CAPTURE.set((str(store.index_path), snapshot))
     try:
         yield snapshot.memo
@@ -511,9 +500,9 @@ class ChronicleStore:
         return snapshot.state("offset", 0) if snapshot is not None else self.log_path.stat().st_size
 
     def stored_state(self) -> Optional[int]:
-        """The journal size whose records a pinned capture reads; ``None`` outside one and in a proposal's."""
+        """The journal size whose records a pinned capture reads; ``None`` outside one."""
         snapshot = self._pinned()
-        return None if snapshot is None or snapshot.proposed else snapshot.state("offset", 0)
+        return None if snapshot is None else snapshot.state("offset", 0)
 
     # --- projection --------------------------------------------------------------------------------
 
@@ -788,22 +777,15 @@ class ChronicleStore:
             return self._commit(db, [record], quotes_verified=True)
 
     def select_account(self, account_id: str, *, replaces: Iterable[Any], author: Dict[str, Any], reason: str,
-                       shown: bool = True, propose: bool = False) -> PublishResult:
-        """The mind's choice of the common view: show the account (or withdraw it) in place of the named records.
-
-        ``propose`` writes nothing and takes no lock: the selection is checked by the same rules on a read
-        and returned unsaved (reason ``proposed``), for ``capture(proposed=…)`` to show what it would change.
-        """
-        with (self._reading() if propose else self._publishing()) as db:
+                       shown: bool = True) -> PublishResult:
+        """The mind's choice of the common view: show the account (or withdraw it) in place of the named records."""
+        with self._publishing() as db:
             target = self._get(db, account_id)
             if target is None:
                 return _refuse("target_missing", conflict_ids=(str(account_id),))
             record = {"kind": "selection", "room_id": target["room_id"], "target_id": target["id"],
                       "replaces": [str(r) for r in (replaces or ())], "shown": shown, "reason": reason, "author": author}
-            if not propose:
-                return self._commit(db, [record])
-            refusal = self._rules(db, {**record, "id": "proposed"}, False)
-            return refusal or PublishResult(True, "proposed", {**record, "id": "proposed", "ts": utc_now_iso()})
+            return self._commit(db, [record])
 
     def correct(self, target_id: str, text: str, author: Dict[str, Any], *,
                 expected_revision: Optional[str] = None, expected_sequence: Optional[int] = None) -> PublishResult:

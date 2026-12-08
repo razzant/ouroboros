@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context, context_fit as fit, memory_counterfactual, memory_floor, memory_view, section_floor
+from ouroboros import context, context_fit as fit, memory_floor, memory_view, section_floor
 from ouroboros.context_budget import start_room_levels
 from ouroboros.context_sections import runtime_host_section
 from ouroboros.section_floor import HostSection, capture_sections
@@ -1138,18 +1138,6 @@ def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_
                          2_000_000, "low")
     assert not _host_facts(unretainable, "low") and MAP_PARTS not in _text(unretainable)
     assert WHOLE_MAP in _text(unretainable)
-
-    # ``memory_read``'s counterfactual start models a fresh start of the same material: it never takes this
-    # continuation's list (``counterfactual_starts``), and it writes nothing.
-    fresh = _plan(core, 2_000_000, "low")
-    files = sorted(path for path in Path(core.section_root).rglob("*") if path.is_file())
-    pairwise = memory_counterfactual.counterfactual_starts(cold, {"same": syn.snapshot()})
-    facts = fresh.low_projection.memory_facts
-    assert pairwise["measured"] and pairwise["arms"]["same"] == {  # its reduced forms and what holds the room
-        "mode": fresh.initial_mode, "max_room": facts.get("max_room"), "forms": facts["floor"]["forms"],
-        "holding": facts["floor"]["holding"]["tokens"],
-        "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())]}
-    assert sorted(path for path in Path(core.section_root).rglob("*") if path.is_file()) == files
 
 
 def test_a_required_book_yields_optional_maps_then_the_body_map_and_never_one_that_saves_nothing(monkeypatch):
