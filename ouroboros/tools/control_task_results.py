@@ -921,7 +921,8 @@ def _await_messages(ctx: ToolContext, timeout_sec: Optional[int] = None, mode: A
     acknowledgement, exactly as after a wait_task early return. The mailbox is one Stop rail's carrier: Wrap
     up and a direct turn's Stop end the wait like any message; Stop now of an in-process Presence turn writes
     none, so each poll also reads the turn's open intent (``owner_stop.in_process_stop_now``), an unreadable
-    one recorded as unknown; a pooled worker's Stop kills the process. ``_wait_window`` bounds it.
+    one recorded as unknown; a pooled worker's Stop kills the process. ``_wait_window`` bounds it. ``senders``,
+    no longer in the schema, is an older call's list: ``model_sleep.selectors`` reads it into ``tasks``.
 
     Idle rail, honestly: the supervisor stamps ``last_progress_at`` on completed model rounds, on narration
     and, when a tool's typed lease closes, on the completed tool call (``supervisor/cognitive_operations``);
@@ -1000,7 +1001,7 @@ def _await_as_sleep(ctx: ToolContext, mode: str, **chosen: Any) -> str:
     try:
         owned = callable(getattr(ctx, "owner_wait_callback", None))  # with no owner nothing sleeps, in any mode
         if not owned or mode not in (model_sleep.MODE_WARM, model_sleep.MODE_COLD, "default"):
-            raise ValueError("senders/tasks/runs/services/wake_at/wake_after_sec select a sleep: in_slot takes only timeout_sec, and a task with no continuation owner cannot sleep" if owned else
+            raise ValueError("tasks/runs/services/wake_at/wake_after_sec select a sleep: in_slot takes only timeout_sec, and a task with no continuation owner cannot sleep" if owned else
                              "this task has no continuation owner to sleep under" + ('; await_messages(mode="in_slot", timeout_sec=…) waits here for any mail, without selectors' if repair_call_available(ctx, "await_messages") else ""))
         if conflict := armed_conflict(ctx):  # an owed native task wait is never overwritten
             raise ValueError(conflict)
@@ -1018,6 +1019,7 @@ def _await_as_sleep(ctx: ToolContext, mode: str, **chosen: Any) -> str:
     held, withdrawn = hold_notice(ctx, outcome["held"]) if outcome.get("held") else ({}, "")
     if withdrawn:
         outcome["note"] += withdrawn
+    outcome.update({"senders": "read as tasks: one list of named tasks"} if chosen.get("senders") else {})  # legacy
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=json.dumps(outcome, ensure_ascii=False),
                                                 meta={"sleep_question_notice": bool(outcome.get("questions")), **held}))
 
@@ -1026,26 +1028,28 @@ def await_messages_entry() -> ToolEntry:
     """The await_messages catalog entry, owned beside its handler. Its in-slot window is the
     requested time, narrowed by a task bound (``_wait_window``), and an owner Stop ends it (its
     mail, or an in-process turn's open intent), so the entry keeps no outer window of its own (``ToolEntry.timeout_sec=None``):
-    the executor's deadline clamp is the only kill timer."""
+    the executor's deadline clamp is the only kill timer. An older call's ``senders`` reaches the handler outside the schema."""
+    _await_messages._hidden_legacy_params = ("senders",)  # ``tool_resolution``: read as tasks, named in the result
     return ToolEntry("await_messages", {
         "name": "await_messages",
         "description": (
             "Wait without model rounds for this task's mail or for what you select. With no mode named it SLEEPS: no "
             "slot is held and your process is released once nothing live in it keeps it (what does is named and it "
             "stays). Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
-            "wake time. Selectors narrow it: mail from `senders`, the terminal of `tasks` you can read or the host's "
-            "silence notice about one of them or its subtree, the terminal of delegated `runs` you own, the exit of "
+            "wake time. Selectors narrow it: the letters and end of readable `tasks` (one already ended is listed under "
+            "ended, not awaited) or the host's silence notice about one of them or its subtree, the terminal of delegated "
+            "`runs` you own, the exit of "
             "your own `services` (warm only: the start each has now; a replaced, stopped or lost one wakes you as "
             "unknown, never as success). A place event the host marks as a wake wakes any wait past its selectors; one "
             "marked as context ends none and stays unread for your next round. The owner's messages, controls and "
-            "typed descendant escalations always wake you; other unselected mail waits unread. A new question from any "
-            "ordinary run you own also wakes you, even if not selected. Selecting a reviewer run refuses the whole wait "
+            "typed descendant escalations always wake you; other mail waits unread. A new question from any "
+            "ordinary run you own also wakes you. Selecting a reviewer run refuses the whole wait "
             "and points to its review surface. Question "
             "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
             "continuation and releases the process only after the body accepts custody of your bound external runs "
             "(its wake re-reads everything past the leading system items; local services need warm). Retained "
-            "external runs and live children keep your tree's project lane. A source already ready answers at once; "
-            "so does a selected task or sender, unseen by you, held by a stop or a lasting Project "
+            "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
+            "so does a named task, unseen by you, held by a stop or a lasting Project "
             "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
             "still applies. A settled task is not a successful one: read its result when you wake. mode=in_slot (and "
             "a zero timeout_sec, a peek) keeps your process but yields acting capacity until this task has unread mail or the window "
@@ -1060,11 +1064,8 @@ def await_messages_entry() -> ToolEntry:
             "timeout_sec": {"type": "integer", "description": "Seconds: a sleep's wake time, or the in_slot window."},
             "mode": {"type": "string", "enum": ["in_slot", "warm", "cold"], "description":
                      "Omitted: sleep, releasing the process when saved. in_slot keeps it while yielding acting capacity."},
-            "senders": {"type": "array", "items": {"type": "string"},
-                        "description": "Sleep: task ids whose ordinary mail wakes you."},
-            "tasks": {"type": "array", "items": {"type": "string"},
-                      "description": "Sleep: task ids whose terminal (any settled status), "
-                                     "or a host silence notice about them or a descendant, wakes you."},
+            "tasks": {"type": "array", "items": {"type": "string"}, "description": "Sleep: task ids whose letter, "
+                      "terminal (any settled status) or host silence notice about them or a descendant wakes you."},
             "runs": {"type": "array", "items": {"type": "string"},
                      "description": "Sleep: ordinary delegated run ids you own; reviewer runs do not belong here."},
             "services": {"type": "array", "items": {"type": "string"},

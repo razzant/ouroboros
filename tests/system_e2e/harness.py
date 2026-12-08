@@ -1713,7 +1713,7 @@ def conversation_turn_row(oracle: ArtifactOracle, task_id: str, *, timeout: floa
     Since #2654 an owner turn is not an in-process actor without a queue row: routing
     admits it to a ``WORKERS`` slot with ``lane="conversation"``
     (``supervisor/conversation_lane.py``), publishing its RUNNING row first and never
-    PENDING, outside ``MAX_WORKERS`` and the project leases, with ``_execution_owner``
+    PENDING, outside ``MAX_WORKERS`` and the folder lanes, with ``_execution_owner``
     naming its origin (``direct``) and carrier (``worker``); a ready carrier process
     holds it. Fails by name on a missing row (the retired in-process actor), a PENDING
     row, a project-lane or pooled row, a disclosed inline executor, or a slot no live

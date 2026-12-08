@@ -334,8 +334,8 @@ def _promotion_origin_error(evt: dict) -> str:
 def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     """Enqueue a first-class pooled owner task from a conversation-lane promote.
     The task carries the originating ``chat_id`` (its live card and replies
-    land in that thread) and the optional ``project_id`` scope; it competes for
-    the project writer lease like any other top-level project task.
+    land in that thread) and the optional ``project_id`` scope; it takes the lane
+    of the folder it works in like any other top-level work (``project_lease``).
     """
     from ouroboros.consciousness_authority import apply_consciousness_authority, consciousness_origin_metadata
     from ouroboros.contracts.task_contract import attach_task_contract
@@ -776,9 +776,8 @@ def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid:
                 task["_room_folder_note"] = f"the task's workspace stays; the Project's folder stays unset: {exc}"
             except Exception:
                 log.warning("promote: could not record working_dir for project %s", pid, exc_info=True)
-        # The lease lane keys off task["project_id"]: for a project room it is already
-        # set; for a bare workspace promote, resolve it (registry-first → derived hash)
-        # so one folder is one serialized lane on EVERY entry path (slice 0 invariant).
+        # A bare workspace promote takes its folder's Project (registry-first → derived hash)
+        # for its memory and drive; the folder itself is its lane (``project_lease``).
         if not str(task.get("project_id") or "").strip():
             try:
                 from ouroboros.projects_registry import project_scope_admission

@@ -124,7 +124,7 @@ def select_helpers(ctx, wake_on=None):
         if wake_on is not None and not isinstance(wake_on, dict):
             raise ValueError("wake_on must be an object of explicit source ids")
         args = dict(wake_on or {})
-        unknown = set(args) - {"senders", "tasks", "runs", "reviewers", "wake_at"}
+        unknown = set(args) - {"senders", "tasks", "runs", "reviewers", "wake_at"}  # an older call's senders: tasks
         if unknown:
             raise ValueError("wake_on: unknown selectors " + ", ".join(sorted(unknown)))
         chosen = selectors(ctx, **args)
@@ -274,13 +274,13 @@ def wake_reason(ctx, state, *, entries=()):
 
 def wake_on_schema():
     return {"type": "object", "additionalProperties": False,
-            "description": "End only this wait on selected mail, task/run terminals, counted reviewer outcomes or wake_at. "
+            "description": "End only this wait on a selected task's letter or terminal, run terminals, counted reviewer outcomes or wake_at. "
                            "Explicit ids only; omitted/empty means the whole wave plus mail/control attention. "
                            "Owner input, responsible-child questions and host-marked waking place arrivals bypass selectors; context-only place arrivals stay unread until a genuine wake. Reviewers continue; waking grants no landing. "
                            "Panel waves only; subject=system retains its synchronous report wait.",
             "properties": {**{key: {"type": "array", "items": {"type": "string"}, "description": description}
                               for key, description in {
-                                  "senders": "Task ids whose mail wakes you.", "tasks": "Readable task ids whose terminal wakes you.",
+                                  "tasks": "Readable task ids whose letter or terminal wakes you.",
                                   "runs": "Your ordinary delegated run ids whose terminal wakes you.",
                                   "reviewers": "Counted row ids/handles in this ask; answer or terminal unavailability wakes you."}.items()},
                            "wake_at": {"type": "string", "description": "Absolute ISO-8601 time with timezone."}}}
