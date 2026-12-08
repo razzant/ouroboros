@@ -117,42 +117,71 @@ def test_model_rounds_write_no_rows_and_an_older_call_line_keeps_the_stored_atte
     assert [tuple(found) for found in rows()] == before
 
 
-def test_retired_rows_go_in_batches_in_the_child_resume_and_repeat_and_nothing_else_goes(tmp_path, monkeypatch):
-    """The per-call join rows and the per-task copies leave in short batches, only in the maintenance job: a pass
-    the child stops is continued, rows an older body writes again are removed again, a boot removes nothing."""
+def test_retired_rows_go_one_batch_per_child_run_never_wait_and_nothing_else_goes(tmp_path, monkeypatch):
+    """The per-call join rows and the per-task copies leave one short batch per run of the job, only in the child:
+    the server's look never reads or spawns for them, a held store removes nothing and the fold still runs, rows an
+    older body writes again are removed again, a boot removes nothing, and the neighbours stay."""
+    import contextlib
+    import sqlite3
     from ouroboros import maintenance, maintenance_jobs, store
     from ouroboros.store_import import ensure_current_store
 
     metrics.publish(tmp_path, event())
-    retired = [("subagent_metric_call_sources", f"c{n}") for n in range(5)] + [
-        (metrics.set_name("swarm_actors", task), f"p{n}") for task in ("a", "b") for n in range(3)]
+    retired = [("subagent_metric_call_sources", f"c{n}") for n in range(3)] + [
+        (metrics.set_name("swarm_actors", task), f"p{n}") for task in ("a", "b") for n in range(2)]
     with store.open_store(tmp_path, write=True) as txn:
-        for name, key in retired + [("swarm_actorsX", "neighbour"), (metrics.set_name("swarm_waits", "a"), "w")]:
+        for name, key in retired + [("swarm_actorsX", "x"), ("swarm_actors.", "dot"), ("swarm_actors,", "comma"),
+                                    (metrics.set_name("swarm_waits", "a"), "w")]:
             txn.put_row(name, key, {"key": key})
 
     def rows():
         with store.open_store(tmp_path, write=False) as txn:
             return {tuple(found) for found in txn.conn.execute("SELECT set_name, id FROM obligations")}
 
-    def due():
-        return metrics.job_due(tmp_path, maintenance_jobs.job(tmp_path, metrics.JOB) or {}, {}, False)
+    def due(child):
+        return metrics.job_due(tmp_path, maintenance_jobs.job(tmp_path, metrics.JOB) or {}, {}, child)
 
-    everything = rows()
     ensure_current_store(tmp_path, with_children=False)
     metrics.publish(tmp_path, event("another"))
-    assert set(retired) <= rows() and due(), "a boot and a publication remove nothing; the job is due"
-    kept = rows() - set(retired)
+    assert maintenance_jobs.job(tmp_path, metrics.JOB)["state"] == "done"
+    assert set(retired) <= rows() and due(True) and not due(False), "a boot removes nothing; the child's question only"
     monkeypatch.setattr(metrics, "RETIRE_BATCH", 2)
-    looks = []
-    assert metrics.run_job(tmp_path, lambda: looks.append(1) or len(looks) > 2) == {"state": "pending", "items": 4}
-    assert len(rows() - kept) == len(retired) - 4 and due(), "a stopped pass leaves the rest due"
-    maintenance.run_job(tmp_path, metrics.JOB)
-    assert rows() == kept and not due()
+    append_jsonl(tmp_path / "logs/events.jsonl", {"type": metrics.EVENT, **event("held")})
+
+    @contextlib.contextmanager
+    def busy():
+        with contextlib.closing(sqlite3.connect(store.store_path(tmp_path), isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            finally:
+                conn.execute("ROLLBACK")
+
+    remover = metrics.retire_rows
+
+    def held(root):
+        with busy():
+            return remover(root)
+
+    monkeypatch.setattr(metrics, "retire_rows", held)
+    assert metrics.run_job(tmp_path, lambda: False)["items"] == 0 and set(retired) <= rows()
+    assert row(tmp_path)["observations"] == 3, "a held store removes nothing, raises nothing, and the fold runs"
+    kept = rows() - set(retired)
+    monkeypatch.setattr(metrics, "retire_rows", remover)
+    assert metrics.run_job(tmp_path, lambda: False) == {"state": "done", "items": 2}
+    assert len(set(retired) & rows()) == len(retired) - 2 and due(True) and not due(False), "one batch per run"
+    with store.open_store(tmp_path, write=True) as txn:
+        maintenance_jobs.record_in(txn, metrics.JOB, state="failed", source=metrics._source_stamp(tmp_path))
+    assert due(True) and not due(False), "a failed row with rows left is due for the child only"
+    for _ in range(3):
+        maintenance.run_job(tmp_path, metrics.JOB)
+    assert rows() == kept and not due(True) and not due(False)
+    assert maintenance.run_job(tmp_path, metrics.JOB) is None
     with store.open_store(tmp_path, write=True) as txn:
         txn.put_row(metrics.set_name("swarm_actors", "a"), "again", {})
-    assert due()
+    assert due(True)
     maintenance.run_job(tmp_path, metrics.JOB)
-    assert rows() == kept and everything - set(retired) <= kept
+    assert rows() == kept
 
 
 def test_cursor_recovers_missed_publication_rotation_and_passive_reads(tmp_path, monkeypatch):

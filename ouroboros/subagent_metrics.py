@@ -355,32 +355,37 @@ def _source_stamp(root):
 
 
 # Families of rows nothing reads: the per-call join rows and the per-task copies of a measurement (the producer row is
-# its one home). ``WHERE`` over the primary key, with its arguments; the job removes what any body left.
+# its one home). ``WHERE`` over the primary key, with its arguments; the job removes what any body left. This code
+# can be deleted once no body a rollback can reach writes either family.
 RETIRED = (("set_name=?", ("subagent_metric_call_sources",)),
            ("set_name>=? AND set_name<?", ("swarm_actors-", "swarm_actors.")))
-RETIRE_BATCH = 2000  # a transport bound: rows per write transaction, so each holds the store only briefly
+RETIRE_BATCH = 250  # a transport bound: how long one delete holds the store, nothing else
 
 
-def _retired_families(root):
-    """The retired families that still hold a row: one read transaction, an indexed ``LIMIT 1`` probe each."""
+def _retired_family(root):
+    """The first retired family that still holds a row, or ``None``: one read transaction, an indexed ``LIMIT 1``."""
     with store.open_store(root, write=False) as txn:
-        return [(where, args) for where, args in RETIRED
-                if txn.conn.execute(f"SELECT 1 FROM obligations WHERE {where} LIMIT 1", args).fetchone()]
+        return next(((where, args) for where, args in RETIRED
+                     if txn.conn.execute(f"SELECT 1 FROM obligations WHERE {where} LIMIT 1", args).fetchone()), None)
 
 
-def retire_rows(root, should_stop):
-    """Remove the retired families in primary-key batches, each its own short transaction, until none is left or
-    the child must yield. No cursor: an interrupted pass, or rows an older body wrote again, are simply the next
-    pass's rows (``job_due`` probes for them); a family with no row takes no write transaction. The number removed."""
-    removed = 0
-    for where, args in _retired_families(root):
-        gone = RETIRE_BATCH
-        while gone == RETIRE_BATCH and not should_stop():
+def retire_rows(root):
+    """One primary-key batch of a retired family that still holds a row, taken without waiting for the store: a held
+    store, or one that refuses the write, removes nothing this run and never fails the job. No loop and no cursor:
+    ``job_due`` probes for what is left, so the child's next run takes the next batch; nothing left takes no write
+    transaction. The number removed."""
+    try:
+        with store.acquisition_budget(0):
+            family = _retired_family(root)
+            if family is None:
+                return 0
+            where, args = family
             with store.open_store(root, write=True) as txn:
-                gone = txn.conn.execute(f"DELETE FROM obligations WHERE rowid IN (SELECT rowid FROM obligations "
+                return txn.conn.execute(f"DELETE FROM obligations WHERE rowid IN (SELECT rowid FROM obligations "
                                         f"WHERE {where} ORDER BY set_name, id LIMIT ?)", (*args, RETIRE_BATCH)).rowcount
-            removed += gone
-    return removed
+    except store.StoreError:
+        log.debug("Retired measurement rows wait for the next run", exc_info=True)
+        return 0
 
 
 def job_due(root, row, facts, child):
@@ -389,19 +394,19 @@ def job_due(root, row, facts, child):
     if row.get("state") == "failed":
         # A changed failed source, including a repaired torn tail. A mark wakes no failed row:
         # a torn tail would then wake the child at every look.
-        return row.get("source") != _source_stamp(root) or bool(_retired_families(root))
+        return row.get("source") != _source_stamp(root) or child and _retired_family(root) is not None
     # A mark keeps a done row due: the held store took no wake for an event the journal holds.
     return (bool(row.get("publication_owed")) or not row.get("state") and any(_source_stamp(root))
-            or bool(_marked(root)) or bool(_retired_families(root)))
+            or bool(_marked(root)) or child and _retired_family(root) is not None)
 
 
 def run_job(root, should_stop):
+    # Retired rows are the child's question only: the server's look reads no store for them, and they alone never
+    # start a child; the removal rides the children that run for another reason.
     from ouroboros import maintenance_jobs
     from ouroboros.jsonl_tail import JsonlChainSnapshot
 
-    removed = retire_rows(root, should_stop)  # before the fold: a fold that keeps failing never holds them back
-    if should_stop():
-        return {"state": "pending", "items": removed}  # the fold's row and marks stand; the job stays due
+    removed = retire_rows(root)  # before the fold: a fold that keeps failing never holds them back
     _take(root)  # before ``catch_up`` reads the journal's end: the event of a mark taken here is inside that fold
     # The recorded job request is fenced too: a publisher racing the last fold
     # keeps the job pending. A torn line rests until a publication requests it.
