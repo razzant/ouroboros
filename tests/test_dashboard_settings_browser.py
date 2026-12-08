@@ -655,6 +655,25 @@ WHERE = """(tab) => { const bodies = [...document.querySelectorAll('.dashboard-b
         active: document.querySelector('.page.active').id, jump: Boolean(window.__ouroLayers.returnPage()) }; }"""
 
 
+def _told(page, expression, expected):
+    """What the engine tells assistive technology a node is: `[role, name, focusable]` as it computed them, `None` where
+    the node is no object of its own there, read from Chromium's accessibility tree. Playwright's WebKit shows no tree:
+    there this answers `expected`, and the role locators, which compute a role and a name by the same rules in both
+    engines, are what is asked."""
+    if page.context.browser.browser_type.name != "chromium":
+        return expected
+    session = page.context.new_cdp_session(page)
+    try:
+        node = session.send("Runtime.evaluate", {"expression": expression})["result"]["objectId"]
+        first = session.send("Accessibility.getPartialAXTree", {"objectId": node, "fetchRelatives": False})["nodes"][0]
+    finally:
+        session.detach()
+    if first.get("ignored"):
+        return None
+    focusable = any(each["name"] == "focusable" and each["value"]["value"] for each in first.get("properties", []))
+    return [first["role"]["value"], first.get("name", {}).get("value", ""), focusable]
+
+
 @pytest.mark.parametrize("width,height", [(1087, 740), (320, 640)])
 def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(ui, width, height):
     page, _ = _open(ui, width=width, height=height)
@@ -674,7 +693,8 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
         top = row.evaluate("""(el, s) => new Promise((done) => { const home = document.querySelector(s), was = home.scrollTop;
             el.scrollIntoView({ block: 'center' });
             if (home.scrollTop === was) done(was); else home.addEventListener('scroll', () => done(home.scrollTop), { once: true }); })""", HOME)
-        row.evaluate("(el) => el.click()")
+        row.evaluate("(el) => el.focus({ preventScroll: true })")
+        page.keyboard.press("Enter")  # the keyboard's own entry
         page.locator(f'#page-settings [data-settings-page="{tab}"] > .dashboard-body').wait_for(state="visible")
         return row, top
 
@@ -683,6 +703,17 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
         row, top = press(tab)
         assert page.evaluate(WHERE, tab) == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}, tab
         assert _sideways(page) == [], tab
+        # The keyboard stands in the page's scroller, and what holds the focus says the page's own name: a group of that
+        # name, in the level that is the page's one landmark.
+        level = page.locator(f'#page-settings [data-settings-page="{tab}"]')
+        name = level.get_attribute("aria-label")
+        assert name == tab.title()
+        focus = page.get_by_role("group", name=name, exact=True)
+        assert focus.count() == 1 and focus.evaluate("(el) => el === document.activeElement && el.matches('.dashboard-body')"), \
+            f"the node under the focus is the scroller of {tab}, and says {name}"
+        assert _told(page, "document.activeElement", ["group", name, True]) == ["group", name, True], f"as the engine computes it for {tab}"
+        assert [level.and_(page.get_by_role("region", name=name, exact=True)).count(), focus.and_(page.get_by_role("region")).count()] == [1, 0], \
+            f"the level is the landmark of {name}, and the scroller in it is none"
         if two:
             # Beside its list: the row is the chosen one, the list keeps its place, and nothing leads back anywhere.
             assert row.get_attribute("aria-current") == "page" and page.locator(HOME).is_visible()
@@ -728,6 +759,40 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
     assert page.evaluate(WHERE, "costs") == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}
     assert page.evaluate("""() => { const field = document.activeElement.getBoundingClientRect(), box = document.querySelector('#page-costs').getBoundingClientRect();
         return field.top >= box.top && field.bottom <= box.bottom; }"""), "the matched row is in view"
+
+
+def test_a_page_settings_showed_is_under_the_dashboard_the_box_it_was(ui):
+    """Settings names the body of a page it shows (a group of the page's name, which takes the focus). That is Settings'
+    alone: when the Dashboard shows the page again its body carries no role, name or focusability of Settings', and the
+    engine computes for it what it computed before Settings ever showed it; the page's tab still names its panel."""
+    page, _ = _open(ui, width=1087, height=740)
+    _nav(page, "dashboard", 1087)
+    said = """(tab) => { const body = document.querySelector(`#dashboard-panel-${tab} .dashboard-body`), panel = body.closest('.dashboard-panel');
+        return [...['role', 'aria-label', 'aria-labelledby', 'tabindex'].map((name) => body.getAttribute(name)),
+            panel.getAttribute('role'), panel.getAttribute('aria-labelledby')]; }"""
+
+    def under_dashboard(tab):
+        page.click(f'[data-dashboard-tab="{tab}"]')
+        page.locator(f"#dashboard-panel-{tab} .dashboard-body").first.wait_for(state="visible")
+        return [page.evaluate(said, tab), _told(page, f"document.querySelector('#dashboard-panel-{tab} .dashboard-body')", plain),
+                page.get_by_role("group", name=tab.title(), exact=True).count()]
+
+    plain = ["generic", "", False]  # a box with no role and no name, which takes no focus
+    before = {tab: under_dashboard(tab) for tab in TABS}
+    for tab in TABS:
+        assert before[tab] == [[None] * 4 + ["tabpanel", f"dashboard-tab-{tab}"], plain, 0], \
+            f"{tab} as its module drew it, in the panel its tab names: {before[tab]}"
+        open_settings(page, tab)
+        level = page.locator(f'#page-settings [data-settings-page="{tab}"]')
+        level.locator("> .dashboard-body").wait_for(state="visible")
+        # Under Settings the same body is the page's named group, labelled by its level.
+        assert level.locator("> .dashboard-body").evaluate(
+            "(body) => [body.getAttribute('role'), body.getAttribute('aria-labelledby') === body.parentElement.id, body.getAttribute('tabindex')]") \
+            == ["group", True, "-1"], tab
+        assert page.get_by_role("group", name=tab.title(), exact=True).count() == 1, tab
+    _nav(page, "dashboard", 1087)
+    for tab in TABS:
+        assert under_dashboard(tab) == before[tab], f"under the Dashboard the body of {tab} is the box it was"
 
 
 # Every scroll the engine owed before this call has been said when this resolves: a box scrolled now says its own, and an

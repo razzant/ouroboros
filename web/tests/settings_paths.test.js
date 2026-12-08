@@ -692,18 +692,25 @@ test('a page both lists show takes the keyboard into its body, the page\'s scrol
     press();
     assert.deepEqual([inLevel(), env.document.activeElement === body, body.tabIndex], [true, true, -1],
         'the body, focusable from the page alone, holds the focus');
+    // What holds the focus says the page's name: a group labelled by its level, which stays the page's one named place.
+    const level = body.parentElement;
+    assert.deepEqual([body.getAttribute('role'), body.getAttribute('aria-labelledby'), level.getAttribute('aria-label')], ['group', level.id, 'Costs']);
+    assert.ok(level.id, 'the level can be named by reference');
     // The Dashboard takes the page back and something of it must end before it moves again: the level is opened empty.
     await controls.open('test-beside');
     Object.assign(state, { dashboardActiveSubtab: 'costs' });
     place('dashboard');
     assert.equal(body.parentElement, panel);
+    assert.deepEqual(['role', 'aria-labelledby', 'tabindex'].map((name) => body.hasAttribute(name)), [false, false, false],
+        'the Dashboard holds the body as its module drew it: no role, name or focusability of Settings\'');
     hold();
     place('settings');
     press();
     assert.deepEqual([body.parentElement, env.document.activeElement.dataset.settingsPage], [panel, 'costs'], 'on its way: the level holds the focus meanwhile');
     stop.release();
     await settle();
-    assert.deepEqual([inLevel(), env.document.activeElement === body], [true, true], 'arrived: the focus goes on into the scroller');
+    assert.deepEqual([inLevel(), env.document.activeElement === body, body.getAttribute('role'), body.getAttribute('aria-labelledby')],
+        [true, true, 'group', level.id], 'arrived: the focus goes on into the scroller, named again');
     // The same again, and the person focuses something else before the body arrives: that focus stays.
     await controls.open('test-beside');
     place('dashboard');

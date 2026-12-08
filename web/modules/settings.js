@@ -22,7 +22,7 @@
  * path; the row helper never rewrites a field that holds focus or typed text. */
 
 import { currentLayout, sectionHoldsTwoPanes } from './layout.js';
-import { hostLivePage, isLivePage, landLivePages, settingsShows } from './live_pages.js';
+import { hostLivePage, isLivePage, landLivePages, settingsShows, watchLivePage } from './live_pages.js';
 import { renderPageHeader } from './page_header.js';
 import { revealPastFade, bindScrollFade } from './scroll_fade.js';
 import { readSettings } from './settings_controls.js';
@@ -101,11 +101,22 @@ export function initSettings(ctx = {}) {
         if (!liveLevels.has(path)) {
             const el = document.createElement('section');
             el.className = 'settings-live-page';
+            el.id = `settings-live-${path}`;
             el.dataset.settingsPage = path;
             el.tabIndex = -1;
             el.setAttribute('aria-label', settingsTitle(path));
             hostLivePage(path, el);
-            liveLevels.set(path, { el });
+            // The page's body is its scroller, where the keyboard stands in the page (`paint`). While Settings shows the
+            // page, the body takes the focus as a group that says the level's name, in whatever language the level says
+            // it, and the level stays the page's one landmark; shown here no longer, the body is the plain box its
+            // Dashboard panel holds, as its module drew it.
+            const nameBody = (on) => {
+                const body = el.firstElementChild;
+                if (!body) return;
+                if (on) { body.tabIndex = -1; body.setAttribute('role', 'group'); body.setAttribute('aria-labelledby', el.id); }
+                else ['tabindex', 'role', 'aria-labelledby'].forEach((each) => body.removeAttribute(each));
+            };
+            liveLevels.set(path, { el, off: watchLivePage(path, null, { shown: () => nameBody(true), hidden: () => nameBody(false) }) });
         }
         return liveLevels.get(path);
     }
@@ -315,14 +326,12 @@ export function initSettings(ctx = {}) {
                 if (!landLivePages(level.el, () => revealRow(level, row))) revealRow(level, row);
             } else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
                 opened.el.focus({ preventScroll: true });
-                // A page both lists show scrolls in its body, not in its level: the keyboard goes on into the body, so
-                // Page Down reads the page down. A body still on its way takes the focus when it has arrived, and only
-                // from the level: a focus the person made meanwhile stays.
+                // A page both lists show scrolls in its body, not in its level: the keyboard goes on into the body (named
+                // and focusable while Settings shows it, `liveLevel`), so Page Down reads the page down. A body still on
+                // its way takes the focus when it has arrived, and only from the level: a focus the person made
+                // meanwhile stays.
                 const body = () => {
-                    const scroller = opened.el.firstElementChild;
-                    if (!scroller || document.activeElement !== opened.el) return;
-                    scroller.tabIndex = -1;
-                    scroller.focus({ preventScroll: true });
+                    if (document.activeElement === opened.el) opened.el.firstElementChild?.focus({ preventScroll: true });
                 };
                 if (opened.own && !landLivePages(opened.el, body)) body();
             } else if (returned) {
@@ -453,6 +462,7 @@ export function initSettings(ctx = {}) {
         disposeOverviewFade?.();
         offReconnect?.();
         sectionLevels.destroy();
+        liveLevels.forEach((level) => level.off());
         window.removeEventListener('ouro:page-shown', onPageShown);
         document.removeEventListener('visibilitychange', onVisible);
         home.dispose();
