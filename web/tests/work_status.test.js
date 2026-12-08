@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, currentPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW,
     TASK_CONTROL_LABELS, requestStopAll, taskControlTriggerLabel,
@@ -1237,4 +1237,52 @@ test('a silent work says since when in its line; without a date it keeps the hos
     assert.ok(!dated.includes('undefined'));
     assert.equal(reasonText({ code: 'no_progress', text: 'No recorded progress' }), 'No recorded progress');
     assert.equal(workLine({ activity: 'working', because: [{ code: 'no_progress', text: 'No recorded progress', since: at }] }), dated);
+});
+
+test('A Project hold\'s other labels read the shared code as Telegram does and ask by their text; the code\'s own sentences keep their code', async () => {
+    const hold = 'Waiting for Project verification', scope = 'Waiting for task scope verification',
+        unconfirmed = 'Waiting: previous run unconfirmed', peer = "Waiting for the linked Ouroboros's answer";
+    const unproven = 'Held: original Project not recorded', ending = 'Ending: its outcome is being recorded';
+    const named = "Waiting for Mira Okafor's answer", room = 'Waiting for the room Atlas Nine';
+    const shared = CODE_PREFIX + 'work.because.project_admission', peerCode = CODE_PREFIX + 'work.because.peer_answer';
+    const held = (text) => reasonText({ code: 'project_admission', text });
+    const three = () => [hold, scope, unconfirmed].map(held);
+    const memory = (revision, entries) => applyPayload({ language: 'fr', english: false, revision, entries });
+    const sent = [];
+    const prior = currentPayload();
+    setMissTransport((payload) => { sent.push(...payload.items); return Promise.resolve(null); });
+    const asked = async () => { await flushMisses(); return sent.splice(0).map((item) => [item.key, item.context.source ?? '']).sort(); };
+    try {
+        memory(3, {});
+        assert.deepEqual([...three(), reasonText({ code: 'peer_answer', text: peer })], [hold, scope, unconfirmed, peer]);
+        assert.deepEqual([reasonText({ code: 'peer_answer', text: named }), held(room)], [named, room]);
+        assert.deepEqual([held(unproven), held(ending)], [unproven, ending]);
+        assert.deepEqual(await asked(), [[shared, hold], [peerCode, peer], [scope, ''], [unconfirmed, ''], [unproven, ''],
+            [ending, '']].sort(),
+            'the shared code only for its own sentence; never a code earlier clients invented, a name or a room');
+        memory(4, { [shared]: { text: 'Vérification du Projet', provenance: 'generated', source: hold },
+            [scope]: { text: 'Vérification de la portée', provenance: 'generated' } });
+        assert.deepEqual(three(), ['Vérification du Projet', 'Vérification de la portée', unconfirmed],
+            'a generated code translated another English: stale for these two');
+        memory(5, { [shared]: { text: 'portée', provenance: 'generated', source: scope } });
+        assert.deepEqual(three().slice(1), ['portée', unconfirmed], 'it answers exactly the English it translated');
+        memory(6, { [shared]: { text: 'sans source', provenance: 'generated' } });
+        assert.deepEqual(three().slice(1), [scope, unconfirmed], 'one without its source is no one\'s');
+        memory(7, { [shared]: { text: '', provenance: 'imported' }, [unconfirmed]: { text: 'Lancement non confirmé', provenance: 'owner' } });
+        assert.deepEqual(three(), ['', '', 'Lancement non confirmé'], 'an import\'s empty pin answers; the owner\'s exact words outrank it');
+        memory(8, { [shared]: { text: 'En attente du Projet', provenance: 'owner' },
+            [scope]: { text: 'Portée', provenance: 'owner' }, [unconfirmed]: { text: 'Non confirmé', provenance: 'generated' } });
+        assert.equal(reasonText({ code: 'peer_answer', text: hold }), hold, 'another code does not make the same literal a label');
+        assert.deepEqual(three(), ['En attente du Projet', 'En attente du Projet', 'En attente du Projet'], 'an equal or weaker hand leaves the code');
+        assert.deepEqual((await asked()).filter(([key]) => key !== peerCode), []);
+        memory(9, { [shared]: { text: 'Import commun', provenance: 'imported' }, [scope]: { text: '', provenance: 'owner' } });
+        assert.equal(held(scope), '', 'a stronger empty exact pin wins');
+        memory(10, { [CODE_PREFIX + 'work.because.project_admission_scope']: { text: 'ancienne', provenance: 'owner' } });
+        assert.equal(held(scope), scope, 'an entry under a code no server defines is not read');
+        applyPayload({ language: 'en', english: true, revision: 11, entries: {} });
+        assert.deepEqual(three(), [hold, scope, unconfirmed]);
+    } finally {
+        setMissTransport(() => Promise.resolve(null));
+        applyPayload(prior);
+    }
 });

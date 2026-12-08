@@ -857,6 +857,8 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
     if not task_id or not name:
         return
     announced, coined = name, evt.get("model_coined") is True
+    title = str(evt.get("title") or "")
+    own_time_title = evt.get("own_time_title") is True and not title
     with _queue_lock:
         row = _queue_row(ctx, task_id)
         named = isinstance(row, dict) and bool(row.get("suggested_name"))
@@ -869,10 +871,14 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                 record = load_task_result(canonical, task_id, strict=True) or {}
                 if execution != canonical and "suggested_name" not in canonical_name_fields(record):
                     record = load_task_result(execution, task_id, strict=True) or {}
-                chosen = str(record.get("suggested_name") or "") or name
+                if saved_name := str(record.get("suggested_name") or ""):
+                    name = saved_name
+                    title = str(record.get("title") or "")
+                    own_time_title = record.get("own_time_title") is True and not title
+                chosen = name
                 coined = coined and chosen == record.get("suggested_name") == record.get("model_coined_name")
         except Exception as exc:
-            chosen, coined = "", False
+            chosen, coined, title, own_time_title = "", False, "", False
             log.warning("task_named %r for %s not applied: its result could not be read (%r); "
                         "the queue row keeps its name", name, task_id, exc)
         with _queue_lock:
@@ -883,10 +889,10 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                     persist_queue_snapshot(reason="conversation_turn_named")
                 chosen = row["suggested_name"]
         name = chosen or name
-    title = str(evt.get("title") or "")  # a Continue's adoption: the name is the work's authored title
     try:
         ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name,
                               **({"model_coined": True} if coined and name == announced else {}),
-                              **({"title": title} if title and title == name else {})})
+                              **({"title": title} if title and title == name else {}),
+                              **({"own_time_title": True} if own_time_title else {})})
     except Exception:
         log.debug("task_named broadcast failed for %s", task_id, exc_info=True)

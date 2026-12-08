@@ -62,7 +62,7 @@ const QUESTIONS = new Set(['question', 'open_question']);
 /** The state one chat instance shows before its first body: an idle room and no works. */
 export function emptyWorkState() {
     return { room: IDLE_ROOM, works: [], episodes: new Map(), members: new Set(), attempts: new Map(), complete: false,
-        memberStates: null, main: null, tiers: null, leads: new Map(), processings: new Map(), questions: new Map() };
+        memberStates: null, main: null, tiers: null, leads: new Map(), processings: new Map(), questions: new Map(), runTitles: new Map() };
 }
 
 // One question's key across the turn, the census rows and the work list: its task and its quiz.
@@ -91,12 +91,15 @@ export function reconcileWorkState(prior, data, chatId, connected = true, reques
     const before = prior || emptyWorkState();
     const current = connected && data?.supervisor_ready !== false;
     const rows = list(data?.active_chat_activities).filter((row) => row?.activity_id);
-    const attempts = new Map();
+    const attempts = new Map(), runTitles = new Map();
     if (current) for (const row of rows) {
-        if (Number.isInteger(row.task_attempt)) attempts.set(String(row.activity_id), row.task_attempt);
+        const id = String(row.activity_id);
+        if (Number.isInteger(row.task_attempt)) attempts.set(id, row.task_attempt);
+        if (row.run_title) runTitles.set(id, row);
     }
     if (!Array.isArray(data?.works)) {
-        const seen = attempts.size || before.attempts.size ? { ...before, attempts } : before;
+        // No work in this read owns a title from it.
+        const seen = attempts.size || before.attempts.size || before.runTitles?.size ? { ...before, attempts, runTitles: new Map() } : before;
         return before.memberStates ? { ...seen, memberStates: new Map(), memberReadAt: requestedAt, memberReadFailed: true } : seen;
     }
     const complete = Boolean(connected) && data.works_complete === true && data.supervisor_ready === true;
@@ -141,7 +144,7 @@ export function reconcileWorkState(prior, data, chatId, connected = true, reques
         if (said) questions.set(questionKey(item), said);
     }
     return { room, works: [...listed, ...kept], episodes, members, memberStates, memberReadAt: requestedAt,
-        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions };
+        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions, runTitles };
 }
 
 /** Whether the server says a parked state's hard deadline has passed: its own boolean or reason, never a clock here.
@@ -239,6 +242,13 @@ const COUNTED_REASONS = {
         : fmt('{count} subagents it waits for are paused', { count: n, n })),
 };
 
+// Closed hold labels (gateway/work_status.py _SHARED_CODE_TEXTS); first asks by code. Keep the literal JSON for parity.
+const SHARED_HOLD_LABELS = {
+    "project_admission": ["Waiting for Project verification", "Waiting for task scope verification",
+        "Waiting: previous run unconfirmed", "Held: original Project not recorded", "Ending: its outcome is being recorded"],
+    "peer_answer": ["Waiting for the linked Ouroboros's answer"]
+};
+
 // A work's name inside a sentence: quoted, and set apart in its own direction (U+2068 first-strong isolate … U+2069),
 // so a title in another script or direction never breaks the sentence around it (gateway/work_status.py isolated).
 const isolated = (name) => `\u2068${name}\u2069`;
@@ -300,6 +310,11 @@ export function reasonText(reason) {
     if (code === 'sleeping' && Array.isArray(reason.wake)) return sleepText(reason.wake) || text;
     // The work a queued one stands behind, by its census name (gateway/work_status.py QUEUED_BEHIND; fixture pins both).
     if (code === 'queued' && reason.behind?.name) return fmt('behind “{name}”', { name: isolated(String(reason.behind.name)) });
+    if (Object.hasOwn(SHARED_HOLD_LABELS, code)) {
+        const labels = SHARED_HOLD_LABELS[code];
+        if (labels[0] === text) return tr(`work.because.${code}`, text);
+        return labels.includes(text) ? tx(text, `work.because.${code}`) : text;
+    }
     // A silence dated by the host reads with its time: the date is the fact (owner 09.11).
     if (code === 'no_progress' && clock(reason.since)) return fmt('No recorded progress since {time}', { time: clock(reason.since) });
     return tr(`work.because.${code}`, text);

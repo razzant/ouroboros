@@ -59,8 +59,12 @@ def test_start_prices_the_same_capped_catalog_and_notice_as_main(drive, monkeypa
     from tests.test_route_tool_schema_limit import OPENAI_MAIN, _catalog, _round_ctx
 
     catalog = _catalog(129)
-    catalog[next(i for i, item in reversed(list(enumerate(catalog)))
-                 if item["function"]["name"].startswith("extra_"))]["function"]["description"] = "Large schema. " + "x" * 1_600_000
+    # The schema left out is large by its parameters: a displaced tool's description reaches the notice whole (#4833),
+    # so its bulk here is what the capped request leaves out, not what the notice carries.
+    large = catalog[next(i for i, item in reversed(list(enumerate(catalog)))
+                         if item["function"]["name"].startswith("extra_"))]["function"]
+    large["description"] = "Large schema."
+    large["parameters"] = {"type": "object", "properties": {"blob": {"type": "string", "enum": ["x" * 1_600_000]}}}
     sample = _round_ctx(catalog)
     monkeypatch.setattr(context, "_connections", lambda *_args: ("", ""))
     seen = []

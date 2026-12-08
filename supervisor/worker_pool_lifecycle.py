@@ -221,6 +221,7 @@ def _write_failure_result(
     reason: str = "Worker process was stopped before this task finished. Task was not completed.",
     status: str = "",
     stop_source: str = "",
+    task: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Write failure result for a crashed/orphaned task.
 
@@ -235,7 +236,8 @@ def _write_failure_result(
     and never outranks an earlier stop: an active intent for the task is the cause as recorded (an
     owner Stop stays a Stop), only a task no intent names takes the door's own cause, and an
     unreadable intent store records none. A cancelled result without a door source still retains its
-    recorded intent (including Panic).
+    recorded intent (including Panic). ``task``, the admitted task its caller holds, lets my human's direct
+    turn its worker never placed keep its admitting row's ref (``task_carrier.admitted_opening``).
     """
     if not task_id:
         return ""
@@ -261,6 +263,10 @@ def _write_failure_result(
             # author, stop origin). A live row's leftover code is no cause here: the cancel states its own.
             if current.get("status") in _FINAL_STATUSES:
                 return None
+            if task:
+                from ouroboros.task_carrier import admitted_opening
+
+                fields = admitted_opening(task, current, fields)
             pause = current.get("resource_limit")
             pause = pause if isinstance(pause, dict) else {}
             standing = current.get("reason_code") == "budget_exhausted" and pause.get("status") == "paused_before_dispatch"

@@ -11,6 +11,8 @@ from tests.test_chat_history_paging_browser import (
     MAIN, _append, _assert_at_newest, _evidence_dir, _open, _open_project, _step, _idle, _result, _screenshot, _FRAMES,
 )
 from tests.test_chat_history_recovery_browser import _click_project
+from tests.test_shell_interactions_browser import chromium_ui as chromium_ui, shell_ui as shell_ui
+from tests.test_shell_interactions_browser import subscription_ui as subscription_ui
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
 pytestmark = [pytest.mark.ui_browser]
@@ -518,6 +520,155 @@ _FIRST_VISIBLE = """root => {
     const node = [...root.querySelectorAll('.chat-bubble[data-history-id]')].find(n => n.getBoundingClientRect().bottom > top + 1);
     return node && {id:node.dataset.historyId, offset:node.getBoundingClientRect().top - top, scrollTop:root.scrollTop};
 }"""
+
+
+def test_reply_keeps_the_reading_place_after_viewport_clamps(shell_ui):
+    _reply_after_clamp(shell_ui, 'wheel')
+
+
+def test_key_reply_keeps_the_reading_place_after_viewport_clamps(chromium_ui):
+    # A real ArrowUp scrolls Main in headless Chromium; native wheel covers WebKit separately.
+    _reply_after_clamp(chromium_ui, 'key')
+
+
+@pytest.mark.parametrize('gesture', ['wheel', 'key'])
+def test_reply_keeps_the_reading_place_in_a_narrow_desktop_window(chromium_ui, gesture):
+    _reply_after_clamp(chromium_ui, gesture, width=620)
+
+
+def test_reply_after_width_only_clamp_uses_the_visible_place(chromium_ui):
+    _width_only_clamp(chromium_ui)
+
+
+def _width_only_clamp(ui):
+    # Both windows are docked: the extra width goes to the transcript, not a newly opened sidebar.
+    _reply_after_clamp(ui, 'wheel', width=740, wider=1440)
+
+
+def _reply_after_clamp(shell_ui, gesture, *, width=1280, wider=None):
+    """#4033: a reply keeps the passage visible after the desktop window changed."""
+    from tests._phone_room_shared import facts, history, shot
+
+    viewport = {'width': width, 'height': 730}
+    page = shell_ui['new_page'](viewport=viewport, has_touch=False)
+    page.set_default_timeout(7_000)
+    rows = [f'Saved message {i:02d}. Look at the position of this line.' for i in range(50)]
+    if wider is not None:
+        # Rewrap the tail, leaving the positions of the short messages above it unchanged.
+        rows = [f'Notebook page {i:02d}.' for i in range(49)]
+        rows.append('\n'.join(f'Entry {i}: I marked the blue path from the old railway station to the fountain.'
+                              for i in range(1, 10)))
+    saved = history(rows)
+    replayed = saved['messages'][-1]
+    replayed['row_address'] = f'row:1@{replayed["ts"]}#000000000049'
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=saved))
+    sockets = []
+
+    def attach(socket):
+        sockets.append(socket)
+        socket.send(json.dumps({'type': 'connection_profile', 'profile_scope': saved['profile_scope']}))
+
+    page.route_web_socket('**/ws', attach)
+    _open(page, shell_ui['url'])
+    if width == 620:
+        assert page.locator('html').get_attribute('data-layout') == 'stack'
+        assert page.locator('html').get_attribute('data-pointer') == 'fine'
+    feed = page.locator(MAIN)
+    feed.locator('[data-history-id="chat:49"]').wait_for(state='attached')
+    # A stable position must come from the app, not Chromium's scroll anchoring.
+    feed.evaluate("n => n.style.setProperty('overflow-anchor', 'none')")
+    end_gap = 'n => n.scrollHeight - n.clientHeight - n.scrollTop'
+
+    def reading():
+        return feed.evaluate("""root => {
+            const top = root.getBoundingClientRect().top;
+            const node = [...root.querySelectorAll('.chat-bubble[data-history-id]')]
+                .find(n => n.getBoundingClientRect().top >= top + 120);
+            const text = node?.querySelector('.message'), box = text?.getBoundingClientRect();
+            return {id: node?.dataset.historyId, offset: node && node.getBoundingClientRect().top - top,
+                    readable: !!box && text.contains(root.ownerDocument.elementFromPoint(box.left + 4, box.top + 8)),
+                    layout: root.ownerDocument.documentElement.dataset.layout, width: root.clientWidth,
+                    tailHeight: root.querySelector('[data-history-id="chat:49"]').getBoundingClientRect().height,
+                    resizing: root.hasAttribute('data-resizing'),
+                    top: root.scrollTop, height: root.clientHeight, scrollHeight: root.scrollHeight};
+        }""")
+
+    def place(ref):
+        return feed.evaluate("""(root, id) => root.querySelector(`[data-history-id="${id}"]`)
+            .getBoundingClientRect().top - root.getBoundingClientRect().top""", ref['id'])
+
+    page.evaluate(_FRAMES)
+    if gesture == 'key':
+        feed.focus()
+        for _ in range(3):
+            page.keyboard.press('ArrowUp')
+    else:
+        bound = feed.bounding_box()
+        page.mouse.move(bound['x'] + bound['width'] / 2, bound['y'] + 200)
+        page.mouse.wheel(0, -110)
+    page.wait_for_function("selector => { const n = document.querySelector(selector);"
+                           " return n.scrollHeight - n.clientHeight - n.scrollTop > 48; }", arg=MAIN)
+    # The reader has come to rest; this transition tests resize+append, not in-flight wheel/keypress animation.
+    page.wait_for_timeout(350)
+    page.evaluate(_FRAMES)
+    before = reading()
+    gap = feed.evaluate(end_gap)
+    assert 48 < gap < 260, ('the gesture leaves the reader close enough to clamp', gap, before)
+    resized = ({**viewport, 'width': wider} if wider is not None
+               else {**viewport, 'height': viewport['height'] + round(gap) + 65})
+    page.set_viewport_size(resized)
+    page.evaluate(_FRAMES)
+    expected = reading()
+    if wider is not None:
+        facts(f'width-resize-{shell_ui["engine"]}', {'before': before, 'after': expected, 'gapBefore': gap,
+              'gapAfter': feed.evaluate(end_gap), 'oldRowNow': place(before) if before.get('id') else None})
+        assert before['layout'] == expected['layout'] == 'docked', (before, expected)
+        assert before['width'] < expected['width'] and before['height'] == expected['height'], (before, expected)
+        assert before['readable'] and expected['readable'], (before, expected)
+    assert feed.evaluate(end_gap) <= 1, ('the geometry clamps to the end', gap, before, expected)
+    clamped_by = place(before) - before['offset']
+    assert clamped_by > 20, (before, expected)
+    if wider is not None:
+        assert page.evaluate('innerHeight') == viewport['height']
+        assert before['scrollHeight'] > expected['scrollHeight'], (before, expected)
+        # A repeat of the last saved row is not a new reply. It neither mounts a duplicate nor spends the held place.
+        sockets[-1].send(json.dumps({'type': 'chat', 'role': 'assistant', 'chat_id': 1, 'content': replayed['text'],
+                                     'ts': replayed['ts'], 'row_address': replayed['row_address']}))
+        page.evaluate(_FRAMES)
+        assert feed.locator(f'[data-row-address="{replayed["row_address"]}"]').count() == 1
+        assert abs(place(expected) - expected['offset']) <= 2, 'a replay does not move the clamped passage'
+        page.set_viewport_size(viewport)
+        page.evaluate(_FRAMES)
+        assert abs(place(before) - before['offset']) <= 2, (before, reading())
+        page.set_viewport_size(resized)
+        page.evaluate(_FRAMES)
+        assert feed.evaluate(end_gap) <= 1, reading()
+        expected = reading()
+        assert expected['readable'], expected
+        clamped_by = place(before) - before['offset']
+        assert clamped_by > 20, (before, expected)
+    else:
+        assert expected['height'] > before['height'], (before, expected)
+
+    name = (f'reading-after-clamp-{shell_ui["engine"]}-{gesture}'
+            + ('-width' if wider is not None else '-narrow' if width == 620 else ''))
+    shot(page, f'{name}-clamped')
+    facts(f'{name}-geometry', {'before': before, 'gap': gap, 'clamped': expected, 'before_row_after_clamp': place(before)})
+    content = 'Incoming assistant message. ' + 'This reply should appear below the older passage. ' * 42
+    assert sockets, 'the SPA opened a socket'
+    scroll_height = feed.evaluate('n => n.scrollHeight')
+    sockets[-1].send(json.dumps({'type': 'chat', 'role': 'assistant', 'chat_id': 1, 'content': content,
+                                 'ts': '2026-11-03T18:00:00Z'}))
+    feed.get_by_text('Incoming assistant message.', exact=False).wait_for(state='attached')
+    page.evaluate(_FRAMES)
+    assert feed.evaluate('n => n.scrollHeight') - scroll_height > clamped_by
+    kept, away = place(expected), feed.evaluate(end_gap)
+    facts(name, {'before': before, 'gap': gap, 'clamped': expected, 'append': reading(),
+                 'tracked': expected['id'], 'offset_after_append': kept, 'gap_after_append': away})
+    shot(page, f'{name}-append')
+    assert abs(kept - expected['offset']) <= 2 and away > 20, (expected, kept, away)
+
+
 # A Project feed's presses, scrolls, scrollends and the app's own scrollTop writes, in order: what tells
 # a missed thumb, a release without its scrollend and a competing write apart when a drag fails (#2266).
 _FEED_EVENTS = """feedId => {

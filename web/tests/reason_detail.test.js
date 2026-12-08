@@ -676,6 +676,8 @@ for (const [name, fields, stated, detailOnly = {}] of [
     ['a cause with no description yet', { status: 'failed', reason_code: 'task_done_lifecycle_fault', outcome_axes: {
         execution: { status: 'failed', reason_code: 'task_done_lifecycle_fault' } } },
     [UNDESCRIBED, 'Recorded reason: task_done_lifecycle_fault']],
+    ['a typed failure without a provider incident', { status: 'failed', reason_code: 'context_capacity', error: 'Raw receiver diagnostic.' },
+    [TASK_CAUSE_PHRASES.context_capacity, 'Raw receiver diagnostic.']],
 ]) {
     test(`Show full keeps what the capped Details stated, once, beside the full result and trace: ${name}`, async () => {
         const detail = { type: 'send_message', is_progress: true, chat_id: 2, task_id: 'child-1', delegation_role: 'subagent',
@@ -713,6 +715,9 @@ for (const [name, fields, stated, detailOnly = {}] of [
             await instance.refreshHistory({ revision: 1 });
             const card = walkCard(globalThis.document.byId.get('chat-messages'), 'child-1');
             assert.ok(card);
+            if (fields.reason_code === 'context_capacity') {
+                assert.equal(card.querySelector('[data-live-activity]').textContent, TASK_CAUSE_PHRASES.context_capacity);
+            }
             card.querySelector('[data-live-disclosure]').click();
             await new Promise((resolve) => setTimeout(resolve, 0));
             const timeline = card.querySelector('[data-live-timeline]');
@@ -867,6 +872,67 @@ test('a typed terminal notice is recorded fact: a later status frame keeps the r
     assert.doesNotMatch(view.fullBody, /Done with warnings/, 'the supervisor\'s generated headline is not a current warning');
     assert.match(view.fullOutput, /The answer\./, 'the report stays as it was');
     assert.match(view.fullOutput, /The trace\./, 'and so does the trace');
+});
+
+test('a failed child leads with its typed provider incident without replacing its report or other endings', () => {
+    const incident = "The provider's content filter stopped this request";
+    const evt = { type: 'send_message', is_progress: true, delegation_role: 'subagent', subagent_task_id: 'kid-filter',
+        system_type: 'subagent_terminal_notice', subagent_event: 'failed', status: 'failed',
+        reason_code: 'provider_unavailable', result: 'Partial findings.', completion_notice: { provider_incident: incident } };
+    const view = summarizeChatLiveEvent(evt);
+    assert.equal(view.phase, 'error');
+    assert.ok(view.activityPreview.startsWith(incident));
+    assert.match(view.fullBody, /Partial findings\./);
+    assert.ok(view.fullBody.includes(incident));
+    const generic = summarizeChatLiveEvent({ ...evt, completion_notice: undefined });
+    assert.equal(generic.activityPreview, taskReasonPhrase('provider_unavailable'));
+    assert.match(generic.fullOutput, /Partial findings\./);
+    const unsent = { ...evt, reason_code: 'subagent_executor_unavailable', completion_notice: undefined };
+    const noStart = summarizeChatLiveEvent(unsent).activityPreview;
+    assert.ok(noStart && noStart !== evt.result);
+    assert.equal(summarizeChatLiveEvent({ ...unsent, completion_notice: evt.completion_notice }).activityPreview, noStart);
+    const stopped = summarizeChatLiveEvent({ ...evt, subagent_event: 'cancelled', status: 'cancelled',
+        reason_code: 'owner_requested_cancel', cancel_origin: { source: 'owner' } });
+    assert.equal(stopped.phase, 'cancelled');
+    assert.doesNotMatch(stopped.activityPreview, /content filter/);
+});
+
+test('the child shows this attempt’s required-book refusal and keeps a receipt veto first', () => {
+    const incident = "The next request, with the development handbook this task requires, does not fit this model's window; it was not sent.";
+    const evt = { type: 'send_message', is_progress: true, delegation_role: 'subagent', subagent_task_id: 'kid-book',
+        system_type: 'subagent_terminal_notice', subagent_event: 'failed', status: 'failed', task_attempt: 2,
+        reason_code: 'context_capacity', result: 'Partial findings.', error: 'raw diagnostic',
+        completion_notice: { provider_incident: incident } };
+    const view = summarizeChatLiveEvent(evt);
+    assert.equal(view.phase, 'error');
+    assert.equal(view.childFailure?.text, incident);
+    assert.deepEqual(view.childFailure.source, { kind: 'incident', value: incident });
+    assert.match(view.fullBody, /Partial findings\./);
+    assert.match(view.fullBody, /raw diagnostic/);
+    const fallback = summarizeChatLiveEvent({ ...evt, completion_notice: undefined });
+    assert.equal(fallback.childFailure?.text, taskReasonPhrase('context_capacity'));
+    assert.deepEqual(fallback.childFailure.source, { kind: 'code', value: 'context_capacity' });
+    assert.equal(fallback.activityPreview, fallback.childFailure?.text);
+    assert.match(fallback.fullOutput, /\[RESULT\]\nPartial findings\.\n\n\[ERROR\]\nraw diagnostic/);
+    const untyped = summarizeChatLiveEvent({ ...evt, reason_code: '', completion_notice: undefined });
+    assert.equal(untyped.childFailure?.text, 'raw diagnostic');
+    const noError = summarizeChatLiveEvent({ ...evt, reason_code: '', completion_notice: undefined, error: '' });
+    assert.equal(noError.childFailure, null);
+    assert.equal(noError.activityPreview, 'Partial findings.');
+    const unknown = summarizeChatLiveEvent({ ...evt, reason_code: 'future_failure', completion_notice: undefined });
+    assert.equal(unknown.childFailure?.text, 'raw diagnostic');
+    assert.deepEqual(unknown.childFailure.source, { kind: 'literal', value: 'raw diagnostic' });
+    assert.match(unknown.fullBody, /Recorded reason: future_failure/);
+    const axesOnly = summarizeChatLiveEvent({ ...evt, reason_code: '', completion_notice: undefined, error: '',
+        outcome_axes: { execution: { status: 'failed', reason_code: 'worker_crash_signal' } } });
+    assert.equal(axesOnly.childFailure?.text, taskReasonPhrase('worker_crash_signal'));
+    const veto = summarizeChatLiveEvent({ ...evt, outcome_axes: { objective: { receipt_veto: {
+        reason: 'context_capacity', detail: 'The checked input was refused.' } } } });
+    assert.equal(veto.childFailure?.text, 'The checked input was refused.');
+    assert.deepEqual(veto.childFailure.source, { kind: 'literal', value: 'The checked input was refused.' });
+    assert.equal(veto.activityPreview, veto.childFailure?.text);
+    assert.equal(summarizeChatLiveEvent({ ...evt, completion_notice: undefined, outcome_axes: veto.childCause.outcome_axes }).childFailure?.text,
+        veto.childFailure?.text, 'a receipt does not need a provider incident');
 });
 
 test('a canonical review PASS without a decision does not resurrect the legacy pending review_status', () => {

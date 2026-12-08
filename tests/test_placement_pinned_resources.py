@@ -275,9 +275,12 @@ def test_placed_continue_keeps_the_resource_its_predecessor_chose(host, body, tm
     expected = str({"folder": folder, "legacy": folder, "room_default": destination}.get(producer, ""))
     assert sent[0].get("workspace_root", "") == sent[0]["task_contract"]["workspace"]["root"] == expected
     assert sent[0]["project_id"] == "room"
-    # Children copy the label by value; a follow-up carries it (an unlabelled one recovers from the record).
+    # Children copy the label by value; a follow-up carries it, and an unlabelled one records its author's own folder
+    # when it is written, the one this successor runs in (never a wait on an unknown folder at fire time).
     assert sent[0]["metadata"].get("resource_intent") == chosen
-    assert followup_resource_intent(SimpleNamespace(), sent[0]["metadata"], "room") == (chosen or {})
+    author = SimpleNamespace(workspace_root=sent[0].get("workspace_root"), task_contract=sent[0]["task_contract"])
+    assert followup_resource_intent(author, sent[0]["metadata"], "room") == (
+        chosen or {"kind": "explicit_resource", "root": expected})
     assert carried == [chosen, chosen]  # the queue row, and the result a never-started successor hands on
 
 
