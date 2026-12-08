@@ -535,14 +535,6 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
             settle(page)  # the row is fitted on the frame after its action is drawn
             seen[f'{tab}-{language}'] = fit = page.evaluate(ROW_FIT, 'dashboard')
             shot(page, f'telegram-row-{tab}-{language}-{width}-{shell_ui["engine"]}', clip={'x': 0, 'y': 0, 'width': width, 'height': 200})
-        # Costs is one page that Settings' row opens under Settings too (live_pages.js): its Refresh stands in that
-        # band, and Telegram's row is fitted to it there as under the Dashboard.
-        page.evaluate("() => window.__ouroSettings.open('costs', { map: true })")
-        page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state='visible')
-        rest(page)
-        settle(page)
-        seen[f'settings-costs-{language}'] = page.evaluate(ROW_FIT, 'settings')
-        shot(page, f'telegram-row-settings-costs-{language}-{width}-{shell_ui["engine"]}', clip={'x': 0, 'y': 0, 'width': width, 'height': 200})
     facts(f'telegram-row-fit-{width}-{shell_ui["engine"]}', seen)
     for key, fit in seen.items():
         assert fit.get('ink') is not None, (key, fit)
@@ -555,10 +547,6 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
     # Both placements happen: an inverted or over-tight fit (the action always under the name, or always in the row)
     # passes every check above (review delta of 02.12.2026).
     beside = {key: fit['actionBox'][1] < fit['nameBox'][3] - 0.5 for key, fit in seen.items()}
-    for language in ('en', 'de'):
-        under, here = seen[f'settings-costs-{language}'], seen[f'costs-{language}']
-        assert (under['name'], under['label'], beside[f'settings-costs-{language}']) == (here['name'], here['label'], beside[f'costs-{language}']), \
-            ('the same name, action and placement under either list', under, here)
     if width == 430:
         assert beside['costs-en'], ('English Refresh fits beside "Costs" in the row', seen['costs-en'])
     if width == 416:

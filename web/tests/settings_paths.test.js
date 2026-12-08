@@ -11,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import { EXTENSIONS_PAGES } from '../modules/extensions.js';
-import { LIVE_PAGES, isLivePage } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { isDoorId } from '../modules/settings_home.js';
 import { extensionsPageOf, registerSettingsPage, settingsPageFor, settingsPagePrefixes } from '../modules/settings_pages.js';
@@ -19,8 +18,7 @@ import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from '../modules/settings
 import { Stub, settle, world } from './helpers/settings_dom.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
-// A page both lists show (live_pages.js) keeps its Dashboard door for every caller outside Settings.
-const DOORS = new Set([...HOME_ROWS.map((row) => row.to).filter(isDoorId), 'main:context', ...LIVE_PAGES.map((name) => `dashboard:${name}`)]);
+const DOORS = new Set([...HOME_ROWS.map((row) => row.to).filter(isDoorId), 'main:context']);
 const HOME_PAGES = HOME_ROWS.map((row) => row.to).filter((to) => !isDoorId(to));
 
 // Pages another lane registers and rows another lane describes: named here until that lane lands, then removed. A
@@ -31,13 +29,11 @@ const PENDING_ROWS = {};
 test('an empty Settings page band passes over its scroller; a named level retains its header row', () => {
     const css = readFileSync(new URL('../settings.css', import.meta.url), 'utf8');
     const wide = css.slice(css.indexOf('@container sectionplace (min-width: 40rem)'), css.indexOf('/* A phone keeps'));
-    // A band that holds a page's control (Costs' Refresh under Settings) is no empty band: it stands in flow.
-    assert.match(wide, /#page-settings:is\(\[data-settings-depth="0"\], \[data-settings-depth="1"\]\) > \.app-page-header:not\(\[data-return\]\):not\(\[data-controls\]\) \{[^}]*position: absolute/);
-    assert.doesNotMatch(wide, /\.app-page-header:not\(\[data-return\]\) [{+]/, 'no rule floats a band with a control over its page');
+    assert.match(wide, /#page-settings:is\(\[data-settings-depth="0"\], \[data-settings-depth="1"\]\) > \.app-page-header:not\(\[data-return\]\) \{[^}]*position: absolute/);
     assert.match(wide, /\.settings-home \{ margin-top: var\(--page-header-row-h\);/,
         'the list keeps its band in a native window and in a browser without a chrome token');
-    assert.match(wide, /:is\(\.settings-page, \.settings-live-page > \.dashboard-body\) \{ padding-top: calc\(var\(--page-header-row-h\) \+ var\(--section-top\)\);/,
-        'both hosts start the page below the band, before content scrolls beneath it, its first card on the list\'s first row: a page of Settings\' own and the body of one both lists show');
+    assert.match(wide, /\.settings-page \{ padding-top: calc\(var\(--page-header-row-h\) \+ var\(--section-top\)\);/,
+        'both hosts start the page below the band, before content scrolls beneath it, its first card on the list\'s first row');
     assert.match(css, /\.settings-page \{[^}]*padding: var\(--space-2\) var\(--page-header-padding-x\) 56px/,
         'a named band and one-column pages keep their ordinary inset');
     assert.doesNotMatch(css, /#page-settings > \.app-page-header\[data-lead\] \{ grid-template-columns/,
@@ -124,7 +120,7 @@ test('every address in web/ and skills/ is a living one', () => {
 test('every page the home opens is served, or is named as pending with its lane; no pending name outlives its page', () => {
     const prefixes = settingsPagePrefixes();
     for (const page of HOME_PAGES) {
-        assert.ok(prefixes.includes(page) || isLivePage(page) || Object.hasOwn(PENDING_PAGES, page), `the home opens "${page}" and nothing serves it`);
+        assert.ok(prefixes.includes(page) || Object.hasOwn(PENDING_PAGES, page), `the home opens "${page}" and nothing serves it`);
     }
     for (const [page, lane] of Object.entries(PENDING_PAGES)) {
         assert.ok(!prefixes.includes(page), `"${page}" is registered: take it off the pending list (${lane})`);
@@ -320,7 +316,7 @@ test('words the shell searched are spent by the first press on their results; wo
     assert.equal(field().value, 'budget');
     assert.ok(results().includes('home:costs'), String(results()));
     await press('home:costs');
-    assert.deepEqual([dashboard, state.settingsPath], [[], 'costs'], 'the row was pressed inside Settings: Costs opens here, and the Dashboard is not asked');
+    assert.deepEqual(dashboard.at(-1), ['costs', { row: '' }], 'the door was pressed inside Settings: the tab leads back to the home');
     // The search did its work: the field is empty and the home shows its rows again, so a return finds no stale results.
     assert.deepEqual([field().value, results()], ['', []]);
     assert.ok(content.querySelector('[data-settings-open="models"]'), 'the home\'s own rows are back');

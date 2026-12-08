@@ -205,7 +205,7 @@ def test_a_touch_window_keeps_a_sections_two_columns_in_one_header_row_and_an_em
     assert "padding: var(--chrome-inset) var(--space-3);" in _read("web/style.css"), "the stack header's inset the lead counts"
     css = _read('web/style.css')
     for selector in ['html[data-layout="docked"] .app-page-header[data-empty]:not([data-return]) {',
-                     'html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):not([data-controls]) .app-page-lead {']:
+                     'html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]) .app-page-lead {']:
         hidden = _block(css, selector)
         assert 'display: none' not in hidden and 'visibility: hidden' not in hidden
         assert 'position: absolute;' in hidden and 'clip-path: inset(50%);' in hidden, 'the heading remains accessible'
@@ -271,10 +271,7 @@ def test_a_sections_answer_takes_a_second_line_and_its_two_columns_start_on_one_
     assert _declares(ui, ".section-rail", "padding: var(--section-top) var(--page-header-padding-x) 56px")
     assert _declares(two, ".section-rail .section-rows", "border: 0"), "no card edge moves the rail's first row off the line"
     settings = _block(_read("web/settings.css"), "@container sectionplace (min-width: 40rem) {")
-    # A page of Settings' own and the body of a page both lists show (live_pages.js) start on that line alike, under the
-    # floating band and under one that stands in flow; the body keeps the same start under the Dashboard's list.
-    assert _declares(settings, ".settings-shell :is(.settings-page, .settings-live-page > .dashboard-body)",
-                     "padding-top: calc(var(--page-header-row-h) + var(--section-top))")
+    assert _declares(settings, ".settings-shell .settings-page", "padding-top: calc(var(--page-header-row-h) + var(--section-top))")
     assert _declares(settings, '.settings-shell[data-section-view="page"] .settings-page', "padding-top: var(--section-top)")
     style = _block(_read("web/style.css"), "@container sectionplace (min-width: 40rem) {")
-    assert _declares(style, ":is(.dashboard-shell, .settings-shell) .dashboard-body", "padding-top: var(--section-top)")
+    assert _declares(style, ".dashboard-shell .dashboard-body", "padding-top: var(--section-top)")

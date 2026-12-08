@@ -50,20 +50,14 @@ test('the tabs Settings had are aliases, and a row is found by its page\'s title
     for (const name of ['Evolves', 'Changes itself']) assert.ok(ids(name, entries).includes('OUROBOROS_CONSCIOUSNESS_AUTONOMY'), name);
     // The wake range reads in minutes (owner 27.11.2026): it is found by the unit too, and still by its names in seconds.
     for (const words of ['minutes', 'Shortest wake interval (s)', 'wake interval']) assert.ok(ids(words, entries).includes('OUROBOROS_BG_WAKEUP'), words);
-    // A Costs row lives on a page both lists show: its result opens that page in Settings on its row, like any other
-    // row's (its page title is the home row that opens it), with no ↗ and no other place in its name.
+    // A Costs row lives behind the door `dashboard:costs`; its page title is the home row that opens it.
     const costs = searchSettings('costs', entries);
-    assert.deepEqual(costs.filter((entry) => entry.id === 'TOTAL_BUDGET').map(({ where, to, row, glyph }) => [where, to, row, glyph]),
-        [['Costs', 'costs', 'TOTAL_BUDGET', 'wallet']]);
-    assert.deepEqual(costs.filter((entry) => entry.id === 'home:costs').map((entry) => entry.to), ['costs']);
-    const rowOf = (html, id) => html.split('<button').find((button) => button.includes(`data-settings-result="${id}"`));
-    for (const id of ['home:costs', 'TOTAL_BUDGET']) {
-        assert.doesNotMatch(rowOf(resultsHtml('costs', costs), id), /data-section-out|aria-label|Dashboard/, id);
-    }
-    // What lives elsewhere still leaves, and says where.
-    for (const [query, id, label] of [['Extensions', 'home:skills', 'Extensions'], ['Skill settings', 'door:skill', 'Skill settings, Extensions']]) {
-        const row = rowOf(resultsHtml(query, searchSettings(query, entries)), id);
-        assert.ok(row.includes(`aria-label="${label}"`) && row.includes('data-section-out'), id);
+    assert.ok(costs.some((entry) => entry.id === 'TOTAL_BUDGET' && entry.where === 'Costs'));
+    assert.ok(costs.some((entry) => entry.id === 'home:costs'));
+    assert.match(resultsHtml('costs', costs), /aria-label="Costs, Dashboard"/);
+    for (const [query, label] of [['Extensions', 'Extensions'], ['Skill settings', 'Skill settings, Extensions']]) {
+        const html = resultsHtml(query, searchSettings(query, entries));
+        assert.ok(html.includes(`aria-label="${label}"`));
     }
 });
 

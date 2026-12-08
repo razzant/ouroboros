@@ -24,7 +24,6 @@ import { openCircles, openPlaceSheet } from './place_sheet.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { CODECS, GUARDED_WRITERS, WRITERS } from './settings_controls.js';
 import { mountTabSettings } from './dashboard.js';
-import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { whenName } from './evolution.js';
 
 const SEP = ' · ';
@@ -280,12 +279,11 @@ function mountSettingsCards(host, { state, openSettings, openDashboardTab, route
             { title: 'Around it', rows: ['consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution'] }] });
 }
 
-/** Mount the tab into its Dashboard panel: the one body both lists show (live_pages.js), which takes its own presses. */
-export function initConsciousnessDashboard({ mount, ws, state, openSettings, openDashboardTab: openTab, stateSnapshots = null,
+/** Mount the tab into its Dashboard panel. */
+export function initConsciousnessDashboard({ mount, ws, state, openSettings, openDashboardTab, stateSnapshots = null,
     read = readConsciousness, readFallback = readConsciousnessFromState, readPlacesFn = readPlaces, openSheet = openPlaceSheet,
     markdown = { mount: mountChatMarkdown, enhance: enhanceChatMarkdown, destroy: destroyChatMarkdown } } = {}) {
     if (!mount) return { refresh: () => {}, destroy() {} };
-    const openDashboardTab = liveDoor({ state, openSettings, openDashboardTab: openTab });  // Costs and Evolution, under this list
     // The tab's one root and scroller (style.css "The Dashboard tab body"); the settings cards are drawn once, and a
     // repaint of the tab only paints their rows' words again (the Model door reads the route this read published).
     mount.innerHTML = `<div class="dashboard-body scroll-fade-y consciousness-root">
@@ -295,8 +293,6 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             <div class="dashboard-settings-cards" data-cx-settings></div>
             <section class="ui-card consciousness-card" aria-label="Recent wakes" data-cx-wakes></section>
         </div>`;
-    const body = mount.firstElementChild;
-    const unmount = mountLivePage('consciousness', { state, body });
     const regions = {
         status: mount.querySelector('[data-cx-status]'), summary: mount.querySelector('[data-cx-summary]'),
         held: mount.querySelector('[data-cx-held]'), details: mount.querySelector('[data-cx-summary-details]'),
@@ -309,7 +305,7 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
     let generation = 0;
     let timer = 0;
     let destroyed = false;
-    const shown = () => Boolean(livePageShown('consciousness'));
+    const shown = () => !document.hidden && state?.activePage === 'dashboard' && state?.dashboardActiveSubtab === 'consciousness';
 
     // A refresh that found nothing new leaves a region's nodes alone, so focus and reading position stay.
     const opened = new Set();
@@ -511,9 +507,15 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             await refresh();
         }
     };
-    body.addEventListener('click', onClick);
-    body.addEventListener('toggle', onToggle, true);
-    const offShown = watchLivePage('consciousness', state, { shown: () => void refresh(), hidden: () => clearTimeout(timer) });
+    // Shown by its subtab or by returning to the Dashboard on it.
+    const onShown = (event) => {
+        if (event?.detail?.tab === 'consciousness' || (event?.detail?.page === 'dashboard' && shown())) void refresh();
+        else clearTimeout(timer);
+    };
+    mount.addEventListener('click', onClick);
+    mount.addEventListener('toggle', onToggle, true);
+    window.addEventListener('ouro:dashboard-subtab-shown', onShown);
+    window.addEventListener('ouro:page-shown', onShown);
     // The card's frame at once, before any read: the wake rows then always arrive through the keyed per-group painter.
     paint();
     if (shown()) void refresh();
@@ -524,12 +526,12 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             unwatchState();
             held?.destroy();
             cards.dispose();
-            releaseNotes(body);
+            releaseNotes(mount);
             clearTimeout(timer);
-            body.removeEventListener('click', onClick);
-            body.removeEventListener('toggle', onToggle, true);
-            offShown();
-            unmount();
+            mount.removeEventListener('click', onClick);
+            mount.removeEventListener('toggle', onToggle, true);
+            window.removeEventListener('ouro:dashboard-subtab-shown', onShown);
+            window.removeEventListener('ouro:page-shown', onShown);
         },
     };
 }

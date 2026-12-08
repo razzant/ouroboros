@@ -223,12 +223,6 @@ export function bindPageBack({ layers, currentHeader, doc = document, win = wind
     return () => { off(); win.removeEventListener('ouro:page-shown', paint); win.removeEventListener('ouro:language-changed', paint); };
 }
 
-/** The one fact a section's band layout reads (style.css, settings.css): a control of the open page shows in it
- * (`[data-dashboard-controls]`, named by its page). Whoever shows or hides such a control says so here. */
-export function markPageControls(header) {
-    header?.toggleAttribute('data-controls', Array.from(header.querySelectorAll('[data-dashboard-controls]')).some((node) => !node.hidden));
-}
-
 /**
  * A page's own navigation in its bar (docs/DESIGN.md "Page header", owner 19.10 A): on a desk the bar of a page the
  * sidebar names starts with the page's tabs or location, where the hidden title stood, and ends with its actions, so

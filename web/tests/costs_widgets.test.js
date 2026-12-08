@@ -561,47 +561,6 @@ test('a return during the stops it left waits for them, then places the cards be
     assert.deepEqual(orderAtStart.slice(2), ['alpha:main beta:main', 'alpha:main beta:main'], 'placed before the first start');
 });
 
-test('what must end before the cards may move is said: a stop awaiting its acknowledgement, a start under way; nothing once they have ended', async (t) => {
-    // Costs' one body moves between two lists (live_pages.js), and a moved frame reloads: the page says while a frame
-    // of it is still on its way in or out, and that nothing is once it has ended.
-    const stops = [];
-    const gates = [];
-    let gated = false;
-    const { widgets } = stand(t, { tabs: [placed('alpha')], mountTab: async (_state, mount) => {
-        if (gated) await new Promise((resolve) => gates.push(resolve));
-        const frame = document.createElement('iframe');
-        mount.replaceChildren(frame);
-        return () => new Promise((resolve) => stops.push(() => { frame.remove(); resolve(); }));
-    } });
-    assert.equal(widgets.settled(), null, 'nothing shown, nothing to wait for');
-    widgets.show();
-    await flush();
-    assert.equal(widgets.settled(), null, 'a frame that runs is on its way nowhere');
-    // Left: the frame is told to stop and stays in its card until it has answered.
-    widgets.leave();
-    let ended = false;
-    widgets.settled().then(() => { ended = true; });
-    await flush();
-    assert.equal(ended, false, 'its stop is still out');
-    stops.splice(0).forEach((settle) => settle());
-    await flush();
-    assert.deepEqual([ended, widgets.settled()], [true, null], 'stopped: the cards may move');
-    // Left while a start is under way: its frame may still arrive in its card, and is stopped when it does.
-    gated = true;
-    widgets.show();
-    await flush();
-    widgets.leave();
-    ended = false;
-    widgets.settled().then(() => { ended = true; });
-    await flush();
-    assert.equal(ended, false, 'the start it left is still under way');
-    gates.splice(0).forEach((open) => open());
-    await flush();
-    stops.splice(0).forEach((settle) => settle());
-    await flush();
-    assert.deepEqual([ended, widgets.settled()], [true, null]);
-});
-
 test('a start left in flight keeps every card where it is: its frame may already be in its card', async (t) => {
     const gates = [];
     const { state, ws, widgets, host } = stand(t, { tabs: [placed('alpha'), placed('beta')], prefs: { widget_order: ['beta:main', 'alpha:main'] },

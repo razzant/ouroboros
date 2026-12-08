@@ -9,7 +9,6 @@ import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './c
 import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { mountTabSettings } from './dashboard.js';
-import { mountLivePage, watchLivePage } from './live_pages.js';
 import { bindScrollFade, restoreFocusWithoutReveal, syncFoldStops } from './scroll_fade.js';
 
 // Known non-state warnings are folded into their verdict states; everything
@@ -1593,6 +1592,9 @@ export function initUpdates({ mount, state, ws }) {
             unrefreshedReceipt?.taskId].filter(Boolean),
     });
     bindAppVersionRender({ getStatus: () => latestStatus, render });  // same lifetime as the panel
-    mountLivePage('updates', { state, body: page });  // the one body both lists show (live_pages.js)
-    watchLivePage('updates', state, { shown() { if (!['restarting', 'restart_required'].includes(phase)) { loadStatus({ fetchRemote: false }); versions.load(); } } });  // a restart asked for or owed is the reconnect's and the boot's to end
+    window.addEventListener('ouro:dashboard-subtab-shown', (event) => {
+        if (event.detail?.tab !== 'updates' || state.activePage !== 'dashboard') return;
+        loadStatus({ fetchRemote: false });
+        versions.load();
+    });
 }

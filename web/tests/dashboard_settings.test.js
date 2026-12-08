@@ -64,12 +64,12 @@ function settingsServer(t, values = {}) {
 }
 
 const MOVED = {
-    'consciousness': ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX',
+    'dashboard:consciousness': ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX',
         'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'OUROBOROS_PRESENCE_MAX_ACTIVE'],
-    'evolution': ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE',
+    'dashboard:evolution': ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE',
         'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD', 'OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'],
-    'updates': ['OUROBOROS_UPDATE_CHANNEL'],
-    'storage': ['OUROBOROS_GC_RETENTION_DAYS'],
+    'dashboard:updates': ['OUROBOROS_UPDATE_CHANNEL'],
+    'dashboard:storage': ['OUROBOROS_GC_RETENTION_DAYS'],
 };
 
 test('each moved key is written by exactly one row, on its own tab; the doors write none and are found elsewhere', () => {
@@ -78,10 +78,10 @@ test('each moved key is written by exactly one row, on its own tab; the doors wr
         assert.deepEqual(rowsOf(page).flatMap((row) => row.keys).sort(), [...keys].sort(), `${page} writes nothing else`);
     }
     assert.deepEqual(rowById('OUROBOROS_BG_WAKEUP').keys, ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], 'the wake range is one row');
-    assert.deepEqual(rowsOf('consciousness').map((row) => row.id), ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP',
+    assert.deepEqual(rowsOf('dashboard:consciousness').map((row) => row.id), ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP',
         'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'consciousness-allowance', 'OUROBOROS_PRESENCE_MAX_ACTIVE', 'consciousness-model', 'consciousness-safety',
         'consciousness-places', 'consciousness-evolution']);
-    assert.deepEqual(rowsOf('consciousness', { fold: true }).map((row) => row.id), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
+    assert.deepEqual(rowsOf('dashboard:consciousness', { fold: true }).map((row) => row.id), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
     for (const id of ['consciousness-allowance', 'consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution']) {
         const door = rowById(id);
         assert.deepEqual([door.control.kind, door.keys, door.aliases], ['door', [], []], `${id}: search finds its setting in its own home`);
@@ -207,7 +207,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.deepEqual(sections.map(ids), [['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP', 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS',
         'consciousness-allowance', 'OUROBOROS_PRESENCE_MAX_ACTIVE'],
     ['consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution']], 'the doors in the picture\'s order');
-    assert.deepEqual(ids(card).sort(), rowsOf('consciousness').map((row) => row.id).sort(), 'every row of the tab is drawn once');
+    assert.deepEqual(ids(card).sort(), rowsOf('dashboard:consciousness').map((row) => row.id).sort(), 'every row of the tab is drawn once');
     const fold = card.querySelector('[data-settings-fold]');
     assert.equal(fold.querySelector('summary').textContent, 'More: conversations at once');
     assert.deepEqual(ids(fold), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
@@ -791,7 +791,7 @@ test('a card says what its rows add from the last read, and only then: captions 
     // A card without `rows` takes every row no other card names; its title and lead are text, never markup.
     const [first, rest] = host.querySelectorAll('section');
     assert.deepEqual(first.querySelectorAll('[data-setting-row]').map((node) => node.dataset.settingRow), ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'consciousness-allowance']);
-    assert.equal(rest.querySelectorAll('[data-setting-row]').length, rowsOf('consciousness').length - 2);
+    assert.equal(rest.querySelectorAll('[data-setting-row]').length, rowsOf('dashboard:consciousness').length - 2);
     assert.deepEqual([rest.querySelector('.dashboard-card-title').textContent, rest.querySelector('.dashboard-settings-lead').textContent, rest.querySelector('b')],
         ['B &lt;b&gt;', 'L &amp; l', null]);
     mounted.dispose();
@@ -1189,7 +1189,10 @@ function costsInDashboard(t, { twoPanes = false, ws = undefined } = {}) {
     const dashboard = initDashboard({ state, ws, layers: { push: (layer) => layers.set(layer.id, layer), remove: (id) => layers.delete(id) } });
     const panes = dashboard.page.querySelector('.dashboard-panels');
     panes.getClientRects = () => (twoPanes || dashboard.page.dataset.sectionView === 'page' ? [{ width: 390 }] : []);
-    const costs = initCosts({ mount: dashboard.page.querySelector('#dashboard-panel-costs'), state, ws, openSettings() {}, openDashboardTab() {} });
+    // Its Refresh goes to the band as app.js hands it over; a browser reflects the hook's dataset into the attribute the
+    // band reads, which the stub does not, so the hand-over writes it too.
+    const setControls = (tab, node) => { node.setAttribute('data-dashboard-controls', tab); dashboard.setControls(tab, node); };
+    const costs = initCosts({ mount: dashboard.page.querySelector('#dashboard-panel-costs'), state, ws, openSettings() {}, openDashboardTab() {}, setControls });
     dashboard.page.querySelector('#page-costs').getClientRects = () => (state.dashboardActiveSubtab === 'costs' ? panes.getClientRects() : []);
     const list = dashboard.page.querySelector('.dashboard-tabs');
     const open = () => list.fire('click', { target: list.querySelector('[data-dashboard-tab="costs"]') });
@@ -1427,7 +1430,7 @@ test('Costs’ Refresh stands in the band’s page column as a word, only while 
     const { dashboard, calls } = costsInDashboard(t, { twoPanes: true });
     const header = dashboard.page.querySelector('.app-page-header');
     const refresh = header.querySelector('#btn-refresh-costs');
-    assert.equal(refresh?.parentElement, header.querySelector('.section-lead-page'), 'the page column of the band holds Refresh (live_pages.js)');
+    assert.equal(refresh?.parentElement, header.querySelector('.section-lead-page'), 'the page column of the band holds Refresh (dashboard.js setControls)');
     assert.deepEqual(['btn', 'btn-default', 'costs-refresh', 'btn-sm'].map((name) => refresh.classList.contains(name)), [true, true, true, false],
         'the header\'s button, as Logs\' Clear, never the small one (the classes in any order)');
     assert.deepEqual([refresh.textContent, refresh.getAttribute('aria-label'), refresh.dataset.dashboardControls], ['Refresh', null, 'costs'],
@@ -1480,7 +1483,7 @@ test('Costs reads nothing for a setting saved while its page is not drawn, its o
     const { dashboard, calls, window, open } = costsInDashboard(t);
     const base = calls.length;
     const saved = (detail = { source: 'settings' }) => window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail }));
-    const own = (row) => ({ source: 'settings-row', page: 'costs', row });  // a save of Costs' own row that lands after Back
+    const own = (row) => ({ source: 'settings-row', page: 'dashboard:costs', row });  // a save of Costs' own row that lands after Back
     await arrowsToCosts(dashboard);
     saved();
     saved(own('TOTAL_BUDGET'));
@@ -1603,8 +1606,8 @@ test('Costs gives back what it took when its owner destroys it: its socket, its 
 
 test('the app that mounts Costs destroys it with its other pages when the window goes', () => {
     const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\) \}\);/.test(app),
-        'the owner keeps what initCosts answers; the page places its own Refresh in the band of the list that shows it');
+    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls \}\);/.test(app),
+        'the owner keeps what initCosts answers, and hands it the band as it hands Logs');
     assert.ok(/costs\.destroy\(\);/.test(app.slice(app.indexOf("window.addEventListener('pagehide'"))), 'and gives it back where the other pages are');
 });
 
@@ -2032,9 +2035,6 @@ test('a reconnect still reads once for a neighbouring tab the Dashboard shows, a
     const ws = socket();
     const env = costsInDashboard(t, { twoPanes: true, ws });
     const reads = () => env.calls.filter((call) => call === COSTS.settings).length;
-    // The neighbour's rows, mounted in its panel as its page mounts them: a page on screen is one the app has mounted.
-    const neighbour = mountTabSettings(env.dashboard.page.querySelector('#dashboard-panel-consciousness'), 'consciousness', { state: env.state });
-    t.after(() => neighbour.dispose());
     env.dashboard.activateTab('consciousness');
     await settle();
     const base = reads();

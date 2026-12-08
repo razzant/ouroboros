@@ -489,7 +489,7 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             assert page.evaluate(_FOCUS)["id"] == "nav-version-check", page.evaluate(_FOCUS)
             hidden = page.evaluate("""() => { window.dispatchEvent(new CustomEvent('ouro:settings-updated',
                 { detail: { reason: 'setting saved', source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL',
-                            page: 'updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } }));
+                            page: 'dashboard:updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } }));
                 return document.getElementById('nav-version-check').hidden; }""")
             assert hidden is True and page.evaluate(_FOCUS) == _BESIDE, page.evaluate(_FOCUS)
             expect(check).to_be_visible()

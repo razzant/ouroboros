@@ -164,7 +164,7 @@ Responses stream via `extension_route_stream.py`: process/bundle contexts span a
 
 ### Dashboard
 
-Tabs share binding and own refresh; a page without a box runs no readers (CLIENT_CONTRACT §15 unless noted). Consciousness, Evolution, Costs, Updates and Storage are each one mounted body that Settings' rows open under Settings' list too: `live_pages.js` moves the body (and Costs' Refresh) to the list that shows it, after the page's own leave and its frames' stop, keeps its scroll per list, and is the pages' one answer to "on screen, and where" (`watchLivePage`, `livePageShown`); what a door asked of a page still on its way (its row, a forward jump's top) is done there on arrival and dropped if the lists show something else first (`landLivePages`); doors from outside those pages open the Dashboard.
+Tabs share binding and own refresh; hidden panels run no expensive readers (CLIENT_CONTRACT §15 unless noted).
 
 - **Consciousness** (`consciousness_dashboard.js`): status, own tasks, wakes; host sentence owns time (`consciousness_words.js`); a held own wake is its own block (`consciousness_held_wake.js`; DESIGN "Dashboard › Consciousness"; CLIENT_CONTRACT "Recent wakes"/"Places").
 - **Logs**: merges live WS with compact REST backfill into deduplicated cards (`log_events.js`) and Raw pages (`logs_raw.js`, `logs_raw_worker.js`); failed sources show a status row while live events continue, and Clear deletes no log. Mounted unfinished children refresh holds via `/api/tasks?queue_only=1`; `project_admission_hold` supplies label/reason/detail (not phase; unknown queue proves no recovery) and yields to parked phases, Stop and terminal state (`chat_activity.js`).
