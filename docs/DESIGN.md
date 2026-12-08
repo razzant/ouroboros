@@ -2255,7 +2255,10 @@ answers in its place, and the work may still read and answer. A late quiz answer
 in the room where he wrote, one row under his words, which also show in the work’s room. Neither is a copy, and
 neither folds away.
 Saved bubbles offer Reply beside Copy and in the row menu; work cards and the rows inside them use the
-menu, questions their own field. Select words in one message for **Reply to quote** beside them or
+menu. Reply on a question card quotes the question in the composer. Only the card's own field and buttons submit a decision.
+On an older card the menu opens at once; it gains the saved question's Reply and message actions when its address (and any missing question text) arrives, without moving focus from another command.
+The quote and message actions read the question alone.
+Select words in one message for **Reply to quote** beside them or
 in the native Mac menu alongside Copy and Look Up. On touch, **Select text** opens native handles.
 Selection alone leaves the draft intact. Reply stages a row or passage in the composer; × or Esc cancels and keeps typed words. Send fixes
 the words, reply and files before waiting. A send refused before the socket or its queue took it keeps the draft; once taken, it frees the

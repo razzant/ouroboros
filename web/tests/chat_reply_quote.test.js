@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { clampWithToggle, createRelayQuote, createReplyQuote, normalizeReplyRef, quoteSignatureOf, releaseClampFade, replyQuoteSignature,
-    replySnippet } from '../modules/chat_reply_quote.js';
+    replyLine, replySnippet } from '../modules/chat_reply_quote.js';
 import { applyPayload, CODE_PREFIX, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { fluentIcon } from '../modules/page_icons.js';
@@ -96,7 +96,8 @@ test('a reference with nothing to show draws nothing; a snippet is the first rea
     assert.equal(createReplyQuote(null), null);
     assert.equal(createReplyQuote({ role: 'user' }), null);
     assert.equal(normalizeReplyRef({ role: 'robot', snippet: 'x' }).author_label, '');
-    assert.equal(replySnippet('# Title\nbody'), 'Title');
+    assert.equal(replySnippet('# Title\nbody'), 'Title', 'a raw source (a work\'s stored name) drops its marks');
+    assert.equal(replyLine('2**8 and `x` > 1\nmore'), '2**8 and `x` > 1', 'drawn words keep every character');
     assert.equal(replySnippet('one two three four', 9), 'one two…');
 }));
 

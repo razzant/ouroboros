@@ -232,11 +232,26 @@ def _snippet(text) -> str:
     return words if len(words) <= 160 else words[:159].rstrip() + "…"
 
 
-def _preview(text) -> dict:
-    """``snippet`` and, when it cuts the text, ``chars``: the whole text's length, which only the model's reading of
-    the reference states (``dialogue_provenance.relation_text``); the stored snippet stays the contract's."""
+def drawn_words(text) -> str:
+    """The words a question card draws of its Markdown ``text`` (chat_markdown.js), read by the host from the stored
+    row, never a client's account: ``markdown_source.markdown_words``. A question's Reply preview and the quote over a
+    later answer read it (DESIGN "Replies"); every other row's preview is its text as stored, as is a question's while
+    the grammars cannot be loaded."""
+    from ouroboros.markdown_source import MarkdownSourceError, markdown_words
+
+    try:
+        return markdown_words(text)
+    except MarkdownSourceError:
+        return str(text or "")
+
+
+def _preview(text, shown=None) -> dict:
+    """``snippet`` and, when it cuts what is shown, ``chars``: the source text's length, which only the model's reading
+    of the reference states (``dialogue_provenance.relation_text``); the stored snippet stays the contract's. ``shown``
+    is the words a person reads (a question's ``drawn_words``); the 160-character cut counts them."""
     full = str(text or "")
-    return {"snippet": _snippet(full), **({"chars": len(full)} if len(" ".join(full.split())) > 160 else {})}
+    words = full if shown is None else str(shown)
+    return {"snippet": _snippet(words), **({"chars": len(full)} if len(" ".join(words.split())) > 160 else {})}
 
 
 def project_answer_text(row: dict) -> str:
@@ -271,7 +286,8 @@ def reply_role(row: dict) -> str:
         row.get("direction"), "system")
 
 
-def reference_from_row(row: dict, root=None) -> dict:
+def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
+    """The stored row as a Reply quotes it. ``shown``: the words its caller already read of a question card."""
     kind = str(row.get("type") or "message")
     # The address still hashes the raw System row of an authored lifecycle answer.
     answer = project_answer_text(row)
@@ -289,11 +305,15 @@ def reference_from_row(row: dict, root=None) -> dict:
     address = row_address(row)
     failures = delivery_failures(row.get("attachments"))
     preview = agent_note_text(row) if declared_author(row) else body or answer or chose or row.get("text") or row.get("caption")
+    if row.get("text_placeholder"):
+        preview = ""
+    if shown is None and row.get("type") == "quiz" and not body:
+        shown = drawn_words(preview)  # its card draws Markdown
     return {"address": format_address(address), "row_sha256": address["row_sha256"], "chat_id": address["chat_id"],
             **({"program_source": program} if (program := program_source(row)) else {}),
             **({"quote_role": "user"} if chose else {}),
             "role": role, "author_label": str(row.get("sender_label") or "You") if chose else _reply_author_label(row),
-            "kind": kind, **_preview("" if row.get("text_placeholder") else preview),
+            "kind": kind, **_preview(preview, shown),
             "ts": str(row.get("ts") or ""), "task_id": str(row.get("task_id") or ""),
             **({"attachment_failures": failures} if failures else {}),
             "target_home": reply_target_home(row)}
@@ -1122,11 +1142,12 @@ def question_key(row) -> tuple | None:
 def published_question(root, task: str, quiz_id: str, cache=None):
     """The card ``quiz_id`` of ``task`` as published (``message_bus.send_quiz``): one exact lookup of its name, else,
     for a card published before cards were named, the asker's cards — read once per ``cache`` (a read's) for every
-    question of that asker, a legacy question published in more than one room quoting nowhere, as the publication
-    migration knows; None when neither holds it. That read needs the whole chat history readable (no archive still
-    importing, no skipped line: ``range_coverage``, checked once per ``cache`` before any scan, since an import that
-    ends mid-scan proves nothing); otherwise it finds no card. Without ``cache`` the fallback stops at its first exact
-    hit: an ordinary single lookup reads no more of the asker's history than before."""
+    question of that asker, a legacy question published as two different rows, in one room or two, quoting nowhere
+    (``published_question_addresses``'s rule; one row read twice is one); None when neither holds it.
+    That read needs the whole chat history readable (no archive still importing, no skipped line: ``range_coverage``,
+    checked once per ``cache`` before any scan, since an import that ends mid-scan proves nothing); otherwise it
+    finds no card. Without ``cache`` the fallback stops at its first exact hit: an ordinary single lookup reads no more
+    of the asker's history than before."""
     from ouroboros import dialogue_store as ds
 
     for entry in ds.iter_probes(root, "chat", [("client_message_id", f"quiz_publication:{task}:{quiz_id}")]):
@@ -1142,17 +1163,57 @@ def published_question(root, task: str, quiz_id: str, cache=None):
         cache[("chat_whole",)] = coverage["imported"] and not coverage["gaps"]
     if ("asker_cards", task) not in cache:
         cards = cache[("asker_cards", task)] = {}
-        card_rooms: dict = {}
+        addresses: dict = {}
         for entry in ds.iter_probes(root, "chat", [("task_id", task)]) if cache[("chat_whole",)] else ():
             if (key := question_key(entry.row)) and key[0] == task:
-                card = entry.row.get("chat_id")
-                if isinstance(card, int) and not isinstance(card, bool):
-                    card_rooms.setdefault(key[1], set()).add(card)
+                addresses.setdefault(key[1], set()).add(format_address(row_address(entry.row)))
                 cards.setdefault(key[1], entry)
-        for quiz, rooms in card_rooms.items():
-            if len(rooms) > 1:  # one legacy question, two rooms: ambiguous, never a guess by insertion order
+        for quiz, rows in addresses.items():
+            if len(rows) > 1:  # one legacy question, two rows: ambiguous, never a guess by insertion order
                 cards.pop(quiz)
     return cache[("asker_cards", task)].get(quiz_id)
+
+
+def published_question_addresses(root, questions, *, legacy=frozenset()) -> dict:
+    """``(asker, quiz id) -> row address`` of each ``(asker, quiz id, publication chat)`` question whose card is one
+    row, standing in the chat its proven ``publication_chat_id`` fixed: where it was published, whatever room shows
+    it now, so a work moved to a Project still quotes its card in Main. One lookup of the cards' names
+    (``quiz_publication:<asker>:<quiz>``); for the ``legacy`` keys (one task's current questions in its detail, never
+    a census), a card published before cards were named is sought among its asker's rows once the whole chat history
+    is readable (``published_question``'s rule). Two different rows, in one room or two, are no address; one row read
+    twice (an archive and its import) is one. Unreadable is no address: the question stands, never a guessed one."""
+    from ouroboros import dialogue_store as ds
+
+    wanted = {(str(task), str(quiz)): chat for task, quiz, chat in questions if task and quiz and type(chat) is int}
+    seen: dict = {}
+
+    def take(entry, keys, named=False):
+        key = question_key(entry.row)
+        if key in keys and (not named or entry.row.get("client_message_id") == "quiz_publication:%s:%s" % key):
+            seen.setdefault(key, {})[format_address(row_address(entry.row))] = entry.row.get("chat_id")
+
+    try:
+        names = [("client_message_id", f"quiz_publication:{task}:{quiz}") for task, quiz in sorted(wanted)]
+        for entry in ds.iter_probes(root, "chat", names) if names else ():
+            take(entry, wanted, named=True)
+        unnamed = {key for key in wanted if key not in seen and key in legacy}
+        if unnamed and (coverage := ds.range_coverage(root, "chat"))["imported"] and not coverage["gaps"]:
+            for entry in ds.iter_probes(root, "chat", [("task_id", task) for task in sorted({k[0] for k in unnamed})]):
+                take(entry, unnamed)
+    except (OSError, StoreError):
+        return {}
+    return {key: address for key, rows in seen.items() if len(rows) == 1
+            for address, chat in rows.items() if chat == wanted[key]}
+
+
+def name_question_copies(root, copies) -> None:
+    """Each census copy ``(pointer, proven publication chat)`` of a Project question (Main's counter, a waiting work),
+    shown before any history page, carries its card's ``row_address`` by one lookup of their names, so its Reply quotes
+    that row from the first show; a copy that lookup cannot place keeps none (its opening reads the detail)."""
+    found = published_question_addresses(root, [(row["task_id"], row["quiz_id"], chat) for row, chat in copies])
+    for row, _chat in copies:
+        if address := found.get((row["task_id"], row["quiz_id"])):
+            row["row_address"] = address
 
 
 def saved_decisions(root, keys) -> dict:
@@ -1313,14 +1374,15 @@ def _strict_room(root, chat_id, cache):
 
 def _question_quote(root, chat_id, asker: str, quiz_id: str, facts, cache) -> dict:
     from ouroboros.project_facts import project_display_name
-    from ouroboros.utils import strip_markdown
 
     entry = published_question(root, asker, quiz_id, cache)
     where = history_row_destination(root, entry.row, chat_id, *facts) if entry is not None else {"state": "absent"}
-    lines = strip_markdown(str(entry.row.get("text") or "")).splitlines() if entry is not None else []
+    if where["state"] not in {"found", "moved"}:
+        return {}  # nowhere to open it
+    lines = drawn_words(entry.row.get("text")).splitlines()
     title = next((" ".join(line.split()) for line in lines if line.strip()), "")
-    if where["state"] not in {"found", "moved"} or not title:
-        return {}  # nowhere to open it, or no words to show: no "Attachment" stands in for a question's title
+    if not title:
+        return {}  # no words to show: no "Attachment" stands in for a question's title
     project = next((row for row in facts[2].reserved.values() if row["chat_id"] == where["chat_id"]), {})
     if where["state"] == "found":
         room = {}
@@ -1330,7 +1392,7 @@ def _question_quote(root, chat_id, asker: str, quiz_id: str, facts, cache) -> di
         room = {"room_label": display}
     else:
         room = {"room_label": "Project", "room_label_kind": "project"}
-    reference = reference_from_row(entry.row, root)
+    reference = reference_from_row(entry.row, root, shown=title)  # the one reading of the card
     for key in ("chars", "attachment_failures"):  # the title alone: the whole card's length and files are not its
         reference.pop(key, None)
     return {**reference, **_preview(title), "derived_question": True, **room}

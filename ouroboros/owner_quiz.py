@@ -87,6 +87,16 @@ def quiz_needs_retention(block: Any) -> bool:
          and not delivery_dismissed(block)))
 
 
+_PUBLICATION_WITNESSES = frozenset({"pre_exposure", "history"})
+
+
+def proven_publication(block: Any) -> Optional[int]:
+    """The chat a question's card was published in, when ``record_publication`` bound it before exposure or from
+    exact history; None otherwise (an ask-time chat or today's binding proves no address)."""
+    chat = block.get("publication_chat_id") if isinstance(block, dict) else None
+    return chat if type(chat) is int and block.get("publication_evidence") in _PUBLICATION_WITNESSES else None
+
+
 def delivery_dismissed(block: Any) -> bool:
     """The owner removed an accepted answer of unknown delivery from current questions: nothing
     was delivered or resent, and the answer, its unknown outcome and its history stay."""
@@ -460,7 +470,7 @@ def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int
     """
     if not isinstance(chat_id, int) or isinstance(chat_id, bool):
         raise ValueError("quiz publication requires an integer chat_id")
-    if evidence not in {"pre_exposure", "history"}:
+    if evidence not in _PUBLICATION_WITNESSES:
         raise ValueError("quiz publication requires a strict pre-exposure or exact history witness")
 
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:
