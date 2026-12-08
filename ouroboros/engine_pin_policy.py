@@ -119,4 +119,3 @@ def main_on_owned_engine() -> bool | None:
         log.debug("The Main chat's route is unreadable; its dependence on this engine stays unsaid", exc_info=True)
         return None
     return route.kind == "claudexor" and route.valid and not route.connection
-
