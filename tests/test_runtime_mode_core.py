@@ -575,6 +575,7 @@ def test_advanced_mode_allows_non_critical_write_calls_through(path, tmp_path, m
     )
     assert "CORE_PROTECTION_BLOCKED" not in result
     assert "LIGHT_MODE_BLOCKED" not in result
+    assert (tmp_path / path).read_text(encoding="utf-8") == "x"
 
 
 # ----- Pro mode: protected edits allowed with CORE_PATCH_NOTICE -----

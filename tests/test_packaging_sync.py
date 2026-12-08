@@ -320,7 +320,8 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
 
 # Siblings of a protected module family that stay editable in Advanced, each with its reason. Every other
 # sibling on disk must be protected: a split of a protected module then records whether its new leaf keeps
-# the label, instead of dropping it from the list unnoticed (six such gaps were closed by hand before).
+# the label, instead of dropping it from the list unnoticed, as earlier gaps were (the label-parity blocks
+# of runtime_mode_policy.py). A leaf named outside these families is not seen here.
 EDITABLE_FAMILY_SIBLINGS = {
     "ouroboros/safety_config.py": "never protected: born from the editable ouroboros/config.py, and the callers "
                                   "of its owner-write check (config.py, gateway/settings.py) stay editable; "
@@ -340,6 +341,8 @@ def test_every_sibling_of_a_protected_family_is_protected_or_named_editable():
         "(and the prompts that mirror it), or name it here with the reason it stays editable in Advanced")
     stale = sorted(path for path in EDITABLE_FAMILY_SIBLINGS if path not in on_disk or is_protected_runtime_path(path))
     assert not stale, f"editable siblings that are gone or now protected: {stale}"
+    unexplained = sorted(path for path, reason in EDITABLE_FAMILY_SIBLINGS.items() if not reason.strip())
+    assert not unexplained, f"editable siblings named without the reason they stay editable: {unexplained}"
 
 
 def test_architecture_doc_does_not_claim_ensure_managed_repo_fetches():
