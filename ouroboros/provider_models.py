@@ -815,8 +815,20 @@ def direct_only_kinds(settings: Mapping[str, Any] | None = None, *, kinds: set[s
 
 
 def exclusive_direct_kind(settings: Mapping[str, Any] | None = None) -> str:
-    """The one direct-only kind, else ''; any legacy base URL keeps the router-style defaults it always kept."""
-    direct = () if legacy_openai_base(settings) else direct_only_kinds(settings)
+    """The one direct-only kind, else ''; any legacy base URL keeps the router-style defaults it always kept.
+
+    A QwenCloud key (a named compatible row with ``profile: qwencloud``, ``ouroboros.qwencloud``) never counts here:
+    adding one beside a direct provider, and choosing it for a role, leaves that provider's proposals for the other
+    roles as they were. Every other compatible key counts as it always did."""
+    if legacy_openai_base(settings):
+        return ""
+    from ouroboros.provider_connections import configured_connections, find_row, settings_view
+    from ouroboros.qwencloud import is_qwencloud_row
+
+    _read, rows = settings_view(settings)
+    kinds = {kind for kind, name in configured_connections(settings)
+             if not (name and is_qwencloud_row(find_row(rows, kind, name)))}
+    direct = direct_only_kinds(settings, kinds=kinds)
     return direct[0] if len(direct) == 1 else ""
 
 
