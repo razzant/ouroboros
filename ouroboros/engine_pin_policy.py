@@ -15,7 +15,7 @@ target's own code; ``standing_lines`` says where the engine stands after the mov
 readers of live facts sit beside them: ``main_on_owned_engine`` (whether new work in the Main chat runs on this
 computer's engine) and ``_explicit_binary`` (``OUROBOROS_CLAUDEXOR_BIN`` names the binary a cold start runs instead
 of the pin). Only where no mind can speak, Main positively running on this engine whose own start was refused on newer
-data, does the host write one Main row (``say_engine_floor``, DESIGN "Chat authorship and System rows").
+data, does the host write one Main row (``engine_floor_notice``, DESIGN "Chat authorship and System rows").
 """
 
 import logging
@@ -162,40 +162,53 @@ def main_on_owned_engine() -> bool | None:
     return route.kind == "claudexor" and route.valid and not route.connection
 
 
-def say_engine_floor(record: dict, *, held: bool) -> str:
-    """Main's one row where no mind can speak: this manager's own managed or kept-build start (``record``, the classified
-    start failure, its ``source``) exited without a control descriptor, ``held`` (the latch was still this attempt's,
-    so no attach to a live engine released it), on data a newer engine used (``engine_floor``: the class decides only
-    whether this is said, never a spawn, stop or retry), and the Main chat positively runs on this engine. One typed
-    notice in owner words (``host_notice``: phrase, step, details) through the owed outbox, on the worker's own bus in
-    a worker process; its id is the facts' own (the attempted release and build, the recorded release), so the outbox
-    registry under ``state/`` is the only delivery state: a repeat of the same pairing adds none, a registration that
-    failed is retried by the next failure, and a new profile after Reset is told once. The outbox's word, "" when
-    nothing is said; never raises."""
+def engine_floor_notice(record: dict, *, wanted: bool = True):
+    """Main's one row where no mind can speak, prepared outside the manager's lock and returned as ``say``, which the
+    caller runs under the lock that replaces the start latch, only while this exact classified record still holds it:
+    an attach that released the latch meanwhile, or an attach's own settle (``wanted`` false), leaves nothing said. It
+    is said when this manager's own managed or kept-build start (``record``, the classified start failure, its
+    ``source``) exited without a control descriptor on data a newer engine used (``engine_floor``: the class decides
+    only whether this is said, never a spawn, stop or retry), and the Main chat positively runs on this engine. One
+    typed notice in owner words (``host_notice``: phrase, step, details) through the owed outbox, on the worker's own
+    bus in a worker process; its id is the facts' own (the attempted release and build, the recorded release), so the
+    outbox registry under ``state/`` is the only delivery state: a repeat of the same pairing adds none, a registration
+    that failed is retried by the next failure, and a new profile after Reset is told once. ``say`` answers the outbox's
+    word, "" when nothing is said; neither raises."""
+    event = queue = enqueue = None
     try:
-        if (not held or record.get("source") not in ("managed", "preserved")
-                or record.get("classification") != "engine_floor" or main_on_owned_engine() is not True):
-            return ""
-        from ouroboros.claudexor_served_runtime import read_served
-        from ouroboros.claudexor_startup_failure import start_failure_detail
-        from ouroboros.config import DATA_DIR
-        from ouroboros.deployment_policy import body_replacement_refusal
-        from ouroboros.host_notice import phrase
-        from supervisor import worker_chat_lane
-        from supervisor.schedule_notes import owner_chat_id
-        from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
+        if (wanted and record.get("source") in ("managed", "preserved")
+                and record.get("classification") == "engine_floor" and main_on_owned_engine() is True):
+            from ouroboros.claudexor_served_runtime import read_served
+            from ouroboros.claudexor_startup_failure import start_failure_detail
+            from ouroboros.config import DATA_DIR
+            from ouroboros.deployment_policy import body_replacement_refusal
+            from ouroboros.host_notice import phrase
+            from supervisor import worker_chat_lane
+            from supervisor.schedule_notes import owner_chat_id
+            from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome as enqueue
 
-        served = read_served()
-        text, said = phrase("engine_floor_notice", "Main cannot answer: Claudexor {version}, the engine this version of "
-                            "Ouroboros starts, cannot open data a newer Claudexor already used.",
-                            step="deploy_newer_ouroboros" if body_replacement_refusal() else "update_ouroboros",
-                            details=start_failure_detail(record), version=record["pin_version"])
-        delivery_id = (f"engine_floor:{record['pin_version']}:{str(record['pin_build'])[:12]}:"
-                       f"{served['version'] if served else 'none'}")
-        return enqueue_terminal_delivery_outcome(DATA_DIR, {
-            "type": "send_message", "chat_id": owner_chat_id(DATA_DIR), "task_id": "", "text": text, "role": "system",
-            "system_type": "engine_floor_notice", "progress_meta": said, "delivery_id": delivery_id},
-            event_queue=worker_chat_lane._WORKER_BUS)  # None outside a worker: the server's own bus
+            served = read_served()
+            text, said = phrase("engine_floor_notice", "Main cannot answer: Claudexor {version}, the engine this version "
+                                "of Ouroboros starts, cannot open data a newer Claudexor already used.",
+                                step="deploy_newer_ouroboros" if body_replacement_refusal() else "update_ouroboros",
+                                details=start_failure_detail(record), version=record["pin_version"])
+            delivery_id = (f"engine_floor:{record['pin_version']}:{str(record['pin_build'])[:12]}:"
+                           f"{served['version'] if served else 'none'}")
+            event = (DATA_DIR, {"type": "send_message", "chat_id": owner_chat_id(DATA_DIR), "task_id": "", "text": text,
+                                "role": "system", "system_type": "engine_floor_notice", "progress_meta": said,
+                                "delivery_id": delivery_id})
+            queue = worker_chat_lane._WORKER_BUS  # None outside a worker: the server's own bus
     except Exception:
-        log.warning("The engine floor notice was not queued", exc_info=True)
-        return ""
+        log.warning("The engine floor notice was not prepared", exc_info=True)
+        event = None
+
+    def say() -> str:
+        if event is None:
+            return ""
+        try:
+            return enqueue(*event, event_queue=queue)
+        except Exception:
+            log.warning("The engine floor notice was not queued", exc_info=True)
+            return ""
+
+    return say

@@ -69,7 +69,7 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_row,
 )
 from ouroboros import claudexor_served_runtime as served_runtime
-from ouroboros.engine_pin_policy import say_engine_floor
+from ouroboros.engine_pin_policy import engine_floor_notice
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
@@ -638,18 +638,18 @@ class OwnedClaudexorDaemon:
         self._remember_stop_targets(endpoint)
         with self._lock:
             self._check_start_generation(generation)
-        # An own child that exited while a live daemon answers — an election
-        # loser, or a crash after publishing control — is reaped and ROWED
-        # here (Popen.poll reaps it); it never latches against this attach,
-        # because a live authenticated daemon (started by anyone) is exactly
-        # the fact the latch waited for, so the attach clears it right after.
-        self._settle_exited_child()
+        # An own child that exited while a live daemon answers — an election loser, a crash after
+        # publishing control, or one the floor refused — is reaped and ROWED here (Popen.poll reaps it);
+        # it never latches against this attach, because a live authenticated daemon (started by anyone)
+        # is exactly the fact the latch waited for, so the attach clears it right after, and Main, which
+        # has an engine, is never told it cannot answer.
+        self._settle_exited_child(attaching=True)
         with self._lock:
             self._last_error = ""
         self.clear_start_failure_latch(cleared_by="live_daemon_attached")
         return endpoint
 
-    def _settle_exited_child(self) -> Optional[Dict[str, Any]]:
+    def _settle_exited_child(self, *, attaching: bool = False) -> Optional[Dict[str, Any]]:
         """Reap this manager's own EXITED child once and harvest its exit fact (#844).
 
         Called at every spawn decision and at attach, not only when a caller's
@@ -681,7 +681,7 @@ class OwnedClaudexorDaemon:
             )
             if exit_status.failed_without_control:
                 self._last_start_failure = pending
-        return self._record_start_failure(attempt, exit_status, pending)
+        return self._record_start_failure(attempt, exit_status, pending, attaching=attaching)
 
     def clear_start_failure_latch(self, *, cleared_by: str) -> bool:
         """Release the spawn latch; True when one was set (a durable row names who released it).
@@ -878,16 +878,16 @@ class OwnedClaudexorDaemon:
             status_code=503,
         )
 
-    def _record_start_failure(self, attempt: Dict[str, Any], exit_status: ExitFact,
-                              pending: Dict[str, Any]) -> Dict[str, Any]:
+    def _record_start_failure(self, attempt: Dict[str, Any], exit_status: ExitFact, pending: Dict[str, Any], *,
+                              attaching: bool = False) -> Dict[str, Any]:
         """Complete the harvested record: classify (diagnostic), row it, finalize the latch (#844).
 
         Only this manager's own exited child carries an exit fact; a joined
         peer startup that vanished leaves nothing to classify and never latches.
-        The latch, if any, was taken with ``pending`` under the lock; it is
-        replaced by the classified record only while it is still that object —
-        a sweep that released it meanwhile is never re-latched, and Main is told
-        only then (``say_engine_floor``): an attach in between always wins.
+        The latch, if any, was taken with ``pending`` under the lock; it is replaced by the classified record
+        only while it is still that object, a sweep that released it meanwhile is never re-latched, and Main's
+        notice (``engine_floor_notice``, prepared before) is registered under that lock then: an attach in
+        between, or the attach's own settle (``attaching``), always wins.
         """
         interval, written = read_startup_log_interval(
             pathlib.Path(pending["log_path"]), start=int(attempt["log_start"]),
@@ -895,12 +895,12 @@ class OwnedClaudexorDaemon:
         record = classified_start_failure_record(
             pending, classification=classify_startup_failure(written, exit_status), log_interval=interval)
         latched = exit_status.failed_without_control
+        say = engine_floor_notice(record, wanted=latched and not attaching)  # Main's route read: outside the lock
         with self._lock:
-            held = latched and self._last_start_failure is pending  # no attach released it before this settle
-            if held:
+            if latched and self._last_start_failure is pending:  # no attach released it before this settle
                 self._last_start_failure = record
+                say()  # Main's one row when no mind can speak (said, never selected), while the latch is this one
         log.warning("Owned Claudexor start failed (latched=%s): %s", latched, start_failure_detail(record))
-        say_engine_floor(record, held=held)  # Main's one row when no mind can speak (said, never selected)
         self._supervisor_row(start_failure_row(record, latched=latched))
         return record
 
