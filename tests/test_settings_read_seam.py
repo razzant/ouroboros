@@ -857,9 +857,16 @@ def test_the_packaged_bootstrap_writes_the_path_the_prologue_reads(isolated_sett
     packaged_cli._bootstrap_runtime(scratch)
     (context,) = contexts
     assert context.settings_path == scratch.data_dir / "settings.json"
+    # A first save creates the file, so it carries a new install's two Safety levels, as every creating write does.
+    created = cfg.serialize_settings(cfg.prepare_settings_for_persist({"TOTAL_BUDGET": 1.0})).encode("utf-8")
     context.save_settings({"TOTAL_BUDGET": 1.0})
-    assert context.settings_path.read_bytes() == cfg.serialize_settings(
-        cfg.prepare_settings_for_persist({"TOTAL_BUDGET": 1.0})).encode("utf-8")
+    assert context.settings_path.read_bytes() == created
+    first = json.loads(created)
+    assert (first["OUROBOROS_SAFETY_MODE"], first["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == ("light", "full")
+    # A second sparse save keeps the pair: a level the file holds stays when a write leaves it out.
+    context.save_settings({"TOTAL_BUDGET": 1.5})
+    second = json.loads(context.settings_path.read_text(encoding="utf-8"))
+    assert (second.get("OUROBOROS_SAFETY_MODE"), second.get("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")) == ("light", "full")
 
     # ...and it takes the write GUARDS on that same path. A bootstrap save is still a
     # settings write: under a strict benchmark pin it must refuse like the other two
@@ -869,6 +876,27 @@ def test_the_packaged_bootstrap_writes_the_path_the_prologue_reads(isolated_sett
     with pytest.raises(cfg.SettingsIntegrityError):
         context.save_settings({"TOTAL_BUDGET": 2.0})
     assert context.settings_path.read_bytes() == before
+
+
+def test_a_write_that_leaves_a_saved_safety_level_out_keeps_it_and_only_an_unset_removes_it(isolated_settings):
+    """Absent from an existing document, the owner's level reads ``full`` and the own-life level is seeded from it, so
+    a whole-document write that leaves a saved level out would move the level in force. The persistence prologue
+    carries a saved level such a write omits (``config.prepare_settings_for_persist``); the one way a writer removes
+    it is its explicit ``unset``, which the owner writer applies after that prologue (``_owner_update_settings``)."""
+    from ouroboros import config as cfg
+    from ouroboros.gateway.owner_settings import _owner_write_settings
+
+    _seed(isolated_settings, {"TOTAL_BUDGET": 10.0, "OUROBOROS_SAFETY_MODE": "light",
+                              "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"})
+    _owner_write_settings({"TOTAL_BUDGET": 11.0})
+    kept = json.loads(isolated_settings.read_text(encoding="utf-8"))
+    assert (kept.get("OUROBOROS_SAFETY_MODE"), kept.get("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")) == ("light", "full")
+    assert kept["TOTAL_BUDGET"] == 11.0 and cfg.get_safety_mode() == "light"
+
+    _owner_write_settings({"TOTAL_BUDGET": 12.0}, unset=("OUROBOROS_SAFETY_MODE",))
+    removed = json.loads(isolated_settings.read_text(encoding="utf-8"))
+    assert "OUROBOROS_SAFETY_MODE" not in removed and removed.get("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE") == "full"
+    assert removed["TOTAL_BUDGET"] == 12.0 and cfg.get_safety_mode() == "full"  # an existing document's default
 
 
 # ---------------------------------------------------------------------------

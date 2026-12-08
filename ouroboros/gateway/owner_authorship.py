@@ -8,10 +8,11 @@ document as saved (``saved_document``):
 - each key it changed from that view, and each its caller names as an explicit choice (a wait card's role, the
   context pair, the desktop consent), which lands even when it equals the value in force;
 - every other key the document holds, in its saved spelling;
-- a key it only carried, solely where leaving it out would move the value in force: the two task bounds of a
-  document it creates (``settings_scales.OPTIONAL_BOUND_LEGACY``) unless the environment sets them, the
-  consciousness coverage a saved foreground Safety choice would seed (``safety_config``). Never a proposal (an
-  unauthored model slot, the never-configured catalog): it follows the configured access a write may change.
+- a key it only carried, solely where leaving it out would move the value in force: the two task bounds and the
+  new install's Safety coverage of owner work in a document it creates (``settings_scales.OPTIONAL_BOUND_LEGACY``,
+  ``EXISTING_DOCUMENT_DEFAULTS``) unless the environment sets them, the consciousness coverage a saved foreground
+  Safety choice would seed (``safety_config``). Never a proposal (an unauthored model slot, the never-configured
+  catalog): it follows the configured access a write may change.
 
 The effort format marker is saved only with the effort keys it describes (``settings_scales.normalize_effort_document``).
 Receipts compare the same in-place reads before and after the commit. A whole document (Settings, onboarding) is
@@ -39,8 +40,10 @@ def in_force(document: Optional[Mapping[str, Any]], *, present: bool = True,
         raw = document.get(key) if isinstance(document, Mapping) else None
         if (raw := environ.get(key) if raw is None else raw) is not None:
             view[key] = deployment_policy.effective_value(key, "true" if config.flag_value(raw) else "false")
-    if (not isinstance(document, Mapping) or "OUROBOROS_CONTEXT_MODE" not in document) and environ.get("OUROBOROS_CONTEXT_MODE"):
-        view["OUROBOROS_CONTEXT_MODE"] = config.normalize_context_mode(environ["OUROBOROS_CONTEXT_MODE"])
+    for key, read in (("OUROBOROS_CONTEXT_MODE", config.normalize_context_mode),
+                      ("OUROBOROS_SAFETY_MODE", config.normalize_safety_mode)):
+        if (not isinstance(document, Mapping) or key not in document) and environ.get(key):
+            view[key] = deployment_policy.effective_value(key, read(environ[key]))
     return view
 
 
