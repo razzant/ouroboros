@@ -443,8 +443,9 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
     # store_switch materialization across checkpoints + residuals + switch_or_reset failure safety.
     report = {"packs": 0, "handles": 0, "bytes": 0}
     tse.materialize_containers_for_older_body([canonical], report)
-    assert report["handles"] >= 1
-    assert (canonical / "task_results" / "artifacts" / tid / "workspace_residual/copy-1/manifest.json").read_bytes() == b'{"ok":true}'
+    assert report["handles"] == 0 and not report.get("skipped_containers")  # checkpoint rows only
+    assert not (canonical / "task_results" / "artifacts" / tid / "workspace_residual/copy-1/manifest.json").exists()
+    assert tss.get_source_bytes(canonical, tid, "workspace_residual/copy-1/manifest.json") == b'{"ok":true}'
 
     # Simulated switch_or_reset container materialization error returns UnappliedSwitch cleanly.
     res_err = None
@@ -582,7 +583,8 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     monkeypatch.undo()
     assert out2["status"] == "removed" and tss.get_source_bytes(data, "t-cust", "workspace_residual/late.json") == b'{"late":1}'
 
-    # 8. Deferred store_switch with needs["handles"]=True AND lacks_source_container_reader exports residuals too.
+    # 8. Deferred store_switch with needs["handles"]=True AND lacks_source_container_reader exports the checkpoint
+    # rows; a residual capture stays in the container.
     with store.open_store(data, write=True):
         pass
     head_sha = _git(repo, "rev-parse", "HEAD").strip()
@@ -595,7 +597,9 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     monkeypatch.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
     seam_res = store_switch.run_switch_seam(data, repo_dir=repo, owner=lambda _i: (True, "ok"), restore_handles=lambda _r: {"status": "restored", "packs": 0, "handles": 0, "bytes": 0})
     assert seam_res["status"] == "switched"
-    assert (artifacts.task_artifacts_dir(data, "t-sw-both", create=False) / "workspace_residual/res.json").read_bytes() == b'{"w":1}'
+    sw_dir = artifacts.task_artifacts_dir(data, "t-sw-both", create=False)
+    assert (sw_dir / "source_handles/context_checkpoints/cp.json").read_bytes() == b'{"c":1}'
+    assert not (sw_dir / "workspace_residual/res.json").exists()
 
     # 9. prune_orphans keeps branch on capture_holds (detached HEAD) AND captures staged B != worktree C.
     _git(repo, "config", "user.email", "t@e.com")
