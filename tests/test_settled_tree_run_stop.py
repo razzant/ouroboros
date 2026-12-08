@@ -187,14 +187,22 @@ def test_ouroboros_own_stop_reaches_the_same_run(qenv, monkeypatch):
     assert ci.active_intent(qenv.drive, ROOT) is None
 
 
-def _accepted_start(drive, monkeypatch, root_status="completed"):
-    """A finished helper's start the owner accepted with its outcome unknown: no engine run answers it yet."""
+def _accepted_start(drive, monkeypatch, root_status="completed", chat_id=None):
+    """A finished helper's start the owner accepted with its outcome unknown: no engine run answers it yet. The
+    helper's record carries what its end froze of that start (the custody audit, the cost not final)."""
+    from ouroboros import usage_accounting
+    from ouroboros.delegate_terminal import terminal_custody_disclosure
     from tests._owner_pause_ended_helpers import _decide, _pending
 
     monkeypatch.setattr(custody, "_CUSTODY", {})
-    write_task_result(drive, ROOT, root_status, root_task_id=ROOT)
-    write_task_result(drive, HELPER, "completed", root_task_id=ROOT, parent_task_id=ROOT)
-    assert _decide(drive, _pending(drive, HELPER, "lost", tree=ROOT))
+    room = {} if chat_id is None else {"chat_id": chat_id}
+    write_task_result(drive, ROOT, root_status, root_task_id=ROOT, **room)
+    write_task_result(drive, HELPER, "completed", root_task_id=ROOT, parent_task_id=ROOT, **room)
+    start = _pending(drive, HELPER, "lost", tree=ROOT)
+    cost = usage_accounting.usage_breakdown(drive, task_id=HELPER, include_custody=True)
+    write_task_result(drive, HELPER, "completed", cost_final=cost["cost_final"],
+                      delegate_terminal_reconciliation=terminal_custody_disclosure(drive, HELPER))
+    assert _decide(drive, start)
 
 
 def _log_rows(drive, name):
@@ -202,34 +210,59 @@ def _log_rows(drive, name):
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
-def test_an_open_stop_over_a_start_no_run_answers_settles_in_one_pass(qenv, monkeypatch):
+def _disclosed(drive):
+    """What the helper's public record (``GET /api/tasks/<id>``) says of the start no run answers: its own end, the
+    pending invocation, the cost not final and the host notice naming it."""
+    from ouroboros.gateway.tasks import _task_get_response
+
+    response = _task_get_response(SimpleNamespace(
+        path_params={"task_id": HELPER}, app=SimpleNamespace(state=SimpleNamespace(drive_root=drive))))
+    assert response.status_code == 200, response.body
+    detail = json.loads(response.body)
+    return (detail["status"], detail["delegate_terminal_reconciliation"]["pending_invocation_ids"],
+            detail["cost_final"], "lost" in detail["terminal_host_notice"])
+
+
+def _summaries(drive, host=None):
+    """The summaries owed for the tree: the chat deliveries queued for it, and a chat-less tree's typed handoffs."""
+    sends = []
+    if host is not None:
+        with host.EVENT_Q.mutex:
+            sends = [event.get("delivery_id") for event in host.EVENT_Q.queue if event.get("type") == "send_message"]
+    return sends, len([row for row in map(json.loads, _log_rows(drive, "supervisor.jsonl"))
+                       if row.get("type") == "terminal_delivery_handoff" and row.get("task_id") == ROOT])
+
+
+@pytest.mark.parametrize("chat_id", [None, 42], ids=["no_chat", "chat"])
+def test_an_open_stop_over_a_start_no_run_answers_settles_in_one_pass(qenv, monkeypatch, chat_id):
     """The cascade intent an older build admitted over a finished tree whose only remainder is an accepted start:
-    one watchdog pass settles it and owes the tree's one summary; the start stays a fact on its task, and a later
-    pass writes nothing."""
-    from ouroboros.delegate_custody_current import task_snapshot
+    one watchdog pass settles it and owes the tree's one summary (the chat delivery this Stop's request names, or
+    a chat-less tree's one typed handoff); the start stays a fact on its task's public record, and a later pass
+    writes nothing."""
+    from tests._cancel_intents_shared import local_answer_host
     from tests._delegated_transport_shared import Engine
 
     drive = qenv.drive
-    _accepted_start(drive, monkeypatch)
+    _accepted_start(drive, monkeypatch, chat_id=chat_id)
+    host = local_answer_host(drive, monkeypatch)[0] if chat_id else None
     engine = Engine(drive)  # nothing is held under the start's key: a lookup answers not_found
     monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
-    ci.request_cancel(drive, ROOT, reason="stop the tree", source="owner", scope=ci.SCOPE_CASCADE,
-                      allow_settled_target=True)
+    said = _disclosed(drive)
+    assert said == ("completed", ["lost"], False, True), "the task says its start: pending, cost not final, noticed"
+    intent = ci.request_cancel(drive, ROOT, reason="stop the tree", source="owner", scope=ci.SCOPE_CASCADE,
+                               allow_settled_target=True)
     assert ci.active_intent(drive, ROOT)["scope"] == ci.SCOPE_CASCADE
     qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
     assert ci.active_intent(drive, ROOT) is None, "one pass settles the Stop"
-    assert [row for row in map(json.loads, _log_rows(drive, "supervisor.jsonl"))
-            if row.get("type") == "terminal_delivery_handoff" and row.get("task_id") == ROOT], \
-        "the tree's one summary is owed (a chat-less tree records its typed handoff)"
-    assert load_task_result(drive, HELPER)["status"] == "completed"
-    assert [row["invocation_id"] for row in task_snapshot(drive, HELPER)["pending"]] == ["lost"], \
-        "the accepted start stays a fact on its task"
+    owed = ([f"cascade:{ROOT}:{intent['request_id']}"], 0) if chat_id else ([], 1)
+    assert _summaries(drive, host) == owed, "exactly one summary is owed for the tree"
+    assert _disclosed(drive) == said, "the accepted start stays a fact on its task"
     before = (len(_log_rows(drive, "supervisor.jsonl")), len(_log_rows(drive, "events.jsonl")),
               len(custody.custody_rows(drive)))
     qenv.tl.sweep_cancel_intents(now=time.time() + 7200)
     assert (len(_log_rows(drive, "supervisor.jsonl")), len(_log_rows(drive, "events.jsonl")),
             len(custody.custody_rows(drive))) == before, "a settled Stop is not replayed"
-    assert not engine.creates and not engine.cancels
+    assert _summaries(drive, host) == owed and not engine.creates and not engine.cancels
 
 
 def test_a_start_no_run_answers_opens_no_stop_and_lists_no_work(qenv, monkeypatch):
@@ -246,8 +279,10 @@ def test_a_start_no_run_answers_opens_no_stop_and_lists_no_work(qenv, monkeypatc
     reply = _cancel_task(caller, ROOT, reason="nobody needs this start any more")
     assert reply.startswith(f"Nothing to cancel: {ROOT}"), reply
     assert ci.active_intent(drive, ROOT) is None
-    assert wp.works_snapshot(drive, [], {})["works"] == []
-    assert not live_works_present(drive).get("other_live_work"), "the roster holds no row for the ended tree"
+    snapshot, roster = wp.works_snapshot(drive, [], {}), live_works_present(drive)
+    # A failed projection is empty too: the empty lists are read with their completeness.
+    assert (snapshot["works"], snapshot["works_complete"], snapshot["works_gaps"]) == ([], True, [])
+    assert (roster.get("other_live_work"), roster["incomplete"]) == (None, False), "no roster row for the ended tree"
 
 
 def test_a_start_only_tree_joins_no_other_work_and_its_unread_record_is_a_named_gap(qenv, monkeypatch):
@@ -399,13 +434,14 @@ def test_a_running_trees_stop_settles_beside_a_start_no_run_answers(qenv, monkey
     _chat_activities_snapshot_safe(drive, work_facts=raw, decision_owners=owners)
     [work] = wp.works_snapshot(drive, owners, raw)["works"]
     assert work["unbound_start"] is True and work["live"] is True, work
+    said = _disclosed(drive)
+    assert said == ("completed", ["lost"], False, True)
     response = _stop(drive)
     assert response.status_code == 200, response.json()
     assert load_task_result(drive, ROOT)["status"] == "cancelled" and ROOT not in qenv.q.RUNNING
     assert ci.active_intent(drive, ROOT) is None, "the Stop settled"
-    assert [row for row in map(json.loads, _log_rows(drive, "supervisor.jsonl"))
-            if row.get("type") == "terminal_delivery_handoff" and row.get("task_id") == ROOT]
-    assert load_task_result(drive, HELPER)["status"] == "completed"
+    assert _summaries(drive) == ([], 1), "exactly one summary is owed for the chat-less tree"
+    assert _disclosed(drive) == said, "the helper keeps its end and its start"
 
 
 @pytest.mark.parametrize("verdict", ["single", "historical_cascade"])
