@@ -157,7 +157,6 @@ def ssh_stand(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     state_file = tmp_path / "ssh_state.json"
     log_file = tmp_path / "ssh_calls.jsonl"
     state_file.write_text(json.dumps({"master_mode": "ok", "forward_mode": "ok"}), encoding="utf-8")
-    log_file.write_text("", encoding="utf-8")
     monkeypatch.setenv("FAKE_SSH_STATE_FILE", str(state_file))
     monkeypatch.setenv("FAKE_SSH_LOG_FILE", str(log_file))
 
@@ -165,6 +164,12 @@ def ssh_stand(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     fake_body = pathlib.Path(__file__).with_name("fixtures") / "peer_ssh_fake.py"
     fake_ssh.write_bytes(f"#!{sys.executable}\n".encode() + fake_body.read_bytes())
     fake_ssh.chmod(0o755)
+    # A helper's first start costs what no later one does: macOS checks a newly written executable when it first runs,
+    # and the first supervised spawn of a process loads the modules ``owner_pause.launch_admission`` imports.
+    # One start here keeps both out of the tests' waits for a rise.
+    first_start = run_ssh_command("box", "true", drive_root=drive_root, ssh_executable=str(fake_ssh))
+    assert first_start.ok, first_start
+    log_file.write_text("", encoding="utf-8")  # from here on: the test's own calls
 
     close_remote = _start_echo_door(remote_dir / "door.sock", b"REMOTE_DOOR:")
     close_local = _start_echo_door(local_dir / "door.sock", b"LOCAL_DOOR:")
