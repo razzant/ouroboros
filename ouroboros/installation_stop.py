@@ -93,6 +93,9 @@ def _identity(stat) -> dict:
 
 
 def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
+    """Whether the controls store's receipt names ``identity``. A receipt its recovery left awaiting confirmation
+    (``_recovery.unconfirmed``, as ``supervisor.state.control_value`` reads it) names nothing: unknown, so a strict
+    read raises and any other reads it as not received, the input still Panic (#5015)."""
     try:
         with (Path(root) / "state" / "state.json").open(encoding="utf-8") as stream:
             state = json.load(stream)
@@ -102,6 +105,11 @@ def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
         return False
     if strict and not isinstance(state, dict):
         raise ValueError("Panic receipt state is not an object")
+    recovery = state.get("_recovery") if isinstance(state, dict) else None
+    if isinstance(recovery, dict) and PANIC_RECEIPT in (recovery.get("unconfirmed") or ()):
+        if strict:
+            raise ValueError("Panic receipt awaits confirmation after a recovered state")
+        return False
     return bool(identity and isinstance(state, dict) and state.get(PANIC_RECEIPT) == identity)
 
 
@@ -167,7 +175,7 @@ def extinguish_input(root, identity: dict) -> bool:
     path = panic_input_path(root)
     try:
         entry = os.lstat(path)
-        if not stat.S_ISREG(entry.st_mode):
+        if not _regular(entry):  # a Windows reparse point reports a regular file's mode too
             return False
         fd = os.open(path, os.O_RDWR | _BINARY | _NOFOLLOW)
     except OSError:  # gone, a link since its look (ELOOP), or not ours to write: never followed or forced
@@ -225,6 +233,10 @@ def write_panic_input(root, placed=None, *, within: float = _CONFIRM_SEC) -> Non
                     _writable(path, os.lstat(path))
             replace_atomic(temp, path)
         except BaseException:
+            if fd >= 0:  # closed first: Windows deletes no open file, so the temp file would stay (#5015)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                fd = -1
             with contextlib.suppress(OSError):
                 os.unlink(temp)
             raise
@@ -258,8 +270,11 @@ def _holds(path: Path, held) -> bool:
 
 def _writable(path: Path, entry) -> None:
     """Windows: make the regular file ``entry`` (the name's own ``lstat``) writable, only when it is read-only; a
-    link or reparse point is never changed or followed."""
+    link or reparse point is never changed or followed. A file another name also holds (``st_nlink`` above 1) is
+    never changed either: Windows changes a file's attribute, every name's, by any of its names (#5015)."""
     if _regular(entry) and not entry.st_mode & stat.S_IWRITE:
+        if entry.st_nlink > 1:
+            raise OSError(errno.EMLINK, "Panic's input name shares its file with another name", str(path))
         os.chmod(path, stat.S_IREAD | stat.S_IWRITE, **_CHMOD_NOFOLLOW)
 
 
@@ -320,5 +335,8 @@ if __name__ == "__main__":  # Android's installation gate, before any product im
     try:
         pending = installation_panic(sys.argv[1])
     except Exception:
-        sys.exit(2)  # the shell falls back to the file; 1 means an explicit absence
-    sys.exit(0 if pending else 1)
+        sys.exit(2)  # the shell falls back to the file
+    if pending:
+        sys.exit(0)
+    print("no-panic", flush=True)  # an explicit absence: exit 1 alone is also how the shell's entry fails (#5015)
+    sys.exit(1)

@@ -75,7 +75,11 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log,
     recorded PIDs only, no listener on a recorded port is killed (#5015).
     """
     log.info("Tearing down runtime orphans (%s)", reason)
-    cleanup_recorded_server(reason)
+    try:  # an unreadable record raises exactly when reads under state/ fail: the rest of the cleanup still runs (#5015)
+        cleanup_recorded_server(reason)
+    except Exception:
+        log.error("Recorded server cleanup failed (%s); companions and children are still stopped", reason,
+                  exc_info=True)
     try:
         companions = json.loads((data_dir / "state" / "extension_companions.json").read_text(encoding="utf-8"))
         if isinstance(companions, dict):

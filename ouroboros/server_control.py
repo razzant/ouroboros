@@ -356,7 +356,7 @@ def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=Non
     senders need the bridge's positively bound owner pair even during startup,
     or a slot the door observed positively free (``PanicIngress``).
     ``data_dir``: the door's data folder, whose publication it confirms (the bridge's door's and the startup
-    callback's).
+    callback's); the startup callback's stop takes it too, so its own writes and drain stay there (#5015).
     """
     panic = getattr(bridge, "panic", None)
     identity = {"source": source, "user_id": user_id, "chat_id": chat_id}
@@ -364,7 +364,7 @@ def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=Non
         return True
     if source != "web" or not callable(startup_owner_command):
         return False
-    action = startup_owner_command(text, send_kwargs={"broadcast": False})
+    action = startup_owner_command(text, send_kwargs={"broadcast": False}, data_dir=data_dir)
     return action is not None and PanicIngress(action, data_dir).request(text, evidence=evidence)
 
 

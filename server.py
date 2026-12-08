@@ -620,7 +620,8 @@ def _open_dialogue(settings: dict, *, stop_requested=None, drive_root=None):
 
         bridge = LocalChatBridge(settings)
         bridge.startup_owner_command = _startup_owner_command
-        bridge.panic = PanicIngress(_startup_owner_command("/panic"), DATA_DIR if drive_root is None else drive_root)
+        root = DATA_DIR if drive_root is None else drive_root  # its door and its stop: one folder (#5015)
+        bridge.panic = PanicIngress(_startup_owner_command("/panic", data_dir=root), root)
         bridge.panic.observe_owner(load_state())
         bridge._broadcast_fn = broadcast_ws_sync
 
@@ -991,16 +992,11 @@ def _boot_managed_update_tasks() -> None:
         log.debug("boot managed-update tasks failed", exc_info=True)
 
 
-def _execute_panic_stop(consciousness, kill_workers_fn) -> None:
-    _execute_panic_stop_impl(
-        consciousness,
-        kill_workers_fn,
-        data_dir=DATA_DIR,
-        panic_exit_code=PANIC_EXIT_CODE,
-        log=log,
-    )
+def _execute_panic_stop(consciousness, kill_workers_fn, data_dir=None) -> None:
+    _execute_panic_stop_impl(consciousness, kill_workers_fn, data_dir=DATA_DIR if data_dir is None else data_dir,
+                             panic_exit_code=PANIC_EXIT_CODE, log=log)  # the accepting door's folder, end to end (#5015)
 
-def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None):
+def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None, data_dir=None):
     """Bind the emergency owner directly; startup Restart retains normal routing."""
     verb = str(command).strip().lower()
     if verb not in {"/panic", "/restart"}:
@@ -1015,7 +1011,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         from supervisor import workers
 
         if verb == "/panic":
-            _execute_panic_stop(_consciousness, workers.kill_workers)
+            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir)
             return True
         if source != "web":
             from ouroboros.server_control import external_owner_binding

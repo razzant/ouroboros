@@ -391,6 +391,75 @@ def test_the_unknown_close_stops_recorded_companions_and_sweeps_no_port(launcher
     assert events == ["tray", ("own", "panic_input_unreadable"), ("pid", 424242), "lock"]
 
 
+@pytest.mark.parametrize("fault", ["record", "tray", "orphans"])
+def test_the_panic_exit_ends_the_process_whatever_its_cleanup_raises(launcher_root, monkeypatch, fault):
+    """#5015 X1/O1: the Panic exit owns the process from its first line. A server record it cannot read (its cleanup
+    raises exactly when reads under state/ fail) or an indicator that fails still lets the recorded companions and
+    children stop, and a cleanup that raises still reaches the lock release and ``os._exit``."""
+    import multiprocessing
+
+    from ouroboros import platform_layer
+
+    launcher, data = launcher_root
+    companions = {"bridge": {"pid": 424242, "ports": [45678]}}
+    (data / "state/extension_companions.json").write_text(json.dumps(companions), encoding="utf-8")
+    events = []
+
+    def record(reason):
+        events.append(("own", reason))
+        if fault == "record":
+            raise OSError(5, "state unreadable")
+
+    def tray():
+        events.append("tray")
+        if fault == "tray":
+            raise RuntimeError("indicator gone")
+
+    monkeypatch.setattr(launcher, "_shutdown_event", threading.Event())
+    monkeypatch.setattr(launcher, "request_tray_cleanup", tray)
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", record)
+    monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: events.append(("pid", pid)))  # nothing signalled
+    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: events.append(("port", port)))
+    monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
+    monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: events.append("lock"))
+    monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    if fault == "orphans":
+        monkeypatch.setattr(launcher, "_kill_orphaned_children",
+                            lambda **kw: events.append("orphans") or (_ for _ in ()).throw(OSError(5, "unreadable")))
+    with pytest.raises(SystemExit) as exited:
+        launcher._panic_exit(False)
+    assert exited.value.code == 0 and launcher._panic_exiting.is_set() and launcher._shutdown_event.is_set()
+    assert events == (["tray", "orphans", "lock"] if fault == "orphans"
+                      else ["tray", ("own", "panic_input_unreadable"), ("pid", 424242), "lock"])
+
+
+def test_the_headless_main_parks_while_the_panic_exit_owns_the_process(monkeypatch):
+    """#5015 X1: the latch a Panic exit sets wakes the headless keep-alive loop; it parks (the lifecycle thread's
+    ``_panic_exit`` ends the process) and stops, sweeps and exits nothing beside it."""
+    import launcher
+
+    order = []
+
+    class Parked(BaseException):
+        pass
+
+    def sleep(seconds):
+        order.append(("sleep", seconds))
+        raise Parked
+
+    shutdown, exiting = threading.Event(), threading.Event()
+    shutdown.set()
+    exiting.set()
+    monkeypatch.setattr(launcher, "_shutdown_event", shutdown)
+    monkeypatch.setattr(launcher, "_panic_exiting", exiting)
+    monkeypatch.setattr(launcher, "stop_agent", lambda: order.append("stop_agent"))
+    monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda **kw: order.append("orphans"))
+    monkeypatch.setattr(launcher.time, "sleep", sleep)
+    with pytest.raises(Parked):
+        launcher._run_headless_main("http://127.0.0.1:1", 1, threading.current_thread())
+    assert order == [("sleep", 3600)]
+
+
 def test_an_owners_quit_reads_no_panic_input(launcher_root, monkeypatch):
     """#5015 N-4a: a Quit (or this launcher's own Panic) owns the exit once the latch is set: the generation's exit
     reads no Panic input, so no re-read delays it and an input it could not read takes no Panic close over it."""
@@ -646,10 +715,29 @@ def test_a_handed_successor_over_a_standing_panic_exits_before_bootstrap(launche
                         lambda sweep=True: exits.append(sweep) or (_ for _ in ()).throw(SystemExit(0)))
     monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)  # the re-read's pause
     monkeypatch.setenv(PANIC_CARRIED_ENV, json.dumps({}))
+    monkeypatch.setattr(launcher, "_reset_legacy_input", True)  # its predecessor's handoff marker beside the mark
     _main_until_bootstrap(launcher, monkeypatch, data, lambda: pytest.fail("bootstrap after a standing Panic"))
     with pytest.raises(SystemExit) as exited:
         launcher.main(["--no-ui", "--launch-intent", "owner"])
     assert exited.value.code == 0 and exits == [not unreadable]
+
+
+def test_an_inherited_mark_without_its_handoff_neither_stops_an_owners_start_nor_passes_on(launcher_root,
+                                                                                          monkeypatch):
+    """#5015 X5: a mark without its predecessor's handoff marker was inherited, not handed: an owner's start over a
+    Panic goes on to its bootstrap (its first generation carries its own input), and no child sees the mark."""
+    from ouroboros.installation_stop import write_panic_input
+    from ouroboros.launcher_bootstrap import PANIC_CARRIED_ENV
+
+    launcher, data = launcher_root
+    write_panic_input(data)
+    monkeypatch.setattr(launcher, "_panic_exit", lambda sweep=True: pytest.fail("an inherited mark took a Panic exit"))
+    monkeypatch.setenv(PANIC_CARRIED_ENV, json.dumps({}))
+    monkeypatch.setattr(launcher, "_reset_legacy_input", False)
+    _main_until_bootstrap(launcher, monkeypatch, data, lambda: (_ for _ in ()).throw(_Booted()))
+    with pytest.raises(_Booted):
+        launcher.main(["--no-ui", "--launch-intent", "owner"])
+    assert PANIC_CARRIED_ENV not in os.environ
 
 
 def _historical_parser():

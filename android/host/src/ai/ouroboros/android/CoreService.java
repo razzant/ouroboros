@@ -111,7 +111,7 @@ public final class CoreService extends Service {
                 if ("panic".equals(action)) {
                     try {
                         RuntimeClient.control("port", "owner");
-                        RuntimeClient.request("/api/command", "POST", new org.json.JSONObject().put("cmd", "/panic"));
+                        RuntimeClient.panic();
                     } catch (RuntimeClient.Unconfirmed unconfirmed) {
                         // The stop runs; only its saved mark is unconfirmed. Not an ongoing "Action failed" (#5015).
                         android.util.Log.e("OuroborosHost", "Panic requested; not confirmed", unconfirmed);

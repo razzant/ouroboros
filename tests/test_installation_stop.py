@@ -253,6 +253,154 @@ def test_a_received_input_that_cannot_be_emptied_lets_later_starts_resume(tmp_pa
     assert [record.levelno for record in named] == [logging.ERROR]
 
 
+def _boot_stubs(monkeypatch, workers):
+    """The owner chat a start resumes in and the two resumes it may admit, recorded instead of run."""
+    from supervisor import worker_chat_lane
+
+    admitted, recovered = [], []
+    monkeypatch.setattr(workers, "load_state", lambda: {"owner_chat_id": 7})
+    monkeypatch.setattr(worker_chat_lane, "handle_chat_direct",
+                        lambda chat_id, *a, **kw: admitted.append(chat_id) or {})
+    monkeypatch.setattr(worker_chat_lane, "conversation_turn_live", lambda: False)
+    monkeypatch.setattr("ouroboros.server_process.core_loss_recovery_turn",
+                        lambda root, chat_id, *a, **kw: recovered.append(chat_id) or False)
+    return admitted, recovered
+
+
+@pytest.mark.parametrize("after", ["new", "unreadable"])
+def test_a_received_input_left_in_place_is_read_again_before_anything_resumes(tmp_path, monkeypatch, after):
+    """#5015 X3: the received input could not be emptied, and its name now holds a different input (a new Panic
+    written meanwhile) or an entry that cannot be read. The start reads the name again: the new input stands as
+    Panic with the old receipt unchanged, and nothing resumes over a name it cannot read."""
+    from ouroboros import installation_stop
+    from ouroboros.installation_stop import write_panic_input
+    from supervisor import worker_chat_lane
+    from tests.test_state_authority import _prior
+
+    _q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    flag = tmp_path / "state/panic_stop.flag"
+    write_panic_input(tmp_path)
+    received = panic_input(tmp_path)
+    state.update_state(lambda live: live.update({PANIC_RECEIPT: received}), confirm=(PANIC_RECEIPT,))
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+
+    def failed_emptying(root, identity):
+        if after == "new":
+            write_panic_input(root)  # a new file takes the name: a new Panic
+        else:
+            flag.unlink()
+            flag.mkdir()  # a folder at the name: unreadable on every system
+        return False
+
+    monkeypatch.setattr(installation_stop, "extinguish_input", failed_emptying)
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    worker_chat_lane.auto_resume_after_restart()
+    assert recovered == [] and admitted == [], "neither the recovery step nor the restart's auto-resume ran"
+    assert state.load_state()[PANIC_RECEIPT] == received
+    if after == "new":
+        assert panic_input(tmp_path) not in ({}, received) and installation_panic(tmp_path)
+    else:
+        assert flag.is_dir()
+
+
+@pytest.mark.parametrize("after", ["same", "new"])
+def test_the_start_that_takes_the_receipt_names_an_input_it_cannot_empty(tmp_path, monkeypatch, caplog, after):
+    """#5015 X3: the start that took the receipt reads the name again when the emptying fails, as later starts do:
+    the same file is named once, as one to remove; a new input written since is named as a new Panic standing,
+    never as one to remove."""
+    import logging
+
+    from ouroboros import installation_stop
+    from ouroboros.installation_stop import write_panic_input
+    from supervisor import worker_chat_lane
+    from tests.test_model_sleep import _cold_park
+    from tests.test_state_authority import _prior
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
+    assert q.persist_queue_snapshot(reason="before_panic")
+    flag = tmp_path / "state/panic_stop.flag"
+    write_panic_input(tmp_path)
+    first = panic_input(tmp_path)
+    workers.PENDING.clear()
+    assert q.restore_pending_from_snapshot() == 1  # this start's restore holds its work by the input
+
+    def failed_emptying(root, identity):
+        if after == "new":
+            write_panic_input(root)  # a new file takes the name: a new Panic
+        return False
+
+    monkeypatch.setattr(installation_stop, "extinguish_input", failed_emptying)
+    with caplog.at_level(logging.ERROR):
+        worker_chat_lane.auto_resume_after_restart()
+    assert state.load_state()[PANIC_RECEIPT] == first and flag.read_bytes() == b"panic"
+    named = [record.getMessage() for record in caplog.records
+             if record.levelno == logging.ERROR and str(flag) in record.getMessage()]
+    assert len(named) == 1 and ("remove it" in named[0]) is (after == "same"), named
+    assert installation_panic(tmp_path) is (after == "new")
+
+
+def test_a_receipt_a_recovered_state_has_not_confirmed_names_no_input(tmp_path, monkeypatch):
+    """#5015 X2: a receipt the controls store listed in ``_recovery.unconfirmed`` (copied from its backup, as
+    ``supervisor.state.control_value`` reads it) proves nothing until written again. Every reader takes it as
+    unknown, the one naming this input or another: the gates and the boot door keep the input as Panic, a strict
+    reader raises and the launcher takes its limited close, no full sweep. Another key awaiting confirmation leaves a
+    receipt naming its input."""
+    import logging
+
+    from ouroboros import installation_stop, launcher_bootstrap
+
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state/panic_stop.flag").write_bytes(b"panic")
+    identity, log = panic_input(tmp_path), logging.getLogger(__name__)
+    monkeypatch.setattr(launcher_bootstrap.time, "sleep", lambda _seconds: None)
+
+    def recovered(receipt, *unconfirmed):
+        state = {PANIC_RECEIPT: receipt, "_recovery": {"source": "backup", "unconfirmed": list(unconfirmed)}}
+        (tmp_path / "state/state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    for receipt in (identity, {**identity, "inode": identity["inode"] + 1}):
+        recovered(receipt, "owner_chat_id", PANIC_RECEIPT)
+        assert not installation_stop.panic_received(tmp_path, identity)
+        for strict_read in (lambda: installation_stop.panic_received(tmp_path, identity, strict=True),
+                            lambda: installation_stop.receipt_names(tmp_path, identity),
+                            lambda: installation_panic(tmp_path, strict_receipt=True)):
+            with pytest.raises(ValueError):
+                strict_read()
+        assert installation_panic(tmp_path) and installation_stop.door_input(tmp_path) == identity
+        assert launcher_bootstrap.standing_panic(tmp_path, {}, log) == "unreadable"
+    recovered(identity, "owner_chat_id")
+    assert installation_stop.receipt_names(tmp_path, identity) and not installation_panic(tmp_path, strict_receipt=True)
+    assert installation_stop.door_input(tmp_path) == {} and launcher_bootstrap.standing_panic(tmp_path, {}, log) == ""
+
+
+def test_a_start_after_a_state_recovery_takes_the_input_its_copied_receipt_names_as_panic(tmp_path, monkeypatch):
+    """#5015 X2, end to end: a torn controls store recovered from its backup marks the receipt it copied
+    unconfirmed. The next start neither empties that input nor resumes: no recovery step, no restart auto-resume,
+    and the gates still read Panic."""
+    from supervisor import worker_chat_lane
+    from tests.test_state_authority import _prior
+
+    _q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    flag = tmp_path / "state/panic_stop.flag"
+    flag.write_bytes(b"panic")
+    identity = panic_input(tmp_path)
+    state.update_state(lambda live: live.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
+    (tmp_path / "state/state.json").write_text("{", encoding="utf-8")  # torn: the next write recovers the backup
+    state.update_state(lambda live: None)
+    saved = json.loads((tmp_path / "state/state.json").read_text(encoding="utf-8"))
+    assert saved[PANIC_RECEIPT] == identity and PANIC_RECEIPT in saved["_recovery"]["unconfirmed"]
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    worker_chat_lane.auto_resume_after_restart()
+    assert recovered == [] and admitted == [], "neither the recovery step nor the restart's auto-resume ran"
+    assert flag.read_bytes() == b"panic" and installation_panic(tmp_path)
+
+
 def test_the_name_holds_panic_before_its_flush(tmp_path, monkeypatch):
     """What the next start reads is in place before the slow flush an acknowledgement waits for (#5015)."""
     import os
@@ -543,22 +691,33 @@ def test_one_byte_rule_and_only_a_read_error_keeps_the_installation_veto(tmp_pat
     assert evolution_lifecycle.evolution_stop_reason({}) == "panic_flag_unknown"
 
 
-def test_boot_neither_receives_nor_empties_an_input_it_cannot_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("entry", [
+    pytest.param("mode", marks=pytest.mark.skipif(os.name == "nt", reason="Windows reads a file of any mode")),
+    "folder",  # unreadable on every system
+])
+def test_boot_neither_receives_nor_empties_an_input_it_cannot_read(tmp_path, monkeypatch, entry):
     """#5015 R10: boot's look at an input it cannot read ends its automatic resume there, with no receipt and no
     emptying: the input keeps holding the installation until it is read or removed."""
     from supervisor import worker_chat_lane
     from tests.test_state_authority import _prior
 
-    _q, state, _workers = _install_queue(tmp_path, monkeypatch)
+    _q, state, workers = _install_queue(tmp_path, monkeypatch)
     state.save_state(_prior())
     flag = tmp_path / "state/panic_stop.flag"
-    flag.write_bytes(b"panic")
-    flag.chmod(0)
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    if entry == "folder":
+        flag.mkdir()
+    else:
+        flag.write_bytes(b"panic")
+        flag.chmod(0)
     try:
         worker_chat_lane.auto_resume_after_restart()
     finally:
-        flag.chmod(0o644)
-    assert PANIC_RECEIPT not in state.load_state() and flag.read_bytes() == b"panic"
+        if entry == "mode":
+            flag.chmod(0o644)
+    assert PANIC_RECEIPT not in state.load_state() and recovered == [] and admitted == []
+    assert flag.is_dir() if entry == "folder" else flag.read_bytes() == b"panic"
 
 
 def test_boot_panic_keeps_sleep_and_saved_work_owner_only(tmp_path, monkeypatch):
@@ -609,5 +768,6 @@ def test_android_reader_cli_recognizes_the_receipt_without_product_import(tmp_pa
     command = [sys.executable, "-I", "-S", installation_stop.__file__, str(tmp_path)]
     assert subprocess.run(command, check=False).returncode == 0
     (state / "state.json").write_text(json.dumps({PANIC_RECEIPT: panic_input(tmp_path)}), encoding="utf-8")
-    assert subprocess.run(command, check=False).returncode == 1
-    assert subprocess.run(command[:-1], check=False).returncode == 2
+    absent = subprocess.run(command, check=False, capture_output=True, text=True)
+    assert absent.returncode == 1 and absent.stdout.strip() == "no-panic"  # its own answer, never just exit 1 (#5015)
+    assert subprocess.run(command[:-1], check=False, capture_output=True).returncode == 2

@@ -893,6 +893,7 @@ def shell_runtime_facts(repo_dir: pathlib.Path, seed: pathlib.Path | None, shell
 # Consumed by launcher.py's stdlib prologue before any package import.
 LAUNCHER_HANDOFF_ENV = "OUROBOROS_LAUNCHER_HANDOFF"
 PANIC_CARRIED_ENV = "OUROBOROS_PANIC_CARRIED"  # a lifecycle's carried Panic mark, handed to its successor (#5015)
+HANDOFF_PANIC_LOOK_SEC = 1.0  # the last look before an exec or a spawn; on macOS the main thread waits this long at most
 
 
 def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_lock: Callable[[], None],
@@ -911,8 +912,10 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     A successor that starts and then fails is not a spawn refusal; no retry state is kept.
     ``carried``: a running lifecycle's Panic mark (``carried_panic_input``), handed on so the successor's starts
     stay automatic: its owner's own input is not a new Panic, and no other is bypassed (``handed_panic_input``).
-    That mark is read again (``standing_panic``) after the import probe, right before any teardown, exec or spawn:
-    a Panic standing then returns its verdict with the shell untouched, for the caller's Panic exit (#5015).
+    That mark is read again (``standing_panic``) after the import probe, on the calling thread, never the AppKit main
+    thread: a Panic standing returns its verdict with the shell untouched, for the caller's Panic exit. After the
+    teardown, right before the exec or the spawn, one last look within ``HANDOFF_PANIC_LOOK_SEC`` (``final``): a Panic
+    then is returned too, under the retaken lock; a look that does not finish in time hands nothing over (#5015).
     """
     from ouroboros.platform_layer import IS_WINDOWS, inherited_console_kwargs
 
@@ -943,6 +946,13 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     def check() -> str:  # without a mark, the successor takes its own at its first start
         return "" if carried is None else standing_panic(context.data_dir, carried, context.log, cancelled)
 
+    def final() -> str:  # bounded: on macOS the main thread runs it, and no window waits on a disk
+        looked = []
+        look = threading.Thread(target=lambda: looked.append(check()), name="panic-handoff-look", daemon=True)
+        look.start()
+        look.join(HANDOFF_PANIC_LOOK_SEC)
+        return looked[0] if looked else "unknown"
+
     def recover() -> None:  # a definite refusal after unlock
         if acquire_lock():
             on_failure()
@@ -955,13 +965,15 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
 
         def replace() -> None:  # Stop is checked again after unlock, Panic's claim included
             nonlocal released, standing
-            if not (standing := check()) and source_handoff.begin(cancelled):
+            if source_handoff.begin(cancelled):
                 before_release()
                 release_lock()
                 released = True
-                if source_handoff.begin(cancelled):
+                if source_handoff.begin(cancelled) and not (standing := final()):
                     os.execve(command[0], command, env)  # returns only by raising
 
+        if standing := check():
+            return standing
         try:
             if windowed is not None and macos and desktop:
                 windowed(replace, cancelled)  # on the main thread once no window is in full screen, or never
@@ -971,7 +983,7 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
             context.log.error("The checkout's launcher did not start", exc_info=True)
         if released:  # a refusal before teardown leaves this shell as it was
             recover()
-        return standing
+        return "" if standing == "unknown" else standing
     if standing := check():
         return standing
     before_release()
@@ -981,6 +993,9 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
             if acquire_lock():
                 on_failure()
             return ""  # the Panic owner must finish even if another launcher took the lock
+        if standing := final():  # the last look, after the teardown and right before the spawn
+            recover()
+            return "" if standing == "unknown" else standing
         from ouroboros.server_control import _windows_restart_handoff
 
         # Use the direct-restart parent handle/stdio contract. A current source
@@ -1103,11 +1118,13 @@ def carried_panic_input(intent: str, data_dir: pathlib.Path) -> dict:
     return {}
 
 
-def handed_panic_input() -> dict | None:
+def handed_panic_input(text: str | None = None, handed_off: bool = True) -> dict | None:
     """The carried Panic mark a source handoff's predecessor handed on (``exec_source_launcher``), its every start
-    then automatic; ``None`` when none was handed: the first start takes its own (``carried_panic_input``)."""
-    text = os.environ.pop(PANIC_CARRIED_ENV, None)
-    if text is None:
+    then automatic; ``None`` when none was handed: the first start takes its own (``carried_panic_input``). ``text``:
+    the mark launcher.py's prologue already took off the environment, before its first child; it counts only with the
+    handoff marker its predecessor sets beside it (``handed_off``), never as one an unrelated process inherited."""
+    text = os.environ.pop(PANIC_CARRIED_ENV, text)
+    if text is None or not handed_off:
         return None
     try:
         carried = json.loads(text)

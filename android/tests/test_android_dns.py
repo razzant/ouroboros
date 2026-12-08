@@ -17,11 +17,14 @@ def dns_java(tmp_path):
     if not javac or not java:
         pytest.skip("The native compiler check requires the build's JDK")
     # RuntimeClient's HTTP methods are not exercised here; only its DNS and
-    # shell writers run. The complete host also compiles against the real SDK.
+    # shell writers run, so the stub has only what the class needs to compile.
+    # The complete host also compiles against the real SDK.
     stub = tmp_path / "org/json/JSONObject.java"
     stub.parent.mkdir(parents=True)
     stub.write_text('package org.json; public class JSONObject { public JSONObject() {} '
-                    'public JSONObject(String s) throws JSONException {} public String toString() { return "{}"; } }')
+                    'public JSONObject(String s) throws JSONException {} public String toString() { return "{}"; } '
+                    'public JSONObject put(String k, Object v) throws JSONException { return this; } '
+                    'public boolean optBoolean(String k) { return false; } }')
     checked = stub.parent / "JSONException.java"  # Android's checked parse error, which request() catches
     checked.write_text('package org.json; public class JSONException extends Exception {'
                        ' public JSONException(String m) { super(m); } }')

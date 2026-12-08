@@ -919,6 +919,8 @@ def _isolate_restart_generation(monkeypatch):
     monkeypatch.setattr(launcher_bootstrap, "source_handoff", launcher_bootstrap._SourceHandoff())
     if (launcher := sys.modules.get("launcher")) is not None:
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
+        # A real _panic_exit latches its one-owner mark; with os._exit stubbed it would park a later test (#5015).
+        monkeypatch.setattr(launcher, "_panic_exiting", threading.Event())
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's

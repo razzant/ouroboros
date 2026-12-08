@@ -42,6 +42,8 @@ def _rehome_legacy_handoff() -> None:
 
 
 _reset_legacy_input = bool(os.environ.get("OUROBOROS_LAUNCHER_HANDOFF"))
+# A predecessor's Panic mark, off the environment before any child: the macOS PATH probe below runs before main() (#5015).
+_handed_mark = os.environ.pop("OUROBOROS_PANIC_CARRIED", None) if __name__ == "__main__" else None
 if __name__ == "__main__":
     _rehome_legacy_handoff()
     if sys.platform == "win32" and getattr(sys, "frozen", False):  # Ouroboros.exe asks, never its checkout launcher
@@ -256,6 +258,7 @@ _agent_start: object = None  # _SPAWNING inside Popen; then, on Windows, the pub
 _agent_stopping: object = None  # the published child a stop already asked to end; a later stop only waits for it
 _server_record_retire_lock = threading.Lock()  # the two retirers of state/server_process.json
 _shutdown_event = threading.Event()
+_panic_exiting = threading.Event()  # set first by _panic_exit, the exit's one owner then: no teardown beside it (#5015)
 _quit = QuitEngineStop(LAUNCHER_STOP_GRACE_SEC)  # only an explicit Quit ends the owned engine (ARCHITECTURE §9)
 # Set by _request_agent_restart(): the next agent exit is a REQUESTED recycle
 # (first-run configuration adopted), not a crash — same shape as the exit-code-42
@@ -707,25 +710,33 @@ def _kill_orphaned_children(reason: str = "window_close", ports: bool = True) ->
 def _panic_exit(sweep: bool = True) -> None:
     """The launcher's whole Panic exit, from the lifecycle thread. _webview_window.destroy() from here cannot end the
     main-thread Cocoa webview loop on macOS (a black frozen window): parity with the window-close path instead.
-    ``sweep=False`` (an input or receipt it cannot read): a window close's own-record finalizer, no census or ports."""
+    ``sweep=False`` (an input or receipt it cannot read): a window close's own-record finalizer, no census or ports.
+    The exit's one owner from its first line (``_panic_exiting``), and it exits whatever its cleanup raises (#5015)."""
+    _panic_exiting.set()  # before the latch: a teardown it wakes parks instead of running beside this one
     _shutdown_event.set()
-    request_tray_cleanup()  # Panic removes the indicator without waiting for it
-    if sweep:  # the server's census may not have finished before its hard exit: finish it by identity, bounded
-        try:
-            from ouroboros.process_scope import complete_pending_panic_sweep
+    try:
+        with suppress(Exception):  # Panic removes the indicator without waiting for it; a failure there skips no stop
+            request_tray_cleanup()
+        if sweep:  # the server's census may not have finished before its hard exit: finish it by identity, bounded
+            try:
+                from ouroboros.process_scope import complete_pending_panic_sweep
 
-            completion = threading.Thread(target=complete_pending_panic_sweep, args=(DATA_DIR,), daemon=True,
-                                          kwargs={"exclude": {os.getpid(), os.getppid(), 1}, "installation": True},
-                                          name="panic-scope-completion")
-            completion.start()
-            completion.join(timeout=3.0)  # later starts retry saved identities only; the exit never waits longer
-        except Exception:
-            log.warning("Pending Panic scope sweep failed; later starts retry saved identities only", exc_info=True)
-        _kill_orphaned_children(reason="panic_stop")
-    else:
-        _kill_orphaned_children(reason="panic_input_unreadable", ports=False)
-    stop_tray_before_exit(release_pid_lock, wait=0)
-    os._exit(0)
+                completion = threading.Thread(target=complete_pending_panic_sweep, args=(DATA_DIR,), daemon=True,
+                                              kwargs={"exclude": {os.getpid(), os.getppid(), 1}, "installation": True},
+                                              name="panic-scope-completion")
+                completion.start()
+                completion.join(timeout=3.0)  # later starts retry saved identities only; the exit never waits longer
+            except Exception:
+                log.warning("Pending Panic scope sweep failed; later starts retry saved identities only", exc_info=True)
+            _kill_orphaned_children(reason="panic_stop")
+        else:
+            _kill_orphaned_children(reason="panic_input_unreadable", ports=False)
+    except Exception:
+        log.error("Panic exit cleanup failed; the launcher exits anyway", exc_info=True)
+    finally:
+        with suppress(Exception):
+            stop_tray_before_exit(release_pid_lock, wait=0)
+        os._exit(0)
 
 
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] = None) -> None:
@@ -1100,15 +1111,10 @@ def _open_external_url(url: str) -> dict:
 
 
 def _run_headless_main(url: str, port: int, lifecycle_thread: threading.Thread) -> None:
-    """Browser-mode replacement for the main webview window (Linux headless).
-
-    Prints the URL, best-effort opens the browser, keeps the process alive
-    until shutdown. CRITICAL: the keep-alive loop also watches lifecycle-
-    thread liveness — the crash fuse exits that thread WITHOUT setting
-    _shutdown_event, so waiting on the event alone would leave a zombie
-    launcher. Panic needs nothing here (it os._exit()s from the lifecycle
-    thread). sys.exit (not os._exit) is correct without a webview.
-    Never returns.
+    """Browser-mode replacement for the main webview window (Linux headless): print the URL, best-effort open the
+    browser, keep the process alive until shutdown. CRITICAL: the keep-alive loop also watches the lifecycle thread,
+    which the crash fuse ends WITHOUT setting _shutdown_event. A Panic's exit is _panic_exit's alone, on that thread:
+    this one parks, no teardown beside it (#5015). sys.exit (not os._exit) is correct without a webview. Never returns.
     """
     if not _shutdown_event.is_set():
         # A signal can land between main()'s startup check and this entry:
@@ -1134,6 +1140,8 @@ def _run_headless_main(url: str, port: int, lifecycle_thread: threading.Thread) 
                 "(crash fuse); shutting down."
             )
             break
+    while _panic_exiting.is_set():  # _panic_exit ends the process: no stop or port sweep beside it (#5015)
+        time.sleep(3600)
     requested_shutdown = _shutdown_event.is_set()
     stopped = stop_agent()
     if _external_host_update is not None:
@@ -1149,7 +1157,7 @@ def _run_headless_main(url: str, port: int, lifecycle_thread: threading.Thread) 
 def main(argv=()):
     global _headless, _external_ui, _external_host_update, _external_seed_bundle, _launch_argv, _launch_intent, \
         _runtime_venv, EMBEDDED_PYTHON
-    handed = handed_panic_input()  # a predecessor's Panic mark, off the environment before any child spawns (#5015)
+    handed = handed_panic_input(_handed_mark, _reset_legacy_input)  # a predecessor's mark, only with its handoff
     from ouroboros.delegate_recovery import observe_restart_parent
     if IS_WINDOWS and observe_restart_parent().get("exit_code") == PANIC_EXIT_CODE:
         return  # source handoff may be running before its parent's Popen returns
@@ -1230,7 +1238,7 @@ def main(argv=()):
         log.info("Window closing — graceful shutdown.")  # an owner's exit set _quit.requested, a UI failure never
         from ouroboros.launcher_bootstrap import stop_bootstrap_commands
         stop_bootstrap_commands()
-        if background.panic.is_set():
+        if background.panic.is_set() or _panic_exiting.is_set():
             return  # Panic owns persistence and hard exit, never ordinary teardown over it
         if _webview_window is None:
             if _agent_proc is not None or _agent_start is not None:  # published, or still inside its Popen
@@ -1364,6 +1372,8 @@ def main(argv=()):
             server_ready, actual_port = _await_server_ready(port, _shutdown_event, lifecycle_thread)
 
     if _shutdown_event.is_set():
+        while _panic_exiting.is_set():  # the lifecycle's _panic_exit owns exit; a return here would end it early
+            time.sleep(3600)
         if background is not None and background.panic.is_set():
             return  # the non-daemon Panic owner, not a startup-failure window, owns exit
         # Startup shutdown is no failure; stop owned/proven servers, never stale companion rows.

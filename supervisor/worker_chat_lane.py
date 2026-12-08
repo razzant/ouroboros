@@ -1313,12 +1313,31 @@ def _remote_after_panic(root) -> None:
     threading.Thread(target=run, name="remote-after-panic", daemon=True).start()
 
 
+def _unemptied_input(root, received: dict):
+    """What the input's name holds once ``extinguish_input`` left the received input ``received`` (#5015): ``{}``
+    when it is still that very file (another link, no file identity, not writable: one error names it to remove) or
+    no input at all, so this start goes on; a different input, a new Panic, to hold by; ``None`` when it cannot be
+    read, so nothing resumes."""
+    from ouroboros.installation_stop import panic_input, panic_input_path
+
+    try:
+        named = panic_input(root)
+    except OSError:
+        log.error("Panic input unreadable after its receipt; it is kept and nothing resumes.", exc_info=True)
+        return None
+    if named == received:
+        log.error("Received Panic input %s cannot be emptied, so it stays: remove it. This start goes on.",
+                  panic_input_path(root))
+    elif named:
+        log.error("Panic input %s changed after its receipt: a new Panic stands.", panic_input_path(root))
+    return {} if named == received else named
+
+
 def auto_resume_after_restart() -> None:
     """Consume boot doors only after their work stops and controls are durable."""
     try:
         from ouroboros.delegate_recovery import import_legacy_restart, pending_owner_restart, consume_owner_restart
-        from ouroboros.installation_stop import (PANIC_RECEIPT, extinguish_input, held_input, panic_input,
-                                                panic_input_path, panic_received)
+        from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
         import_legacy_restart(root)
@@ -1337,10 +1356,11 @@ def auto_resume_after_restart() -> None:
             log.error("Panic input unreadable at this start; it is kept and nothing resumes.", exc_info=True)
             return
         if identity and panic_received(root, identity):  # the start that took the receipt made its holds durable
-            if not extinguish_input(root, identity):  # another link, no file identity, not writable (#5015)
-                log.error("Received Panic input %s cannot be emptied, so it stays: remove it. This start goes on.",
-                          panic_input_path(root))
-            identity = {}  # received: this start goes on as with none, its restart and recovery steps included
+            # Received: this start goes on as with none, its restart and recovery steps included; an input that took
+            # the name since, or one it cannot read, still holds it (#5015).
+            identity = {} if extinguish_input(root, identity) else _unemptied_input(root, identity)
+            if identity is None:
+                return
         if identity:
             from ouroboros.server_control import panic_termination_requested
 
@@ -1376,7 +1396,8 @@ def auto_resume_after_restart() -> None:
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
             if remote:
                 _remote_after_panic(root)
-            extinguish_input(root, identity)
+            if not extinguish_input(root, identity):
+                _unemptied_input(root, identity)  # named once; a newer input holds the next start
             return
         if restart:
             return

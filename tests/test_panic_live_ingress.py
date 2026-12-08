@@ -186,8 +186,9 @@ def _exercise(surface):
                     response = client.post("/api/command", headers=headers, json={"cmd": "/panic"})
                     if surface == "http_unconfirmed":
                         unconfirmed(response)
-                    else:
+                    else:  # its stop saved: the one success an Android host accepts (#5015 X6)
                         assert response.status_code == 200 and written.is_set()
+                        assert response.json() == {"status": "ok", "persisted": True}
                 elif surface == "ws_chat":
                     # The composer sends slash text as type=chat, not type=command.
                     # Keep an earlier acceptance on this authenticated socket held:
@@ -460,15 +461,19 @@ def test_an_acknowledgement_waits_for_the_flush_the_exit_does_not(tmp_path, monk
     assert server_control.panic_input_written(5, tmp_path)
 
 
-_BARRIERS = {"before_write": "BEFORE_WRITE", "after_write": "AFTER_WRITE", "after_ack": "AFTER_ACK", "flush_held": None}
-_ANSWERS = {"before_write": "ANSWER 503", "after_write": "ANSWER 503", "after_ack": "ANSWER 200"}
+_BARRIERS = {"before_write": "BEFORE_WRITE", "after_write": "AFTER_WRITE", "after_confirm": "AFTER_CONFIRM",
+             "after_ack": "AFTER_ACK", "flush_held": None}
+_ANSWERS = {"before_write": ["ANSWER 503"], "after_write": ["ANSWER 503"], "after_confirm": [],
+            "after_ack": ["ANSWER 200"], "flush_held": []}  # flush_held: its own check below
 
 
 @pytest.mark.parametrize("barrier", list(_BARRIERS))
 def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, monkeypatch, barrier):
     """A real authenticated POST /api/command in this test's own child, killed by its handle at a barrier; then
     the next start's restore and resume in this process. An acknowledged Panic survives; one killed after its write
-    but before its flush does too; one killed before its write was never acknowledged (#5015). ``flush_held``: nothing
+    but before its flush does too, and so does one killed once its save was confirmed but before any answer left
+    (``after_confirm``: the client saw no success); one killed before its write was never acknowledged (#5015).
+    ``flush_held``: nothing
     kills it; its flush held for good, its own hard exit ends it with 99, never acknowledged, the input in place.
     Deterministic (W7): the writer stays at its barrier through the door's decision, and the parent kills only after
     the client printed the door's answer: unconfirmed (503) at a write or flush held for good. At ``after_ack`` and
@@ -502,7 +507,8 @@ def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, mon
         for line in child.stdout:
             lines.append(line.strip())
             answered = any(seen.startswith("ANSWER") for seen in lines)
-            if answered and _BARRIERS[barrier] in lines or "ANSWER 200" in lines and barrier != "after_ack":
+            if (answered or not _ANSWERS[barrier]) and _BARRIERS[barrier] in lines \
+                    or "ANSWER 200" in lines and barrier != "after_ack":
                 reached.set()  # its barrier and the door's answer, or an acknowledgement that must not come
         reached.set()  # the child ended
 
@@ -521,7 +527,7 @@ def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, mon
     if barrier == "flush_held":  # its own exit ends the door's wait; a 503 that came first acknowledges nothing either
         assert answers in ([], ["ANSWER 503"]), lines
     else:
-        assert answers == [_ANSWERS[barrier]] and _BARRIERS[barrier] in lines, lines
+        assert answers == _ANSWERS[barrier] and _BARRIERS[barrier] in lines, lines
     workers.PENDING.clear()
     assert q.restore_pending_from_snapshot() == 1
     identity = panic_input(root)
@@ -567,7 +573,10 @@ def _durable(barrier):
 
     async def confirmed(*args, **kwargs):
         deciding.set()
-        return await real_confirmed(*args, **kwargs)
+        saved = await real_confirmed(*args, **kwargs)
+        if saved and barrier == "after_confirm":
+            held("AFTER_CONFIRM")  # the save confirmed, its answer not yet sent
+        return saved
 
     def held(marker):
         print(marker, flush=True)
@@ -589,7 +598,7 @@ def _durable(barrier):
             if pathlib.Path(path).name.startswith(".panic_stop.flag.tmp"):
                 if barrier == "before_write":
                     held("BEFORE_WRITE")
-                if barrier in ("after_ack", "flush_held"):
+                if barrier in ("after_confirm", "after_ack", "flush_held"):
                     deciding.wait()  # nothing saved before the door waits: one answering first answers unsaved
             return os.open(path, flags, mode, **kwargs)
 

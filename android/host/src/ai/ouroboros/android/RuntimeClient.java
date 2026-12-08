@@ -27,31 +27,46 @@ final class RuntimeClient {
         return request(path, method, new JSONObject());
     }
 
+    /** Panic over HTTP: done only when the core says its stop is saved ({@code "persisted": true}); any other
+     *  success, an older core's answered before its save included, confirms nothing (#5015). */
+    static JSONObject panic() throws Exception {
+        JSONObject reply = request("/api/command", "POST", new JSONObject().put("cmd", "/panic"));
+        if (reply == null || !reply.optBoolean("persisted"))
+            throw new Unconfirmed("The core did not say the stop is saved", null);
+        return reply;
+    }
+
     static JSONObject request(String path, String method, JSONObject payload) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl() + path).openConnection();
         connection.setConnectTimeout(3000);
         connection.setReadTimeout(5000);
         connection.setRequestMethod(method);
         boolean command = !method.equals("GET");
+        byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
         try {
             if (command) {
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
-                try (java.io.OutputStream stream = connection.getOutputStream()) {
-                    stream.write(payload.toString().getBytes(StandardCharsets.UTF_8));
-                }
+                // Streamed with its length, never buffered: no HTTP stack resends a command on a new connection,
+                // and the connection is made here, so a core that is not running fails before any byte (#5015).
+                connection.setFixedLengthStreamingMode(bytes.length);
+                connection.connect();
             }
             int status;
             String body;
             try {
+                if (command) {
+                    try (java.io.OutputStream stream = connection.getOutputStream()) {
+                        stream.write(bytes);
+                    }
+                }
                 status = connection.getResponseCode();
                 if (status < 0) throw new java.io.IOException("The reply is not HTTP");
                 InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
                 body = stream == null ? "" : read(stream);
             } catch (java.io.IOException dropped) {
-                // A command whose reply never came whole: the core may have exited after taking it (#5015).
-                // Its connection was made in getOutputStream, where a connection never made still fails as
-                // before; a refusal here is the HTTP stack's own reconnect after sending (JDK retryPost).
+                // From its first byte a command may have reached the core, which may exit once it took it: a reply
+                // that never came whole confirms nothing (#5015).
                 if (!command) throw dropped;
                 throw new Unconfirmed("Sent; no complete reply arrived", dropped);
             }

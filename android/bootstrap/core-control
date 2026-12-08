@@ -18,16 +18,19 @@ probe_core() {
 panic_pending() {
   # New bodies understand the durable receipt; old bodies keep their original input.
   if [ -f "$base/rootfs/opt/ouroboros/repo/ouroboros/installation_stop.py" ]; then
-    if unshare -m sh "$entry" python3 /opt/ouroboros/repo/ouroboros/installation_stop.py /opt/ouroboros/data; then
+    if verdict=$(unshare -m sh "$entry" python3 /opt/ouroboros/repo/ouroboros/installation_stop.py /opt/ouroboros/data); then
       return 0
-    else
-      # Only the reader's explicit no-Panic result supersedes the old input.
-      [ "$?" -ne 1 ] || return 1
+    elif [ "$?" -eq 1 ] && [ "$verdict" = no-panic ]; then
+      # Only the reader's own no-Panic answer supersedes the old input: the entry exits 1 too when it fails
+      # before the reader runs (#5015).
+      return 1
     fi
   fi
-  # The raw read: no entry at all is no Panic; one it cannot read is Panic (fail closed, #5015).
+  # The raw read: no entry at all is no Panic; one it cannot read is Panic (fail closed, #5015). A FIFO,
+  # directory or device is never read (a FIFO would block): Panic too.
   flag="$data/state/panic_stop.flag"
   [ -e "$flag" ] || [ -L "$flag" ] || return 1
+  [ -f "$flag" ] || return 0
   content=$(cat "$flag" 2>/dev/null) || return 0
   [ "$content" = panic ]
 }

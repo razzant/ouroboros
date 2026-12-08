@@ -97,6 +97,9 @@ STUBS = {
         static org.json.JSONObject request(String path,String method) throws Exception {
             return request(path,method,new org.json.JSONObject());
         }
+        static org.json.JSONObject panic() throws Exception {
+            return request("/api/command","POST",new org.json.JSONObject().put("cmd","/panic"));
+        }
         static org.json.JSONObject request(String path,String method,org.json.JSONObject body) throws Exception {
             calls.add(path);
             if (path.equals("/api/command")) stopped=true;
@@ -259,6 +262,7 @@ REPLY_STUBS = {  # Android's org.json: a checked JSONException, and a cut object
         }
         public JSONObject put(String key, Object value) throws JSONException {
             text = "{\\"" + key + "\\":\\"" + value + "\\"}"; return this; }
+        public boolean optBoolean(String key) { return text.replace(" ", "").contains("\\"" + key + "\\":true"); }
         public String toString() { return text; }}""",
     "ai/ouroboros/android/ReplyTest.java": """package ai.ouroboros.android;
 public class ReplyTest {
@@ -266,7 +270,7 @@ public class ReplyTest {
         RuntimeClient.port = Integer.parseInt(args[0]);
         try {
             System.out.println("OK " + (args[1].equals("GET") ? RuntimeClient.request("/api/state", "GET")
-                    : RuntimeClient.request("/api/command", "POST", new org.json.JSONObject().put("cmd", "/panic"))));
+                    : RuntimeClient.panic()));
         } catch (RuntimeClient.Unconfirmed unconfirmed) {
             System.out.println("UNCONFIRMED " + unconfirmed.getMessage() + " | " + unconfirmed.getCause());
         } catch (Exception failed) {
@@ -284,7 +288,8 @@ def _reply(status, body, length=None, headers=""):
 
 
 _CORE = {  # what the scripted core does once it has read one whole request
-    "ok": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok"}')),
+    "ok": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok","persisted":true}')),
+    "old_core": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok"}')),  # answered before any save
     "unconfirmed": lambda c, _l: c.sendall(_reply("503 Service Unavailable",
                                                   b'{"error":"not saved","code":"panic_unconfirmed"}')),
     "refusal": lambda c, _l: c.sendall(_reply("503 Service Unavailable",
@@ -296,7 +301,7 @@ _CORE = {  # what the scripted core does once it has read one whole request
                                             b"Transfer-Encoding: chunked\r\n\r\n40\r\n{\"status\":"),
     "not_http": lambda c, _l: c.sendall(b"not an HTTP reply\r\n\r\n"),
     "no_reply": lambda c, _l: None,
-    "no_reply_then_gone": lambda c, listener: listener.close(),  # the stack's own resend finds no core
+    "no_reply_then_gone": lambda c, listener: listener.close(),  # a resend, were there one, would find no core
 }
 
 
@@ -371,7 +376,8 @@ def runtime_reply(tmp_path_factory):
 
 
 @pytest.mark.parametrize("behaviour,outcome", [
-    ("ok", 'OK {"status":"ok"}'),
+    ("ok", 'OK {"status":"ok","persisted":true}'),
+    ("old_core", "UNCONFIRMED The core did not say the stop is saved"),  # a success without the saved stop
     ("unconfirmed", "UNCONFIRMED HTTP 503"),
     ("refusal", "FAILED java.io.IOException: HTTP 503"),  # a complete refusal: no stop was taken
     ("refused", "FAILED java.net.ConnectException"),  # never connected: ordinary failure
@@ -383,12 +389,11 @@ def runtime_reply(tmp_path_factory):
     ("no_reply_then_gone", "UNCONFIRMED "),
 ])
 def test_a_sent_panic_whose_reply_never_came_whole_is_unconfirmed(runtime_reply, behaviour, outcome):
-    """#5015: after the command may have been taken, only a complete answer decides; never "Action failed"."""
+    """#5015: after the command may have been taken, only a complete answer decides; never "Action failed". Exactly
+    one POST per press whatever the core does (X6): a streamed body is never resent on a new connection."""
     printed, requests = runtime_reply(behaviour)
     assert printed.startswith(outcome), printed
-    assert behaviour == "refused" or requests and all('"cmd":"/panic"' in seen for seen in requests), requests
-    if behaviour == "no_reply_then_gone":  # the JDK resends a POST once; its refused reconnect is not "unsent"
-        assert len(requests) == 1 and "java.net.ConnectException" in printed, (printed, requests)
+    assert behaviour == "refused" or len(requests) == 1 and '"cmd":"/panic"' in requests[0], requests
 
 
 @pytest.mark.parametrize("behaviour", ["truncated", "dropped_body", "no_reply"])

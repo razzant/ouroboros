@@ -1355,10 +1355,12 @@ class AgentNoteResponse(TypedDict):
 
 
 class CommandResponse(TypedDict, total=False):
-    """``{status: "ok"}``: queued, except Panic: latched and saved for the next start.
-    ``{ok, deduped, task_id}`` for a deduped repeat."""
+    """``{status: "ok"}``: queued, except Panic: ``{status: "ok", persisted: true}``, latched and saved for the next
+    start; an older core's bare ``{status: "ok"}`` answered Panic before its save. ``{ok, deduped, task_id}`` for a
+    deduped repeat."""
 
     status: str
+    persisted: bool  # Panic only, always true: its stop is saved (#5015)
     ok: bool
     deduped: bool
     task_id: str

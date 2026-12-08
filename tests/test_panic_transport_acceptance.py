@@ -42,7 +42,7 @@ def test_web_startup_uses_existing_callback_compatibility(emergency, text, accep
     evidence = {"ingress": "web_ui_ws", "owner_surface": "unknown"}
 
     def startup(command, **kwargs):
-        assert kwargs == {"send_kwargs": {"broadcast": False}}
+        assert kwargs == {"send_kwargs": {"broadcast": False}, "data_dir": None}  # the door's folder (#5015)
         return (lambda: calls.append("startup stop")) if command == "/panic" else None
 
     assert server_control.request_panic(None, text, startup_owner_command=startup, evidence=evidence) is accepted
