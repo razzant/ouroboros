@@ -966,22 +966,26 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
     return note
 
 
-def _assisted_update_pays() -> bool:
-    """Whether the reached global limit refuses an assisted update: an actor it starts needs paid admission. Each asks
-    the one question (``usage_admission``), its tariff read on this request's thread: the resolver (a root task opening
-    on Main), then each API seat of its commit-review wave, which has no packet yet: its route's size-free zero tariff
-    and its model's cash decide (the wave's numeric estimate only discloses); session rows ride subscriptions. An
-    unknown price pays, an unreadable ledger raises; every send meets its reservation."""
+def _assisted_update_pays() -> bool | None:
+    """Whether the reached global limit refuses an assisted update: True when an actor it starts pays, None when its
+    ledger cannot be read (no spent budget). Each asks the one question (``usage_admission``) on this request's thread:
+    the resolver (a root task opening on Main), then each API seat of its commit-review wave, which has no packet yet:
+    its route's size-free zero tariff and its model's cash decide (the wave's numeric estimate only discloses); session
+    rows ride subscriptions. An unknown price pays; a roster that cannot be read is no money answer: it raises."""
     from ouroboros.tools.review_admission import managed_update_wave_inputs
+    from ouroboros.usage_accounting import UsageAccountingError
     from ouroboros.usage_admission import global_limit_refusals, needs_paid_admission
     from supervisor import state
 
-    if needs_paid_admission({"metadata": {}}, root=state.DRIVE_ROOT):
-        return True
-    wave = managed_update_wave_inputs()
-    seats = {slot: (model, local, tier, False) for slot, model, local, tier in zip(
-        wave["slot_ids"], wave["models"], wave["use_local"], wave["processing_preferences"])}
-    return bool(seats) and any(global_limit_refusals(seats, root=state.DRIVE_ROOT, read="fetch").values())
+    try:
+        if needs_paid_admission({"metadata": {}}, root=state.DRIVE_ROOT):
+            return True
+        wave = managed_update_wave_inputs()
+        seats = {slot: (model, local, tier, False) for slot, model, local, tier in zip(
+            wave["slot_ids"], wave["models"], wave["use_local"], wave["processing_preferences"])}
+        return bool(seats) and any(global_limit_refusals(seats, root=state.DRIVE_ROOT, read="fetch").values())
+    except UsageAccountingError:
+        return None
 
 
 def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
@@ -1018,22 +1022,17 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
              **({"stash_note": note} if note else {})},
             status_code=409,
         )
-    try:  # a money read that fails, here or in the one question at a reached limit, is the authority's answer
+    try:  # Main's money read; one that fails, as an actor's unreadable ledger (None), is no spent budget
         remaining = budget_remaining(load_state() or {}, strict=True)
-        pays = remaining <= 0 and _assisted_update_pays()
     except Exception:
+        remaining = None
+    pays = None if remaining is None else remaining <= 0 and _assisted_update_pays()  # a roster error raises
+    if pays is not False:  # True: an actor pays at the reached limit; None: the budget authority is unavailable
         note = _unwind_stashed_update(tx, "assisted_admission_failed")
         _respawn_workers_after_failed_update()
         return JSONResponse(
-            {"error": "Assisted update cannot start because model budget authority is unavailable.",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
-    if pays:
-        note = _unwind_stashed_update(tx, "assisted_admission_failed")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "Assisted update needs model budget to review local changes; nothing was changed.",
+            {"error": "Assisted update needs model budget to review local changes; nothing was changed." if pays
+             else "Assisted update cannot start because model budget authority is unavailable.",
              **({"stash_note": note} if note else {})},
             status_code=409,
         )

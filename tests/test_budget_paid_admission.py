@@ -974,6 +974,64 @@ def test_the_update_door_refuses_a_seat_free_only_below_a_band_its_packet_may_re
     assert managed_update_wave_estimate(0.0)["estimated_wave_usd"] == 0.0 and len(tariffs.reads) == 1
 
 
+@pytest.mark.parametrize("case", ["free", "paid", "unreadable-before-a-tariff", "unreadable-after-a-fetched-zero",
+                                  "roster"])
+def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_apart(data_root, monkeypatch,
+                                                                                      tariffs, case):
+    """B (#5062): at the reached limit the update door keeps three outcomes apart. A seat's ledger read that fails (a
+    real SQLite hold, before any tariff or after a fetched zero) is the existing 'budget authority is unavailable'
+    409; a paid seat is 'needs model budget'; both unwind the stash. A roster the review pool rejects is no money
+    answer: it leaves the door as its own error, for the update's error path. A free seat goes on."""
+    import contextlib
+    import json
+    import supervisor.git_ops as git_ops
+    from ouroboros import pricing, usage_admission, usage_store
+    from ouroboros.gateway import control
+    from tests.test_usage_projection_contention import _held_exclusive
+
+    class Admitted(Exception):
+        pass
+
+    _at_the_update_door(data_root, monkeypatch)
+    route = ({"kind": "agent_session", "target_id": "off", "credential_profile_id": "p"} if case == "roster" else
+             {"kind": "api_model", "target_id": "vendor/paid-model" if case == "paid" else "vendor/free-model"})
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True, "route": route}]}))
+    unwound = []
+    monkeypatch.setattr(control, "_unwind_stashed_update", lambda _tx, context: unwound.append(context) or "")
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    for module in (usage_admission, usage_store):  # every ledger wait this door may meet, scaled
+        monkeypatch.setattr(module, "USAGE_LOCK_TIMEOUT_SEC", 0.3)
+    plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
+    tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
+    with contextlib.ExitStack() as held:
+        holding, decide, fetch = [], usage_admission._deciding_read, pricing._fetch_live_rows
+
+        def hold_once():
+            if not holding:
+                holding.append(held.enter_context(_held_exclusive(data_root)))
+
+        if case == "unreadable-before-a-tariff":  # held from just after Main's deciding read
+            monkeypatch.setattr(usage_admission, "_deciding_read",
+                                lambda root, decision: (decide(root, decision), hold_once())[0])
+        elif case == "unreadable-after-a-fetched-zero":  # held from just after the seat's catalog read
+            monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: (fetch(*args), hold_once())[0])
+        if case == "free":
+            with pytest.raises(Admitted):  # past the money door: on to the rescue snapshot
+                control._start_assisted_merge_fenced(plan, tx)
+        elif case == "roster":
+            with pytest.raises(ValueError, match="concrete harness route"):  # not money: the update's own error path
+                control._start_assisted_merge_fenced(plan, tx)
+        else:
+            response = control._start_assisted_merge_fenced(plan, tx)
+            said = "needs model budget" if case == "paid" else "budget authority is unavailable"
+            assert response.status_code == 409 and said in json.loads(response.body)["error"]
+    assert unwound == ([] if case in ("free", "roster") else ["assisted_admission_failed"])
+    assert len(tariffs.reads) == (0 if case in ("roster", "unreadable-before-a-tariff") else 1)
+
+
 @pytest.mark.parametrize("budget, model, admitted, reads", [
     ("1", "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
     ("1", "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused
