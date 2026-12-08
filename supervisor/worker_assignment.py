@@ -968,8 +968,8 @@ def _assign_before_capacity():
                     _pool().send_with_budget(
                         int(st["owner_chat_id"]),
                         "🚫 Model budget reached. Queued tasks that need paid model calls are paused before "
-                        "dispatch; subscription and local work continues. Raising the limit does not resume "
-                        "them automatically: Resume continues each one.",
+                        "dispatch; work whose next call can still run free continues. Raising the limit does not "
+                        "resume them automatically: Resume continues each one.",
                         role="system", system_type="budget_notice")
                 queue.persist_queue_snapshot(reason="budget_paused_before_dispatch")
             # Selection still runs (and repairs stale grants); capacity upkeep stays possible at zero money.
