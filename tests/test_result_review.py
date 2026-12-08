@@ -187,7 +187,8 @@ def test_required_review_retains_exact_subject_of_named_artifact(tmp_path, monke
 
 
 def test_subject_paths_distinguish_literal_spelling_and_keep_authored_text(tmp_path):
-    from ouroboros.result_material import _contents_section, answer_text
+    from ouroboros.result_excerpts import contents_section
+    from ouroboros.result_material import answer_text
 
     readable = tmp_path / "ordinary.txt"
     contents = r"Source spells \udcff literally; 雪."
@@ -196,7 +197,7 @@ def test_subject_paths_distinguish_literal_spelling_and_keep_authored_text(tmp_p
     rows = [{"path": name, "retained": str(readable), "kind": "artifact", "size": len(contents.encode("utf-8")),
              "sha256": "digest"} for name in names]
     reply = r"My spelling is \udcff."
-    text = answer_text(reply=reply, produced={"files": rows, "contents_section": _contents_section(rows, 1000)},
+    text = answer_text(reply=reply, produced={"files": rows, "contents_section": contents_section(rows, 1000)},
                        verification="none")
     text.encode("utf-8")
     labels = [r'"/report-\udcff.txt"', names[1], names[2]]
@@ -1741,17 +1742,26 @@ def test_a_stale_capture_never_hides_a_rewritten_original_and_a_large_file_keeps
     item = listed()[("data.bin", "workspace change")]
     assert "retained_gap" not in item and hashlib.sha256(pathlib.Path(item["retained"]).read_bytes()).hexdigest() == item["sha256"]
     (ctx.workspace_root / "latin.txt").write_bytes("caf\u00e9 cr\u00e8me\n".encode("latin-1"))
-    contents = produced_material(ctx)["contents_section"]
-    assert f"### {ctx.workspace_root.resolve() / 'latin.txt'} (not shown: not UTF-8 text" in contents
-    assert "caf" not in contents.split("latin.txt", 1)[1].split("###", 1)[0], "no bytes silently dropped as exact"
+    from ouroboros.result_material import answer_text
+
+    produced = produced_material(ctx)
+    contents, lines = produced["contents_section"], {pathlib.Path(line.split(" (", 1)[0][2:]).name: line for line in
+                                                     answer_text(reply="", produced=produced, verification="none")
+                                                     .splitlines() if line.startswith("- ")}
+    assert "; not text, no excerpt; exact copy: " in lines["latin.txt"], "not UTF-8: said on its own line"
+    assert "latin.txt" not in contents and "caf" not in contents, "no bytes silently dropped as exact"
+    # 0x01 bytes hold no NUL and decode as UTF-8: text by the excerpt reader's own limits, excerpted, its line plain.
+    assert "no excerpt" not in lines["data.bin"]
+    assert f"### {ctx.workspace_root.resolve() / 'data.bin'} (its first " in contents
 
 
-def test_an_excerpt_says_the_true_cut_and_files_past_the_spent_budget_are_named_unread(tmp_path):
+def test_an_excerpt_says_the_true_cut_and_a_spent_budget_is_one_sentence(tmp_path):
     """Opus, 8 Nov 2026: a text file with no line break in its read (one-line JSON, minified code), only CR breaks,
     or a first line longer than its share shows a bounded prefix cut on a character boundary and says so, never
-    "budget is spent" with the budget unused. Once the budget is spent, the remaining files are named without being
-    read; a file that is not UTF-8 stays a named gap."""
-    from ouroboros.result_material import _contents_section
+    "budget is spent" with the budget unused. K14: only text copies share the budget; a copy that is not UTF-8 text,
+    or cannot be read, is marked on its row for its own line; once the budget is spent one sentence says so and names
+    no file again (the inventory above names every file)."""
+    from ouroboros.result_excerpts import contents_section
 
     def retained(name, data, live=True):
         path = tmp_path / name
@@ -1763,20 +1773,83 @@ def test_an_excerpt_says_the_true_cut_and_files_past_the_spent_budget_are_named_
     cr_only = retained("cr.txt", b"first\rsecond\r" + b"x" * 70000)
     whole = retained("whole.txt", b"alpha\nbeta\n")
     latin = retained("latin.txt", "café\n".encode("latin-1") * 10)
-    section = _contents_section([one_line, cr_only, whole, latin], 6000)
+    section = contents_section([one_line, cr_only, whole, latin], 6000)
     assert "budget is spent" not in section, section[:400]
-    head, rest = section.split("### /work/one.json (its first 1500 characters shown; the rest is in its retained copy)\n")
-    assert rest.split("\n", 2)[1] == ('{"key": "' + "é" * 40000)[:1500], "an exact prefix on a character boundary"
+    head, rest = section.split("### /work/one.json (its first 2000 characters shown; the rest is in its retained copy)\n")
+    assert rest.split("\n", 2)[1] == ('{"key": "' + "é" * 40000)[:2000], "an exact prefix on a character boundary"
     assert "### /work/cr.txt (its first 2 lines shown; the rest is in its retained copy)" in section
     assert "### /work/whole.txt (the whole file shown)" in section
-    assert "### /work/latin.txt (not shown: not UTF-8 text; it is in its retained copy)" in section
+    assert latin["not_text"] == "" and "latin.txt" not in section, "not UTF-8: its own line's fact, of no named kind"
 
     lines = retained("lines.txt", ("z" * 99 + "\n").encode("utf-8") * 200)
-    ghost = retained("never-read.txt", b"0123456789", live=False)  # a read would fail and drop it unnamed
-    spent = _contents_section([lines, ghost], 1000)
+    ghost = retained("never-read.txt", b"0123456789", live=False)  # its read fails: its own line names that
+    later = retained("later.txt", b"never excerpted\n")
+    spent = contents_section([lines, ghost, later], 1000)
     assert "### /work/lines.txt (its first 10 lines shown; the rest is in its retained copy)" in spent
-    assert spent.endswith("Not shown: this packet's excerpt budget is spent; each is in its retained copy above: "
-                          "/work/never-read.txt")
+    assert ghost["unread"] == "FileNotFoundError" and "never-read" not in spent and "later" not in spent
+    assert spent.endswith("A text file above without an excerpt here was not excerpted: the excerpt budget is spent; "
+                          "its retained copy holds it.")
+
+
+def test_each_retained_copy_says_once_on_its_own_line_whether_it_is_text(tmp_path):
+    """K14 W4: text or not is the excerpt reader's own limit (a NUL or a failed UTF-8 decode), never a signature, and
+    what a file that is not text is comes from its first bytes, never its name. A PNG, a compressed PDF, a deck, an
+    MP4 and a WAV each say "not text: <kind>, no excerpt" on their own line and have no excerpt; a UTF-8 CSV that
+    begins "BM25" (BMP's two letters), a textual PDF, 0x01 bytes and an empty file stay text and are excerpted; Latin-1
+    is not text of no named kind; an unreadable copy says so. Only the text files share the budget, in any order and at
+    a zero budget; hundreds of text files past a spent budget are not named again."""
+    import io
+    import zipfile
+
+    from PIL import Image
+
+    from ouroboros.result_excerpts import contents_section
+    from ouroboros.result_material import answer_text
+    from tests.test_tool_usability_slice import _write_pdf
+
+    def _row(name, data, live=True):
+        path = tmp_path / name
+        if live:
+            path.write_bytes(data)
+        return {"path": f"/work/{name}", "retained": str(path), "kind": "written file", "size": len(data),
+                "sha256": "digest"}
+
+    png, deck = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (8, 8), "#284576").save(png, format="PNG")
+    with zipfile.ZipFile(deck, "w") as archive:
+        archive.writestr("ppt/slides/slide1.xml", "<p:sld><a:t>Quarter results</a:t></p:sld>")
+    kinds = {"cover.png": (png.getvalue(), "a PNG image"),
+             "report.pdf": (_write_pdf(tmp_path / "r.pdf", ["Alpha"], binary=True).read_bytes(), "a PDF"),
+             "deck.pptx": (deck.getvalue(), "a ZIP archive"),
+             "clip.mp4": (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x00" * 32, "an MP4 video"),
+             "voice.wav": (b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00", "a WAV sound file")}
+    texts = {"scores.csv": b"BM25 scores,rank\nbm25,1\n", "plain.pdf": _write_pdf(tmp_path / "p.pdf", ["Beta"]).read_bytes(),
+             "control.bin": b"\x01" * 64, "empty.txt": b""}
+    rows = [_row(name, data) for name, (data, _kind) in kinds.items()]
+    rows[1:1] = [_row(name, data) for name, data in texts.items()]  # text among the binaries
+    rows += [_row("latin.txt", "café\n".encode("latin-1")), _row("gone.txt", b"lost", live=False)]
+    section = contents_section(rows, 6000)
+    text = answer_text(reply="", produced={"files": rows, "contents_section": section}, verification="none")
+    line = {row["path"]: next(said for said in text.splitlines() if said.startswith(f"- {row['path']} (")) for row in rows}
+    for name, (_data, kind) in kinds.items():
+        assert f"; not text: {kind}, no excerpt; exact copy: " in line[f"/work/{name}"], line[f"/work/{name}"]
+        assert f"### /work/{name} " not in section
+    for name in texts:
+        assert "no excerpt" not in line[f"/work/{name}"] and f"### /work/{name} (the whole file shown)" in section
+    assert "; not text, no excerpt; exact copy: " in line["/work/latin.txt"] and "latin.txt" not in section
+    assert "; its copy could not be read (FileNotFoundError), no excerpt; exact copy: " in line["/work/gone.txt"]
+
+    big = [_row(f"big{index}.txt", ("y" * 99 + "\n").encode() * 100) for index in (1, 2)]
+    shared = contents_section([big[0], _row("a.png", png.getvalue()), big[1], _row("b.png", png.getvalue())], 4000)
+    assert "### /work/big1.txt (its first 20 lines shown;" in shared, "the two text files alone share the 4000"
+    zero = [_row("z.txt", b"zeta\n"), _row("z.png", png.getvalue())]
+    assert contents_section(zero, 0).endswith("the excerpt budget is spent; its retained copy holds it.")
+    assert zero[1]["not_text"] == "a PNG image" and "not_text" not in zero[0], "a zero budget still says what is text"
+    many = [_row(f"page{index:03}.js", ("x" * 500 + "\n").encode()) for index in range(300)]
+    pages = contents_section(many, 16_000)
+    named = [row["path"] for row in many if row["path"] in pages]
+    assert 0 < len(named) < 40 and all(pages.count(path) == 1 for path in named), len(named)
+    assert pages.endswith("its retained copy holds it."), "no second list of the files past the budget"
 
 
 def test_every_delivery_says_why_its_result_was_not_reviewed(tmp_path, monkeypatch):

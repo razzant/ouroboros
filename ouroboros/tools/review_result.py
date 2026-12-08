@@ -96,7 +96,9 @@ def result_contract_words() -> Tuple[list, list, list]:
 
     heads = [_brief_head(goal=words, scope=words, review_rebuttal=words, rubric="⟨rubric⟩") for words in ("⟨words⟩", "")]
     produced = {"files": [{"path": "⟨path⟩", "kind": "⟨kind⟩", "sha256": "⟨sha⟩", "size": 1, **branch} for branch in (
-                    {"retained": "⟨copy⟩"}, {"retained_gap": "⟨why⟩"}, {"link": "⟨link text⟩"})],
+                    {"retained": "⟨copy⟩"}, {"retained_gap": "⟨why⟩"}, {"link": "⟨link text⟩"},
+                    *({"retained": "⟨copy⟩", **fact} for fact in ({"not_text": "⟨byte kind⟩"}, {"not_text": ""},
+                                                                    {"unread": "⟨error⟩"})))],
                 "issues": ["⟨issue⟩"], "effects": [{"tool": "⟨tool⟩", "receipt": "⟨receipt⟩", "host_notes": ["⟨note⟩"]}],
                 "words_section": "⟨source words⟩", "contents_section": "⟨excerpts⟩"}
     own = [RESULT_CHECKLIST_SECTION, *heads, _SUBJECT_HEAD, *_ASK_WORDS.values(), *readings_words_material(),
