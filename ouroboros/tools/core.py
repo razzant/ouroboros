@@ -1181,14 +1181,13 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 break
         if truncated or files_capped or deadline_hit:
             break
-    if not work and not truncated and not files_capped and not deadline_hit:
-        vf, vt, vc, vd = append_fallback_virtual_matches(
+    if not work and not truncated and not files_capped and not deadline_hit:  # so the saved sources' three facts are the answer's
+        vf, truncated, files_capped, deadline_hit = append_fallback_virtual_matches(
             matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
             regex=bool(regex), include=include, max_results=max_results,
             path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops, logical_root=vroot,
         )
         files_searched += vf
-        truncated, files_capped, deadline_hit = truncated or vt, files_capped or vc, deadline_hit or vd
 
     # A deadline cutoff means even a "no matches" may be INCOMPLETE (parity with the rg
     # path's deadline signal) — never let a timed-out fallback read as authoritative empty.
