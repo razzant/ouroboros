@@ -201,6 +201,7 @@ def test_the_lower_pin_warning_says_what_the_restarts_start_runs_from_the_engine
         "binary_sha256": "0" * 64}), encoding="utf-8")
     monkeypatch.setattr(platform, "node_distribution_platform", lambda: "linux-x64")
     monkeypatch.setattr(platform, "embedded_node_candidates", lambda base: [pathlib.Path(base) / "node-standalone/bin/node"])
+    monkeypatch.setattr(platform, "bundled_resource_bases", lambda: [])  # no app bundle's Node beside the generation
     monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: None)
     for name in ("run", "Popen"):
         monkeypatch.setattr(subprocess, name, lambda *_a, **_k: pytest.fail("the preview runs no process"))

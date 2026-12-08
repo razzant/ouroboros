@@ -13,18 +13,22 @@ normal-mode handshake of this installation's own engine home writes it (``claude
 ``read_owned_gateway``, the end of ``ensure_owned_gateway``), an explicit binary's too when its identity is typed: it
 did serve this data. Never a ``recovery_only`` answer, an attach-only home, an isolated review or a foreign home.
 Forward only: a file that is absent or malformed, a lower held release, or the same release under another build is
-replaced; a lower observed release never. The unchanged case costs one ``stat`` (``utils.json_snapshot``, which is
-also the only memo: another process's write, a restored backup or a deleted file is seen by the next handshake);
-anything else reads the bytes under the JSON lock, where a file that cannot be read, or carries a newer stamp, keeps
-its bytes. A failed write is logged and never fails the gateway call; the next handshake tries again.
+replaced; a lower observed release never, except this checkout's own pin build (release and build) serving normally
+below the record, which proves the data's floor is at or below the pin: the record was stale (a restored backup, a
+hand-repaired or reset engine store) and follows it down. The unchanged case, and a record a newer writer stamped,
+cost one ``stat`` (``utils.json_snapshot``, which is also the only memo: another process's write, a restored backup or
+a deleted file is seen by the next handshake); anything else reads the bytes under the JSON lock, where a file that
+cannot be read, or carries a newer stamp, keeps its bytes. A failed write is logged and never fails the gateway call;
+the next handshake tries again.
 
 ``select_daemon_runtime`` is the cold start (``OwnedClaudexorDaemon.ensure_running``): ``OUROBOROS_CLAUDEXOR_BIN``,
 set at all, is the override; no pin, the external binary; a pin strictly below the recorded release of the same
 protocol major starts that build's kept tree ``state/cx/<version>-<sha12>`` when it verifies now (a plain directory,
 its metadata, its preserved Node, its own ``--probe`` and that probe's heap arguments), with no ``ensure`` and no
-download; anything else is the pin. The record never refuses a spawn: it only adds a candidate, and the engine stays
-the judge (a restored backup or a hand-repaired home can leave the record above the real floor). ``kept_cli_command``
-is the same tree's CLI, found from files alone, for that build's graceful stop.
+download; anything else is the pin. Beside a live engine below the pin it is the pin's ``ensure`` alone, which stages
+that pin; no kept build is probed. The record never refuses a spawn: it only adds a candidate, and the engine stays the
+judge (a restored backup or a hand-repaired home can leave the record above the real floor). ``kept_cli_command`` is
+the same tree's CLI, found from files alone, for that build's graceful stop.
 
 ``engine_standing`` is the passive answer the surfaces read after the pin went back (Accounts through
 ``accounts_view``, the mind's runtime facts, the Restart Claudexor preview, the remote installer's refusal): the
@@ -70,11 +74,16 @@ def _valid(raw: Any) -> Optional[Dict[str, Any]]:
 
 
 def _supersedes(observed: Dict[str, Any], held: Dict[str, Any]) -> bool:
-    """Whether ``observed`` replaces ``held``: a higher release, or the same release under another build."""
-    from ouroboros.claudexor_runtime import release_below
+    """Whether ``observed`` replaces ``held``: a higher release, the same release under another build, or a lower one
+    that is exactly this checkout's pin build (its normal service proves the floor is at or below the pin)."""
+    from ouroboros.claudexor_runtime import get_runtime_manager, release_below
 
-    return release_below(held["version"], observed["version"]) or (
-        held["version"] == observed["version"] and held["build_sha"] != observed["build_sha"])
+    if held["version"] == observed["version"]:
+        return held["build_sha"] != observed["build_sha"]
+    if release_below(held["version"], observed["version"]):
+        return True
+    pin = getattr(get_runtime_manager(), "pin", None)
+    return pin is not None and (observed["version"], observed["build_sha"]) == (pin.version, pin.build_sha)
 
 
 def read_served(*, strict: bool = False) -> Optional[Dict[str, Any]]:
@@ -95,9 +104,9 @@ def record_served(body: Any) -> None:
     try:
         from ouroboros.claudexor_daemon import _handshake_serving_mode, verify_owned_home
         from ouroboros.config import CLAUDEXOR_PROTOCOL_MAJOR
-        from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
+        from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY, read_schema_version
         from ouroboros.review_run_isolation import attach_home, run_cap_from_env
-        from ouroboros.utils import utc_now_iso
+        from ouroboros.utils import json_snapshot, utc_now_iso
 
         engine = body.get("engine") if isinstance(body, dict) else None
         if not isinstance(engine, dict) or _handshake_serving_mode(body) == "recovery_only":
@@ -106,7 +115,10 @@ def record_served(body: Any) -> None:
                            "protocol_major": body.get("protocolMajor"), "recorded_at": utc_now_iso()})
         if observed is None or observed["protocol_major"] != CLAUDEXOR_PROTOCOL_MAJOR:
             return
-        held = read_served()
+        document = json_snapshot(served_path())
+        if read_schema_version(document) > _SCHEMA:
+            return  # a newer writer's record keeps its bytes: seen in the snapshot, no lock
+        held = _valid(document)
         if held is not None and not _supersedes(observed, held):
             return  # this build or a higher release is already recorded: one stat, no lock
         if attach_home() is not None or run_cap_from_env() is not None or verify_owned_home():
@@ -158,10 +170,11 @@ class SelectedRuntime:
     build_sha: str = ""
 
 
-def select_daemon_runtime(runtime_manager: Any) -> SelectedRuntime:
+def select_daemon_runtime(runtime_manager: Any, *, cold_start: bool = True) -> SelectedRuntime:
     """The next spawn's runtime (module docstring). ``runtime_manager.ensure()`` keeps preparing every source but the
     kept build, and its typed refusal propagates as before; a kept build that does not verify is logged once and the
-    pin starts."""
+    pin starts. The kept build is a cold start's: beside a live engine below the pin (``cold_start`` false) this is the
+    pin's ``ensure`` alone, which stages that pin, and no kept build is read or probed."""
     from ouroboros.claudexor_runtime import ClaudexorRuntimeError, _explicit_binary, release_below
 
     if any(_explicit_binary()):  # set, valid or not: the override runs or its own refusal stands
@@ -169,7 +182,7 @@ def select_daemon_runtime(runtime_manager: Any) -> SelectedRuntime:
     pin = getattr(runtime_manager, "pin", None)
     if pin is None:  # unpublished or unreadable: the external binary, or the pin's own error
         return SelectedRuntime(runtime_manager.ensure(), "external")
-    record = read_served()
+    record = read_served() if cold_start else None
     if (record is not None and release_below(pin.version, record["version"])
             and record["protocol_major"] == getattr(pin, "protocol_major", None)):
         try:
@@ -222,18 +235,22 @@ def _kept_daemon_command(runtime_manager: Any, record: Dict[str, Any]) -> List[s
 
 
 def _kept_node(node_version: str) -> str:
-    """A managed Node generation of ``node_version`` for this platform, by its record and executable file alone (no
-    probe): the copy ``_resolve_preserved_node`` prefers, unchecked; ``""`` when none."""
+    """The Node a kept build of ``node_version`` starts on, looked for where ``_resolve_preserved_node`` looks, in its
+    order (this platform's managed generations by their record, then the app's bundled Node), from files alone: nothing
+    is run, so its version, like the whole copy, is checked only when it starts; ``""`` when none is here."""
     from ouroboros.claudexor_node_seed import node_record
     from ouroboros.claudexor_runtime import _NODE_META_FILENAME, _NODE_META_SCHEMA_VERSION, ClaudexorRuntimeManager
-    from ouroboros.platform_layer import embedded_node_candidates, node_distribution_platform
+    from ouroboros.platform_layer import bundled_resource_bases, embedded_node_candidates, node_distribution_platform
 
-    platform_key = node_distribution_platform()
+    platform_key, candidates = node_distribution_platform(), []
     for root in ClaudexorRuntimeManager._node_roots(node_version, platform_key) if platform_key else []:
         record = node_record(root / _NODE_META_FILENAME, (1, _NODE_META_SCHEMA_VERSION))
-        candidate = embedded_node_candidates(root)[0]
+        if (record.get("version"), record.get("platform")) == (node_version, platform_key):
+            candidates.append(embedded_node_candidates(root)[0])
+    candidates += [node for base in bundled_resource_bases() for node in embedded_node_candidates(base)]
+    for candidate in candidates:
         try:
-            if record.get("version") == node_version and record.get("platform") == platform_key and candidate.is_file():
+            if candidate.is_file():
                 return str(candidate)
         except OSError:
             continue
@@ -281,7 +298,7 @@ def engine_standing() -> Dict[str, Any]:
     """Where this computer's engine stands against this checkout's pin, from files alone: ``record`` (the served record
     or None), ``pin`` (its release, ``""`` without one), ``relation`` of the pin to the record (``at_or_above``;
     ``below``; ``major_differs``: below it under another protocol major; ``unknown``: no record or no pin), ``copy``
-    (the record's exact kept tree and a Node generation for it are here; checked only when it starts) and
+    (the record's exact kept tree and a Node to start it on are here, ``_kept_node``; checked only when it starts) and
     ``next_start``, what the next cold start runs: ``override`` (``OUROBOROS_CLAUDEXOR_BIN``), ``preserved`` (that copy)
     or ``pin``."""
     from ouroboros.claudexor_runtime import _explicit_binary, get_runtime_manager, release_below

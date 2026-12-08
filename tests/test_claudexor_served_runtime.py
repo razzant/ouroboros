@@ -252,12 +252,22 @@ def test_a_record_that_cannot_be_read_under_the_lock_keeps_its_bytes(home, monke
     assert _held(home) == ("6.6.5", "e")
 
 
-def test_a_newer_stamp_is_left_intact(home):
+def test_a_newer_stamp_is_left_intact_and_costs_no_lock(home, monkeypatch):
+    """A record a newer writer stamped keeps its bytes, under the lock (a write that raced the snapshot) and, seen in the
+    snapshot, without taking the lock on every handshake (Fable rvd1 N2)."""
+    import ouroboros.utils as utils
+
     path = home / served.SERVED_ENGINE_FILE
     newer = json.dumps({"_schema_version": 2, "version": "6.6.3", "build_sha": "c" * 40, "protocol_major": 3,
                         "recorded_at": "2026-12-01T00:00:00+00:00", "added_later": True})
     path.write_text(newer, encoding="utf-8")
-    served.record_served(_body(version="6.6.9", sha="f" * 40))
+    observed = served._valid({"_schema_version": 1, "version": "6.6.9", "build_sha": "f" * 40, "protocol_major": 3,
+                              "recorded_at": "2026-12-09T00:00:00+00:00"})
+    served._merge(path, observed)
+    assert path.read_text(encoding="utf-8") == newer
+    monkeypatch.setattr(utils, "json_update_lock", lambda *_a, **_k: pytest.fail("a newer stamp takes no lock"))
+    for _ in range(3):
+        served.record_served(_body(version="6.6.9", sha="f" * 40))
     assert path.read_text(encoding="utf-8") == newer and served.read_served() is None
 
 
@@ -571,11 +581,25 @@ def test_a_live_engine_above_the_pin_is_attached_without_preparing_the_lower_pin
     assert world.ensures == [] and world.fetched == [] and world.spawned == []
 
 
-def test_a_live_engine_below_a_forward_pin_still_stages_it(world, monkeypatch):
-    (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+@pytest.mark.parametrize("record", [False, True], ids=["no record", "record above the pin"])
+def test_a_live_engine_below_a_forward_pin_still_stages_it(world, monkeypatch, record):
+    """6.6.2 answers under the pin 6.6.3: the attach runs the pin's ``ensure`` as the base did, also when a record of
+    6.6.4 (a backup overlay) sits above both (Astra rvd1 should-fix 7): the kept build is a cold start's only, so it
+    is never probed on an attach."""
+    real_run, probed = subprocess.run, []
+
+    def counted(argv, **kwargs):
+        if argv[-1] == "--probe":
+            probed.append(argv[1])
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counted)
+    if not record:
+        (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
     _serving(world, monkeypatch, "6.6.2", "c" * 40)
     assert world.daemon.ensure_running() is world.endpoint  # its preparation failed: the live engine stays
     assert world.ensures == [1] and world.fetched == ["claudexor-6.6.3.tar.gz"]
+    assert probed == [] and world.spawned == [] and (served.read_served() is not None) is record
 
 
 @pytest.mark.parametrize("home_kind", ["owned", "attached"])
@@ -600,6 +624,50 @@ def test_the_wake_never_prepares_a_lower_pin_beside_a_newer_engine(world, monkey
     monkeypatch.setattr(accounts, "_status_payload", lambda **_kw: {"daemon": {"state": "running"}})
     assert asyncio.run(accounts.api_claudexor_wake(object())).status_code == 200
     assert world.ensures == [] and world.fetched == [] and world.spawned == []
+
+
+def test_a_kept_build_on_the_apps_bundled_node_alone_is_one_answer_for_start_standing_and_stop(world, monkeypatch):
+    """No managed Node generation, only the app's bundled Node (a seed that failed), Astra should-fix 5 and Fable N1:
+    the start runs the kept build on it, and the standing and the stop's CLI find that Node where the start looks, in
+    its order, from files alone; without it nothing is kept, all three agree again."""
+    import ouroboros.platform_layer as platform
+
+    world.node.unlink()  # its generation's record stays; the executable is gone
+    monkeypatch.delenv("OUROBOROS_PINNED_NODE_CARRIED", raising=False)
+    shipped = world.data / "shipped"
+    shipped_node = shipped / "node-standalone" / "bin" / "node"
+    shipped_node.parent.mkdir(parents=True)
+    shipped_node.write_bytes(b"node")
+    monkeypatch.setattr(platform, "bundled_resource_bases", lambda: [shipped])
+    selected = served.select_daemon_runtime(world.runtime)
+    assert (selected.source, selected.command[0]) == ("preserved", str(shipped_node.resolve()))
+    _passive(monkeypatch)
+    standing = served.engine_standing()
+    assert (standing["copy"], standing["next_start"]) == (True, "preserved")
+    assert served.kept_cli_command(KEPT_VERSION, KEPT_BUILD) == [str(shipped_node), str(world.tree / "dist/claudexor.js")]
+    shipped_node.unlink()
+    assert served.engine_standing()["next_start"] == "pin" and served.kept_cli_command(KEPT_VERSION, KEPT_BUILD) == []
+
+
+@pytest.mark.parametrize("case", ["pin_normal", "pin_recovery_only", "pin_release_other_build", "lower_release"])
+def test_only_the_pins_own_normal_service_lowers_a_stale_record(world, monkeypatch, case):
+    """Record 6.6.4, pin 6.6.3 (Fable rvd1 N3): the pin's own build answering in normal mode proves this data's floor is
+    at or below the pin, so the record follows it down and nothing says the pin cannot start; the pin in recovery
+    only, the pin's release under another build, or a lower release prove nothing and leave the record."""
+    from ouroboros import context_runtime_facts, engine_pin_policy
+
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: True)
+    pin_build = world.pin.build_sha
+    served.record_served({"pin_normal": _body(version=PIN_VERSION, sha=pin_build),
+                          "pin_recovery_only": _body(version=PIN_VERSION, sha=pin_build, servingMode="recovery_only"),
+                          "pin_release_other_build": _body(version=PIN_VERSION, sha="e" * 40),
+                          "lower_release": _body(version="6.6.2", sha="e" * 40)}[case])
+    lowered = case == "pin_normal"
+    record = served.read_served()
+    assert (record["version"], record["build_sha"]) == ((PIN_VERSION, pin_build) if lowered else (KEPT_VERSION, KEPT_BUILD))
+    assert (served.engine_standing()["relation"] == "at_or_above") is lowered
+    line = context_runtime_facts._engine_pin_line()
+    assert (line == "") is lowered and (lowered or "6.6.3" in line)
 
 
 def _stopping(world, monkeypatch, version, build):

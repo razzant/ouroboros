@@ -291,8 +291,8 @@ def kept_build_witness(manager, children, served, store):
     it. This process's pin then goes back below it (a lower release of the same protocol major, another build and
     archive name, no tree or archive here; both fetchers refuse): the stopped status says the kept build is ready, a
     cold start runs that exact tree on the same store, a warm attach and retention leave no lower tree and keep the
-    kept one, its own CLI stops it with a confirmed receipt, and without the record the start follows the pin into its
-    download refusal. The pin and the fetchers are restored."""
+    kept one, its own CLI stops it with a confirmed receipt, nothing asked a fetcher until then, and without the record
+    the start follows the pin into its download refusal. The pin and the fetchers are restored."""
     import dataclasses
 
     from ouroboros import claudexor_runtime as runtime
@@ -319,7 +319,10 @@ def kept_build_witness(manager, children, served, store):
     require(not (root / lower.install_name).exists() and not (root / 'cache' / lower.archive_name).exists(),
             'lower_pin_already_here', pin=lower.install_name)
 
+    fetched = []  # every fetch the going-back steps asked for: none until the record is removed
+
     def refuse(*_args, **_kwargs):
+        fetched.append(1)
         raise runtime.ClaudexorRuntimeError('runtime_download_failed', 'the smoke downloads no lower release')
 
     runtime_manager._pin, runtime.fetch_runtime_archive, runtime.fetch_node_archive = lower, refuse, refuse
@@ -357,6 +360,7 @@ def kept_build_witness(manager, children, served, store):
         finally:
             del manager._request_operator_stop
         started.wait(timeout=20)
+        require(not fetched, 'lower_pin_fetched', attempts=len(fetched))  # a swallowed fetch leaves no tree either
         served_path().unlink()
         try:
             ensure_owned_gateway().close()

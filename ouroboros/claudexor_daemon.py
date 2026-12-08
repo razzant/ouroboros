@@ -759,7 +759,7 @@ class OwnedClaudexorDaemon:
         if state == "foreign_daemon" and detail:
             log.warning("owned-daemon startup leaves the foreign responder untouched: %s", detail)
         try:
-            selected = served_runtime.select_daemon_runtime(runtime_manager)
+            selected = served_runtime.select_daemon_runtime(runtime_manager, cold_start=endpoint is None)
         except ClaudexorRuntimeError as exc:
             self._check_start_generation(generation)
             if endpoint is not None:
