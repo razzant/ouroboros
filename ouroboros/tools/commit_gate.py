@@ -258,6 +258,12 @@ def commit_review_contract_material(own: Sequence[str] = (), *, packet: Optional
     if any(writable):
         for row, access in zip(rows, writable):
             row.append(access)
+    # Where a session seat runs (``remote_engines``) changes its brief and what it can open; the column appears only
+    # when some row names a remote engine, so every all-owned panel keeps its exact bytes.
+    engines = [str(engine or "") for engine in (row_plan.get("engines") or [])]
+    if any(engines):
+        for row, engine in zip(rows, engines):
+            row.append(engine)
     if any(row_plan.get("additional") or []):
         for row, extra in zip(rows, row_plan["additional"]):
             row.append({"additional": bool(extra)})

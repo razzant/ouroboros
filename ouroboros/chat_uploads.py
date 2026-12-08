@@ -139,6 +139,12 @@ _DOCUMENT_LABELS = {".md": "text/markdown", ".markdown": "text/markdown",
                     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
 
 
+def bmp_header(head: bytes) -> bool:
+    """Whether ``head`` opens a BMP: ``BM`` and a whole DIB header size field that a bitmap declares (text may begin
+    with ``BM``, and a field cut short by the end of the bytes reads as a smaller number)."""
+    return len(head) >= 18 and head[:2] == b"BM" and int.from_bytes(head[14:18], "little") in {12, 40, 52, 56, 108, 124}
+
+
 def _iso_bmff(head: bytes, ext: str) -> Optional[Tuple[str, str]]:
     size = int.from_bytes(head[0:4], "big")
     major = head[8:12]
@@ -182,7 +188,7 @@ def detect_media(head: bytes, name: str) -> Tuple[str, str]:
     detected: Optional[Tuple[str, str]] = None
     if head[:4] == b"RIFF" and head[8:12] in {b"WEBP", b"WAVE"}:
         detected = ("image/webp", "image") if head[8:12] == b"WEBP" else ("audio/wav", "audio")
-    elif head[:2] == b"BM" and ext == ".bmp" and int.from_bytes(head[14:18], "little") in {12, 40, 52, 56, 108, 124}:
+    elif ext == ".bmp" and bmp_header(head):
         detected = "image/bmp", "image"
     elif head[4:8] == b"ftyp":
         detected = _iso_bmff(head, ext)

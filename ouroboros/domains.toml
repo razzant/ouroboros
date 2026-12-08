@@ -837,6 +837,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/review_state.py" = "D06"
 "ouroboros/review_words.py" = "D06"
 "ouroboros/result_material.py" = "D06"  # what a task produced for its result review, with exact retained copies
+"ouroboros/result_excerpts.py" = "D06"  # a packet seat's excerpts of those copies; a non-text or unread copy's own line
 "ouroboros/review_history.py" = "D06"
 "ouroboros/review_history_brief.py" = "D06"  # the prior-rounds section every review brief carries
 "ouroboros/review_history_view.py" = "D03"
@@ -1633,6 +1634,7 @@ lazy_only = [
   "D13->D07",
   "D13->D08",
   "D13->D09",
+  "D13->D11",
   "D13->D14",
   "D13->D16",
   "D14->D01",

@@ -15,7 +15,6 @@ symbolic link is listed as itself, by its exact link text, never as what it poin
 
 from __future__ import annotations
 
-import codecs
 import contextlib
 import hashlib
 import json
@@ -27,10 +26,10 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import work_domain
+from ouroboros.result_excerpts import classify_copies, contents_section, no_excerpt
 from ouroboros.utils import json_dumps_utf8, path_for_prose
 
 RESULT_WORDS_SOURCE = "the produced files named above by path and content hash"
-_EXCERPT_FLOOR, _EXCERPT_TOTAL = 1200, 16_000
 _WRITE_ROOTS, _CAPTURED_ROOTS = ("active_workspace", "system_repo"), ("user_files", "deliverables")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DIRECTORY_OUTPUT_KINDS = frozenset({"process_output_directory", "process_output_directory_manifest"})
@@ -846,17 +845,18 @@ def produced_material(ctx: Any) -> Dict[str, Any]:
     out["effects"] = _declared_effects(ctx, root, task_id, out["issues"])
     for item in out["files"]:  # a link's whole content is its link text, named in its line
         item.update({} if {"link", "retained", "retained_gap"} & set(item) else _retained_copy(root, task_id, item))
-    if any(item.get("retained") for item in out["files"]) and (contents := _contents_section(
-            out["files"], min(_EXCERPT_TOTAL, _result_words_budget() - len(out.get("words_section") or "")))):
+    if (texts := classify_copies(out["files"])) and (contents := contents_section(
+            texts, _result_words_budget() - len(out.get("words_section") or ""))):
         out["contents_section"] = contents
     return out
 
 
 def answer_text(*, reply: str, produced: Dict[str, Any], verification: str) -> str:
-    """The answer half of a result subject (reply, production, verification); its digest is the subject's ``tree_sha``."""
+    """The answer half of a result subject (reply, production, verification); its digest is the subject's ``tree_sha``.
+    A retained copy that is not text, or could not be read, says so on its own line (``result_excerpts``)."""
     files = [f"- {path_for_prose(item['path'])} ({item['kind']}; sha256 {item['sha256']}; {item['size']} bytes; "
              + (f"symbolic link, its exact link text {item['link']})" if "link" in item else
-                f"exact copy: {path_for_prose(item['retained'])})" if item.get("retained") else
+                f"{no_excerpt(item)}exact copy: {path_for_prose(item['retained'])})" if item.get("retained") else
                 f"no exact copy: {path_for_prose(str(item.get('retained_gap') or 'not retained'))})")
              for item in produced.get("files") or []]
     effects = [f"- effect declared by {item['tool']}: {item['receipt']}"
@@ -873,52 +873,6 @@ def answer_text(*, reply: str, produced: Dict[str, Any], verification: str) -> s
         *([produced["contents_section"], ""] if produced.get("contents_section") else []),
         "## Host-attested verification", "", verification, "",
     ])
-
-
-def _contents_section(files: List[Dict[str, Any]], budget: int) -> str:
-    """Bounded exact excerpts of retained text copies for a packet seat (whole lines, else whole characters); cuts named."""
-    candidates = [item for item in files if item.get("retained")]
-    blocks, unread = ["## Excerpts of the produced files", "",
-                      "Exact bytes from each file's retained copy, its first lines within this packet's budget."], []
-    remaining = max(0, int(budget))
-    for position, item in enumerate(candidates):
-        label = path_for_prose(item["path"])
-        share = min(remaining, max(_EXCERPT_FLOOR, remaining // (len(candidates) - position)))
-        if share <= 0:
-            unread.append(label)
-            continue
-        head = b"\0"
-        with contextlib.suppress(OSError):
-            with open(item["retained"], "rb") as handle:
-                head = handle.read(share * 4 + 4)
-        if b"\0" in head:
-            continue
-        whole = len(head) >= int(item.get("size") or 0)
-        try:
-            text = codecs.getincrementaldecoder("utf-8")().decode(head, final=whole)
-        except UnicodeDecodeError:
-            blocks += ["", f"### {label} (not shown: not UTF-8 text; it is in its retained copy)"]
-            continue
-        lines = text.splitlines(keepends=True)
-        if not whole and lines and lines[-1].splitlines()[0] == lines[-1]:
-            lines.pop()
-        shown, used = [], 0
-        for line in lines:
-            if used + len(line) > share:
-                break
-            shown.append(line)
-            used += len(line)
-        excerpt = "".join(shown) or text[:share]
-        remaining -= len(excerpt)
-        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", excerpt)), default=0))
-        omitted = ("the whole file shown" if whole and excerpt == text else
-                   f"its first {len(shown)} lines shown; the rest is in its retained copy" if shown else
-                   f"its first {len(excerpt)} characters shown; the rest is in its retained copy")
-        blocks += ["", f"### {label} ({omitted})"] + ([fence, excerpt.rstrip("\n"), fence] if excerpt else [])
-    if unread:
-        blocks += ["", "Not shown: this packet's excerpt budget is spent; each is in its retained copy above: "
-                   + ", ".join(unread)]
-    return "\n".join(blocks) if len(blocks) > 3 else ""
 
 
 def _result_words_budget() -> int:

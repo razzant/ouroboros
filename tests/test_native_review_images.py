@@ -394,6 +394,264 @@ def test_dispatched_transport_failure_never_claims_visual_inspection(tmp_path, s
     assert facts["native_transcript_chars"] == native._wire_size(llm.calls[1]["messages"], llm.calls[1]["tools"])
 
 
+# --- K14: the readers a native seat is pointed at are the seat's own ------------------------------------------------
+
+def _tool_replies(call):
+    return {m["tool_call_id"]: str(m["content"]) for m in call["messages"] if m["role"] == "tool"}
+
+
+@pytest.mark.parametrize("vision_route", [True, False])
+def test_a_change_review_seat_holds_the_text_readers_on_any_route(tmp_path, monkeypatch, vision_route):
+    """One inspection set for every native surface: a change review's seat is offered the PDF and ZIP readers beside
+    view_image, on an image-incapable route too, and reads with them; their registered alias (ocr_pdf) is offered to
+    no seat, and enable_tools stays withheld."""
+    from tests.test_tool_usability_slice import _write_pdf
+
+    monkeypatch.setattr("ouroboros.vision_routing.supports_vision", lambda *a, **kw: vision_route)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_pdf(repo / "spec.pdf", ["Spec text"], binary=True)
+    llm = _ScriptedLLM([{"tool_calls": [_tool_call("extract_pdf_text", {"path": "spec.pdf"}, "pdf"),
+                                        _tool_call("ocr_pdf", {"path": "spec.pdf"}, "alias"),
+                                        _tool_call("enable_tools", {"tools": "run_script"}, "load")]},
+                        {"content": _VERDICT}])
+    assert native.NativeToolRoundReviewExecutor(_assignment(repo, llm), llm=llm).execute().raw_text == _VERDICT
+    offered = {tool["function"]["name"] for tool in llm.calls[0]["tools"]}
+    assert {"read_file", "view_image", "extract_pdf_text", "read_archive", "extract_video_frames"} <= offered
+    assert not offered & {"ocr_pdf", "enable_tools"}
+    replies = _tool_replies(llm.calls[1])
+    assert "Spec text" in replies["pdf"]
+    assert replies["alias"].startswith("⚠️") and replies["load"].startswith("⚠️"), replies
+
+
+def test_the_inspection_registry_never_withholds_a_held_reader_through_its_alias(tmp_path):
+    """The seam of the disabled set (``inspection_registry``): the dispatch guard withholds ocr_pdf and
+    extract_pdf_text together, so the set keeps a held reader's registered alias out of disabled_tools. Both ways:
+    the held reader dispatches, and the same context with the alias withheld refuses it; tools outside the set stay
+    withheld."""
+    from tests.test_tool_usability_slice import _write_pdf
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_pdf(repo / "spec.pdf", ["Spec text"], binary=True)
+    registry, ctx, _schemas = native.inspection_registry(str(repo), str(tmp_path))
+    disabled = ctx.task_contract["disabled_tools"]
+    assert "ocr_pdf" not in disabled and "enable_tools" in disabled
+    assert "Spec text" in registry.execute("extract_pdf_text", {"path": "spec.pdf"})
+    assert registry.execute("enable_tools", {"tools": "run_script"}).startswith("⚠️")
+    ctx.task_contract = {**ctx.task_contract, "disabled_tools": [*disabled, "ocr_pdf"]}
+    assert "Spec text" not in registry.execute("extract_pdf_text", {"path": "spec.pdf"})
+
+
+def test_a_result_seat_reads_produced_pdf_and_deck_text_from_their_exact_copies(tmp_path, monkeypatch, screenshot):
+    """A real result review (``review_change(subject="result")``: parts ["result"] through the common fan-out to a
+    native api seat). The seat reads a two-page PDF (a text page and one without a text layer) and a deck's slide
+    member from their retained copies; the empty page is stated with its number and no tool; read_file on each copy
+    names the reader the seat holds, never enable_tools, which nothing sent to the seat names."""
+    import zipfile
+
+    from ouroboros.tools import review as review_mod
+    from ouroboros.tools.review_change import run_review_change
+    from ouroboros.tools.review_result import produced_material
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+    from tests.test_review_change_end_to_end import _foreign_project
+    from tests.test_tool_usability_slice import _write_pdf
+
+    ctx, _project = _foreign_project(tmp_path, monkeypatch)
+    set_review_pool(monkeypatch, pool_roster(pool_seat("t1", "openai/fake-reviewer", delivery="native")))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    deck = io.BytesIO()
+    with zipfile.ZipFile(deck, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("ppt/slides/slide1.xml", "<p:sld><a:t>Quarter results: 42</a:t></p:sld>")
+    pdf = _write_pdf(tmp_path / "report.pdf", ["Revenue grew 42 percent", ""], binary=True).read_bytes()
+    for name, data in (("report.pdf", pdf), ("deck.pptx", deck.getvalue()), ("cover.png", screenshot)):
+        store_task_artifact_bytes(ctx.drive_root, ctx.task_id, name, data)
+    copies = {pathlib.Path(row["path"]).name: row["retained"] for row in produced_material(ctx)["files"]}
+    assert sorted(copies) == ["cover.png", "deck.pptx", "report.pdf"]
+    reviewer = _ScriptedLLM([
+        {"tool_calls": [_tool_call("extract_pdf_text", {"path": copies["report.pdf"]}, "pdf"),
+                        _tool_call("read_archive", {"path": copies["deck.pptx"], "member": "ppt/slides/slide1.xml"},
+                                   "slide"),
+                        *(_tool_call("read_file", {"path": copy}, f"raw {name}") for name, copy in copies.items())]},
+        {"content": "[]"}])
+    monkeypatch.setattr(review_mod, "LLMClient", lambda *_a, **_k: reviewer)
+    outcome = run_review_change(ctx, subject="result", answer="The report, the deck and its cover are ready.")
+    assert outcome["aggregate"] == "PASS" and len(reviewer.calls) == 2, outcome
+    offered = {tool["function"]["name"] for tool in reviewer.calls[0]["tools"]}
+    assert {"extract_pdf_text", "read_archive", "view_image"} <= offered and not offered & {"ocr_pdf", "enable_tools"}
+    replies = _tool_replies(reviewer.calls[1])
+    assert "Revenue grew 42 percent" in replies["pdf"]
+    assert ("- 1 page(s) 2: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), so their "
+            "content was not read") in replies["pdf"].splitlines()
+    assert not any(door in replies["pdf"] for door in ("view_image", "vlm_query", "render"))
+    assert "Quarter results: 42" in replies["slide"]
+    assert "(it is a PDF); extract_pdf_text(path=" in replies["raw report.pdf"]
+    assert "(it is a ZIP archive); read_archive(" in replies["raw deck.pptx"]
+    assert "(it is a PNG image); view_image(path=" in replies["raw cover.png"]
+    sent = json.dumps([[m for m in call["messages"] if m["role"] != "assistant"] for call in reviewer.calls]
+                      + [reviewer.calls[0]["tools"]], ensure_ascii=False)
+    assert "enable_tools" not in sent
+
+
+def test_a_view_the_author_declares_reaches_a_native_reviewer_from_its_retained_copy(tmp_path, monkeypatch):
+    """K14 W6, the road with the product's ordinary tools: a view of the result the author looked at reaches reviewers
+    only as a produced file. Written in the task's scratch and declared by run_script's outputs=[...], it is listed by
+    produced_material with a retained copy, and a native episode opens that copy with view_image; an undeclared
+    scratch file beside it is not listed."""
+    from ouroboros.tools.review_result import produced_material
+    from tests._fake_home_registry import _registry_under_fake_home
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
+    registry, _repo, data, _desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    registry._ctx.task_id = "t-native"
+    view = io.BytesIO()
+    Image.new("RGB", (48, 24), (200, 30, 30)).save(view, format="PNG")
+    script = ("from pathlib import Path\n"
+              f"Path('view.png').write_bytes(bytes.fromhex({view.getvalue().hex()!r}))\n"
+              f"Path('draft.png').write_bytes(bytes.fromhex({view.getvalue().hex()!r}))\n")
+    ran = registry.execute("run_script", {"script": script, "cwd": "task_drive", "outputs": ["view.png"]})
+    assert "exit_code=0" in ran, ran
+    rows = {pathlib.Path(row["path"]).name: row for row in produced_material(registry._ctx)["files"]}
+    assert "draft.png" not in rows and rows["view.png"].get("retained"), rows
+    executor, llm = _executor(tmp_path, rows["view.png"]["retained"], data=data)
+    result = executor.execute()
+    assert _receipt(result)["delivered"], _receipt(result)
+    assert base64.b64decode(_parts(llm.calls[1])[0]["image_url"]["url"].split(",", 1)[1]) == view.getvalue()
+
+
+def test_a_native_seat_cuts_frames_into_its_own_scratch_never_the_reviewed_tasks_store(tmp_path, monkeypatch):
+    """K14 amendment (the frame cutter joins the native set): in a result review's episode configuration (its data
+    root the reviewed task's), the seat's frames land in the episode's own scratch, view_image opens one there, the
+    reviewed task's deliverables list none of them, and the scratch is gone when the episode ends. An author's call,
+    with no episode scratch on its context, still keeps its frames under artifact_store/video_frames."""
+    from ouroboros.artifacts import collect_task_artifact_records
+    from ouroboros.tool_access import resource_root_path
+    from ouroboros.tools import media
+    from ouroboros.tools.review_result import produced_material
+
+    data = tmp_path / "data"
+    (tmp_path / "repo").mkdir()
+    store_task_artifact_bytes(data, "t-native", "clip.mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00" + b"\x00" * 64)
+    author = ToolContext(repo_dir=tmp_path / "repo", drive_root=data, budget_drive_root=str(data), task_id="t-native")
+    clip = next(row["retained"] for row in produced_material(author)["files"] if row["path"].endswith("clip.mp4"))
+    still = io.BytesIO()
+    Image.new("RGB", (64, 36), (30, 90, 200)).save(still, format="JPEG")
+
+    def ffmpeg(cmd, **_kwargs):  # an installed ffmpeg's effect: the one still frame it was asked for
+        pathlib.Path(cmd[-1]).write_bytes(still.getvalue())
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", ffmpeg)
+
+    class FrameReviewer(_ScriptedLLM):
+        def chat(self, **kwargs):
+            if len(self.calls) == 1:  # look at the frame the first round cut, at the path its reply names
+                self.script[0] = {"tool_calls": [_tool_call(
+                    "view_image", {"path": _tool_replies(kwargs)["cut"].splitlines()[1]}, "look")]}
+            return super().chat(**kwargs)
+
+    llm = FrameReviewer([{"tool_calls": [_tool_call("extract_video_frames", {"path": clip, "timestamps": "0"}, "cut")]},
+                         None, {"content": _VERDICT}])
+    executor, _ = _executor(tmp_path, clip, llm=llm, data=data)
+    result = executor.execute()
+    shot = pathlib.Path(_tool_replies(llm.calls[1])["cut"].splitlines()[1])
+    scratch = shot.parent.parent.parent
+    assert shot.parent.parent.name == "video_frames" and scratch.name.startswith("ouro-native-review-"), shot
+    assert _receipt(result)["delivered"] and _receipt(result)["source_sha256"] == hashlib.sha256(still.getvalue()).hexdigest()
+    assert not scratch.exists(), "the episode removes its own scratch, frames included"
+    assert not [row for row in collect_task_artifact_records(data, "t-native") if "video_frames" in json.dumps(row)]
+    assert scratch.resolve() not in vision._allowed_file_roots(author), "only an episode's own context admits it"
+    authored = pathlib.Path(media._extract_video_frames(author, clip, timestamps="0").splitlines()[1])
+    assert authored.parent.parent == (resource_root_path(author, "artifact_store") / "video_frames").resolve()
+    assert [row for row in collect_task_artifact_records(data, "t-native") if "video_frames" in json.dumps(row)]
+
+
+@pytest.mark.parametrize("settles", ["while_the_episode_runs", "during_its_removal"])
+def test_an_abandoned_frame_call_leaves_no_scratch_behind_its_episode(tmp_path, monkeypatch, settles):
+    """Astra r2: a frame call abandoned at its bound can still write after the episode's removal listed the scratch
+    and before its last rmdir. A worker that finishes after its episode ended removes that scratch itself, before its
+    call settles (Astra r3: nothing that waits for settled work may see it done first); one that finishes while the
+    episode still runs leaves the scratch, and its frame, to the episode's own removal."""
+    import os
+    import shutil
+
+    from ouroboros import model_wait
+    from ouroboros.tools import media
+
+    started, resume, settled, roots, futures = threading.Event(), threading.Event(), threading.Event(), [], []
+    resolve, wait, remove, rmtree = media._resolve_local_file, model_wait.future_result, os.rmdir, shutil.rmtree
+    test_thread, workers, worker_removals = threading.current_thread(), [], []
+
+    def resolving(ctx, *args, **kwargs):  # the worker is inside the cut, before its frame folder, until released
+        roots.append(pathlib.Path(ctx.task_metadata["native_episode_scratch"]))
+        workers.append(threading.current_thread())
+        started.set()
+        assert resume.wait(20)
+        return resolve(ctx, *args, **kwargs)
+
+    def bound(future, timeout):  # the cut outlives its bound: the episode walks away from its running worker
+        if futures or threading.current_thread() is not test_thread:
+            return wait(future, timeout)
+        futures.append(future)
+        assert started.wait(20)
+        raise TimeoutError("fixture bound")
+
+    def release():  # a done-callback: it fires once the worker's own removal, if any, has run
+        futures[0].add_done_callback(lambda _: settled.set())
+        resume.set()
+        assert settled.wait(20)
+
+    def rmdir(path, *args, **kwargs):  # the removal has listed the scratch; the worker writes before this rmdir
+        if settles == "during_its_removal" and roots and pathlib.Path(path) == roots[0] and not resume.is_set():
+            release()
+        return remove(path, *args, **kwargs)
+
+    def removing(path, *args, **kwargs):  # the worker's own removal runs before its call settles
+        if workers and threading.current_thread() is workers[0]:
+            worker_removals.append(futures[0].done())
+        return rmtree(path, *args, **kwargs)
+
+    def ffmpeg(cmd, **_kwargs):
+        pathlib.Path(cmd[-1]).write_bytes(b"frame")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    seen = []
+
+    class Reviewer(_ScriptedLLM):
+        def chat(self, **kwargs):
+            if len(self.calls) == 1 and settles == "while_the_episode_runs":
+                release()
+                seen.extend(roots[0].glob("video_frames/*/*.jpg"))
+            return super().chat(**kwargs)
+
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr(media, "_resolve_local_file", resolving)
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", ffmpeg)
+    monkeypatch.setattr(model_wait, "future_result", bound)
+    monkeypatch.setattr(os, "rmdir", rmdir)
+    monkeypatch.setattr(shutil, "rmtree", removing)
+    clip = tmp_path / "repo" / "clip.mp4"
+    clip.parent.mkdir()
+    clip.write_bytes(b"clip")
+    llm = Reviewer([{"tool_calls": [_tool_call("extract_video_frames", {"path": str(clip), "timestamps": "0"}, "cut")]},
+                    {"content": _VERDICT}])
+    executor, _ = _executor(tmp_path, clip, llm=llm)
+    try:
+        result = executor.execute()
+    finally:
+        resume.set()
+        if futures:
+            futures[0].result(timeout=20)
+    assert result.usage["native_source_gap"] == "native_tool_abandoned" and settled.is_set()
+    if settles == "while_the_episode_runs":
+        assert len(seen) == 1, "a worker settling while its episode runs leaves the scratch and its frame"
+    assert not roots[0].exists(), "a finished episode leaves no scratch, a late frame included"
+    assert worker_removals == ([False] if settles == "during_its_removal" else []), worker_removals
+
+
 # --- The author's frames (review_frames) on the tool-round and packet routes. ---
 
 def _authored(tmp_path, data, frames, task_id="t-native"):
