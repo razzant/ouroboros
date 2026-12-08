@@ -10,11 +10,10 @@ from ouroboros.subagent_history import record_session_execution, record_task_exe
 from ouroboros.task_results import load_task_result, write_task_result
 from tests import test_stream_timeout_repeat as stream
 
-wire_env = stream.wire_env
+wire_env, sleeps = stream.wire_env, stream.sleeps
 
 
 def test_api_history_selects_original_identity_and_observed_call_accounts(tmp_path):
-    from ouroboros.utils import append_jsonl
     from ouroboros import store
     from ouroboros.swarm_receipt_sources import _usage
     from ouroboros.usage_store import hold
@@ -23,12 +22,11 @@ def test_api_history_selects_original_identity_and_observed_call_accounts(tmp_pa
         "route": {"kind": "api_model", "target_id": "test/model", "credential_profile_id": "chosen"}}}
     call = {"llm_call_id": "call-one", "model": "test/model", "requested_profile": "chosen",
             "usable_solve_response": True, "response_ref": {"call_id": "response"}, "ts": "2026-10-22T00:01:00Z",
-            "observed_route": {"credentialProfileId": "served", "model": "served/model"}}
+            "observed_route": {"credentialProfileId": "served", "model": "served/model"},
+            "ledger_attempt_ids": ["attempt"], "physical_attempt_id": "attempt"}
     with hold(tmp_path) as txn:
         txn.write({"attempt_id": "attempt", "kind": "external_unmetered", "state": "settled",
                    "task_id": "root", "root_task_id": "root", "cost_usd": None, "provider": "test"})
-    append_jsonl(tmp_path / "logs/events.jsonl", {"type": "llm_round", "llm_call_id": "call-one",
-        "task_id": "root", "ledger_attempt_ids": ["attempt"], "physical_attempt_id": "attempt"})
     record_task_execution(task, {"llm_call_refs": [call, {**call, "llm_call_id": "other", "model": "fallback"}]}, drive_root=tmp_path)
     maintenance.run_job(tmp_path, "subagent_metrics")
     row = metrics.read(tmp_path, "worker")["rows"][0]
@@ -42,31 +40,51 @@ def test_api_history_selects_original_identity_and_observed_call_accounts(tmp_pa
     assert usage[0]["observed_route"]["credentialProfileId"] == "served"
 
 
-@pytest.mark.parametrize("late", [False, True])
-def test_api_duration_samples_use_ledger_stamps_not_late_receipt_time(tmp_path, late):
+def _ledger(root, attempt, steps):
     from ouroboros.usage_store import hold
-    from ouroboros.utils import append_jsonl
 
     previous = None
+    for state, seconds, extra in steps:
+        with hold(root) as txn:
+            previous = txn.write({"attempt_id": attempt, "kind": "attempt", "state": state,
+                "task_id": "task", "root_task_id": "task", "ts": f"2026-10-22T00:00:{seconds}Z", **extra}, previous)
+
+
+@pytest.mark.parametrize("case", ["settled", "late", "retried", "unnamed"])
+def test_api_duration_samples_use_the_calls_own_ledger_stamps(tmp_path, case):
+    """The call reference names its attempts, so a child whose rounds are journaled only on its own drive is
+    measured at the budget root: a retried call sums its attempts, a late receipt and a call that names none
+    stay unknown, never a partial sum. No journal row joins them."""
+    from ouroboros import store
+
+    late = case == "late"
     steps = [("reserved", "00", {}), ("dispatched", "02", {})]
     if late:
         steps.append(("unresolved", "05", {}))
-    steps.append(("settled", "30" if late else "07", {"settle_reason": "late_receipt"} if late else {}))
-    for state, seconds, extra in steps:
-        with hold(tmp_path) as txn:
-            previous = txn.write({"attempt_id": "physical", "kind": "attempt", "state": state,
-                "task_id": "task", "root_task_id": "task", "ts": f"2026-10-22T00:00:{seconds}Z", **extra}, previous)
-    append_jsonl(tmp_path / "logs/events.jsonl", {"type": "llm_round", "llm_call_id": "call",
-        "task_id": "task", "ledger_attempt_ids": ["physical"], "physical_attempt_id": "physical"})
+    _ledger(tmp_path, "physical", [*steps, ("settled", "30" if late else "07",
+                                            {"settle_reason": "late_receipt"} if late else {})])
+    attempts = ["physical"]
+    if case == "retried":
+        _ledger(tmp_path, "retry", [("reserved", "08", {}), ("dispatched", "09", {}), ("settled", "12", {})])
+        attempts.append("retry")
     task = {"id": "task", "configured_subagent": {"selected_subagent_id": "worker",
         "route": {"kind": "api_model", "target_id": "test/model"}}}
-    record_task_execution(task, {"llm_call_refs": [{"llm_call_id": "call", "model": "test/model",
-        "usable_solve_response": True, "response_ref": {"call_id": "response"}}]}, drive_root=tmp_path)
+    call = {"llm_call_id": "call", "model": "test/model", "usable_solve_response": True,
+            "response_ref": {"call_id": "response"}}
+    if case != "unnamed":
+        call.update(ledger_attempt_ids=attempts, physical_attempt_id=attempts[-1])
+    record_task_execution(task, {"llm_call_refs": [call]}, drive_root=tmp_path)
     maintenance.run_job(tmp_path, "subagent_metrics")
     row = metrics.read(tmp_path, "worker")["rows"][0]
-    assert row["duration_samples"] == ({"count": 0, "sum_sec": 0} if late else {"count": 1, "sum_sec": 5})
-    assert row["queue"]["fact"]["sum_sec"] == 2
-    assert row["duration_basis"] == "sum_of_physical_dispatch_to_settlement_seconds"
+    assert row["duration_samples"] == {"settled": {"count": 1, "sum_sec": 5}, "retried": {"count": 1, "sum_sec": 8}}.get(
+        case, {"count": 0, "sum_sec": 0})
+    assert (row["queue"].get("fact") or {}).get("sum_sec") == {"unnamed": None, "retried": 3}.get(case, 2)
+    with store.open_store(tmp_path, write=False) as txn:
+        producer = txn.get_row(metrics.PRODUCERS, "call:call")
+    assert producer["actor"].get("usage_ref") == (None if case == "unnamed" else
+                                                  {"ledger_attempt_ids": attempts, "observed_attempt_id": attempts[-1]})
+    if case != "unnamed":
+        assert row["duration_basis"] == "sum_of_physical_dispatch_to_settlement_seconds"
 
 
 @pytest.mark.parametrize("received", [True, False])
@@ -92,6 +110,25 @@ def test_real_api_error_producer_separates_received_output_from_usability(wire_e
     assert producer["answer_received"] is expected and producer["usable_solve_response"] is False
     row = metrics.read(wire_env, "worker")["rows"][0]
     assert row["answer_received"] == int(received) and row["no_answer"] == 0
+
+
+def test_real_call_references_carry_their_own_ledger_attempts(wire_env, sleeps):
+    """Both writers of a call reference (the error and the answer) name the attempts their measurement reads."""
+    from ouroboros import store
+
+    usage = {}
+    stream.round_call(stream.WireLLM(stream.timeout_wire(), stream.ok_wire()), wire_env, usage)
+    failed, answered = usage["llm_call_refs"]
+    first, second = dict.fromkeys(row["attempt_id"] for row in stream.attempts(wire_env))
+    assert (failed["ledger_attempt_ids"], failed["physical_attempt_id"]) == ([first], first)
+    assert (answered["ledger_attempt_ids"], answered["physical_attempt_id"]) == ([second], second)
+    task = {"id": stream.CHILD, "configured_subagent": {"selected_subagent_id": "worker",
+        "route": {"kind": "api_model", "target_id": stream.MODEL}}}
+    record_task_execution(task, usage, drive_root=wire_env)
+    maintenance.run_job(wire_env, "subagent_metrics")
+    with store.open_store(wire_env, write=False) as txn:
+        refs = [txn.get_row(metrics.PRODUCERS, "call:" + call["llm_call_id"])["actor"]["usage_ref"] for call in usage["llm_call_refs"]]
+    assert refs == [{"ledger_attempt_ids": [attempt], "observed_attempt_id": attempt} for attempt in (first, second)]
 
 
 @pytest.mark.parametrize("received", [False, None])

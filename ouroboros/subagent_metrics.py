@@ -22,7 +22,6 @@ log = logging.getLogger(__name__)
 EVENT = "subagent_measurement"
 CURSOR = "subagent_metrics_cursor"
 PRODUCERS = "subagent_metric_producers"
-CALLS = "subagent_metric_call_sources"
 COUNTS = ("dispatched", "terminal", "answer_received", "usable_verdict", "no_answer", "pending", "interrupted")
 
 
@@ -105,8 +104,6 @@ def _projection(root, events):
             addresses.add((PRODUCERS, str(event["producer_id"])))
             if event.get("row_id"):
                 addresses.add(_group(event))
-            if (event.get("actor") or {}).get("kind") == "api_call":
-                addresses.add((CALLS, event["producer_id"].removeprefix("call:")))
     with store.open_store(root, write=False) as txn:
         values = {address: txn.get_row(*address) for address in addresses}
     updates, observed, tasks = {}, set(), set()
@@ -115,25 +112,19 @@ def _projection(root, events):
         values[address] = updates[address] = value
 
     for event in events:
-        if event.get("type") in {"llm_round", "llm_api_error"} and event.get("llm_call_id"):
-            put((CALLS, str(event["llm_call_id"])), {key: event[key] for key in
-                ("llm_call_id", "task_id", "ledger_attempt_ids", "physical_attempt_id") if key in event})
-            continue
         if event.get("type") != EVENT:
             continue
         event = copy.deepcopy(event)
-        actor = event.get("actor") or {}
-        if actor.get("kind") == "api_call":
-            from ouroboros.subagent_metric_events import _call_evidence
-            call_id = event["producer_id"].removeprefix("call:")
-            call = values.get((CALLS, call_id)) or {}
-            if call.get("ledger_attempt_ids"):
-                actor["usage_ref"] = {"ledger_attempt_ids": call["ledger_attempt_ids"],
-                                      "observed_attempt_id": call.get("physical_attempt_id")}
-                event.update(_call_evidence(root, call_id, refs=call))
         producer = str(event["producer_id"])
         observed.add(producer)
         previous = values.get((PRODUCERS, producer))
+        actor = event.get("actor") or {}
+        if actor.get("kind") == "api_call":
+            # A call names its own ledger attempts; an older line without them keeps the stored row's (as ``publish``).
+            from ouroboros.subagent_metric_events import _call_evidence
+            if ((previous or {}).get("actor") or {}).get("usage_ref"):
+                actor.setdefault("usage_ref", copy.deepcopy(previous["actor"]["usage_ref"]))
+            event.update(_call_evidence(root, actor.get("usage_ref")))
         if previous == event or previous and previous.get("terminal") is True and event.get("terminal") is False:
             continue
         if previous and _group(previous) != _group(event):

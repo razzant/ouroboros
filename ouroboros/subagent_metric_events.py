@@ -5,17 +5,14 @@ import pathlib
 from ouroboros.subagent_metrics import publish
 
 
-def _call_evidence(root, call_id, *, refs=None):
-    """Addressed ledger stamps, never prices, inferred execution time or a log scan."""
-    from ouroboros import store, usage_store
-    from ouroboros.subagent_metrics import CALLS
+def _call_evidence(root, usage_ref):
+    """Addressed ledger stamps of the call's own attempts (``usage_ref``), never prices, inferred execution time
+    or a log scan; a call that names no attempts stays unknown."""
+    from ouroboros import usage_store
     from ouroboros.swarm_receipt import instant
 
     try:
-        if refs is None:
-            with store.open_store(root, write=False) as txn:
-                refs = txn.get_row(CALLS, call_id) or {}
-        ids = refs.get("ledger_attempt_ids") or []
+        ids = (usage_ref or {}).get("ledger_attempt_ids") or []
         if not ids:
             return {}
         with usage_store.read(root, allow_stale=True) as txn:
@@ -58,6 +55,8 @@ def task_execution(root, task, usage):
         call_id = call.get("llm_call_id")
         if not call_id:
             continue
+        attempts = list(call.get("ledger_attempt_ids") or ())
+        usage_ref = {"ledger_attempt_ids": attempts, "observed_attempt_id": call.get("physical_attempt_id")} if attempts else None
         failure = call.get("failure_code")
         received = call.get("model_output_received")
         if not isinstance(received, bool):
@@ -71,11 +70,12 @@ def task_execution(root, task, usage):
             "interrupted": failure == "interrupted", "duration_sec": call.get("duration_sec"),
             "queue": call.get("queue"), "quota": {"failure_code": failure, "reset_at": call.get("reset_at")}
                 if failure else None, "nanny_billing": task.get("supervisor_route"),
-            **_call_evidence(root, call_id),
+            **_call_evidence(root, usage_ref),
             "source_refs": [call.get("response_ref") or {"task_id": task.get("id"), "call_id": call_id}],
             "actor": {"id": "call:" + call_id, "task_id": task.get("id"), "kind": "api_call",
                       "observed_route": dict(call.get("observed_route") or {}), "requested_profile": call.get("requested_profile"),
-                      "start": call.get("started_at"), "end": call.get("ts") if terminal else None, "terminal": terminal}})
+                      "start": call.get("started_at"), "end": call.get("ts") if terminal else None, "terminal": terminal,
+                      **({"usage_ref": usage_ref} if usage_ref else {})}})
 
 
 def session_execution(root, custody, summary, identity, observed):

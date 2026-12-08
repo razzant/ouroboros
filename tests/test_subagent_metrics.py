@@ -91,6 +91,32 @@ def test_same_producer_cannot_change_its_execution_identity(tmp_path):
     assert facts["rows"][0]["row_identity"] == event()["row_identity"]
 
 
+def test_model_rounds_write_no_rows_and_an_older_call_line_keeps_the_stored_attempts(tmp_path):
+    """The fold keeps nothing per model call: a suffix of rounds and errors changes no row, and a replayed line of
+    a call measured before its reference named its attempts takes them from the stored producer."""
+    from ouroboros import store
+
+    usage_ref = {"ledger_attempt_ids": ["first", "second"], "observed_attempt_id": "second"}
+    call = event("call:c", purpose="execution", task_id="task",
+                 actor={"id": "call:c", "task_id": "task", "kind": "api_call", "usage_ref": usage_ref})
+    metrics.publish(tmp_path, call)
+
+    def rows():
+        with store.open_store(tmp_path, write=False) as txn:
+            return txn.conn.execute("SELECT set_name, id, facts FROM obligations ORDER BY set_name, id").fetchall()
+
+    before = [tuple(found) for found in rows()]
+    assert json.loads(dict(((name, key), facts) for name, key, facts in before)[
+        (metrics.PRODUCERS, "call:c")])["actor"]["usage_ref"] == usage_ref
+    older = {**call, "type": metrics.EVENT, "actor": {key: value for key, value in call["actor"].items() if key != "usage_ref"}}
+    for line in ({"type": "llm_round", "llm_call_id": "c", "task_id": "task", "ledger_attempt_ids": ["second"],
+                  "physical_attempt_id": "second"},
+                 {"type": "llm_api_error", "llm_call_id": "c", "task_id": "task", "ledger_attempt_ids": ["first"]}, older):
+        append_jsonl(tmp_path / "logs/events.jsonl", line)
+    assert metrics.catch_up(tmp_path)
+    assert [tuple(found) for found in rows()] == before
+
+
 def test_cursor_recovers_missed_publication_rotation_and_passive_reads(tmp_path, monkeypatch):
     from ouroboros import swarm_rollup
     metrics.publish(tmp_path, event())
