@@ -431,8 +431,9 @@ frame folds onto one RUNNING/direct activity record and disappears with that rec
 without persistence.
 
 `owner_model.admit` writes `metadata.lead` and task-document `owner_model` under the queue lock and mirrors only route
-metadata keys (`lead`, `model_role`, `processing`, `started_recipient`) onto the live queue row (never copying large
-focus blobs or overwriting `presence_request_waits`). Recents and their completion patch run outside that lock. In `cited`, an `owner_words` lead retains
+metadata keys (`lead`, `started_recipient`, plus additive primary-identity keys `model_role`, `model`, `use_local_model`
+when present on the durable document; `admit_processing` mirrors only `processing`), never copying large
+focus blobs or overwriting `presence_request_waits`. Recents and their completion patch run outside that lock. In `cited`, an `owner_words` lead retains
 the whole verified span and an `owner_press` lead retains the complete pressed label. A mind-chosen primary uses
 source `mind`. `owner_model` holds the latest `request_id`/`action`, a `recent_recorded` completion bit
 for the existing preferences writer, and `receipts` indexed by every accepted request id. A repeat, including an

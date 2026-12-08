@@ -73,7 +73,7 @@ const REFUSAL_WORDS = Object.freeze({
     not_a_root_task: 'A subagent keeps the model and tier it started with; a change on its work\'s card reaches only that work\'s next steps and its new subagents.',
     model_control_unavailable: 'This work has no saved record yet, so its model cannot be changed.',
     cancel_pending: 'This work is stopping; its model stays as it is.',
-    model_action_state: 'This work is not running on a fallback now.',
+    model_action_state: 'The fallback route changed or ended before your choice landed. Check the current model and try again.',
     model_recents_pending: 'Your choice is saved, but the list of recent models could not be updated yet.',
     model_queue_publish_failed: 'Your choice is saved, but the queue could not be updated yet.',
     model_wake_failed: 'Your choice is saved, but the work could not be told yet.',
@@ -218,7 +218,7 @@ function buildFact(record, deps) {
     if (record.modelEl) record.modelEl.hidden = false;
     const state = { host, ownsSlot: Boolean(record.modelEl), part, fact: null, mark: null, name: null, pillTier: null,
         computer: null, why, whyWords, pending, pendingWords, tier, tierWords, doc, deps, view: null, markKey: null,
-        computerKey: '', pressable: null };
+        computerKey: '', pressable: null, pendingRetry: null };
     record.cardModel = state;
     return state;
 }
@@ -372,7 +372,9 @@ export function paintCardModel(record, view, deps = {}) {
     const said = leadView(lead, { index: state.deps.store.index(), since: view.since || '', queued: Boolean(view.queued) });
     // A repaint of the view a card already holds brings no new tiers, so it adopts none; only a view from the server does.
     const replay = view === state.view;
-    state.view = { ...view, lead, target: String(view.target || ''), canWait: view.canWait !== false,
+    const nextTarget = String(view.target || '');
+    if (state.view && state.view.target !== nextTarget) state.pendingRetry = null;
+    state.view = { ...view, lead, target: nextTarget, canWait: view.canWait !== false,
         main: normalizeRoute(view.main), said };
     if (view.tiers && !replay) state.deps.store.adoptTiers?.(view.tiers);
     record.lead = lead;
@@ -520,7 +522,17 @@ export function openCardModel(record) {
     let headKey = null;
     let unwatchHead = () => {};
     let sheet = null;
-    let again = null;  // the refused request a 503 may send again, under its own id
+    // Restore a saved 503 retry if a remote confirmation dialog closed the sheet while the act was in flight.
+    let again = state.pendingRetry && state.pendingRetry.target === state.view?.target
+        ? { action: state.pendingRetry.action, route: state.pendingRetry.route,
+            requestId: state.pendingRetry.requestId, tier: state.pendingRetry.tier } : null;
+    if (again) {
+        write(refusalText, state.pendingRetry.words);
+        retry.hidden = false;
+        refusal.hidden = false;
+    } else if (state.pendingRetry) {
+        state.pendingRetry = null;
+    }
     let unsubscribe = () => {};
     let detailAsked = null;  // the routed value whose own endpoints this sheet asked for
     const view = () => state.view;
@@ -539,6 +551,7 @@ export function openCardModel(record) {
         if (busy || closed) return;
         busy = true;
         again = null;
+        state.pendingRetry = null;
         const say = modalNotice(sheet?.el, deps.toast);  // named at the press: a tier's answer stands in the sheet it leaves open
         refusal.hidden = true;
         sheet?.el.setAttribute('aria-busy', 'true');
@@ -566,8 +579,10 @@ export function openCardModel(record) {
         } catch (error) {
             if (error?.declined) return;  // the owner declined what would go to a server engine: nothing changed
             const said = refusalWords(error);
-            if (closed) deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
-            else {
+            if (closed) {
+                state.pendingRetry = said.retry ? { target: before.target, action, route, requestId, tier, words: said.words } : null;
+                deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
+            } else {
                 again = said.retry ? { action, route, requestId, tier } : null;
                 write(refusalText, said.words);
                 retry.hidden = !again;

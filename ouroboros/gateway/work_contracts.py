@@ -118,7 +118,7 @@ class CitedModelWords(TypedDict):
 
 # A work's primary route and whose choice it is.
 class WorkPrimaryRoute(ChatModelRoute):
-    basis: str  # main | a role it follows | room | owner | owner_words | owner_press | mind | fallback | place | circle.
+    basis: str  # main | a role it follows | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence.
     cited: NotRequired[CitedModelWords]
     copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
 

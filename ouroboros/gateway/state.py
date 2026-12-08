@@ -957,6 +957,27 @@ def _expired_parks(drive_root, activities, parks, park_clock, work_facts) -> Non
             work_facts.setdefault(task_id, {})["deadline_expired"] = True
 
 
+def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_facts: Any, task_id: str) -> None:
+    """Fold RUNNING route/tier facts, executor and queue custody onto an already-listed direct activity row."""
+    if act is not None:
+        from ouroboros.lead_fact import lead_processing_fields
+        from ouroboros.task_carrier import carrier_executor, is_live_call
+
+        if not act.get("executor") and (executor := carrier_executor(row)):
+            act["executor"] = executor
+        if act.get("presence_pause") and is_live_call(row):
+            act.pop("presence_pause", None)
+        if route_facts := lead_processing_fields(row.get("lead"), row):
+            act.update(route_facts)
+    if work_facts is not None:
+        entry = work_facts.setdefault(task_id, {})
+        entry["queue_custodied"] = True
+        if row.get("_presence_turn"):
+            entry["_presence_turn"] = True
+        if row.get("silence_attention"):  # its silence: RUNNING's
+            entry["silence_attention"] = row["silence_attention"]
+
+
 def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_rows, fence_rows,
                               running_rows, late_owners, availability, decision_owners, owners_only,
                               question_details=True, work_facts=None, presence_rows=(), park_clock=None, *, synthesis=None) -> list:
@@ -1087,23 +1108,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
         for task_id, row, started_at in running_rows:
             if task_id in census_ids:  # a conversation turn the lane carries is already its own direct row,
                 if not owners_only:
-                    if (act := by_id.get(task_id)) is not None:
-                        from ouroboros.lead_fact import lead_processing_fields
-                        from ouroboros.task_carrier import carrier_executor, is_live_call
-
-                        if not act.get("executor") and (executor := carrier_executor(row)):
-                            act["executor"] = executor
-                        if act.get("presence_pause") and is_live_call(row):
-                            act.pop("presence_pause", None)
-                        if route_facts := lead_processing_fields(row.get("lead"), row):
-                            act.update(route_facts)
-                    if work_facts is not None:
-                        entry = work_facts.setdefault(task_id, {})
-                        entry["queue_custodied"] = True
-                        if row.get("_presence_turn"):
-                            entry["_presence_turn"] = True
-                        if row.get("silence_attention"):  # its silence: RUNNING's
-                            entry["silence_attention"] = row["silence_attention"]
+                    _fold_running_direct_row(by_id.get(task_id), row, work_facts, task_id)
                 continue
             if task_id:
                 root = _census_is_root(task_id, row, availability)

@@ -1563,4 +1563,41 @@ test('fallback keeps required source prefix, same-source short collision uses fu
     assert.ok(!live.meta.innerHTML.includes('<b>hold</b>'), 'projectHoldDetail is escaped');
     assert.ok(live.meta.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'));
     assert.ok(live.meta.innerHTML.includes('<span class="chat-live-meta-text">&lt;b&gt;hold&lt;/b&gt;'));
+    // A confirmed act that hits a 503 after the sheet closed keeps its original requestId for Retry when reopened.
+    const FP = 'f'.repeat(32);
+    let attempt = 0;
+    const retryCard = card({
+        confirm: async (preview) => { closeCardModel(); return { fingerprint: preview.fingerprint }; },  // modal dialog taking focus closes floating sheet
+        answer: (act) => {
+            attempt += 1;
+            if (attempt === 1) {
+                assert.equal(act.action, 'keep');
+                assert.equal(act.recipient_confirmation, undefined);
+                throw Object.assign(new Error('Not confirmed'), { status: 409,
+                    body: { ok: false, reason_code: 'remote_recipient_unconfirmed', recipients: { needed: true, fingerprint: FP, recipients: [] } } });
+            }
+            if (attempt === 2) {
+                assert.deepEqual(act.recipient_confirmation, { fingerprint: FP });
+                throw Object.assign(new Error('Wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } });
+            }
+            return { ok: true, task_id: 't1', applied: 'next_step', lead: lead(OPUS, 'owner') };
+        },
+    });
+    retryCard.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner') }) });
+    retryCard.fact().click();
+    await flush();
+    await retryCard.pressAct('keep');
+    await flush();
+    assert.equal(retryCard.popup(), null, 'sheet closed when confirmation modal took focus');
+    // Reopen sheet: Retry button is visible and replays the exact original requestId.
+    retryCard.fact().click();
+    await flush();
+    const retryBtn = retryCard.popup().querySelector('.card-model-retry');
+    assert.equal(retryBtn.hidden, false, 'Retry survives sheet dismissal after remote confirmation 503');
+    retryBtn.click();
+    await flush();
+    assert.equal(retryCard.ids.length, 3);
+    assert.equal(retryCard.ids[1], retryCard.ids[0], 'confirmation retry reuses original requestId');
+    assert.equal(retryCard.ids[2], retryCard.ids[0], 'Retry after reopen reuses exact original requestId');
+    closeCardModel();
 });

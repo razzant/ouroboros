@@ -1114,6 +1114,32 @@ def test_moved_presence_saved_turn_preserves_owner_model_and_processing(host):
     assert parked["owner_processing"]["request_id"] == "m-tier"
     assert parked["metadata"]["lead"] == {"source": "owner", "model": B, "use_local": False}
     assert parked["metadata"]["processing"] == {"source": "owner", "tier": "fast"}
+    assert parked["metadata"]["model_role"] == "consciousness", "hot park preserves Place effort role after model act"
+    # Even if a sparse seed omits model_role, preserve_carrier never deletes a built worker record's model_role.
+    seed_no_role = copy.deepcopy(seed)
+    seed_no_role["metadata"].pop("model_role", None)
+    parked_no_role = saved_turn_record(seed_no_role, host[0], carried={
+        "id": "moved-1", "chat_id": 7, "task_contract": {"capability_ceiling": {}},
+        "metadata": {"source": "presence", "presence_event_identity": "ev-moved", "model_role": "consciousness"}})
+    assert parked_no_role["metadata"]["model_role"] == "consciousness"
+    # Return from fallback on a sparse Place seed mirrors model_role so /api/state projects Consciousness, not Main.
+    save_owner({"OUROBOROS_MODEL": A, "OUROBOROS_MODEL_CONSCIOUSNESS": C})
+    seed2 = {"id": "moved-2", "root_task_id": "moved-2", "_presence_turn": True, "chat_id": 7,
+             "drive_root": str(host[0]),
+             "metadata": {"source": "presence", "presence_event_identity": "ev-moved-2", "presence_request_waits": True}}
+    host[2].RUNNING["moved-2"] = {"task": seed2, "attempt": 1,
+                                  "lead": {"model": B, "use_local": False, "basis": "fallback", "role": "fallback:0",
+                                           "primary": {"model": C, "use_local": False, "basis": "consciousness"}}}
+    write_task_result(host[0], "moved-2", "running", source="presence",
+                      task_contract={"capability_ceiling": {}},
+                      metadata={"source": "presence", "presence_event_identity": "ev-moved-2",
+                                "model_role": "consciousness", "presence": {"observed_text": "hi"}})
+    ret_resp = act(host, "return", task_id="moved-2", request_id="m-ret")
+    assert ret_resp.status_code == 200
+    assert host[2].RUNNING["moved-2"]["task"]["metadata"].get("model_role") == "consciousness"
+    from ouroboros.lead_fact import project_lead
+    assert project_lead(host[2].RUNNING["moved-2"]["lead"], host[2].RUNNING["moved-2"]["task"])["pending"]["model"] == C
+    assert ret_resp.json()["lead"]["pending"]["model"] == C
     # Adopt on restore picks up a newer durable owner decision (including explicit Default reset).
     assert host[3].post("/api/tasks/moved-1/model",
                         json={"request_id": "m-tier-def", "action": "processing", "processing": ""}).status_code == 200
@@ -1255,10 +1281,11 @@ def test_wait_refusal_precedence_live_call_preview_guard_and_keep_route_race(hos
     assert resp.status_code == 409 and resp.json()["reason_code"] == "wait_model_unsupported"
     q.PENDING.clear()
 
-    # Ineligible live call refuses with live_call_model_unsupported before invoking remote preview.
+    # Ineligible live call refuses with live_call_model_unsupported before invoking remote preview, even when
+    # execution_transport is only on q.RUNNING and the durable doc is still a bare requested record.
     running(host)
     q.RUNNING["work"]["task"]["metadata"]["execution_transport"] = "live_call"
-    write_task_result(root, "work", "running", metadata={"execution_transport": "live_call"})
+    write_task_result(root, "work", "running", metadata={})
     previewed = []
     monkeypatch.setattr(recipients, "judge_work_switch", lambda *a, **k: previewed.append(a) or None)
     call_resp = client.post("/api/tasks/work/model", json={"request_id": "call-set", "action": "set", "model": B, "use_local": False})
@@ -1266,7 +1293,8 @@ def test_wait_refusal_precedence_live_call_preview_guard_and_keep_route_race(hos
     assert previewed == []
     q.RUNNING.clear()
 
-    # Remote Keep whose live fallback route switches from B to C between _confirmed and admit is refused (model_action_state).
+    # Remote Keep whose live fallback route switches from B to C between _confirmed and admit is refused (model_action_state),
+    # both when _confirmed returns a recipient AND when judge_work_switch returns None (already authorized or local).
     running(host)
     q.RUNNING["work"]["lead"] = {"model": B, "use_local": False, "basis": "fallback", "role": "fallback:0",
                                  "primary": {"model": A, "use_local": False, "basis": "main"}}
@@ -1274,8 +1302,26 @@ def test_wait_refusal_precedence_live_call_preview_guard_and_keep_route_race(hos
     def swap_during_confirm(*_a, **_k):
         q.RUNNING["work"]["lead"] = {"model": C, "use_local": False, "basis": "fallback", "role": "fallback:1",
                                      "primary": {"model": A, "use_local": False, "basis": "main"}}
-        return {"engine": "vps", "source": "codex", "purpose": "work"}
+        return None
 
     monkeypatch.setattr(recipients, "judge_work_switch", swap_during_confirm)
     race_resp = client.post("/api/tasks/work/model", json={"request_id": "keep-r1", "action": "keep"})
     assert race_resp.status_code == 409 and race_resp.json()["reason_code"] == "model_action_state"
+    # Fresh Keep whose first sample sees primary (no fallback) still refuses even if a new fallback installs before admit.
+    from ouroboros.gateway import task_model as tm
+    orig_req = tm.request_model
+
+    def install_fb_before_admit(tid, req_body):
+        q.RUNNING[tid]["lead"] = {"model": C, "use_local": False, "basis": "fallback", "role": "fallback:0",
+                                  "primary": {"model": A, "use_local": False, "basis": "main"}}
+        return orig_req(tid, req_body)
+
+    q.RUNNING["work"]["lead"] = {"model": A, "use_local": False, "basis": "main"}
+    monkeypatch.setattr(tm, "request_model", install_fb_before_admit)
+    no_fb_resp = client.post("/api/tasks/work/model", json={"request_id": "keep-r2", "action": "keep"})
+    assert no_fb_resp.status_code == 409 and no_fb_resp.json()["reason_code"] == "model_action_state"
+    monkeypatch.setattr(tm, "request_model", orig_req)
+    # Keep on an already-ended task still preserves 404 task_not_live precedence.
+    q.RUNNING.clear()
+    ended_resp = client.post("/api/tasks/work/model", json={"request_id": "keep-r3", "action": "keep"})
+    assert ended_resp.status_code == 404 and ended_resp.json()["reason_code"] == "task_not_live"

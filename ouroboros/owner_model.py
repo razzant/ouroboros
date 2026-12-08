@@ -23,10 +23,12 @@ class ModelActRefused(ValueError):
 
 
 _MODEL_METADATA_KEYS = ("lead", "started_recipient")
+_ADDITIVE_IDENTITY_KEYS = ("model_role", "model", "use_local_model")
 _PROCESSING_METADATA_KEYS = (route_choice.PROCESSING_KEY,)
 
 
-def _mirror_route_metadata(task: dict, stored: Mapping, keys: tuple[str, ...] = _MODEL_METADATA_KEYS) -> None:
+def _mirror_route_metadata(task: dict, stored: Mapping, keys: tuple[str, ...] = _MODEL_METADATA_KEYS,
+                           *, additive: tuple[str, ...] = ()) -> None:
     """The queue row learns only the route decisions owned by this act, never prompt blobs or unrelated keys."""
     held = dict(task.get("metadata") or {})
     decided = stored.get("metadata") or {}
@@ -35,6 +37,9 @@ def _mirror_route_metadata(task: dict, stored: Mapping, keys: tuple[str, ...] = 
             held[key] = copy.deepcopy(decided[key])
         else:
             held.pop(key, None)
+    for key in additive:
+        if key in decided:
+            held[key] = copy.deepcopy(decided[key])
     task["metadata"] = held
 
 
@@ -260,7 +265,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                 "receipts": {**receipts, request_id: receipt}}}
 
         stored = patch_document(root, task_id, mutate)
-        _mirror_route_metadata(task, stored)
+        _mirror_route_metadata(task, stored, _MODEL_METADATA_KEYS, additive=_ADDITIVE_IDENTITY_KEYS)
         task["owner_model"] = copy.deepcopy(stored["owner_model"])
         result = copy.deepcopy(stored["owner_model"]["receipts"][request_id])
         current = copy.deepcopy(task)
@@ -323,11 +328,9 @@ def preserve_carrier(existing: Mapping, fields: dict) -> dict:
             fields["metadata"][PROCESSING_KEY] = copy.deepcopy(held[PROCESSING_KEY])
     if existing.get("owner_processing"):
         fields = {**fields, "owner_processing": copy.deepcopy(existing["owner_processing"])}
-    if existing.get("owner_model") and isinstance(fields.get("metadata"), dict):
-        fields = {**fields, "metadata": dict(fields["metadata"])}
-        fields["metadata"].pop("model_role", None)
-        if role := (existing.get("metadata") or {}).get("model_role"):
-            fields["metadata"]["model_role"] = role
+    if existing.get("owner_model") and isinstance(fields.get("metadata"), dict) and (
+            role := (existing.get("metadata") or {}).get("model_role")):
+        fields = {**fields, "metadata": {**fields["metadata"], "model_role": role}}
     if existing.get("owner_model"):
         fields = {**fields, "owner_model": copy.deepcopy(existing["owner_model"])}
     return fields

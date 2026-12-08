@@ -821,6 +821,10 @@ def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_s
             }""")
             assert wrap['whiteSpace'] == 'normal' and wrap['scrollW'] <= wrap['clientW'] + 1, wrap
             assert 'Local · Llama-3.3-70B-Instruct-Q4_K_M.gguf' in wrap['text'] and not wrap['overflow'], wrap
-            page.screenshot(path=str(shots / f'23-long-local-fallback-{engine}-desk282-light.png'), animations='disabled')
+            for theme in ('light', 'dark'):
+                page.evaluate('(t) => window.ouroTheme.set(t)', theme)
+                page.wait_for_function('(t) => document.documentElement.dataset.theme === t', arg=theme)
+                page.wait_for_timeout(120)
+                page.screenshot(path=str(shots / f'23-long-local-fallback-{engine}-desk282-{theme}.png'), animations='disabled')
         finally:
             browser.close()

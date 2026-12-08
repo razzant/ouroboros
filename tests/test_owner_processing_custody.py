@@ -768,7 +768,8 @@ def test_default_tier_receipt_during_pending_model_switch_and_wait_card_same_rou
     resp = tier(host, '', request_id='def-during-switch')
     assert resp.status_code == 200
     assert resp.json()['processing'] == {'choice': '', 'resolved': 'standard'}
-    # Wait-card Switch to the same route publishes basis='owner' without metadata.lead: keep Main's tier ('fast').
-    wait_task = {'metadata': {}, 'owner_model': {}}
+    # Wait-card Switch to the same route publishes basis='owner' without explicit work-owned lead (including
+    # explicit Main reference {'source': 'main'}): keep Main's tier ('fast').
     wait_lead = {'model': A, 'use_local': False, 'basis': 'owner'}
-    assert processing_fields(wait_task, wait_lead)['processing']['resolved'] == 'fast'
+    assert processing_fields({'metadata': {}, 'owner_model': {}}, wait_lead)['processing']['resolved'] == 'fast'
+    assert processing_fields({'metadata': {'lead': {'source': 'main'}}, 'owner_model': {}}, wait_lead)['processing']['resolved'] == 'fast'

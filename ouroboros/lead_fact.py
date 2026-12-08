@@ -297,9 +297,9 @@ def _lead_primary_role(lead: Mapping | None, task: Mapping | None = None) -> str
     if basis in MODEL_ROLE_SETTINGS and basis != "fallback":
         return basis
     if basis in route_choice.LEAD_SOURCES and basis != "mind":
-        # A wait-card Switch to the same route emits basis="owner" without an explicit metadata.lead;
-        # keep the task's actual binding role unless an explicit lead carrier exists.
-        if basis == "owner" and isinstance(task, Mapping) and not route_choice.lead_snapshot((task.get("metadata") or {}).get("lead")):
+        # A wait-card Switch to the same route emits basis="owner" without an explicit work-owned lead;
+        # keep the task's actual binding role unless an explicit non-Main lead carrier exists.
+        if basis == "owner" and isinstance(task, Mapping) and not route_choice.task_lead(task.get("metadata")):
             return ""
         return route_choice.LEAD_ROLE
     return ""

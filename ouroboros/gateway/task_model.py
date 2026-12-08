@@ -53,11 +53,13 @@ async def api_task_model(request: Request) -> JSONResponse:
         return json_error(str(exc), 400, task_id=task_id, reason_code="task_model_invalid")
     try:
         if (body["action"] in {"set", "keep"}
-                and not await asyncio.to_thread(has_saved_receipt, task_id, body["request_id"], root=request_drive_root(request))
-                and (found := await asyncio.to_thread(_confirmed, request, task_id, body, answer))):
-            recipient, expected = found
-            # The act carries the recipient confirmed for this work; keep also pins the confirmed fallback route.
-            body = {**body, "recipient": recipient, **({"_expected_keep": expected} if expected is not None else {})}
+                and not await asyncio.to_thread(has_saved_receipt, task_id, body["request_id"], root=request_drive_root(request))):
+            recipient, expected = await asyncio.to_thread(_confirmed, request, task_id, body, answer)
+            # The act carries the confirmed recipient; keep always pins the sampled fallback route.
+            if recipient:
+                body = {**body, "recipient": recipient}
+            if expected is not None:
+                body = {**body, "_expected_keep": expected}
         result = await asyncio.to_thread(request_model, task_id, body)
     except (recipients.RecipientsUnconfirmed, recipients.RecipientPreview) as exc:  # nothing accepted
         return json_error(str(exc), 409, task_id=task_id, reason_code=exc.code, recipients=exc.view)
@@ -68,7 +70,7 @@ async def api_task_model(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
-def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) -> tuple[dict, tuple[str, bool] | None] | None:
+def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) -> tuple[dict | None, tuple[str, bool] | None]:
     """This work's own model on a server engine: what its conversation would send there, shown and answered before
     the act is accepted (``remote_recipients.judge_work_switch``). What this work's own card or start stamp already
     confirmed for that very recipient is not asked again: its writer keeps it (``owner_model.admit``)."""
@@ -76,15 +78,22 @@ def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) 
     from ouroboros.gateway._helpers import request_drive_root
     from ouroboros.owner_model import eligibility
     from ouroboros.task_results import load_task_result
+    from supervisor import queue as q
 
+    with q._queue_lock:
+        meta = q.RUNNING.get(task_id)
+        live_task = meta.get("task") if isinstance(meta, dict) else None
+        fact = (meta.get("lead") or {}) if isinstance(meta, dict) else {}
+        if not isinstance(live_task, dict):
+            live_task = next((row for row in q.PENDING if row.get("id") == task_id), None)
+    if isinstance(live_task, dict) and eligibility(live_task):
+        return None, None  # admit refuses with live_call_model_unsupported / not_a_root_task before asking consent
     expected = None
     if body["action"] == "keep":
-        from supervisor import queue as q
-        with q._queue_lock:
-            meta = q.RUNNING.get(task_id)
-            fact = (meta.get("lead") or {}) if isinstance(meta, dict) else {}
         if fact.get("basis") != "fallback" or not fact.get("model"):
-            return None  # admit refuses with model_action_state
+            # Carry the sampled absent-fallback state into locked admission so task_not_live / cancel_pending /
+            # saved-receipt replay keep exact precedence while a primary->fallback race still refuses.
+            return None, ("", False)
         model, use_local = str(fact["model"]), bool(fact.get("use_local", False))
         expected = (model, use_local)
     else:
@@ -92,10 +101,10 @@ def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) 
     root = request_drive_root(request)
     task = load_task_result(root, task_id, strict=True)
     if task and eligibility(task):
-        return None  # admit refuses with live_call_model_unsupported / not_a_root_task before asking consent
+        return None, None  # admit refuses with live_call_model_unsupported / not_a_root_task before asking consent
     row = task or {}
     category = str(row.get("usage_category") or (row.get("metadata") or {}).get("usage_category") or "")
     with remote_recipients.owner_answer(answer):
         found = remote_recipients.judge_work_switch("lead", model, use_local, root=root,
                                                     task_id=task_id, category=category, own=True, task=task)
-    return (found, expected) if found else None
+    return found, expected

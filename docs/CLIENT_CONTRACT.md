@@ -248,7 +248,7 @@ host sent it again as Standard), so a choice never reads as what ran.
 
 `active_chat_activities[]`, `active_direct_turns[]` and `works[]` optionally carry `lead`:
 `{model, use_local, basis, cited?, copied?, role?, primary?: {model, use_local, basis, cited?, copied?}, since?, cause?, pending?: {model, use_local, basis?}}`.
-`basis` names a followed role, `room`, `owner`, `owner_words`, `owner_press`, `place`, `circle`, `mind` or `fallback`.
+`basis` names a followed role, `room`, `owner`, `owner_words`, `owner_press`, `place`, `circle`, `presence` (a non-Place Light model captured at turn start, not a live follower), `mind` or `fallback`.
 A `room` primary its owner did not choose there, the model the room started with, carries `copied: true`.
 An `owner_words` primary cites a verified span. An `owner_press` primary cites the complete option label the owner
 pressed. Both carry `cited: {text, clipped}` with the first 1,024 Unicode characters of the citation and `clipped: true`

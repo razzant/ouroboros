@@ -2842,7 +2842,7 @@ tier word (`· Flex`, `· Fast`, `· Ultrafast`) sits inside the fact as well, w
 `· provider said auto`, `· not confirmed`) stay outside beside the basis so the 28 px capsule never clips. Beside the
 fact, quiet secondary words say why the work is on that model unless it just follows Main: `this room's model`,
 `this room's initial model`, `you chose it`, `you asked for it`, `you pressed this option`, `Ouroboros switched to
-it`, `its place's model`, `its circle's model`, or the role it follows (`follows Light`, `follows Consciousness`). A
+it`, `its place's model`, `its circle's model`, `started on Light`, or the role it follows (`follows Light`, `follows Consciousness`). A
 follower says nothing more there; its popover's first line says `follows Main`. The popover quotes the published
 citation after its reason, `you asked for it` for the owner's words and `you pressed this option` for the label they
 pressed. This includes the primary's citation while the work runs elsewhere. The pending arrow identifies a primary
