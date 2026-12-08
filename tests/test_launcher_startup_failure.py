@@ -194,6 +194,29 @@ def test_a_failing_mask_shows_no_output_and_keeps_the_exit_code_and_paths(tmp_pa
     assert f"Server output log: {tmp_path / 'agent_stdout.log'}" in failure.details
 
 
+def test_settings_the_mask_could_not_read_withhold_the_output_and_an_empty_read_shows_it(tmp_path, monkeypatch):
+    """The mask hides the values saved in Settings, so it must have read them. A readable document holding none shows
+    the ordinary error. A read that fails (the settings-integrity refusal of a pinned document that changed) leaves
+    the mask its conventional rules alone, so no excerpt is shown, and the exit code and both log paths stay."""
+    from ouroboros import config
+
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+    for key in config.SETTINGS_DEFAULTS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv(config.SETTINGS_INTEGRITY_ENV, raising=False)
+    output = b"OSError: port 8765 in use\n"
+    assert StartupFailure.of(_start(tmp_path / "read", output), True, "1.2.3", tmp_path).output == (
+        "OSError: port 8765 in use")
+    monkeypatch.setenv(config.SETTINGS_INTEGRITY_ENV, "0" * 64)  # the pin names other bytes than the document's
+    failure = StartupFailure.of(_start(tmp_path / "refused", output), True, "1.2.3", tmp_path)
+    assert failure.output == "" and "Last output" not in failure.details
+    assert "exited with code 1 before it became ready" in failure.details
+    assert f"Launcher log: {tmp_path / 'launcher.log'}" in failure.details
+    assert f"Server output log: {tmp_path / 'agent_stdout.log'}" in failure.details
+
+
 @pytest.mark.parametrize(("returncode", "exited", "said"), [
     (1, True, "The local agent server exited with code 1 before it became ready."),
     (-9, True, "The local agent server ended on signal 9 before it became ready."),

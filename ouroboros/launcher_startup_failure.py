@@ -12,10 +12,10 @@ so its end can be an earlier start's (and a fresh install has no such file befor
 (``StartOutput.tail``), exact by construction and kept even when a full disk refused them. That tail is decoded whole
 in the child's own stream encoding and masked whole by the diagnostic copy's mask, ``redaction.redact_call_projection``
 (configured Settings values, private-key blocks, secret shapes; it cannot judge prose fit to publish), before any line
-of it is cut, and is escaped where the page shows it; when reading or masking fails no excerpt is shown, and the exit
-code and paths stay. "Copy details" copies that same text in the page itself: the details field selected and the
-engine's copy command, as the interface's own copy does in the desktop shell; a refusal leaves the field selected and
-says so.
+of it is cut, and is escaped where the page shows it; when reading or masking fails, or the Settings values the mask
+hides cannot be read, no excerpt is shown, and the exit code and paths stay. "Copy details" copies that same text in
+the page itself: the details field selected and the engine's copy command, as the interface's own copy does in the
+desktop shell; a refusal leaves the field selected and says so.
 """
 
 from __future__ import annotations
@@ -96,10 +96,11 @@ class StartOutput:
     tail: bytearray
 
     def last_lines(self) -> str:
-        """The masked end of this start's output; "" when it wrote nothing, or reading or masking failed. The kept
-        tail is decoded whole, in the child's own encoding, and masked whole before any line of it is cut: the line
-        the byte cap cut is dropped only then, so a key block whose opening line it holds keeps the framing its mask
-        reads, and a wide encoding's two-byte line break is never split."""
+        """The masked end of this start's output; "" when it wrote nothing, reading or masking failed, or the Settings
+        values the mask hides could not be read. The kept tail is decoded whole, in the child's own encoding, and
+        masked whole before any line of it is cut: the line the byte cap cut is dropped only then, so a key block whose
+        opening line it holds keeps the framing its mask reads, and a wide encoding's two-byte line break is never
+        split."""
         try:
             from ouroboros.process_logging import OUTPUT_TAIL_BYTES
 
@@ -109,8 +110,12 @@ class StartOutput:
             if not text.strip():
                 return ""
             from ouroboros.redaction import redact_call_projection
+            from ouroboros.secret_masking import _configured_secret_pairs
 
             lines = str(redact_call_projection(text).value).rstrip().splitlines()
+            # The mask hides no Settings value when their inventory cannot be read (``configured_secret_values`` then
+            # answers none). That read, made again after the mask's own, raises instead: no excerpt is shown.
+            _configured_secret_pairs(strict=False)
             if len(data) >= OUTPUT_TAIL_BYTES and len(lines) > 1:  # the kept tail was cut: its first line is a part
                 lines = lines[1:]  # of one, unless that line is all it holds (one line longer than the tail)
             return "\n".join(line.rstrip() for line in lines[-EXCERPT_LINES:]).strip("\n")
