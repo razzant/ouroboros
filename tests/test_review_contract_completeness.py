@@ -584,7 +584,7 @@ def test_what_each_seat_is_told_of_its_means_and_readers_is_inside_its_contract(
     _foreign_project(tmp_path, monkeypatch)  # the golden panel: a packet, a session and a native seat
     text = "\n".join(_strings(rr.result_contract_words()))
     for words in (rr._PACKET_MEANS, rr._REMOTE_COPIES, "A copy stands alone under its digest name",
-                  "not text: ⟨byte kind⟩, no excerpt; exact copy: ⟨copy⟩", "not text, no excerpt; exact copy: ⟨copy⟩",
+                  "not text: ⟨byte kind⟩, no excerpt; exact copy: ⟨copy⟩", "not UTF-8 text, no excerpt; exact copy: ⟨copy⟩",
                   "its copy could not be read (⟨error⟩), no excerpt; exact copy: ⟨copy⟩"):
         assert words in text, words
     material = review_native_episode.native_material("multi_model_review", "⟨contract⟩")

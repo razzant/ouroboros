@@ -1,14 +1,15 @@
 """The excerpts a packet seat reads of a task's produced files, and what a retained copy no excerpt shows says of itself.
 
-``result_material`` lists what a task produced, each regular file with its exact retained copy; this module reads those
-copies for the result subject's "Excerpts of the produced files" and marks the rows it cannot excerpt, which
-``result_material.answer_text`` names on each file's own line (``no_excerpt``). Text or not is the excerpt reader's own
-limit, never a signature: each copy's head is read once, as far as an excerpt can reach, and a NUL in it or a failed
-UTF-8 decode marks its row ``not_text`` with what its first bytes name (``archive_reader.byte_kind``; ``""``: unknown),
-while a failed read marks it ``unread``. A decodable file stays text whatever its first bytes resemble (a UTF-8 CSV may
-begin with BMP's ``BM``), as a textual PDF, HTML or SVG stays its source. Only text copies share the budget, shown in
-whole lines, else whole characters, every cut named; when the budget runs out one sentence says so, never a second list
-of names: the inventory above already names every file.
+``result_material`` lists what a task produced, each regular file with its exact retained copy; this module classifies
+those copies (``classify_copies``), marking the rows it cannot excerpt, which ``result_material.answer_text`` names on
+each file's own line (``no_excerpt``), and then renders the result subject's "Excerpts of the produced files" from the
+text copies (``contents_section``). Text or not is the excerpt reader's own limit, never a signature: each copy's head is
+read once, as far as an excerpt can reach, and a NUL in it or a failed UTF-8 decode marks its row ``not_text`` with what
+its first bytes name (``archive_reader.byte_kind``; ``""``: unknown, said as "not UTF-8 text"), while a failed read
+marks it ``unread``. A decodable file stays text whatever its first bytes resemble (a UTF-8 CSV may begin with BMP's
+``BM``), as a textual PDF, HTML or SVG stays its source. Only text copies share the budget, shown in whole lines, else
+whole characters, every cut named; when the budget runs out one sentence says so, never a second list of names: the
+inventory above already names every file.
 """
 
 from __future__ import annotations
@@ -24,11 +25,11 @@ _HEAD_BYTES = EXCERPT_TOTAL * 4 + 4  # the most an excerpt reads: its whole budg
 
 
 def no_excerpt(item: Dict[str, Any]) -> str:
-    """What a file's line says of a retained copy ``contents_section`` could not excerpt; ``""`` for text."""
+    """What a file's line says of a retained copy ``classify_copies`` marked; ``""`` for text."""
     if "unread" in item:
         return f"its copy could not be read ({item['unread']}), no excerpt; "
     if "not_text" in item:
-        return f"not text: {item['not_text']}, no excerpt; " if item["not_text"] else "not text, no excerpt; "
+        return f"not text: {item['not_text']}, no excerpt; " if item["not_text"] else "not UTF-8 text, no excerpt; "
     return ""
 
 
@@ -52,19 +53,25 @@ def _is_text(head: bytes, size: int) -> bool:
     return b"\0" not in head
 
 
-def contents_section(files: List[Dict[str, Any]], budget: int) -> str:
-    """Exact excerpts of the retained text copies among ``files`` within ``budget`` characters (at most
-    ``EXCERPT_TOTAL``), for a packet seat, after marking every other retained row (the module docstring)."""
+def classify_copies(files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The rows among ``files`` whose retained copy is text, after marking every other retained row ``not_text`` or
+    ``unread`` (the module docstring)."""
     from ouroboros.archive_reader import byte_kind
 
-    candidates = []
+    texts = []
     for item in files:
         if not item.get("retained") or (head := _read_head(item, _HEAD_BYTES)) is None:
             continue
         if _is_text(head, int(item.get("size") or 0)):
-            candidates.append(item)
+            texts.append(item)
         else:
             item["not_text"] = byte_kind(head)[0]
+    return texts
+
+
+def contents_section(candidates: List[Dict[str, Any]], budget: int) -> str:
+    """Exact excerpts of the text copies ``classify_copies`` returned within ``budget`` characters (at most
+    ``EXCERPT_TOTAL``), for a packet seat; a copy gone since it was classified is marked ``unread``."""
     blocks = ["## Excerpts of the produced files", "",
               "Exact bytes from each file's retained copy, its first lines within this packet's budget."]
     remaining, spent = min(EXCERPT_TOTAL, max(0, int(budget))), False

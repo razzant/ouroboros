@@ -442,8 +442,10 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
     only where the caller may call it (``arg_feedback.repair_call_available``). The ordinary author keeps its calls,
     and each reader outside the core tools carries the enable_tools clause (view_image, a core tool, none); a read-only
     actor whose task withholds enable_tools (a native reviewer's shape) gets read_archive with its root and no clause;
-    one whose task withholds the readers gets each kind and no call. WebP, BMP and TIFF point at view_image, a film at
-    extract_video_frames; a sound file is only named; an unknown kind keeps the decoder's own words."""
+    one whose task withholds the readers gets each kind and no call. WebP, a BMP with its bitmap header and TIFF point
+    at view_image; an MP4, WebM or Ogg file, whose header does not tell its tracks, is named as that container and
+    pointed at extract_video_frames; a sound file is only named; an unknown kind keeps the decoder's own words, and a
+    Latin-1 table that merely begins "BM25" is such an unknown, never a BMP."""
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.tool_capabilities import CORE_TOOL_NAMES
 
@@ -453,12 +455,15 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
              "shot.png": (b"RIFF\xff\xff\xff\xffWEBPVP8 ", "a WebP image", "view_image"),  # WebP bytes, PNG name
              "scan.dat": (b"BM\xff\xff" + b"\x00" * 10 + (40).to_bytes(4, "little"), "a BMP image", "view_image"),
              "page.dat": (b"II*\x00\xff\xfe", "a TIFF image", "view_image"),
-             "clip.dat": (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2\xff\xfe", "an MP4 video",
+             "clip.dat": (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2\xff\xfe", "an MP4 file",
                           "extract_video_frames"),
+             "film.dat": (b"\x1aE\xdf\xa3\x9fB\x82\x84webm\xff\xfe", "a WebM file", "extract_video_frames"),
+             "tune.dat": (b"OggS\x00\x02\xff\xfe", "an Ogg media file", "extract_video_frames"),
              "voice.dat": (b"RIFF\xff\xff\xff\xffWAVEfmt ", "a WAV sound file", "")}
     for name, (data, _kind, _reader) in kinds.items():
         (repo / name).write_bytes(data)
     (repo / "blob.dat").write_bytes(b"\xff\xfe unknown")
+    (repo / "bm25.csv").write_bytes("BM25 scores,rang\ncafé,1\n".encode("latin-1"))
     readers = ["read_archive", "extract_pdf_text", "view_image", "extract_video_frames"]
     readonly = {"enable": ["enable_tools"], "readers": ["enable_tools", *readers]}
     for label, withheld in (("author", None), *readonly.items()):
@@ -480,6 +485,8 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
         assert ('enable_tools(tools="read_archive") loads it' in zipped) == (label == "author"), (label, zipped)
         assert "(UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff" in registry.execute(
             "read_file", {"path": "blob.dat"})
+        table = registry.execute("read_file", {"path": "bm25.csv"})
+        assert "(UnicodeDecodeError: " in table and "BMP" not in table and "view_image" not in table, (label, table)
 
 
 def test_read_archive_is_a_read_only_on_demand_tool_wherever_tools_are_catalogued(world):

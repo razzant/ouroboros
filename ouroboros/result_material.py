@@ -26,7 +26,7 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import work_domain
-from ouroboros.result_excerpts import contents_section, no_excerpt
+from ouroboros.result_excerpts import classify_copies, contents_section, no_excerpt
 from ouroboros.utils import json_dumps_utf8, path_for_prose
 
 RESULT_WORDS_SOURCE = "the produced files named above by path and content hash"
@@ -845,8 +845,8 @@ def produced_material(ctx: Any) -> Dict[str, Any]:
     out["effects"] = _declared_effects(ctx, root, task_id, out["issues"])
     for item in out["files"]:  # a link's whole content is its link text, named in its line
         item.update({} if {"link", "retained", "retained_gap"} & set(item) else _retained_copy(root, task_id, item))
-    if any(item.get("retained") for item in out["files"]) and (contents := contents_section(
-            out["files"], _result_words_budget() - len(out.get("words_section") or ""))):
+    if (texts := classify_copies(out["files"])) and (contents := contents_section(
+            texts, _result_words_budget() - len(out.get("words_section") or ""))):
         out["contents_section"] = contents
     return out
 
