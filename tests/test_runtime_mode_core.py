@@ -540,6 +540,7 @@ def test_light_mode_does_not_block_skill_exec_at_registry_layer(tmp_path, monkey
 
 @pytest.mark.parametrize("path", [
     "ouroboros/safety.py",
+    "ouroboros/safety_evidence.py",  # a leaf carved out of a protected module keeps its label
     "ouroboros/contracts/plugin_api.py",
     ".github/workflows/ci.yml",
 ])
@@ -561,12 +562,16 @@ def test_dot_github_workflow_is_release_invariant():
     assert protected_path_category("./.github/workflows/ci.yml") == "release-invariant"
 
 
-def test_advanced_mode_allows_non_critical_write_calls_through(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", [
+    "docs/README.md",
+    "ouroboros/safety_config.py",  # a safety sibling deliberately left editable
+])
+def test_advanced_mode_allows_non_critical_write_calls_through(path, tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     reg = _registry(tmp_path)
     result = reg.execute(
         "write_file",
-        {"path": "docs/README.md", "content": "x"},
+        {"path": path, "content": "x"},
     )
     assert "CORE_PROTECTION_BLOCKED" not in result
     assert "LIGHT_MODE_BLOCKED" not in result
