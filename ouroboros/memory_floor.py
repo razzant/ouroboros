@@ -791,9 +791,9 @@ def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
 
 
 def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[mv.FloorLevel, Dict[str, Any]]:
-    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which the next-start
-    read compares: the forms a child's parent sent (``inherited_pairs``) in one bin of their own (``sent``), never
-    among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
+    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which a child's floor
+    fact keeps as ``note_forms``: the forms a child's parent sent (``inherited_pairs``) in one bin of their own
+    (``sent``), never among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
     held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
     if not held & parent:
         return level, form_counts(snapshot, level)
