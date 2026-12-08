@@ -145,6 +145,8 @@ def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, mo
     assert ref["path"] in tree, tree
     found = registry.execute("search_code", {"root": "artifact_store", "path": ".", "query": "linked needle"})
     assert f"{ref['path']}:1:" in found, found
+    in_container = registry.execute("search_code", {"root": "artifact_store", "path": "source_handles/sources.sqlite", "query": "linked needle"})
+    assert f"{ref['path']}:1:" in in_container, in_container
     assert not (task_dir / ref["path"]).exists()
     streamed = artifacts.stream_actor_source(data, tid, category="tool_results", source_id="tool-linked", extension="txt",
                                              fill=lambda sink: sink.write(b"tool output"))

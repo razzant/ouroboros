@@ -83,6 +83,8 @@ def _physical_matches(matches: List[Any], logical_root: Optional[pathlib.Path], 
         return matches
     from dataclasses import replace
 
+    if logical_root.name == tss.SOURCE_CONTAINER_NAME:  # a search of the container file reports its rows in the task folder
+        logical_root, search_root = logical_root.parent.parent, search_root.parent.parent
     return [replace(m, path=search_root.joinpath(*m.path.relative_to(logical_root).parts)) for m in matches]
 
 
