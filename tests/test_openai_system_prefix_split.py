@@ -264,7 +264,9 @@ def test_declared_system_prefix_is_left_whole_on_every_other_family(subtests, mo
             assert all(text in joined for text in (STABLE, MEMORY, EVIDENCE))
             assert _no_notice_on_wire(wire)
             assert _no_declaration_on_wire(wire)
-            assert "wire_layout" not in target
+            # no split shape; direct DeepSeek records only where its fold put each system block
+            recorded = {"system_spans"} if target["provider"] == "deepseek" else set()
+            assert set(target.get("wire_layout") or ()) <= recorded
 
 
 def test_direct_anthropic_candidate_keeps_the_system_whole_and_drops_the_declaration(monkeypatch):

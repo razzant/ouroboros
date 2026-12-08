@@ -29,7 +29,7 @@ from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
                                     ORDINARY_STAGES, TELLING_STAGES, ROOM_STEPS)
-from ouroboros.memory_form_facts import holding_lines, telling_emergency, physical_floor
+from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
@@ -883,13 +883,10 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
-        def describe(kind):
-            return ", ".join(f"{label}: {fact['lines']} lines/{fact['sources']} sources" for label, fact in forms.get(kind, {}).items()) or "none"
-        shown = (f"my telling: {describe('retold')}; host facts: {describe('host')}; "
-                 f"emergency without my telling: {describe('emergency')}" if forms else addressed_text(counts))
+        shown = forms_text(forms) if forms else addressed_text(counts)
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
-            lines.append(f"Window emergency over unread words: {describe('window')}; not a failure of my telling.")
+            lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
     if holding:
         lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, level, mode)))
     if lowered_from:
