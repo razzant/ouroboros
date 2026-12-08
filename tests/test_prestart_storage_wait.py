@@ -1245,6 +1245,34 @@ def test_the_start_gate_judges_a_turn_on_its_payer_roots_ledger(lane, monkeypatc
 
 
 @pytest.mark.parametrize("rollback_confirmed", [False, True])
+def test_contention_in_the_paid_question_waits_and_starts_the_turn_once(lane, monkeypatch, rollback_confirmed):
+    """At a reached limit the one question runs in the same before-start wait as the funded read: positive contention
+    there waits and the turn starts once when the question then finds its route free, never reading as a spent
+    budget; an outcome whose rollback is unconfirmed is not retried and ends as unknown, not as a spent budget."""
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from supervisor import state
+
+    asked = []
+
+    def question(*_args, **_kwargs):
+        asked.append(1)
+        if len(asked) == 1:
+            error = UsageLockUnavailable("held", reason="contention")
+            error.rollback_confirmed = rollback_confirmed
+            raise error
+        return False
+
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", question)
+    assert lane.run() is rollback_confirmed
+    assert len(asked) == (2 if rollback_confirmed else 1) and len(lane.sleeps) == int(rollback_confirmed)
+    assert lane.body == ([lane.task] if rollback_confirmed else [])
+    if not rollback_confirmed:
+        [error] = lane.errors
+        assert isinstance(error, UsageLockUnavailable)
+
+
+@pytest.mark.parametrize("rollback_confirmed", [False, True])
 def test_unconfirmed_money_outcome_never_retries_prestart(lane, monkeypatch, rollback_confirmed):
     from ouroboros.usage_ledger import UsageLockUnavailable
     from supervisor import state
