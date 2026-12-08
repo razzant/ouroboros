@@ -108,7 +108,7 @@ def test_artifacts_store_and_stream_route_checkpoints_into_container(tmp_path):
 
 
 @pytest.mark.parametrize("linked", ["task_results", "task_folder"])
-def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, linked):
+def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, monkeypatch, linked):
     from ouroboros import task_source_views as tsv
     from tests.test_task_download_confinement import _junction_or_link
 
@@ -128,6 +128,24 @@ def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, li
     task_dir = data / "task_results" / "artifacts" / tid
     matches, *_rest = tsv.search_virtual_sources(task_dir, "linked needle", regex=False)
     assert [m.path for m in matches] == [task_dir / ref["path"]]
+    # The mind's own file tools, through their public dispatch, find the checkpoint that exists only in the container.
+    from ouroboros.tools.registry import ToolRegistry
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+    registry.set_context(ToolContext(repo_dir=repo, drive_root=data, task_id=tid))
+    assert not (task_dir / ref["path"]).exists()
+    read = registry.execute("read_file", {"root": "artifact_store", "path": ref["path"]})
+    assert "linked needle" in read, read
+    listed = registry.execute("list_files", {"root": "artifact_store", "path": str(Path(ref["path"]).parent)})
+    assert Path(ref["path"]).name in listed, listed
+    tree = registry.execute("list_files", {"root": "artifact_store", "path": ".", "depth": 5})
+    assert ref["path"] in tree, tree
+    found = registry.execute("search_code", {"root": "artifact_store", "path": ".", "query": "linked needle"})
+    assert f"{ref['path']}:1:" in found, found
+    assert not (task_dir / ref["path"]).exists()
     streamed = artifacts.stream_actor_source(data, tid, category="tool_results", source_id="tool-linked", extension="txt",
                                              fill=lambda sink: sink.write(b"tool output"))
     assert (task_dir / streamed["path"]).read_bytes() == b"tool output"
@@ -178,6 +196,11 @@ def test_unreadable_container_is_not_packable_and_a_readable_one_is(tmp_path):
     tss.container_path_for_task(data, "task-broken").write_bytes(b"not a sqlite database" * 64)
     assert tsv.container_has_packable_rows(data, "task-broken") is False
     assert tsv.has_packable_container(data / "task_results" / "artifacts" / "task-broken") is False
+    # The handle-name listing answers a damaged container with the readers' own (OSError, ValueError) classes.
+    assert evidence_packs.packed_handle_names(data, "task-readable") == [rel.rsplit("/", 1)[1]]
+    with pytest.raises((OSError, ValueError)) as unread:
+        evidence_packs.packed_handle_names(data, "task-broken")
+    assert not isinstance(unread.value, sqlite3.Error)
 
 
 def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monkeypatch):
@@ -254,6 +277,26 @@ def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tm
                        category="context_checkpoints", source_id=f"m-{idx}")
     truncated_list = core_file_tools._list_dir(art_root, "source_handles/context_checkpoints", max_entries=2)
     assert truncated_list[-1] == "...(truncated at 2)"
+
+
+@pytest.mark.parametrize("layout", ["task_drives", "headless_tasks"])
+def test_search_from_a_child_drive_layout_folder_finds_its_container_checkpoint(tmp_path, monkeypatch, layout):
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    repo.mkdir()
+    if layout == "task_drives":
+        drive, folders = data / "task_drives" / "child-1", ("task_drives", "task_drives/child-1", ".")
+    else:
+        drive = data / "state" / "headless_tasks" / "h-1" / "data"
+        folders = ("state", "state/headless_tasks", "state/headless_tasks/h-1", ".")
+    needle = f"CHILD_DRIVE_NEEDLE_{layout.upper()}"
+    ref = artifacts.store_actor_source_bytes(drive, "task-child", category="context_checkpoints", source_id="cp-child",
+                                             data=json.dumps({"note": needle}).encode("utf-8"), extension="json")
+    assert not (drive / "task_results" / "artifacts" / "task-child" / ref["path"]).exists()
+    ctx = ToolContext(repo_dir=repo, drive_root=data)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    for folder in folders:
+        out = core._code_search(ctx, needle, path=folder, root="runtime_data")
+        assert f"{ref['path']}:1:" in out, (folder, out)
 
 
 def test_retirement_vacuum_unlink_and_rollback_export(tmp_path):
@@ -676,14 +719,15 @@ def test_registry_virtual_read_search_unlink_retry_and_corrupt_xz_repair(tmp_pat
     fake_db.write_bytes(b"x")
     assert tsv.container_has_packable_rows(data, "t-gone") is False
 
-    # 4. strict _iter_task_containers raises on PermissionError.
+    # 4. strict _iter_task_containers yields a task folder it cannot enter (its caller skips and records it);
+    #    the non-strict walk passes over it.
     if os.name != "nt" and os.geteuid() != 0:
         sh_p = artifacts.task_artifacts_dir(data, "t-perm") / "source_handles"
         sh_p.mkdir(parents=True)
         sh_p.chmod(0o000)
         try:
-            with pytest.raises(PermissionError):
-                list(tse._iter_task_containers((data,), strict=True))
+            assert "t-perm" in [tid for _r, tid, _p in tse._iter_task_containers((data,), strict=True)]
+            assert "t-perm" not in [tid for _r, tid, _p in tse._iter_task_containers((data,))]
         finally:
             sh_p.chmod(0o755)
 
@@ -767,8 +811,9 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
     bad_db = tss.container_path_for_task(data, "task-corrupt-db")
     bad_db.parent.mkdir(parents=True, exist_ok=True)
     bad_db.write_bytes(b"not a valid sqlite database at all")
-    with pytest.raises((tss.SourceContainerError, sqlite3.Error, evidence_packs.EvidenceCorrupt)):
+    with pytest.raises(OSError) as refused:  # the write is unavailable, with the readers' own class
         tsv.store_checkpoint_if_absent(data, "task-corrupt-db", ref_rep["path"], good, source_id="rep", fence=lambda: None)
+    assert isinstance(refused.value.__cause__, sqlite3.DatabaseError)
 
     # 5. Real piece damage (bit flip, bad codec, missing piece) -> source_identity_mismatch / digest_mismatch.
     for idx_p, sql_stmt in enumerate((

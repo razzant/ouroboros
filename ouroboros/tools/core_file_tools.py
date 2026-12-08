@@ -281,8 +281,9 @@ def delivered_source_prefix(view: Dict[str, Any], rendered: str, shown: int) -> 
     return "".join(delivered[begin:stop] for begin, stop, _ in segments)
 
 
-def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]]) -> str:
-    """Bind the reader's text projection to the bytes from the same open.
+def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]], virtual: Optional[pathlib.Path] = None) -> str:
+    """Bind the reader's text projection to the bytes from the same open (``virtual``: where the saved sources are
+    looked up when no file is there, default ``target``).
 
     Keep the existing universal-newline text ABI. Character ranges address that
     text; source_revision names the actual file bytes, including CRLF. Reopening
@@ -295,9 +296,9 @@ def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]]) ->
         from ouroboros.task_source_views import read_virtual_handle_bytes
         if work_domain.is_work(target):
             raise
-        raw = read_virtual_handle_bytes(target)
+        raw = read_virtual_handle_bytes(virtual or target)
         if raw is None:
-            _explain_retired(target)
+            _explain_retired(virtual or target)
             raise
     content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     if extent is not None:
@@ -353,7 +354,7 @@ class _ListingMiss(_ListingFailure):
     marked refusal to list, never an error string inside an ok-shaped listing."""
 
 
-def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]:
+def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500, logical_root: Optional[pathlib.Path] = None) -> List[str]:
     work = work_domain.is_work(root)  # a work folder by its spelling: listed from held descriptors, never followed
     target = work_domain.settle(root / safe_relpath(rel))
     # CONFINE to the root before any iterdir: a resolved target that escapes (e.g. an
@@ -364,9 +365,11 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
     except ValueError:
         raise _ListingFailure(f"Path escapes root: {rel}") from None
     from ouroboros.task_source_views import virtual_entries_at
+    # The saved sources are looked up at the address the root was given (``logical_root``), the entries listed here.
+    v_target = target if logical_root is None else logical_root.joinpath(*target.relative_to(work_domain.settle(root)).parts)
     if not work_domain.is_dir(target):  # allow listing virtual sources.sqlite / packed checkpoint handles
         try:
-            virtual = () if work or work_domain.exists(target) else virtual_entries_at(target)
+            virtual = () if work or work_domain.exists(target) else virtual_entries_at(v_target)
         except (OSError, ValueError) as exc:  # the source container could not be enumerated: say so, never "not found"
             raise _ListingFailure(f"Source container entries unavailable for {rel}: {exc}") from exc
         if virtual:
@@ -386,7 +389,7 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
     present = {entry.name for entry in entries}
     v_gap = ""
     try:
-        v_entries = () if work else virtual_entries_at(target)
+        v_entries = () if work else virtual_entries_at(v_target)
     except (OSError, ValueError) as exc:  # loose entries still list; the unread container is a named gap
         v_entries, v_gap = (), f"...(source container entries unavailable: {exc})"
     v_dirs = {name for name, is_dir in v_entries if is_dir and name not in present}
@@ -460,11 +463,14 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     def shown(entry: pathlib.Path) -> str:  # an external user_files workspace has no home-relative form
         return entry.relative_to(base).as_posix() if entry.is_relative_to(base) else str(entry)
 
-    from ouroboros.task_source_views import merge_virtual_tree_entries, tree_virtual_dir_entries
+    from ouroboros.task_source_views import logical_virtual_path, merge_virtual_tree_entries, tree_virtual_dir_entries
+
+    def logical(folder: pathlib.Path) -> pathlib.Path:  # where the folder's saved sources are looked up
+        return logical_virtual_path(ctx, binding, folder)
 
     if not user_files and not work_domain.settle(target).is_relative_to(work_domain.settle(base)):
         raise _ListingFailure(f"Path escapes root: {shown(target)}")
-    if not work_domain.is_dir(target) and not (not work and tree_virtual_dir_entries(target)):
+    if not work_domain.is_dir(target) and not (not work and tree_virtual_dir_entries(logical(target))):
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {shown(target)}")
     hidden_by_policy = _runtime_data_read_check(ctx, listing=True, root=binding.root)
     gaps: Dict[str, List[str]] = {kind: [] for kind in _TREE_GAP_HINTS}
@@ -491,7 +497,13 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
                     kinds[batch[-1]] = item[1] if work else ""
         except FileNotFoundError:
             if not work:
-                cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+                try:
+                    cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan, logical=logical(folder))
+                except (OSError, ValueError) as exc:  # neither loose entries nor a readable container
+                    if folder == target:
+                        raise
+                    gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
+                    continue
             if not batch:
                 if folder == target:
                     raise
@@ -503,7 +515,10 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
             continue
         else:
             if not work and not cut:
-                cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+                try:
+                    cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan, logical=logical(folder))
+                except (OSError, ValueError) as exc:  # loose entries still list; the unread container is a named gap
+                    gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
         checkpoint = _checkpoint_path(folder)
         if checkpoint and len(checkpoint[2]) == 2:
             gaps["packed_index_not_scanned"].append(shown(folder))
@@ -940,7 +955,9 @@ def _read_file(
             return _publish_tool_result(ctx, _not_text_error(normalized, path, target, exc, selectors))
         return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)
     try:
-        content = _read_source_text(target, extent)
+        from ouroboros.task_source_views import logical_virtual_path
+
+        content = _read_source_text(target, extent, logical_virtual_path(ctx, binding, target))
         rendered = _render_line_slice(_root_display_path(normalized, path), content,
                                       max_lines=max_lines, start_line=start_line,
                                       start_char=start_char, extent=extent, max_chars=max_chars)
@@ -1010,8 +1027,10 @@ def _list_files(
         if normalized == "user_files":
             items = _list_user_files_dir(ctx, binding.base_path, binding.target_path, max_entries)
             return json.dumps(items, ensure_ascii=False, indent=2)
+        from ouroboros.task_source_views import logical_virtual_path
+
         rel = binding.target_path.relative_to(binding.base_path).as_posix() or "."
-        items = _list_dir(binding.base_path, rel, max_entries)
+        items = _list_dir(binding.base_path, rel, max_entries, logical_virtual_path(ctx, binding, binding.base_path))
         return json.dumps(items, ensure_ascii=False, indent=2)
     except _ListingMiss as exc:
         # A miss is discovery, not a failed tool: the same warning severity the

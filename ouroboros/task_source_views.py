@@ -58,6 +58,34 @@ def _artifact_path_parts(target: pathlib.Path) -> Optional[Tuple[pathlib.Path, s
     return pathlib.Path(*parts[:idx]), tid, tuple(parts[idx + 3 :])
 
 
+def logical_virtual_path(ctx: Any, binding: Any, path: Any) -> pathlib.Path:
+    """``path`` (inside a file tool's settled base) at the address its root was given: a task's container and packs
+    are found by the ``task_results/artifacts/<task>`` components that a directory link on the layout settles away.
+    Any other path, root or inherited base is returned as it is."""
+    path = pathlib.Path(path)
+    if (binding.root not in ("artifact_store", "runtime_data") or binding.logical_base_path is not None
+            or _artifact_path_parts(path) is not None):
+        return path
+    try:
+        rel = path.relative_to(binding.base_path)
+    except ValueError:
+        return path
+    from ouroboros.artifacts import task_artifact_dir_path, task_id_for_artifacts
+
+    drive = pathlib.Path(ctx.drive_root)
+    base = drive if binding.root == "runtime_data" else task_artifact_dir_path(drive, task_id_for_artifacts(ctx))
+    return base.joinpath(*rel.parts)
+
+
+def _physical_matches(matches: List[Any], logical_root: Optional[pathlib.Path], search_root: pathlib.Path) -> List[Any]:
+    """Matches found under ``logical_root`` reported at their addresses under the physical ``search_root``."""
+    if logical_root is None or logical_root == search_root:
+        return matches
+    from dataclasses import replace
+
+    return [replace(m, path=search_root.joinpath(*m.path.relative_to(logical_root).parts)) for m in matches]
+
+
 def _packed_checkpoint_names(root: pathlib.Path, task_id: str) -> Dict[str, str]:
     from ouroboros import evidence_packs as packs
 
@@ -213,7 +241,11 @@ def has_packable_container(task_dir: Any) -> bool:
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
     retired = retired_keys(root, task_id)
     out: Dict[str, str] = {}
-    for r in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY):
+    try:
+        rows = tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, "listing") from exc
+    for r in rows:
         parts = pathlib.PurePosixPath(r["path"]).parts
         if len(parts) == 3 and not row_retired(retired, r["path"], r["sha256"]):
             out[parts[2]] = tss.SOURCE_CONTAINER_NAME
@@ -227,6 +259,7 @@ def store_checkpoint_if_absent(
     """Write checkpoint into ``sources.sqlite`` unless a copy of these bytes is already in place.
 
     A streamed file is hashed once here and read once more to chunk it; an existing container row is not read back.
+    A container that refuses the write (a full volume, an I/O error) raises ``OSError``, as a loose file write does.
     """
     from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
@@ -245,28 +278,32 @@ def store_checkpoint_if_absent(
         raise ValueError(f"checkpoint bytes sha256 {in_sha} does not match path digest {path_digest}")
 
     try:
-        info = packs.handle_info(drive_root, task_id, rel_path)
-    except packs.EvidenceCorrupt:
-        tss.get_source_info(drive_root, task_id, rel_path)
-        info = None
-    if info is not None and info.get("sha256") == in_sha and int(info.get("size", -1)) == in_size:
-        if tss.get_source_info(drive_root, task_id, rel_path) is None:
-            if info.get("loose"):
-                return
-            try:
-                raw = packs.handle_bytes(drive_root, task_id, rel_path)
-                if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
+        try:
+            info = packs.handle_info(drive_root, task_id, rel_path)
+        except packs.EvidenceCorrupt:
+            tss.get_source_info(drive_root, task_id, rel_path)
+            info = None
+        if info is not None and info.get("sha256") == in_sha and int(info.get("size", -1)) == in_size:
+            if tss.get_source_info(drive_root, task_id, rel_path) is None:
+                if info.get("loose"):
                     return
-            except Exception:
-                pass
+                try:
+                    raw = packs.handle_bytes(drive_root, task_id, rel_path)
+                    if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
+                        return
+                except Exception:
+                    pass
+            else:
+                return  # the container row already holds these bytes; reads verify every piece
+        fence()
+        if file_path is not None:
+            tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY,
+                                source_id=source_id, digest=in_sha, size=in_size)
         else:
-            return  # the container row already holds these bytes; reads verify every piece
-    fence()
-    if file_path is not None:
-        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id,
-                            digest=in_sha, size=in_size)
-    else:
-        tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id)
+            tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY,
+                           source_id=source_id)
+    except sqlite3.Error as exc:
+        raise OSError(errno.EIO, f"source container write failed: {exc}") from exc
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
@@ -313,8 +350,10 @@ def tree_virtual_dir_entries(folder: pathlib.Path) -> Dict[str, str]:
 
 def merge_virtual_tree_entries(
     folder: pathlib.Path, kinds: Dict[pathlib.Path, str], batch: List[pathlib.Path], scanned: int, max_scan: int,
+    *, logical: Optional[pathlib.Path] = None,
 ) -> bool:
-    for vn, vk in tree_virtual_dir_entries(folder).items():
+    """Add the container entries at ``logical`` (default: ``folder``) to ``batch`` at their addresses under ``folder``."""
+    for vn, vk in tree_virtual_dir_entries(logical or folder).items():
         vp = folder / vn
         if vp not in kinds:
             if scanned + len(batch) >= max_scan:
@@ -562,8 +601,18 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
         return [sr.parent]
     if (sr / "task_results" / "artifacts").is_dir():
         roots.append(sr)
-    for sub, tail in (("task_drives", ()), ("state/headless_tasks", ("data",))):
-        base = sr.joinpath(*sub.split("/"))
+    headless_drive = sr / "data"  # one drive of ``state/headless_tasks``, searched from its own folder
+    if (sr.parent.name == "headless_tasks" and sr.parent.parent.name == "state"
+            and (headless_drive / "task_results" / "artifacts").is_dir()):
+        roots.append(headless_drive)
+    layouts = [(sr / "task_drives", ()), (sr / "state" / "headless_tasks", ("data",))]
+    if sr.name == "task_drives":  # the child-drive layout folders themselves admit the drives beneath them
+        layouts.append((sr, ()))
+    elif sr.name == "headless_tasks" and sr.parent.name == "state":
+        layouts.append((sr, ("data",)))
+    elif sr.name == "state":
+        layouts.append((sr / "headless_tasks", ("data",)))
+    for base, tail in layouts:
         if not base.is_dir() or base.is_symlink():
             continue
         with contextlib.suppress(OSError), os.scandir(base) as listing:
@@ -839,17 +888,20 @@ def has_virtual_source(path: pathlib.Path) -> bool:
 def merge_virtual_search(
     rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
     path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
+    logical_root: Optional[pathlib.Path] = None,
 ) -> Any:
-    """Append virtual source search hits into an ``RgSearchResult`` without disk extraction."""
+    """Append virtual source search hits into an ``RgSearchResult`` without disk extraction (the containers are
+    found at ``logical_root`` when given, the hits reported under ``search_root``)."""
     from ouroboros.code_search_rg import RgSearchResult
 
     if rg_result.truncated or len(rg_result.matches) >= max_results:
         return rg_result
     remaining = max(0, max_results - len(rg_result.matches))
     v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
-        search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed,
+        logical_root or search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed,
         deadline=deadline, dropped=dropped, skip_existing=True,
     )
+    v_matches = _physical_matches(v_matches, logical_root, search_root)
     selected = (rg_result.files_selected or 0) + v_files if rg_result.files_selected is not None or v_files else None
     return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped,
                           rg_result.deadline_hit or v_dead, selected, python_regex_files=v_files if regex else 0)
@@ -858,13 +910,13 @@ def merge_virtual_search(
 def append_fallback_virtual_matches(
     matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str,
     *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float],
-    dropped: Optional[Dict[str, int]],
+    dropped: Optional[Dict[str, int]], logical_root: Optional[pathlib.Path] = None,
 ) -> Tuple[int, bool, bool, bool]:
     """Append formatted virtual hits to fallback ``search_code`` output; return ``(files, trunc, capped, dead)``."""
     v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
-        search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)),
+        logical_root or search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)),
         path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True,
     )
-    for m in v_matches:
+    for m in _physical_matches(v_matches, logical_root, search_root):
         matches.append(f"{display_fn(m.path.relative_to(root_path).as_posix())}:{m.line}: {m.text}")
     return v_files, v_trunc, v_capped, v_dead

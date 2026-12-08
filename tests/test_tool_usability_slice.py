@@ -643,6 +643,38 @@ def test_pdf_oversized_single_page_has_lossless_continuation(tmp_path, monkeypat
     assert "exactly one selected page" in media._ocr_pdf(None, "f.pdf", pages="1-2", start_char=10)
 
 
+@pytest.mark.parametrize("unread", ["damaged", "busy"])
+def test_tree_walk_names_one_unread_source_container_and_lists_the_rest(tmp_path, monkeypatch, unread):
+    from ouroboros import artifacts, task_source_store as tss
+
+    ctx = _ctx(tmp_path)
+    for tid in ("task-a", "task-b", "task-unread"):
+        artifacts.store_actor_source_bytes(ctx.drive_root, tid, category="context_checkpoints", source_id=f"cp-{tid}",
+                                           data=b'{"turn": 1}', extension="json")
+    unread_dir = ctx.drive_root / "task_results" / "artifacts" / "task-unread"
+    (unread_dir / "note.txt").write_text("loose", encoding="utf-8")
+    if unread == "damaged":
+        tss.container_path_for_task(ctx.drive_root, "task-unread").write_bytes(b"not a sqlite database" * 64)
+    else:
+        listed = tss.list_sources
+
+        def held(root, task_id, *args, **kwargs):
+            if task_id == "task-unread":
+                raise tss.ContainerLockBusy("container held by a writer")
+            return listed(root, task_id, *args, **kwargs)
+
+        monkeypatch.setattr(tss, "list_sources", held)
+
+    listing = _tree(core_file_tools._list_files(ctx, "task_results/artifacts", root="runtime_data", depth=3))
+    for tid in ("task-a", "task-b"):
+        assert f"task_results/artifacts/{tid}/source_handles/context_checkpoints/" in listing["entries"]
+    assert "task_results/artifacts/task-unread/note.txt" in listing["entries"]
+    assert listing["complete"] is False
+    named = _gap(listing, "unreadable")["paths"]
+    assert any(path.startswith("task_results/artifacts/task-unread/ (") for path in named), named
+    assert not any("task-a" in path or "task-b" in path for path in named)
+
+
 def test_registered_tree_does_not_materialize_packed_index(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path)
     folder = ctx.drive_root / "task_results/artifacts/testtask/source_handles/context_checkpoints"
