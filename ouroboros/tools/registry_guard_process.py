@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
-import unicodedata
 from ouroboros import work_domain
+from ouroboros.utils import path_for_prose
 
 from ouroboros.runtime_mode_policy import (
     mode_has_unrestricted_agency,
@@ -85,26 +85,12 @@ def _light_repo_snapshot(repo_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _printed_path(path: str) -> str:
-    """``path`` as the note prints it: its own spelling, with only a control character or a byte that is not UTF-8
-    (a ``surrogateescape`` code point) escaped."""
-    shown = []
-    for char in path:
-        if 0xDC80 <= ord(char) <= 0xDCFF:
-            shown.append(f"\\x{ord(char) - 0xDC00:02x}")
-        elif unicodedata.category(char) == "Cc":
-            shown.append(char.encode("unicode_escape").decode("ascii"))
-        else:
-            shown.append(char)
-    return "".join(shown)
-
-
 def _format_light_repo_write_note(before: Dict[str, Any], after: Dict[str, Any], tool_name: str = "run_command") -> str:
     """The light-lane tripwire NOTE, appended after the command payload (#447 В12)."""
     before_paths = set(before.get("paths") or [])
     after_paths = set(after.get("paths") or [])
     touched = sorted(after_paths | before_paths)
-    listed = ", ".join(_printed_path(path) for path in touched[:30]) if touched else "(status changed; no paths parsed)"
+    listed = ", ".join(map(path_for_prose, touched[:30])) if touched else "(status changed; no paths parsed)"
     if len(touched) > 30:
         listed += f", ... (+{len(touched) - 30} more)"
     return (

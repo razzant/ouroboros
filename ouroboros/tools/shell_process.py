@@ -192,10 +192,11 @@ def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: 
     except Exception:  # the read is best effort: what earlier waits carried stays
         log.debug("No output read after the command's end", exc_info=True)
         output, stderr = seen
+    exited = proc.poll() is not None  # reaps the killed child also when a detached descendant kept its pipe open
     if not stopped:
         raise subprocess.TimeoutExpired(proc.args, timeout, output=output, stderr=stderr)
     raise CommandStopped(proc.args, _stream_text(output), _stream_text(stderr),
-                         exit_observed=proc.poll() is not None and confirmed is not False)
+                         exit_observed=exited and confirmed is not False)
 
 
 def _kept_streams(expired: subprocess.TimeoutExpired, seen: tuple) -> tuple:

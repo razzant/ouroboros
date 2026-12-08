@@ -398,8 +398,9 @@ def _run_shell(
     run_env = apply_env_path_prepend(overlay_env(_shell_env_for_cwd(ctx, pathlib.Path(work_dir)), selected_env), node_resolution)
     record_runtime_selection(ctx, cmd, work_dir, run_env)
     timeout_sec = _resolve_effective_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, ctx, override_sec=_timeout_override)
-    if refusal := command_start_refusal(ctx, "run_command", _timeout_override):  # last, beside the dispatch
-        return _pre_spawn_refusal(ctx, refusal)
+    tool = kwargs.get("_tool") or "run_command"  # run_script reaches this check through its own command
+    if refusal := command_start_refusal(ctx, tool, _timeout_override):  # last, beside the dispatch
+        return _pre_spawn_refusal(ctx, refusal, tool=tool)
     # Two clocks (D2-1): EPOCH feeds the st_mtime audit; MONOTONIC feeds durations.
     _command_start_epoch = time.time()
     _command_start_ts = time.monotonic()

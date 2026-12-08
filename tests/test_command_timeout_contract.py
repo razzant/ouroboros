@@ -234,7 +234,7 @@ def test_a_bound_that_ends_in_the_final_preparation_starts_no_child(tmp_path, mo
 
     assert len(selected) == 1 and selected[0] < deadline, "every earlier check ran with the deadline ahead"
     assert seen == [], text
-    assert "TASK_DEADLINE_BLOCKED" in text and "no command was started" in text
+    assert f"TASK_DEADLINE_BLOCKED ({tool})" in text and "no command was started" in text  # the calling tool's name
 
 
 SLEEPER = "import time; time.sleep(2); print('child finished')"

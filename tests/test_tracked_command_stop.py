@@ -194,7 +194,37 @@ def test_a_descendant_holding_the_pipes_outside_the_group_bounds_the_read_and_ke
 
 
 @posix_sh
-@pytest.mark.parametrize(("reader", "closes"), [(None, False), (lambda: False, False), (lambda: False, True)],
+@pytest.mark.parametrize("ending", ["pooled-deadline", "in-process-deadline", "stop-now"])
+def test_the_wait_reaps_its_killed_child_while_a_detached_descendant_keeps_the_pipe(tmp_path, ending):
+    """The wait as an executor's raw child meets it: after the caller's own kill the bounded read times out on a pipe a
+    detached descendant holds, and the killed child is still reaped before the wait raises, so its exit code is known
+    to the caller's memory facts and custody retirement (``pid_provably_gone`` reads an unreaped zombie as alive).
+    Stop now still observes that exit."""
+    holder = tmp_path / "holder.pid"
+    detached = (f"{shlex.quote(sys.executable)} -c 'import os, pathlib, time; os.setsid(); "
+                "pathlib.Path(\"holder.pid\").write_text(str(os.getpid())); time.sleep(30)'")
+    proc = subprocess.Popen(["sh", "-c", f"echo before; {detached} & while [ ! -s holder.pid ]; do sleep 0.05; done; "
+                             "sleep 30"], cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    stop = {"pooled-deadline": None, "in-process-deadline": lambda: False,
+            "stop-now": lambda: holder.exists() and bool(holder.read_text())}[ending]
+    try:
+        with pytest.raises(CommandStopped if ending == "stop-now" else subprocess.TimeoutExpired) as ended:
+            shell_process.communicate_or_stop(proc, 30 if ending == "stop-now" else 3, stop,
+                                              lambda: os.killpg(proc.pid, signal.SIGKILL))  # the group only
+        assert not pid_provably_gone(int(holder.read_text())), "the holder outlived the kill: the case really ran"
+        assert proc.returncode == -signal.SIGKILL and pid_provably_gone(proc.pid), "reaped, not left a zombie"
+        assert ending != "stop-now" or ended.value.exit_observed is True
+    finally:
+        if holder.exists():
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(holder.read_text()), signal.SIGKILL)  # the one pid this test detached
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+@posix_sh
+@pytest.mark.parametrize(("reader", "closes"),[(None, False), (lambda: False, False), (lambda: False, True)],
                          ids=["pooled", "in-process", "in-process-pipes-closed-early"])
 def test_a_failed_read_after_the_kill_keeps_what_earlier_waits_carried(tmp_path, monkeypatch, caplog, reader, closes):
     """The read after the kill is best effort: when it raises, each stream keeps the latest value an earlier wait
