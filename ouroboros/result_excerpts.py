@@ -77,9 +77,9 @@ def contents_section(candidates: List[Dict[str, Any]], budget: int) -> str:
     remaining, spent = min(EXCERPT_TOTAL, max(0, int(budget))), False
     for position, item in enumerate(candidates):
         share = min(remaining, max(EXCERPT_FLOOR, remaining // (len(candidates) - position)))
-        if share <= 0:
+        if share <= 0:  # the budget never grows back: no later row gets a share either
             spent = True
-            continue
+            break
         head = _read_head(item, share * 4 + 4)
         if head is None:  # gone since its head was read: its own line says so
             continue
