@@ -36,8 +36,8 @@ def lead_fact(schemas: Iterable) -> dict:
 
 def delivered_lead_rule(candidate: Mapping, layout: Iterable = (), rows: Iterable = ()) -> int | None:
     """The revision delivered by this attempt, or None; missing delivery never forbids a write. ``layout``: the
-    request's ``context_assembly_trace.verified_layout``; ``rows``: its bound rows (``contribution_input``: the tail and
-    the earlier rows ``carries_lead_fact`` selected). Each proof fails closed on its own."""
+    request's ``context_assembly_trace.verified_layout``; ``rows``: the rows of the request ``lead_fact_rows`` selected
+    (``contribution_input``). Each proof fails closed on its own."""
     projections = [candidate]
     for event in candidate.get("events") or ():
         if isinstance(event, Mapping):
@@ -60,14 +60,18 @@ def delivered_lead_rule(candidate: Mapping, layout: Iterable = (), rows: Iterabl
     return None
 
 
-def carries_lead_fact(row) -> bool:
-    """Whether a row's record names the producer's fact: a cheap look (no hashing) that selects, from the complete
-    request, the rows ``_in_schema_reply`` then reads back."""
+def lead_fact_rows(rows: Iterable) -> tuple:
+    """The rows of a complete prepared request whose record names the producer's fact: a cheap look (no hashing);
+    ``_in_schema_reply`` reads only these back at the seal."""
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
-    record = row.get(TOOL_RESULT_RECORD_KEY) if isinstance(row, Mapping) else None
-    facts = record.get("facts") if isinstance(record, Mapping) else None
-    return isinstance(facts, Mapping) and facts.get(LEAD_FACT) == LEAD_RULE_VERSION
+    found = []
+    for row in rows or ():
+        record = row.get(TOOL_RESULT_RECORD_KEY) if isinstance(row, Mapping) else None
+        facts = record.get("facts") if isinstance(record, Mapping) else None
+        if isinstance(facts, Mapping) and facts.get(LEAD_FACT) == LEAD_RULE_VERSION:
+            found.append(row)
+    return tuple(found)
 
 
 def _in_schema_reply(rows: Iterable) -> bool:

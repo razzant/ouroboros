@@ -478,9 +478,8 @@ def bind_contribution_input(context, kwargs, canonical, slot=None):
     origins = tuple(schema_notes.get(id(schema), (None, None))[1] for schema in tools[:_CONTRIBUTION_ROWS])
     projected = getattr(slot, '_context_image_projections', {})
     image_forms = tuple(_image_forms(row, projected) for row in tail)
-    from ouroboros.chronicle_lead import carries_lead_fact  # rows before the tail that carry it: the seal reads them back
-    earlier = tuple(row for row in rows[:-_CONTRIBUTION_ROWS] if carries_lead_fact(row))
-    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms, earlier))
+    from ouroboros.chronicle_lead import lead_fact_rows  # anywhere in the request, not the tail alone: the seal reads them back
+    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms, lead_fact_rows(rows)))
 
 
 def _noted_rows(slot, bound, observations):
