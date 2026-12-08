@@ -55,8 +55,8 @@ def _iter_task_containers(
     roots: Iterable[Any], *, deadline: Optional[float] = None, strict: bool = False,
 ) -> Iterator[Tuple[pathlib.Path, str, pathlib.Path]]:
     """Every task container under ``roots``, directory links followed. ``strict`` (the rollback export and its
-    seal) raises on an unreadable artifacts folder and yields every container entry, a readable file or not, so
-    the caller skips and records the one it cannot open (``_skip_record``)."""
+    seal) raises on an unreadable artifacts folder and yields every container entry, a readable file or not (or one
+    whose task folder cannot be entered), so the caller skips and records the one it cannot open (``_skip_record``)."""
     for root in roots:
         if deadline is not None and time.monotonic() > deadline:
             return
@@ -76,7 +76,11 @@ def _iter_task_containers(
                 if not entry.is_dir():
                     continue
                 db_path = pathlib.Path(entry.path) / "source_handles" / tss.SOURCE_CONTAINER_NAME
-                if db_path.is_file() or (strict and os.path.lexists(db_path)):
+                try:
+                    present = db_path.is_file() or (strict and os.path.lexists(db_path))
+                except OSError:  # a task folder that cannot be entered: the strict caller skips and records it
+                    present = strict
+                if present:
                     yield pathlib.Path(root), entry.name, db_path
 
 
