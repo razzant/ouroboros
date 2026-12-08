@@ -923,22 +923,26 @@ class _ProviderRoutingMixin:
         from ouroboros.local_model import local_dispatch_port
         from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
 
-        port = local_dispatch_port()
-        cached = self._local_clients.get(port)
+        port, strict = key = (local_dispatch_port(), single_physical_send_active())
+        cached = self._local_clients.get(key)
         if cached is not None:
             return cached
 
         from openai import OpenAI
         from ouroboros.net_transport import local_http_client
 
-        # Its sends can be cut (a background call gives the model to a turn the owner awaits), and a received redirect
-        # never authorizes a second model POST. Plain http on loopback: the owner's extra CA bundle has nothing to do.
-        http_client = local_http_client(follow_redirects=False, extra_ca=False)
-        if http_client is None:
-            raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client")
-        client = OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key=LOCAL_WIRE_API_KEY, max_retries=0,
-                        http_client=http_client)
-        self._local_clients[port] = client
+        # Its sends can be cut (a background call gives the model to a turn the owner awaits). One strict send stops at
+        # the first redirect, a received response that never authorizes a second model POST; an ordinary send follows
+        # it, as the SDK's own client does. Plain http on loopback: the owner's extra CA bundle has nothing to do here.
+        kwargs: Dict[str, Any] = {"base_url": f"http://127.0.0.1:{port}/v1", "api_key": LOCAL_WIRE_API_KEY,
+                                  "max_retries": 0}
+        http_client = local_http_client(follow_redirects=not strict, extra_ca=False)
+        if http_client is not None:
+            kwargs["http_client"] = http_client
+        elif strict:
+            raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client for this single send")
+        client = OpenAI(**kwargs)
+        self._local_clients[key] = client
         return client
 
     def _get_async_remote_client(self, target: Dict[str, Any]):

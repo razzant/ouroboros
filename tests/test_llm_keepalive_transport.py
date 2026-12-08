@@ -337,11 +337,12 @@ def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch, asy
     assert calls == [first, redirected, first, first, redirected]
 
 
-def test_the_local_sdk_never_follows_a_redirect_and_records_its_connections(monkeypatch):
-    """The built-in server's client is one per port, redirect-free for every send, a strict one or not (a received
-    redirect never authorizes a second model POST), and its connections are recorded where they open, so a send that
-    must give the model to a turn the owner awaits can be cut (``net_transport.local_http_client``). An SDK that
-    cannot build that client sends nothing."""
+def test_the_local_sdk_follows_an_ordinary_redirect_stops_one_strict_send_and_records_its_connections(monkeypatch):
+    """The built-in server's client follows a redirect on an ordinary send, as the SDK's own client always did, and one
+    strict send (``single_physical_send``) stops at the first one: a received redirect does not authorize a second
+    model POST. The two are cached apart, per port, and both record their connections where they open
+    (``net_transport.local_http_client``), so a send that must give the model to a turn the owner awaits can be cut.
+    An SDK that cannot build the strict client sends nothing under one strict send (review r6, Astra)."""
     from contextlib import ExitStack
 
     from openai import APIStatusError, OpenAI
@@ -357,18 +358,20 @@ def test_the_local_sdk_never_follows_a_redirect_and_records_its_connections(monk
     port = 8345
     monkeypatch.setattr(local_model, "local_dispatch_port", lambda: port)
     calls = []
-    first = ("POST", "/v1/chat/completions")
+    first, redirected = ("POST", "/v1/chat/completions"), ("POST", "/v1/fixture")
 
     def receive(_transport, request):
-        calls.append((request.method, request.url.path))
-        return httpx.Response(307, headers={"Location": "/v1/fixture"})
+        call = (request.method, request.url.path)
+        calls.append(call)
+        if call == first:
+            return httpx.Response(307, headers={"Location": redirected[1]})
+        assert call == redirected
+        return httpx.Response(200, json={"id": "fixture", "object": "chat.completion", "choices": []})
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
 
     def submit(sdk):
-        with pytest.raises(APIStatusError) as caught:
-            sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hi"}])
-        assert caught.value.status_code == 307
+        return sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hi"}])
 
     with ExitStack() as clients:
         def build_sdk(**kwargs):
@@ -382,10 +385,14 @@ def test_the_local_sdk_never_follows_a_redirect_and_records_its_connections(monk
         monkeypatch.setattr("openai.OpenAI", build_sdk)
         get = LLMClient(api_key="fixture-key")._get_local_client
         ordinary = get()
-        submit(ordinary)
+        assert submit(ordinary).id == "fixture"
         with single_physical_send(lambda _reservation: None):
-            assert get() is ordinary
-            submit(get())
+            strict = get()
+            assert strict is not ordinary and get() is strict
+            with pytest.raises(APIStatusError) as caught:
+                submit(strict)
+            assert caught.value.status_code == 307
+        assert get() is ordinary and submit(get()).id == "fixture"
         port = 8346
         moved = get()
         assert moved is not ordinary and moved.base_url.port == 8346
@@ -394,10 +401,10 @@ def test_the_local_sdk_never_follows_a_redirect_and_records_its_connections(monk
 
         with monkeypatch.context() as unavailable:
             unavailable.setattr(net_transport, "local_http_client", lambda *_args, **_kwargs: None)
-            with pytest.raises(ProviderNotDispatched):
+            with single_physical_send(lambda _reservation: None), pytest.raises(ProviderNotDispatched):
                 LLMClient(api_key="fixture-key")._get_local_client()
 
-    assert calls == [first, first]
+    assert calls == [first, redirected, first, first, redirected]
 
 
 def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):
