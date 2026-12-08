@@ -150,7 +150,12 @@ def bind(args) -> socket.socket:
         if SO_EXCLUSIVEADDRUSE is not None:
             s.setsockopt(socket.SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)
         s.bind((args.tcp, 0))
-    s.listen(128)
+    # Run 1: on WSL1 a second listen() on an already-listening AF_UNIX socket fails with EADDRINUSE, and
+    # asyncio's create_server (inside uvicorn) always calls listen(). The UDS socket is therefore left
+    # unlistened here; uvicorn listens it once. (ouroboros/peer_door.py listens first: harmless on Linux,
+    # fatal on WSL1. The TCP listener keeps its listen: Windows tolerates the repeat and peer_door needs it.)
+    if not args.uds:
+        s.listen(128)
     return s
 
 

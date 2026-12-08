@@ -335,7 +335,14 @@ def p10(ctx, rec):
 
         # ---- sshd -R port (Windows client, owner rule enforced) to the WSL door-tls.sock
         with rec.step("R_posix"):
-            if s_tls and r_tls:
+            if s_tls and r_tls and not (doors and doors[0].ready):
+                # Run 1: the WSL door had died (EADDRINUSE on WSL1, see stream_door.bind), so every -R
+                # connection found no listener behind sshd's port. A dead door proves nothing about TLS.
+                why = {"why": "the WSL TLS door was not up behind the -R port", "door_ready": doors[0].ready
+                       if doors else None}
+                for cid in ("R_to_posix_uds_tls_sync", "R_to_posix_uds_tls_async", "R_to_posix_uds_wrong_cert"):
+                    rec.check(cid, None, why)
+            elif s_tls and r_tls:
                 for flavor in ("sync", "async"):
                     res = win_client(f"R-posix-{flavor}", f"127.0.0.1:{r_tls}", "tls-plan", flavor,
                                      cert=made["opener"]["cert"], wrong=made["opener_wrong"]["cert"],

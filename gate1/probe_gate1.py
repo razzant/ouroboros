@@ -125,15 +125,35 @@ def make_key(path: Path, comment: str) -> dict:
 
 
 def create_account(name: str, password: str) -> dict:
-    script = ("$p = ConvertTo-SecureString $env:GATE1_PW -AsPlainText -Force; "
+    """A local standard account (member of Users only; S2 decides OpenSSH Users membership). Run 1 lost both
+    accounts: powershell.exe inherited the runner's PowerShell 7 PSModulePath, could not autoload
+    Microsoft.PowerShell.Security (ConvertTo-SecureString), New-LocalUser then failed and the script still
+    printed 'created' with rc 0. Now: sanitized PSModulePath, ErrorActionPreference Stop, the SID is the proof."""
+    script = ("$ErrorActionPreference = 'Stop'; "
+              "$p = ConvertTo-SecureString $env:GATE1_PW -AsPlainText -Force; "
               f"New-LocalUser -Name {name} -Password $p -AccountNeverExpires -PasswordNeverExpires "
               "-UserMayNotChangePassword | Out-Null; "
-              f"Add-LocalGroupMember -Group Users -Member {name}; 'created'")
-    r = L.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=120,
-              env=dict(os.environ, GATE1_PW=password))
+              f"Add-LocalGroupMember -SID S-1-5-32-545 -Member {name}; 'created'")
+    env = dict(os.environ, GATE1_PW=password)
+    env.pop("PSModulePath", None)
+    r = L.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=120, env=env)
     out = L.scrub(L.brief(r, 600))
     out["sid"] = account_sid(name)
+    if not out["sid"]:  # fallback without PowerShell modules; the password reaches net.exe only via argv
+        r2 = L.run(["net.exe", "user", name, password, "/add", "/expires:never", "/passwordchg:no"], timeout=60)
+        out["net_user_fallback"] = {"rc": r2["rc"], "stderr": L.scrub(L.clip(r2["stderr"].replace(password, "***"),
+                                                                             300))}
+        out["sid"] = account_sid(name)
+    out["ok"] = bool(out["sid"])
     return out
+
+
+def sanitize_psmodulepath() -> dict:
+    """The runner's step shell is PowerShell 7; its PSModulePath makes a powershell.exe (5.1) child fail to
+    autoload core modules (run 1: ConvertTo-SecureString). Every child of this harness rebuilds its own."""
+    before = os.environ.pop("PSModulePath", None)
+    return {"removed": before is not None,
+            "had_ps7_entries": bool(before and "powershell\\7" in before.lower())}
 
 
 def setup_dirs(state: dict) -> dict:
@@ -194,6 +214,42 @@ def setup_wsl(state: dict, logs: Path) -> dict:
     return res
 
 
+OPENSSH_USERS_SID = "S-1-5-32-585"
+
+
+def openssh_users_membership(state: dict, sshd: L.Sshd) -> dict:
+    """Run 1 fact: the in-box sshd_config says AllowGroups administrators "openssh users". A standard user who
+    is only in Users is therefore refused before any key is tried. Observe that refusal for B (A's key is in
+    B's authorized_keys), then add B and C to BUILTIN\\OpenSSH Users and observe the same login succeed."""
+    out = {"allowgroups_lines": [x.strip() for x in sshd.config().splitlines()
+                                 if x.strip().lower().startswith("allowgroups")]}
+    b = state.get("B") or {}
+    if not b.get("sid"):
+        out["error"] = "account B does not exist"
+        return out
+    out["group"] = L.ps_json(f"Get-LocalGroup -SID {OPENSSH_USERS_SID} | Select-Object Name, SID")
+
+    def attempt():
+        mark = sshd.log_mark()
+        r = L.win_ssh(state, "whoami", user=b["name"])
+        time.sleep(0.5)
+        return {"rc": r["rc"], "out": r["stdout_bytes"].decode("utf-8", "replace").strip()[:200],
+                "stderr": L.clip(r["stderr"], 300),
+                "sshd_log": sshd.log_since(mark, "allowgroups|not allowed|group|invalid user|denied", 12)}
+
+    out["before"] = attempt()
+    adds = {}
+    for acct in ("B", "C"):
+        name = (state.get(acct) or {}).get("name")
+        if name and (state.get(acct) or {}).get("sid"):
+            adds[acct] = L.brief(L.ps(f"$ErrorActionPreference='Stop'; Add-LocalGroupMember -SID {OPENSSH_USERS_SID} "
+                                      f"-Member {name}; 'added'", 60), 300)
+    out["add"] = adds
+    out["after"] = attempt()
+    out["members"] = L.ps_json(f"Get-LocalGroupMember -SID {OPENSSH_USERS_SID} | ForEach-Object {{ $_.Name }}")
+    return out
+
+
 def setup_sshd_keys(state: dict, sshd: L.Sshd, wsl: L.Wsl | None, actors: L.Actors) -> dict:
     """S2: key placement, logging to a file at DEBUG1, restart, known_hosts, smoke logins."""
     res = {}
@@ -234,6 +290,7 @@ def setup_sshd_keys(state: dict, sshd: L.Sshd, wsl: L.Wsl | None, actors: L.Acto
         (L.WORK / acct / "known_hosts").write_bytes((line + "\r\n").encode("ascii"))
     state["A"]["known_hosts"] = str(L.WORK / "A" / "known_hosts")
     state["known_hosts_line"] = line
+    res["allowgroups"] = state["allowgroups"] = openssh_users_membership(state, sshd)
     smoke = {}
     if wsl is not None:
         for acct in ("A", "B"):
@@ -396,6 +453,9 @@ def child_main(args) -> int:
     try:
         body(ctx, rec)
         rec.finish()
+    except L.PreconditionError as e:  # a setup precondition, not a probe defect: remaining checks stay NOT_PROVEN
+        rec.note("precondition_failed", f"{e}\n{traceback.format_exc()[-1500:]}")
+        rec.finish()
     except Exception as e:  # noqa: BLE001
         rec.finish(error=f"{type(e).__name__}: {e}\n{traceback.format_exc()[-3000:]}")
     print("GATE1-RECORD " + L.scrub_text(json.dumps({k: rec.data[k] for k in ("probe", "verdict", "completed",
@@ -453,6 +513,7 @@ def main() -> int:
     fatal = None
     try:
         L.log("S0 inventory")
+        setup["psmodulepath"] = sanitize_psmodulepath()
         me = g1win.own_token_facts()
         a_name = os.environ.get("USERNAME", "")
         state["A"] = {"name": a_name, "sid": me.get("user_sid"), "profile": os.environ.get("USERPROFILE"),
@@ -521,6 +582,15 @@ def main() -> int:
         init_am = actors.run("Am", "init_account", {"bundle_shim": state["bundle_shim"]}, timeout=180)
         setup["init_Am"] = init_am
         state["A"]["medium_env"] = (init_am.get("identity") or {}).get("env")
+        a_shim = Path(state["A"]["localappdata"] or "C:\\gate1-no-localappdata") / "Ouroboros" / "bin" / "ouroboros.cmd"
+        state["A"]["shim_installed_by"] = "medium" if a_shim.exists() else None
+        if not a_shim.exists():
+            # Run 1: the medium launch died (0xC0000142) and every shell/args probe lost its target. Install A's
+            # shim elevated instead so P4/P14 still measure the shells; P8 (medium writes) stays NOT_PROVEN.
+            setup["init_A_elevated_fallback"] = actors.run("A", "install_cli", {"bundle_shim": state["bundle_shim"]},
+                                                           timeout=120)
+            state["A"]["shim_installed_by"] = "elevated fallback" if a_shim.exists() else None
+        setup["A_shim_installed_by"] = state["A"]["shim_installed_by"]
         g1win.api().k32.CloseHandle(job)
         state_path = out / "state.json"
         L.write_json(state_path, state)

@@ -614,8 +614,17 @@ class ActorRun:
         res = read_json(self.paths["result"], {}) or {"error": "no result file"}
         res["exit_code"] = code
         res["launch"] = self.launched.method
+        facts = getattr(self, "launch_facts", None)
+        if facts:
+            res["launch_facts"] = facts
+        if isinstance(code, int) and code >= 0xC0000000:
+            res["exit_status"] = f"0x{code:08X}"
         self.launched.close()
         return scrub(res)
+
+
+class PreconditionError(OSError):
+    """A probe precondition of the setup is missing (an account that was not created, a launch that failed)."""
 
 
 class Actors:
@@ -642,9 +651,21 @@ class Actors:
         cmdline = f'"{self.python}" -I "{CODE_DIR / "actor.py"}" {task} "{paths["args"]}" "{paths["result"]}"'
         cwd = str(WORK / acct)
         if acct in ("B", "C"):
-            launched = g1win.launch_with_logon(self.state[acct]["name"], self.passwords[acct], cmdline, cwd)
+            if not (self.state.get(acct) or {}).get("sid"):
+                raise PreconditionError(f"account {acct} was not created (see setup.account_{acct})")
+            try:
+                launched = g1win.launch_with_logon(self.state[acct]["name"], self.passwords[acct], cmdline, cwd)
+            except OSError as e:
+                raise PreconditionError(f"launch as {acct} failed: {e}") from e
         elif acct == "Am":
-            launched, _facts = g1win.launch_medium(cmdline, cwd)
+            try:
+                launched, facts = g1win.launch_medium(cmdline, cwd)
+            except OSError as e:
+                raise PreconditionError(f"launch as A at medium integrity failed: {e}") from e
+            run = ActorRun(launched, paths, acct, task, self.job)
+            run.launch_facts = {k: v for k, v in facts.items() if k != "token"} | {
+                "token_integrity": (facts.get("token") or {}).get("integrity")}
+            return run
         else:
             p = subprocess.Popen(cmdline, cwd=cwd, creationflags=NO_WINDOW, stdin=DEVNULL, stdout=DEVNULL,
                                  stderr=DEVNULL)

@@ -169,6 +169,8 @@ class _Api:
                 (a, "GetNamedSecurityInfoW", [LPWSTR, ctypes.c_int, U32, P(PVOID), P(PVOID), P(PVOID), P(PVOID),
                                               P(PVOID)], U32),
                 (a, "ConvertSecurityDescriptorToStringSecurityDescriptorW", [PVOID, U32, U32, P(PVOID), P(U32)], BOOL),
+                (a, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [LPWSTR, U32, P(PVOID), P(U32)], BOOL),
+                (a, "GetSecurityDescriptorDacl", [PVOID, P(BOOL), P(PVOID), P(BOOL)], BOOL),
                 (i, "GetExtendedTcpTable", [PVOID, P(U32), BOOL, U32, ctypes.c_int, U32], U32),
                 (n, "NtQuerySystemInformation", [ctypes.c_int, PVOID, U32, P(U32)], ctypes.c_long),
                 (n, "NtQueryInformationProcess", [HANDLE, ctypes.c_int, PVOID, U32, P(U32)], ctypes.c_long)):
@@ -888,8 +890,37 @@ def medium_token():
             facts["set_owner_error"] = last_error()
     except OSError as e:
         facts["set_owner_error"] = str(e)
+    # Run 1: without this the child died at once with 0xC0000142 (STATUS_DLL_INIT_FAILED). The default DACL of
+    # an elevated administrator's token grants Administrators and SYSTEM only; with Administrators deny-only the
+    # new process cannot open its own process and thread objects. UAC's filtered token grants the user instead.
+    try:
+        facts["default_dacl"] = set_default_dacl(new, sid_text(_sid_at(_token_buffer(new, TOKEN_USER))))
+    except OSError as e:
+        facts["default_dacl_error"] = str(e)
     facts["token"] = token_facts(new)
     return new, facts
+
+
+TOKEN_DEFAULT_DACL = 6
+
+
+def set_default_dacl(ht, user_sid: str) -> str:
+    """Sets the token's default DACL to user and SYSTEM full control (what a UAC filtered token carries)."""
+    a = api()
+    sddl = f"D:(A;;GA;;;{user_sid})(A;;GA;;;SY)"
+    psd, n = PVOID(), U32(0)
+    if not a.adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(psd), ctypes.byref(n)):
+        raise OSError("ConvertStringSecurityDescriptorToSecurityDescriptorW: " + last_error())
+    try:
+        present, dacl, defaulted = BOOL(), PVOID(), BOOL()
+        if not a.adv.GetSecurityDescriptorDacl(psd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+            raise OSError("GetSecurityDescriptorDacl: " + last_error())
+        holder = PVOID(dacl.value)  # TOKEN_DEFAULT_DACL { PACL DefaultDacl; }
+        if not a.adv.SetTokenInformation(ht, TOKEN_DEFAULT_DACL, ctypes.byref(holder), ctypes.sizeof(holder)):
+            raise OSError("SetTokenInformation(TokenDefaultDacl): " + last_error())
+        return sddl
+    finally:
+        a.k32.LocalFree(psd)
 
 
 def launch_medium(cmdline: str, cwd: str):

@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import contextlib
 import shutil
 import subprocess
 import time
@@ -30,11 +31,25 @@ import pcommon as pc
 
 def shim(ctx, acct: str) -> str:
     """The installed user shim of acct, as an absolute path without spaces (C:\\Users\\<name>\\AppData\\...)."""
-    return str(Path(ctx.state[acct]["localappdata"]) / "Ouroboros" / "bin" / "ouroboros.cmd")
+    return str(Path(ctx.state[acct].get("localappdata") or "C:\\gate1-no-localappdata") / "Ouroboros" / "bin" /
+               "ouroboros.cmd")
+
+
+def shim_missing(ctx, acct: str) -> str | None:
+    """Why acct's installed shim cannot be used (None when it exists). Run 1: B and C were never created and A's
+    medium-integrity Install CLI never ran, so a missing shim is a failed precondition, not a probe verdict."""
+    if not (ctx.state.get(acct) or {}).get("localappdata"):
+        return f"precondition: account {acct} has no profile (account creation or first logon failed)"
+    if not Path(shim(ctx, acct)).exists():
+        return f"precondition: {shim(ctx, acct)} was never installed (Install CLI as {acct} failed)"
+    return None
 
 
 def ssh_cli(ctx, acct: str, args: str, stdin: bytes = b"", timeout: float = 60.0) -> dict:
     """The stand-in CLI through acct's shim in an SSH session (from WSL when available, else ssh.exe as A)."""
+    why = shim_missing(ctx, acct)
+    if why:
+        return {"rc": None, "error": why, "stderr": why}
     command = f"{shim(ctx, acct)} {args}"
     if ctx.wsl is not None:
         return pc.cli_wsl(ctx, acct, command, stdin, timeout)
@@ -416,17 +431,59 @@ def install_latest(ctx, rec) -> dict:
         "Subsystem sftp sftp-server.exe", "Match Group administrators",
         "       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys", ""]), encoding="ascii")
     out["config_test"] = L.brief(L.run([exe, "-t", "-f", cfg], timeout=60), 600)
-    out["create"] = L.brief(L.ps(f"New-Service -Name {LATEST_SERVICE} -BinaryPathName '{exe} -f {cfg}' "
+    log = LATEST_CFG / "sshd-latest.log"
+    with contextlib.suppress(OSError):
+        log.unlink()
+    t0 = time.time()
+    # Run 1: Start-Service failed with no reason recorded. -E sends sshd's own log to a file; on failure the
+    # SCM events, the service configuration and a short foreground `sshd -d` say why.
+    out["create"] = L.brief(L.ps(f"New-Service -Name {LATEST_SERVICE} -BinaryPathName '{exe} -E {log} -f {cfg}' "
                                  "-StartupType Manual -ErrorAction Stop | Out-Null; "
                                  f"Start-Service {LATEST_SERVICE} -ErrorAction Stop; 'started'", 120), 600)
     pids, rows = pc.wait_listen(LATEST_PORT, 30)
     out["listen_rows"] = rows
     out["service_pid"] = pids[0] if len(pids) == 1 else pids
+    if not rows:
+        out["diagnostics"] = latest_start_diagnostics(exe, cfg, log, t0)
     if rows and ctx.wsl is not None:
         ks = ctx.wsl.run(f"ssh-keyscan -t ed25519 -p {LATEST_PORT} 127.0.0.1 2>/dev/null >> /tmp/gate1/known_hosts; "
                          f"grep -c '{LATEST_PORT}' /tmp/gate1/known_hosts", user="opener", timeout=60)
         out["known_hosts"] = ks["stdout"].strip()
     return out
+
+
+def latest_start_diagnostics(exe: Path, cfg: Path, log: Path, t0: float) -> dict:
+    diag = {"sc_qc": L.clip(L.run(["sc.exe", "qc", LATEST_SERVICE], timeout=30)["stdout"], 1200),
+            "sc_query": L.clip(L.run(["sc.exe", "query", LATEST_SERVICE], timeout=30)["stdout"], 800)}
+    try:
+        diag["sshd_E_log"] = L.clip(log.read_text(encoding="utf-8", errors="replace")[-3000:], 3000)
+    except OSError as e:
+        diag["sshd_E_log"] = f"unreadable: {e}"
+    minutes = max(2, int((time.time() - t0) / 60) + 2)
+    diag["scm_events"] = L.ps_json(
+        f"Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=(Get-Date).AddMinutes(-{minutes})}} "
+        "-ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'Service Control Manager|sshd' } | "
+        "Select-Object -First 12 TimeCreated, Id, ProviderName, Message")
+    diag["application_events"] = L.ps_json(
+        f"Get-WinEvent -FilterHashtable @{{LogName='Application'; StartTime=(Get-Date).AddMinutes(-{minutes})}} "
+        "-ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'sshd|Application Error|OpenSSH' } | "
+        "Select-Object -First 8 TimeCreated, Id, ProviderName, Message")
+    diag["openssh_operational"] = L.ps_json(
+        "Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 12 -ErrorAction SilentlyContinue | "
+        "Select-Object TimeCreated, Id, Message")
+    # sshd -d (debug, single connection, foreground as the elevated runner account) for a few seconds
+    p = subprocess.Popen([str(exe), "-d", "-f", str(cfg)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, creationflags=L.NO_WINDOW)
+    try:
+        pids, rows = pc.wait_listen(LATEST_PORT, 8)
+        diag["foreground_listens"] = bool(rows)
+    finally:
+        if p.poll() is None:
+            p.kill()
+        text = p.communicate(timeout=15)[0]
+    diag["foreground_rc"] = p.returncode
+    diag["foreground_output"] = L.clip(L.dec(text)[-3000:], 3000)
+    return diag
 
 
 def p2b(ctx, rec):
@@ -512,6 +569,11 @@ def p3(ctx, rec):
             rec.obs("mains", {a: r for a, (_, r) in mains.items()})
         for acct in ("A", "B"):
             with rec.step(f"session_{acct}"):
+                why = shim_missing(ctx, acct)
+                if why:
+                    rec.check(f"shim_found_{acct}", None, {"why": why})
+                    rec.check(f"identity_{acct}_session_vs_own_main", None, {"why": why})
+                    continue
                 where = L.win_ssh(ctx.state, "where ouroboros", user=ctx.state[acct]["name"])
                 res = pc.cli_win(ctx, acct, "ouroboros link --probe-identity --probe-exit 0")
                 found = shim(ctx, acct).lower() in text_of(where).lower()
@@ -925,9 +987,21 @@ def whoami_ok(text: str, name: str) -> bool:
 def p11(ctx, rec):
     for cid in ("A_to_A", "A_to_B", "B_to_A", "admin_profile_key_ignored", "admin_keys_acl_exact",
                 "strictmodes_admin_keys", "strictmodes_user_keys", "A_to_A_L_forward", "A_to_A_R_forward",
-                "B_to_A_L_forward", "B_to_A_R_forward", "allocated_port_reported_ssh_exe"):
+                "B_to_A_L_forward", "B_to_A_R_forward", "allocated_port_reported_ssh_exe",
+                "standard_user_needs_openssh_users"):
         rec.declare(cid, "see the check's own expectation once observed")
     a_name, b_name = ctx.A["name"], ctx.B["name"]
+    ag = ctx.state.get("allowgroups") or {}
+    before, after = ag.get("before") or {}, ag.get("after") or {}
+    if before and after:
+        refused = before.get("rc") != 0 and not whoami_ok(before.get("out", ""), b_name)
+        rec.check("standard_user_needs_openssh_users",
+                  refused and whoami_ok(after.get("out", ""), b_name), ag,
+                  "with the in-box sshd_config (AllowGroups administrators \"openssh users\") a standard user in "
+                  "Users only is refused with a valid key; after Add-LocalGroupMember -SID S-1-5-32-585 the same "
+                  "login succeeds (S2 records both attempts and the sshd log lines)")
+    else:
+        rec.check("standard_user_needs_openssh_users", None, {"why": "S2 made no before/after attempt", "s2": ag})
     b_keys = Path(ctx.B.get("profile") or "") / ".ssh" / "authorized_keys"
     with rec.step("logins"):
         r = L.win_ssh(ctx.state, "whoami")
@@ -957,41 +1031,45 @@ def p11(ctx, rec):
                   "administrators_authorized_keys grants access to SYSTEM and Administrators only")
         rec.info("user_keys_acl", {"path": str(b_keys), "security": g1win.file_security(str(b_keys))
                                    if b_keys.exists() else "missing"})
-    with rec.step("strictmodes_admin"):
-        grant = L.brief(L.run(["icacls.exe", str(L.ADMIN_KEYS), "/grant", "*S-1-5-32-545:R"], timeout=60), 300)
+    # Run 1 fact: a Users READ grant on administrators_authorized_keys is accepted (the key still logs in).
+    # Win32-OpenSSH's check_secure_file_permission rejects a wrong owner or a WRITE grant to anyone other than
+    # SYSTEM, Administrators and the owner. So the StrictModes assertion uses a write grant; read is a fact.
+    def acl_trial(path: Path, trustee: str, perm: str, user: str | None):
+        grant = L.brief(L.run(["icacls.exe", str(path), "/grant", f"*{trustee}:{perm}"], timeout=60), 300)
         mark = ctx.sshd.log_mark()
         try:
-            refused = L.win_ssh(ctx.state, "whoami")
+            r = L.win_ssh(ctx.state, "whoami", user=user)
         finally:
-            removed = L.brief(L.run(["icacls.exe", str(L.ADMIN_KEYS), "/remove:g", "*S-1-5-32-545"], timeout=60), 300)
+            removed = L.brief(L.run(["icacls.exe", str(path), "/remove:g", f"*{trustee}"], timeout=60), 300)
+        return {"grant": f"*{trustee}:{perm}", "grant_result": grant, "rc": r["rc"], "out": text_of(r)[:100],
+                "stderr": L.clip(r["stderr"], 300), "restore": removed,
+                "sshd_log": ctx.sshd.log_since(mark, "authorized_keys|permission|owner|bad|secure", 20)}
+
+    with rec.step("strictmodes_admin"):
+        read = acl_trial(L.ADMIN_KEYS, "S-1-5-32-545", "R", None)
+        write = acl_trial(L.ADMIN_KEYS, "S-1-5-32-545", "W", None)
         again = L.win_ssh(ctx.state, "whoami")
         ok_again = whoami_ok(text_of(again), a_name)
-        verdict = (refused["rc"] != 0) if ok_again else None  # no working login after restore: nothing proven
-        rec.check("strictmodes_admin_keys", verdict,
-                  {"grant_users_read": grant, "login_while_users_can_read": {"rc": refused["rc"], "stderr": L.clip(
-                      refused["stderr"], 300)}, "sshd_log": ctx.sshd.log_since(mark, "authorized_keys|permission|"
-                                                                                       "owner|bad", 20),
-                   "restore": removed, "login_after_restore": {"rc": again["rc"], "out": text_of(again)[:100]}},
-                  "with Users granted read on administrators_authorized_keys sshd refuses the key (StrictModes); "
+        rec.check("strictmodes_admin_keys", (write["rc"] != 0 and not whoami_ok(write["out"], a_name))
+                  if ok_again else None,
+                  {"users_write": write, "login_after_restore": {"rc": again["rc"], "out": text_of(again)[:100]}},
+                  "with Users granted WRITE on administrators_authorized_keys sshd refuses the key (StrictModes); "
                   "after the ACL is restored the same login works (positive control)")
+        rec.info("admin_keys_users_read_accepted", {"users_read": read,
+                                                    "accepted": whoami_ok(read["out"], a_name)})
     with rec.step("strictmodes_user"):
         c_sid = ctx.C.get("sid")
         if b_keys.exists() and c_sid:
-            grant = L.brief(L.run(["icacls.exe", str(b_keys), "/grant", f"*{c_sid}:R"], timeout=60), 300)
-            mark = ctx.sshd.log_mark()
-            try:
-                refused = L.win_ssh(ctx.state, "whoami", user=b_name)
-            finally:
-                removed = L.brief(L.run(["icacls.exe", str(b_keys), "/remove:g", f"*{c_sid}"], timeout=60), 300)
+            read = acl_trial(b_keys, c_sid, "R", b_name)
+            write = acl_trial(b_keys, c_sid, "W", b_name)
             again = L.win_ssh(ctx.state, "whoami", user=b_name)
             ok_again = whoami_ok(text_of(again), b_name)
-            rec.check("strictmodes_user_keys", (refused["rc"] != 0) if ok_again else None,
-                      {"grant_C_read": grant, "login_while_C_can_read": {"rc": refused["rc"], "out": text_of(refused)[
-                          :100], "stderr": L.clip(refused["stderr"], 300)},
-                       "sshd_log": ctx.sshd.log_since(mark, "authorized_keys|permission|owner|bad", 20),
-                       "restore": removed, "login_after_restore": {"rc": again["rc"], "out": text_of(again)[:100]}},
-                      "with another user (C) granted read on B's ~/.ssh/authorized_keys sshd refuses the key "
+            rec.check("strictmodes_user_keys", (write["rc"] != 0 and not whoami_ok(write["out"], b_name))
+                      if ok_again else None,
+                      {"C_write": write, "login_after_restore": {"rc": again["rc"], "out": text_of(again)[:100]}},
+                      "with another user (C) granted WRITE on B's ~/.ssh/authorized_keys sshd refuses the key "
                       "(StrictModes); after the ACL is restored the login works")
+            rec.info("user_keys_other_read_accepted", {"C_read": read, "accepted": whoami_ok(read["out"], b_name)})
         else:
             rec.check("strictmodes_user_keys", None, {"why": "B's authorized_keys or C's SID missing"})
     door, rt = pc.WinDoor("p11-door-D"), pc.WinDoor("p11-rtarget")

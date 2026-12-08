@@ -328,8 +328,9 @@ def p14(ctx, rec):
             ("args_b64_round_trip", "`link --args-b64 <base64url>` (spaces & | % quotes $() ` ^ < > Cyrillic, emoji) "
                                     "reaches the CLI as exactly that argv and decodes to the same JSON under cmd.exe, "
                                     "Windows PowerShell and pwsh, from both clients"),
-            ("args_b64_max_size_fits", "PLAN's 16 KiB decoded maximum (about 22 KB of base64url) still reaches the CLI "
-                                       "under cmd.exe and Windows PowerShell"),
+            ("args_b64_max_size_fits", "PLAN v2's `--label-b64` cap (512 B UTF-8; tested with a 1 KiB payload) reaches "
+                                       "the CLI under cmd.exe and Windows PowerShell; the v1 16 KiB cap is recorded "
+                                       "as a fact (run 1: cmd.exe refuses 8359 chars, 'The command line is too long')"),
             ("discovery_finds_each_location", "as B, the planned search finds location 1, location 2 and PATH, each "
                                               "alone, under cmd.exe and PowerShell, and the CLI's exit code (3) arrives"),
             ("discovery_not_found_127", "with no CLI anywhere the search prints ouroboros_cli_not_found on stderr and "
@@ -422,8 +423,10 @@ def p14(ctx, rec):
             rec.obs("args_b64_sizes", sizes)
             rec.info("args_b64_discovery_chain_chars", len(cmd_discovery(tail)),
                      "fact: characters of the cmd.exe discovery line for the small payload (cmd.exe stops at 8191)")
-            top = [v for k, v in sizes.items() if k.endswith("/16KiB") and "skipped" not in v]
+            top = [v for k, v in sizes.items() if k.endswith("/1KiB") and "skipped" not in v]
             rec.check("args_b64_max_size_fits", all(v["argv_ok"] for v in top) if len(top) == 2 else None, sizes)
+            rec.info("args_b64_v1_cap_16KiB", {k: v for k, v in sizes.items() if k.endswith("/16KiB")},
+                     "fact: the rejected v1 cap (16 KiB JSON) per shell")
             rec.info("args_b64_largest_fitting",
                      {shell: max((int(k.split("/")[1][:-3]) for k, v in sizes.items()
                                   if k.startswith(shell + "/") and v.get("argv_ok")), default=None)

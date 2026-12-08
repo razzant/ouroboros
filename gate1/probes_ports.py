@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import os
 import socket
 import time
 
@@ -618,7 +619,8 @@ def wsl_tunnel_once(ctx, user: str, forwards: str, *, verbose: bool, eof: str, s
     kv = L.parse_kv(r["stdout"])
     out = {"client": "wsl", "verbose": verbose, "exit_on_forward_failure": eof, "rc": kv.get("GATE1_RC"),
            "still_running_at_end": kv.get("GATE1_RC") == "124",
-           "stderr": L.clip(L.dec(base64.b64decode(kv.get("GATE1_ERR_B64", "") or b"")), 2500)}
+           # Run 1: a 2500-char head clip cut the -v refusal line (line ~53 of ~3.5 KB): keep it whole
+           "stderr": L.clip(L.dec(base64.b64decode(kv.get("GATE1_ERR_B64", "") or b"")), 40000)}
     if connect_lp:
         out["get"] = L.dec(base64.b64decode(kv.get("GATE1_GET_B64", "") or b"")).strip()[:400]
     return out
@@ -647,7 +649,7 @@ def win_tunnel_once(ctx, forwards: list, *, verbose: bool, eof: str, seconds: in
         if p.poll() is None:
             p.kill()
             p.wait(10)
-    out["stderr"] = L.clip(errf.read_text(encoding="utf-8", errors="replace"), 2500)
+    out["stderr"] = L.clip(errf.read_text(encoding="utf-8", errors="replace"), 40000)  # see wsl_tunnel_once
     return out
 
 
@@ -1004,7 +1006,7 @@ def lend_listener(ctx) -> dict:
     si = L.subprocess.STARTUPINFO()
     si.lpAttributeList = {"handle_list": [srv.fileno()]}
     argv = L.win_ssh_argv(ctx.A["name"], ctx.A["key"], ctx.A["known_hosts"], extra=["-N"])
-    out = {"port": port}
+    out = {"port": port, "lender_pid": os.getpid()}
     p = L.subprocess.Popen([str(a) for a in argv], stdin=L.DEVNULL, stdout=L.DEVNULL, stderr=L.DEVNULL,
                            close_fds=True, startupinfo=si, creationflags=L.NO_WINDOW)
     try:
@@ -1126,6 +1128,15 @@ def p15(ctx, rec):
         held = lent.get("ssh_alive") and lent.get("C_binds_while_lent") and not any(
             a.get("bound") for a in lent["C_binds_while_lent"])
         rec.check("lent_listener_holds_port", bool(held) if control and lent.get("ssh_alive") else None, lent)
+        rows = lent.get("rows_while_lent") or []
+        rec.info("lent_listener_row_pid", {
+            "row_pids": sorted({r.get("pid") for r in rows}), "lender_pid": lent.get("lender_pid"),
+            "ssh_pid": lent.get("ssh_pid"),
+            "row_names_lender": bool(rows) and all(r.get("pid") == lent.get("lender_pid") for r in rows),
+            "row_names_ssh": bool(rows) and all(r.get("pid") == lent.get("ssh_pid") for r in rows)},
+            "fact (run 1: the row named the lender 9884, not ssh.exe 3428): after the opener closed its own handle "
+            "the LISTEN row still names the process that created the socket, so an owner check of a lent door "
+            "port must expect the opener's PID, not ssh.exe's")
 
 
 PROBES = {
