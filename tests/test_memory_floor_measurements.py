@@ -580,6 +580,74 @@ def test_the_next_start_read_compares_the_arms_reduced_forms_in_the_floor_notes_
             in text and 'where they differ' not in text and 'same in both arms' not in text)
 
 
+def _a_childs_views(sent=3):
+    """A parent's view of twelve placed pages whose first ``sent`` it shows by pointer, and the default child it
+    schedules, holding that level of my story (``story_floor_of``); the pages carry no lead rule, so a cut of the
+    child's own walk is an opening, an emergency. The last record is an account of the first page: the child's view
+    is also given as a selection's capture tells that page by the account."""
+    story = syn.placed_pages(12, 3_000)
+    for page in story:
+        page.pop('lead_rule')
+    story[-1].update(kind='account', selection='selection-001', signer='root', written='2026-09-01',
+                     sources=[{'id': story[0]['id'], 'revision': story[0]['id'], 'revision_known': True}])
+    parent = syn.snapshot(story=story)
+    level = mf._elements(parent).level({('F5', page['id']) for page in story[:sent]})
+    child = dataclasses.replace(syn.snapshot(role='child', story=story),
+                                story_floor=mf.carried_story_floor(mf.story_floor_of(syn.held_plan(parent, level), 'max')))
+    told = dataclasses.replace(child, story=[{**entry, 'told_by': story[-1]['id']} if entry['id'] == story[0]['id']
+                                             else entry for entry in child.story])
+    return parent, child, told
+
+
+def _reduced_forms(plan):
+    """The reduced forms its floor note names, as a plan's start sends them."""
+    text = '\n\n'.join(block['text'] for block in plan.messages_for(plan.initial_mode)[0]['content'])
+    return next(line for line in text.splitlines() if 'Reduced forms — ' in line)
+
+
+def test_a_childs_next_start_read_names_its_parents_forms_apart_as_its_floor_note_does(tmp_path, monkeypatch):
+    """Astra W3-A1: a default child's floor note names the forms its parent sent apart and files none of them as an
+    emergency of its own, and the next-start read compares its arms "as my floor note counts them". A child with no cut
+    of its own reads no emergency in its note and none in either arm; a selection telling a page its parent sent by an
+    account changes what its parent sent, in the note's words, never an emergency the selection would seem to remove."""
+    _parent, child, told = _a_childs_views()
+    roomy = scale.build(tmp_path, monkeypatch, window=1_000_000, snap=child)
+    assert ('Reduced forms — sent by my parent: story pointers: 3 lines/3 sources; my telling: none; host facts: none; '
+            'emergency without my telling: none.') in _reduced_forms(roomy)
+    fit = mc.counterfactual_starts(roomy, {'now': child, 'with this selection': told})
+    text = '\n'.join(mc.counterfactual_lines(fit))
+    assert [arm['forms']['emergency'] for arm in fit['arms'].values()] == [{}, {}], text
+    assert 'emergency without my telling' not in text, text
+    assert '- sent by my parent, story pointers: 3 lines/3 sources -> 2 lines/2 sources' in text, text
+    assert '- now: starts Max' in text and '; reduced forms — sent by my parent: story pointers: 3 lines/3 sources' in text
+
+
+def test_a_childs_own_cut_reads_the_same_in_its_floor_note_and_the_next_start_read(tmp_path, monkeypatch):
+    """Beside the forms its parent sent, a cut the child's own walk takes (the window's opening of a page here) is an
+    emergency of its own: the floor note of each arm's start and that arm of the next-start read file exactly it under
+    "emergency without my telling", with the same numbers, and the parent's pointers apart."""
+    from ouroboros.memory_form_facts import forms_text
+
+    _parent, child, told = _a_childs_views()
+    starts = {name: scale.build(tmp_path, monkeypatch, window=100_000, snap=view)
+              for name, view in (('now', child), ('with this selection', told))}
+    fit = mc.counterfactual_starts(starts['now'], {'now': child, 'with this selection': told})
+    for name, arm in fit['arms'].items():
+        note, own = _reduced_forms(starts[name]), forms_text(arm['forms'], ('emergency',))
+        assert 'story openings' in own and 'story pointers' not in own, (name, own)
+        assert f'{own}. Read sources' in note and 'sent by my parent: story pointers: ' in note, (name, own, note)
+
+
+def test_an_integrating_views_next_start_read_counts_the_level_its_start_holds_as_before(tmp_path, monkeypatch):
+    """A view no parent's level started (here the integrating parent of the same story, under the same window) keeps
+    the next-start read and its floor fact on the level its start holds, counted whole (``form_counts``) as before."""
+    parent, _child, _told = _a_childs_views()
+    plain = scale.build(tmp_path, monkeypatch, window=100_000, snap=parent)
+    shown = plain.projection(plain.initial_mode).memory_facts
+    arm = mc.counterfactual_starts(plain, {'now': parent})['arms']['now']
+    assert arm['forms']['emergency'] and arm['forms'] == mf.form_counts(parent, mf.kept_level(parent, shown))
+
+
 @pytest.mark.parametrize("old_effort,new_effort", [("high", "none"), ("none", "high")])
 def test_counterfactual_start_uses_the_rebound_provider_and_effort_together(tmp_path, monkeypatch,
                                                                         old_effort, new_effort):

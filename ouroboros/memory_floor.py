@@ -29,7 +29,7 @@ from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
                                     ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
-from ouroboros.memory_form_facts import form_fact, forms_text, holding_lines, telling_emergency, physical_floor
+from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
@@ -790,6 +790,18 @@ def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
     return snapshot.__dict__["_inherited"][2] if inherited_pairs(snapshot) else mv.FULL_VIEW
 
 
+def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[mv.FloorLevel, Dict[str, Any]]:
+    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which my floor fact
+    keeps and the next-start read compares: the forms a child's parent sent (``inherited_pairs``) in one bin of their
+    own (``sent``), never among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
+    held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
+    if not held & parent:
+        return level, form_counts(snapshot, level)
+    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(held & parent))
+    return own, {"sent": {label: fact for kind in ("retold", "host", "emergency") for label, fact in sent[kind].items()},
+                 **form_counts(snapshot, own)}
+
+
 def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
     """My story's tokens as my own view (``own_view``) in ``mode`` draws it (that projection's receipt, ``view_receipt``): 0
     where my view holds no story, None where no captured view of mine gives a level (none says, or its capture read no
@@ -989,9 +1001,7 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
-    held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
-    own = _elements(snapshot).level(held - parent) if held & parent else level  # my walk's cuts, never my parent's level
-    forms = form_counts(snapshot, own) if snapshot else {}
+    own, forms = floor_forms(snapshot, level) if snapshot else (level, {})  # my walk's cuts, never my parent's level
     holding = snapshot and (telling_emergency(snapshot, own) or lowered_from and crowded_by_memory(max_room))
     path = memory_read_path(names) if mode == "nano" else ""
     if not asked and not lowered_from and not holding:
@@ -999,17 +1009,14 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     lines, name = ["### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
     if asked:
         took = dict(own.steps) if preference is None else {  # a preference counts my parent's forms too: not the window's
-            step: count - sum(kind == step for kind, _ident in parent) for step, count in preference.items()}
-        bounds = ([PARENT_LEVEL] if held & parent else []) + ([f"the window ({window_tokens} tokens)"]
+            step: count - sum(kind == step for kind, _ident in inherited_pairs(snapshot)) for step, count in preference.items()}
+        bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([f"the window ({window_tokens} tokens)"]
                   if window_tokens is not None and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
-        inherited = form_counts(snapshot, _elements(snapshot).level(held & parent)) if held & parent else {}
-        kept = ", ".join(f"{label}: {form_fact(fact)}" for kind in ("retold", "host", "emergency")
-                         for label, fact in inherited.get(kind, {}).items())
-        shown = ((f"sent by my parent: {kept}; " if kept else "") + forms_text(forms)) if forms else addressed_text(counts)
+        shown = forms_text(forms) if forms else addressed_text(counts)
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
             lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
@@ -1045,7 +1052,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       "allowance_tokens": allowances.get("margin"), "physical_allowance_tokens": allowances.get("physical"),
                       "target_tokens": target_tokens, "budget_allowance_tokens": allowances.get("budget"),
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
-                      "forms": form_counts(snapshot, level), "holding": holding_room(snapshot, level),
+                      "forms": floor_forms(snapshot, level)[1], "holding": holding_room(snapshot, level),
                       "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
                       "pointer_records": [ident for step, ids in level.addressed if step in ("F4", "F5l", "F5") for ident in ids]},

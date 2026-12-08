@@ -43,7 +43,8 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     as production's (``context_input_selection.rescued_start``) to the deliveries this start captured, in its order
     (``rescued_inputs``); an arm on one says ``"input": "rescued"``. ``{"measured": False, "missing": [...]}`` names
     inputs this plan lacks; each arm is ``{"mode", "max_room", "forms", "holding", "host"}`` (``forms``, ``holding``: its
-    floor fact's ``form_counts`` and ``holding_room`` tokens by kind, whether or not its floor note shows them; plus
+    floor fact's reduced forms as its floor note counts them, ``memory_floor.floor_forms``, and ``holding_room`` tokens
+    by kind, whether or not its floor note shows them; plus
     ``"local_admission_deferred": True`` where a local route deferred required-handbook admission to its exact count),
     ``{"refused": reason}`` when no
     start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included; an ordinary
