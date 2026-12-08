@@ -353,7 +353,9 @@ def test_the_wave_prices_packet_and_native_seats_and_skips_sessions(tmp_path):
     assert seats[1]["prompt_chars"] == native_first_send_chars(
         str(tmp_path), surface="multi_model_review", role_hint=TRIAD_ROLE_HINT, slot_id="slot_2",
         session_task="BRIEF TWO", output_contract=REVIEW_TWO_PART_OBJECT_CONTRACT)
-    assert all(s["surface"] == "multi_model_review" and s["max_completion_tokens"] > 0 for s in seats)
+    # The seats are priced under the subject their parts name (change/coupling: the commit
+    # review), while each send keeps the panel's physical surface in its prompt above.
+    assert all(s["surface"] == "commit_review" and s["max_completion_tokens"] > 0 for s in seats)
 
 
 def test_the_managed_update_estimate_is_called_explicitly_with_no_import_trap():

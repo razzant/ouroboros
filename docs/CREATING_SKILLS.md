@@ -3266,7 +3266,17 @@ payload, lifecycle state and install record durably. Executable new bytes keep
 the update; blockers (`review_blockers`), preflight failure (`preflight_failed`),
 an interrupted review (`review_unfinished`), or files/dependencies that could
 not be installed (`landing_failed`) restore the previous copy and its state,
-recording `update_rejected` with that reason. An owner Skip during
+recording `update_rejected` with that reason. Files changed after the update
+landed stay only if those exact bytes are accepted on their own, such as by a
+Repair; otherwise nothing is set up or turned on for them, they move whole to
+the bucket's `.rollback/<name>.changed-<id>` (`update_rejected.changed_files`)
+and the previous copy returns. A folder counts as unchanged only while its
+release digest matches and it holds nothing that digest leaves out (an editor,
+VCS or package folder such as `.vscode`, `.git` or `node_modules`, or a link);
+the host's caches and file modes are not compared, so a change of permissions
+alone is not kept. An explicit replacement (Replace, a ClawHub overwrite, or a
+catalog install from any source but ClawHub over a folder whose manifest is
+gone) first ends such an update the same way. An owner Skip during
 review accepts the new bytes. After a rejection, **Update without review**
 (`skip_review: true`, replace only) installs that release with exact-digest
 `owner_skip` acceptance; preflight still runs. A later update clears the rejection.

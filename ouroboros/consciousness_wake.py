@@ -692,6 +692,12 @@ class WakeObservation:
         return ("\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows) + "\n").encode("utf-8")
 
 
+# The question read as two indexed arms: ``tasks_has_owner_questions`` holds the 1s, the boot derivation's
+# ``tasks_underived_flags`` the NULLs (rows not derived yet: unknown is never absence). One OR over both walks every row.
+QUESTION_IDS = ("SELECT task_id FROM tasks WHERE has_owner_questions=1 "
+                "UNION ALL SELECT task_id FROM tasks WHERE has_owner_questions IS NULL")
+
+
 def _task_window(root, prior, chat_rows):
     """Capture typed signatures and only changed/question/chat-addressed bodies together, decoded off the lock.
 
@@ -707,8 +713,7 @@ def _task_window(root, prior, chat_rows):
         selected = {tid for tid, stamp in signatures.items()
                     if not complete or tid not in prior["inventory"] or previous.get(tid) != stamp}
         selected.update(str(row.get("task_id") or "") for _offset, row in chat_rows)
-        selected.update(row[0] for row in txn.conn.execute(
-            "SELECT task_id FROM tasks WHERE has_owner_questions=1 OR has_owner_questions IS NULL"))
+        selected.update(row[0] for row in txn.conn.execute(QUESTION_IDS))
         fetched = task_store._fetch(txn, "t.task_id IN (SELECT value FROM json_each(?))",
                                    (json.dumps(sorted(selected)),))
     rows = task_store._decode(fetched)
