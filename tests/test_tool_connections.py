@@ -748,20 +748,21 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # the status names the original wave, and read=true never sends a previously chosen continuation.
 # The five paired reads (read_archive, chat_history, journal_read, inspect_route, tree_read) then join the Low/Max
 # standing seed and leave the cold built-ins, and delegate_start's line (a cold built-in's here, where no agent session
-# is configured) states a direct start's facts. Every form is this test's own computation on that change merged with
-# origin/ouroboros 07c90605e, which by itself still gives the forms recorded before it: Main's three Low/Max forms lose
-# the five lines and take the new delegate_start line, the helper's three (names only) lose the five names, both count
-# five fewer cold built-ins; Nano forms do not move.
+# is configured) states a direct start's facts: Main's three Low/Max forms lose the five lines and take the new
+# delegate_start line, the helper's three (names only) lose the five names, both count five fewer cold built-ins; Nano
+# forms do not move. Every form is this test's own computation on that change merged with origin/ouroboros f021e3a19.
+# Main's three Low/Max forms also take that target's two description changes, which its own record had not taken:
+# extract_pdf_text names a page without a text layer, extract_video_frames a review episode's scratch and its JPEGs.
 BASE_MAPS = {
-    "main": ("c71d62b766b29543c00cc16515daa380d065f62701b578b3fe32ac993750c855",
+    "main": ("dcc869b7f7e7c92c1a29543b9e1f66d3d47d01f059c263213200057bdcf63607",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("aaa82bd3c493cf4088c1ee504b4fd32939912ed20c2e11f2a1de20c6023b07cd",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("58d5add39f2cd6d15df324487878b3b991fad6a0c38963acc0c69747cccb8d8e",
+    "main without list_available_tools": ("d3fd96a82d5003be68f59b87563107ddea4d7e27f8cca18c9aab216125672705",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("374038f1c384610b1b2b14cbec4f914ff1bcfe84445444f48e0ac2f27fcf6ad7",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("f295da8249e5d42fa449acc35f285c5c6a07420e30119c8c089e58679a5978e0",
+    "main without enable_tools": ("d433a03b1842070b0fa619722cfa77b04c56138de2719790ce9659f53b585c6d",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("3f4726dfe217bb0072e241d3e89c765150dfc67589865cc6c327adc5d6463abf",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
