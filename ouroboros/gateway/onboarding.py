@@ -516,8 +516,8 @@ def preset_eligible(settings: Dict[str, Any]) -> bool:
     * onboarding has never completed here (the durable ``…COMPLETED_AT`` fact,
       written on EVERY completion — skipped and subscription-less included);
     * no preset generation has been applied;
-    * the install still has no settings file at all, the same "genuinely fresh
-      install" rule the wizard already uses for the ``light`` safety default.
+    * the install still has no settings file at all, the same "new install" rule
+      every settings reader takes its defaults by (``defaults_for_settings_document``).
 
     Marker ABSENCE alone would prove nothing (every install that predates this
     release lacks both), which is what the file-existence proof answers."""
@@ -531,14 +531,13 @@ def preset_eligible(settings: Dict[str, Any]) -> bool:
 
 
 def _fresh_settings_file() -> bool:
-    """No settings.json at all — the narrow condition under which onboarding may
-    author the ``light`` safety default (same rule the desktop wizard uses)."""
-    from ouroboros.settings_setup_contract import wizard_authors_safety_light
+    """No settings.json at all: a genuinely fresh install (``preset_eligible``)."""
+    from ouroboros.config import SETTINGS_PATH
 
-    return wizard_authors_safety_light()
+    return not SETTINGS_PATH.exists()
 
 
-def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fingerprint: str,
+def _write_precondition(expect_preset: bool, read_fingerprint: str,
                         prepare_cards: Optional[Callable[[], None]] = None,
                         reset_claim: Optional[Callable[[], str]] = None):
     """Re-prove eligibility INSIDE the settings lock, against the state this
@@ -547,7 +546,7 @@ def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fin
     Use the same settings view as preparation but with ``load_settings_lock_held``:
     the ordinary loader re-reads an undecodable document behind this non-reentrant lock."""
     def _check() -> str:
-        from ouroboros.config import SETTINGS_PATH, load_settings_lock_held
+        from ouroboros.config import load_settings_lock_held
 
         # FRESHNESS FIRST, because it is the one condition that is about the
         # document rather than about this install's phase. The write that
@@ -568,9 +567,6 @@ def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fin
             return ("The settings file changed while onboarding was being saved, "
                     "so this save would have overwritten it; nothing was written. "
                     "Try finishing again.")
-        if expect_safety_light and SETTINGS_PATH.exists():
-            return ("A settings file appeared while onboarding was being saved; "
-                    "refusing to author the first-install safety default over it.")
         if expect_preset and not preset_eligible(skill_settings(load_settings_lock_held)):
             return ("This install is no longer in first-run onboarding; refusing "
                     "to apply install-time agent defaults over it.")
@@ -1057,7 +1053,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
 
 
 def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, Any],
-             pending_mode: str, safety_light: bool, install_preset_applied: bool,
+             pending_mode: str, install_preset_applied: bool,
              boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
              *, consent: Any = None, explicit_choice: bool = False,
              keep_saved_safety_model: bool = False, unsaved: frozenset = frozenset(),
@@ -1077,9 +1073,7 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
 
     to_save = {**{key: value for key, value in current.items() if key not in unsaved}, **(beside or {}),
                "OUROBOROS_RUNTIME_MODE": pending_mode}
-    authored = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
-    if keep_saved_safety_model:  # the write prologue would otherwise elide a saved blank
-        authored += ("OUROBOROS_MODEL_SAFETY",)
+    authored = ("OUROBOROS_MODEL_SAFETY",) if keep_saved_safety_model else ()  # the prologue would elide a saved blank
     # Under the seam-wide document lock: the fingerprint precondition protects
     # THIS write from a stale merge, but not a generic save whose (locked)
     # read happened before this write — without the lock that save would land
@@ -1094,9 +1088,9 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
             _owner_write_settings(
                 to_save,
                 authored_keys=authored,
-                allow_safety_lowering=True,
+                allow_safety_lowering=True,  # the owner's own setup: the models it saves move the Safety checker
                 precondition=_write_precondition(
-                    install_preset_applied, safety_light, read_fingerprint, consent.record if consent else None,
+                    install_preset_applied, read_fingerprint, consent.record if consent else None,
                     lambda: reset_claim_refusal(request_drive_root(request),
                                                 str(current.get(RESET_SELECTION_SETTING) or ""), old_settings,
                                                 explicit=explicit_choice),
@@ -1171,16 +1165,6 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
 
     subscriptions_connected, skip_presets = parse_subscription_intent(body)
     eligible = preset_eligible(old_settings)
-    from ouroboros.deployment_policy import choice_refusal
-
-    # The new-install Light default is a proposal: under a deployment's coverage floor it is never authored.
-    safety_light = _fresh_settings_file() and not choice_refusal("OUROBOROS_SAFETY_MODE", "light")
-    if safety_light:
-        current["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] = "full"
-        # Rev.3-2 desktop-wizard parity: a genuinely FRESH install authors the new-install ``light``
-        # safety here (the shared validator must not: web/Docker reach it through the generic path);
-        # the persist seam re-proves "no settings file yet" under the lock.
-        current["OUROBOROS_SAFETY_MODE"] = "light"
     preset: Optional[SubscriptionInstallPreset] = None
     preset_reason = "not_requested"
     install_preset_applied = False
@@ -1276,7 +1260,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         # this endpoint used to map itself (issue #464's second half).
         try:
             _persist(
-                request, old_settings, current, pending_mode, safety_light,
+                request, old_settings, current, pending_mode,
                 install_preset_applied, boundary, read_fingerprint, condition, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
                 keep_saved_safety_model=_SAFETY_KEY in stored, unsaved=_left_to_access(declared, authored, current),

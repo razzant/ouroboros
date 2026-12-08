@@ -75,14 +75,26 @@ def test_owner_safety_decision_refuses_a_non_object_settings_document(install, d
     assert json.loads(install.SETTINGS_PATH.read_text())["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "light"
 
 
-def test_new_file_full_and_no_migration_and_malformed_preserved(install):
+def test_a_new_install_reads_light_and_a_file_without_a_readable_level_reads_full(install, monkeypatch):
+    """No settings file: owner work ``light``, own life ``full``, and reading writes nothing. A file that holds no
+    level, a level that is no word of the scale (a typo, a blank) and a file that cannot be read (bytes that are not
+    UTF-8, text that is not JSON) read ``full`` on both axes and stay as they were; so does a forwarded typo."""
     cfg = install
     settings = cfg.load_settings()
-    assert settings["OUROBOROS_SAFETY_MODE"] == settings["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full"
+    assert (settings["OUROBOROS_SAFETY_MODE"], settings["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == ("light", "full")
+    assert (cfg.get_safety_mode(), cfg.get_safety_mode("consciousness")) == ("light", "full")
     assert not cfg.SETTINGS_PATH.exists()
-    cfg.SETTINGS_PATH.write_text("{broken")
-    cfg.load_settings()
-    assert cfg.SETTINGS_PATH.read_text() == "{broken"
+    axes = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
+    for key in axes:
+        monkeypatch.setenv(key, "lite")
+    assert (cfg.get_safety_mode(), cfg.get_safety_mode("consciousness")) == ("full", "full")
+    for key in axes:
+        monkeypatch.delenv(key)
+    for raw in (b"{}", json.dumps(dict(zip(axes, ("lite", "")))).encode(), b"\xff\xfe{}", b"{broken"):
+        cfg.SETTINGS_PATH.write_bytes(raw)
+        assert (cfg.get_safety_mode(), cfg.get_safety_mode("consciousness")) == ("full", "full"), raw
+        cfg.load_settings()
+        assert cfg.SETTINGS_PATH.read_bytes() == raw
 
 
 def test_explicit_new_key_is_not_overwritten_and_is_disk_authored(install, monkeypatch):
@@ -93,21 +105,49 @@ def test_explicit_new_key_is_not_overwritten_and_is_disk_authored(install, monke
     assert not (cfg.DATA_DIR / "logs/events.jsonl").exists()
 
 
-def test_fresh_desktop_second_start_keeps_consciousness_full(install):
+@pytest.mark.parametrize("forwarded", [None, "off"], ids=["no-variable", "owner-variable"])
+@pytest.mark.parametrize("writer", ["save_settings", "owner_field"])
+def test_the_write_that_creates_the_file_saves_the_new_install_levels(install, monkeypatch, writer, forwarded):
+    """Once a file exists an absent owner level reads ``full``, so the first save of anything saves the new install's
+    ``light`` beside own life ``full``, and the next starts read what it saved with no upgrade to persist. An
+    operator's ``OUROBOROS_SAFETY_MODE`` keeps deciding: the owner key stays out, and no level is copied from it."""
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+
     cfg = install
-    cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light"}, onboarding_safety_default=True)
-    for _ in range(2):
-        settings = cfg.load_settings()
-        assert settings["OUROBOROS_SAFETY_MODE"] == "light"
-        assert settings["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full"
+    if forwarded:
+        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
+    if writer == "save_settings":
+        cfg.save_settings({"TOTAL_BUDGET": 25.0})
+    else:
+        _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 25.0}))
+    saved = json.loads(cfg.SETTINGS_PATH.read_text(encoding="utf-8"))
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        None if forwarded else "light", "full")
+    for _ in range(2):  # two starts: the boot's locked read
+        assert cfg.load_settings(migrate=True)["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full"
+        assert (cfg.get_safety_mode(), cfg.get_safety_mode("consciousness")) == (forwarded or "light", "full")
+    assert json.loads(cfg.SETTINGS_PATH.read_text(encoding="utf-8")) == saved
     assert not (cfg.DATA_DIR / "logs/events.jsonl").exists()
 
 
-def test_fresh_web_generic_defaults_end_full_full(install):
+def test_a_non_owner_save_cannot_move_the_level_a_new_or_keyless_install_reads(install):
+    """The level in force is the baseline. On a new install it is ``light``: ``off`` is a refused lowering, ``full``
+    an owner-only change of the Supervisor, nothing written, while naming ``light`` lands. A file that omits the level
+    reads ``full``, so ``light`` is a refused lowering there."""
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
     cfg = install
-    cfg.save_settings({"OUROBOROS_SAFETY_MODE": "full", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"})
-    settings = cfg.load_settings()
-    assert settings["OUROBOROS_SAFETY_MODE"] == settings["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full"
+    with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
+        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10})
+    with pytest.raises(SupervisorOwnerRefusal):
+        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "full", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"})
+    assert not cfg.SETTINGS_PATH.exists()
+    assert (cfg.get_safety_mode(), cfg.get_safety_mode("consciousness")) == ("light", "full")
+    cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10})
+    assert json.loads(cfg.SETTINGS_PATH.read_text(encoding="utf-8"))["OUROBOROS_SAFETY_MODE"] == "light"
+    cfg.SETTINGS_PATH.write_text(json.dumps({"TOTAL_BUDGET": 10}), encoding="utf-8")
+    with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
+        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10})
 
 
 @pytest.mark.parametrize("document, expected", [
@@ -132,6 +172,23 @@ def test_colab_build_write_load_preserves_safety_coverage(install, document, exp
     saved["OUROBOROS_SAFETY_MODE"] = "off" if expected != "off" else "full"
     cfg.SETTINGS_PATH.write_text(json.dumps(saved))
     assert cfg.load_settings()["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == expected
+
+
+@pytest.mark.parametrize("forwarded", [None, "off"], ids=["no-variable", "owner-variable"])
+@pytest.mark.parametrize("root", ["own", "foreign"])
+def test_a_first_colab_launch_saves_the_new_install_levels(install, monkeypatch, tmp_path, root, forwarded):
+    """A new Drive document gets what every creating write saves: own life ``full`` and owner work ``light``, unless
+    the notebook's ``OUROBOROS_SAFETY_MODE`` decides it and the key stays out. Another root is written without the
+    prologue, so the builder keeps the rule itself."""
+    from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
+
+    if forwarded:
+        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
+    built = build_colab_settings({"OPENAI_API_KEY": "fixture-openai-key"}, drive_document_present=False)
+    path = write_colab_settings(install.DATA_DIR if root == "own" else tmp_path / "drive", built)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        None if forwarded else "light", "full")
 
 
 @pytest.mark.parametrize("old", ["light", "off"])

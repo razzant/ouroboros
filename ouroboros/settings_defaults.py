@@ -300,13 +300,14 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "MCP_TOOL_TIMEOUT_SEC": 60,
     "OUROBOROS_TASK_REVIEW_MODE": "auto",
     # LLM safety-supervisor coverage (owner-only, like runtime/context mode):
-    #   full  (shipped default; fail-closed fallbacks land here; a FRESH wizard authors
-    #          "light") — LLM check on POLICY_CHECK + conditional shell.
-    #   light — LLM check ONLY on POLICY_CHECK integration tools; POLICY_CHECK_CONDITIONAL
-    #           shell/verify fall to the deterministic whitelist + registry guards (no LLM).
+    #   full  — LLM check on POLICY_CHECK + conditional shell. An existing settings.json without the key keeps it
+    #           (settings_scales.EXISTING_DOCUMENT_DEFAULTS); a text outside the three words reads it too.
+    #   light (shipped for a new install's owner work; my own life ships full) — LLM check ONLY on POLICY_CHECK
+    #           integration tools; POLICY_CHECK_CONDITIONAL shell/verify fall to the deterministic whitelist +
+    #           registry guards (no LLM).
     #   off   — no LLM safety calls at all; the deterministic registry sandbox, protected-path
     #           policy and light-mode guards STAY ON. Every non-full mode audits durably.
-    "OUROBOROS_SAFETY_MODE": "full",
+    "OUROBOROS_SAFETY_MODE": "light",
     "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
     "OUROBOROS_MODEL_SAFETY": "",
     "OUROBOROS_SAFETY_OWNER_RULES": "",

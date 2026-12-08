@@ -496,9 +496,58 @@ def test_every_notice_key_is_born_settled_or_judged_by_facts():
 
 def test_an_install_that_never_ran_under_the_command_ceiling_hears_nothing(notice_world, monkeypatch):
     monkeypatch.setattr(notice_world.notices, "_raw_settings_document", lambda: None)
+    notice_world.state["fileless_coverage_notified"] = "already"  # owed to a file-less install, judged on its own below
     notice_world.notices.startup_upgrade_notices({})
     assert [kw["system_type"] for _chat, _text, kw in notice_world.sent] == []
     assert "command_timeout_notified" not in notice_world.state
+
+
+FILELESS_MOVED = (
+    "🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: before a step "
+    "runs, a second model reads messages, posts, skills, connectors and starting work, but no longer the selected "
+    "commands and edits it read on + Commands. This install has no settings file, so the work you give it now runs "
+    "that way. To go back, choose + Commands for “Work you gave it” in Settings › Permissions and checks, or start "
+    "Ouroboros with OUROBOROS_SAFETY_MODE=full.")
+
+
+@pytest.mark.parametrize("document, variable, floor, owed", [
+    (None, None, None, True),
+    (None, "", "light", True),  # an empty variable sets nothing, and a Light floor holds no other level
+    ({}, None, None, False),  # a settings document, even an empty one, keeps Full
+    (None, "full", None, False), (None, "off", None, False), (None, "light", None, False),  # the operator's level
+    (None, None, "full", False),  # the deployment's floor decides
+], ids=["no-file", "empty-variable-light-floor", "document", "variable-full", "variable-off", "variable-light",
+        "full-floor"])
+def test_an_older_install_without_a_settings_file_hears_once_that_its_work_runs_outgoing(
+        notice_world, monkeypatch, tmp_path, document, variable, floor, owed):
+    """Owner, 8 Dec 2026 (F2, A): an install without a settings file moves to Outgoing like a new one, and its owner
+    hears that once, with the first owner chat after the update. Only where nothing else holds the level: no settings
+    document, no ``OUROBOROS_SAFETY_MODE``, no deployment floor that refuses Light."""
+    import os
+
+    from ouroboros import deployment_policy
+
+    monkeypatch.setattr(notice_world.notices, "_raw_settings_document", lambda: document)
+    for key in ("OUROBOROS_SAFETY_MODE", deployment_policy.POLICY_ENV, deployment_policy.GENERATION_ENV):
+        monkeypatch.delenv(key, raising=False)
+    if variable is not None:
+        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", variable)
+    if floor is not None:
+        policy = tmp_path / "admin" / "deployment-policy.json"
+        policy.parent.mkdir()
+        policy.write_text(json.dumps({"version": 1, "safety": {"min_coverage": floor}}), encoding="utf-8")
+        monkeypatch.setenv(deployment_policy.POLICY_ENV, str(policy))
+    deployment_policy.reset_for_tests()
+    notice_world.state.update(optional_bounds_notified="already", command_timeout_notified="already")
+    try:
+        assert notice_world.notices.fileless_coverage_notice(document, os.environ) == (FILELESS_MOVED if owed else "")
+        notice_world.notices.startup_upgrade_notices({})
+        notice_world.notices.startup_upgrade_notices({})
+    finally:
+        deployment_policy.reset_for_tests()
+    assert [(text, kw["system_type"]) for _chat, text, kw in notice_world.sent] == (
+        [(FILELESS_MOVED, "fileless_coverage_notice")] if owed else [])
+    assert ("fileless_coverage_notified" in notice_world.state) is owed
 
 
 def test_no_owner_chat_or_a_failed_write_leaves_the_notice_owed(notice_world, monkeypatch):

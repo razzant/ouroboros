@@ -865,29 +865,6 @@ def _fresh_settings_path(monkeypatch, tmp_path):
     return cfg
 
 
-def test_fresh_install_is_eligible_for_light_but_the_shared_validator_never_authors_it(
-    monkeypatch, tmp_path,
-):
-    """A fresh install (no settings file) is ELIGIBLE for the new-install "light"
-    coverage, but only the DESKTOP launcher authors it: the shared validator is also
-    the web/Docker path, which posts through the non-owner generic /api/settings.
-    SETTINGS_DEFAULTS itself stays "full" (rev.3-2)."""
-    from ouroboros.config import SETTINGS_DEFAULTS
-    from ouroboros.settings_setup_contract import wizard_authors_safety_light
-
-    assert SETTINGS_DEFAULTS["OUROBOROS_SAFETY_MODE"] == "full"
-    _fresh_settings_path(monkeypatch, tmp_path)  # no file on disk
-    assert wizard_authors_safety_light() is True
-
-    payload = _base_payload()
-    payload["OPENAI_API_KEY"] = "sk-openai-1234567890"
-    prepared, error = prepare_onboarding_settings(payload, {"OUROBOROS_SAFETY_MODE": "full"})
-
-    assert error is None
-    # The validator passes the CURRENT value through untouched — no authorship here.
-    assert prepared["OUROBOROS_SAFETY_MODE"] == "full"
-
-
 def test_wizard_save_respects_explicitly_stored_safety_mode(monkeypatch, tmp_path):
     """An install whose settings file explicitly carries a safety mode keeps it —
     re-running the wizard never lowers (or raises) an explicit owner choice."""
@@ -904,58 +881,17 @@ def test_wizard_save_respects_explicitly_stored_safety_mode(monkeypatch, tmp_pat
     assert prepared["OUROBOROS_SAFETY_MODE"] == "full"
 
 
-def test_wizard_authored_light_persists_and_generic_save_still_refuses(monkeypatch, tmp_path):
-    """End-to-end persist seam: the launcher's wizard save names the key as authored
-    and is allowed past the full->light ratchet; a plain (non-authored) save of the
-    same lowering keeps raising PermissionError (the ratchet is untouched)."""
-    import json
-
-    from ouroboros import config as cfg
-
-    monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "settings.json")
-    monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
-    monkeypatch.delenv("OUROBOROS_SAFETY_MODE", raising=False)
-
-    with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
-        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10})
-
-    cfg.save_settings(
-        {"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10},
-        onboarding_safety_default=True,
-    )
-    stored = json.loads(cfg.SETTINGS_PATH.read_text(encoding="utf-8"))
-    assert stored["OUROBOROS_SAFETY_MODE"] == "light"
-
-    # The narrow flag authorizes EXACTLY the fresh-install light authorship: once a
-    # settings file exists it cannot lower again, and it can never authorize "off".
-    with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
-        cfg.save_settings(
-            {"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10},
-            onboarding_safety_default=True,
-        )
-    cfg.SETTINGS_PATH.unlink()
-    with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
-        cfg.save_settings(
-            {"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10},
-            onboarding_safety_default=True,
-        )
-
-
 def test_web_onboarding_host_never_authors_light(monkeypatch, tmp_path):
-    """The web/Docker wizard posts the SAME payload through generic /api/settings,
-    which drops the owner-only safety key — so a fresh web setup keeps Full. Pinned
-    because the shared validator (used by both hosts) must never author it."""
-    from ouroboros.gateway import settings as gw_settings
-
+    """Every host, web and Docker included, completes through ``POST /api/onboarding/complete``, and the shared
+    validator it runs passes the level in force through untouched: the wizard authors no coverage. A fresh install's
+    ``light`` is saved by the write that creates the file, as by any first write, and an operator's variable keeps
+    deciding there (tests/test_onboarding_complete_endpoint.py)."""
     _fresh_settings_path(monkeypatch, tmp_path)
     payload = _base_payload()
     payload["OPENAI_API_KEY"] = "sk-openai-1234567890"
-    prepared, error = prepare_onboarding_settings(payload, {"OUROBOROS_SAFETY_MODE": "full"})
+    prepared, error = prepare_onboarding_settings(payload, {"OUROBOROS_SAFETY_MODE": "light"})
     assert error is None
-    assert prepared["OUROBOROS_SAFETY_MODE"] == "full"
-    # And the generic settings surface (the web wizard's save path) drops the key.
-    source = pathlib.Path(gw_settings.__file__).read_text(encoding="utf-8")
-    assert '"OUROBOROS_SAFETY_MODE",' in source
+    assert prepared["OUROBOROS_SAFETY_MODE"] == "light"
 
 
 def test_settings_save_refuses_lock_timeout_without_deleting_the_owner_lock(
@@ -983,7 +919,8 @@ def test_the_launcher_onboarding_module_authors_no_onboarding_settings():
     """CHANGED SUBJECT (D-8 closure). This used to pin that the desktop wizard
     save callback bound `save_settings` and passed the fresh-install safety
     default. That callback is gone: every host completes through
-    `POST /api/onboarding/complete`, which authors the default itself.
+    `POST /api/onboarding/complete`, whose first write saves a new install's
+    default as any write that creates the file does.
 
     What is worth pinning now is the inverse, and it has since gone all the way:
     the module persists NOTHING. Its pre-server normalization is applied to the

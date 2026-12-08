@@ -180,11 +180,22 @@ def get_safety_mode(kind: str = "owner") -> str:
     Ordinary modes use the owner writer; Cyber may configure subsequent work
     through the same settings owner. Coverage is separate from Cyber's advisory
     decision authority and from the facts of a saved physical request.
+
+    The environment answers first (a saved level projected into it, or an operator's variable), inside a task the
+    one the task captured. Without it, owner work reads the settings its task captured, and outside a task the
+    saved level, else this install's default: ``light`` without a settings file, ``full`` once a file omits it. A
+    task never reads the live file. My own life reads ``full`` without it. The deployment floor applies last.
     """
     from ouroboros import config as cfg
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.settings_integrity import _TASK_SETTINGS
+
     key = OWN_LIFE_COVERAGE_KEY if kind == "consciousness" else OWNER_COVERAGE_KEY
-    default_val = str(cfg.SETTINGS_DEFAULTS[key])
-    return cfg.normalize_safety_mode(cfg.runtime_setting(key, default_val) or default_val)
+    snapshot = _TASK_SETTINGS.get()
+    chosen = (os.environ if snapshot is None else snapshot.environ).get(key)  # saved (projected) or forwarded
+    if not chosen and key == OWNER_COVERAGE_KEY:
+        chosen = cfg._saved_or_default(key) if snapshot is None else snapshot.settings.get(key)
+    return effective_value(key, cfg.normalize_safety_mode(chosen))
 
 
 def supervisor_process_inputs() -> dict:
@@ -202,6 +213,7 @@ def supervisor_levels(raw: dict | None, *, environ: dict, unreadable: bool = Fal
     from ouroboros.settings_integrity import SETTINGS_INTEGRITY_ENV
 
     seed = _own_life_upgrade_seed(raw, pinned=bool(environ.get(SETTINGS_INTEGRITY_ENV)))
+    absent = cfg.defaults_for_settings_document(raw is not None)  # what a silent file and environment read
     result = {}
     for key in SUPERVISOR_AXES:
         if effective_value(key, "off") == "full":
@@ -215,7 +227,7 @@ def supervisor_levels(raw: dict | None, *, environ: dict, unreadable: bool = Fal
             chosen, source = environ.get(key), "environment"
         if str(chosen or "").strip().lower() not in cfg.VALID_SAFETY_MODES:
             source = "default"
-        wanted = cfg.normalize_safety_mode(chosen)
+        wanted = cfg.normalize_safety_mode(chosen or absent[key])
         level = effective_value(key, wanted)
         if key == OWN_LIFE_COVERAGE_KEY and seed is not None:
             upgraded = effective_value(key, seed)
@@ -239,7 +251,8 @@ def supervisor_settings_view(settings: dict, *, raw: dict | None, unreadable: bo
     result = {}
     for key, name in SUPERVISOR_AXES.items():
         choice = choices[key]
-        now = effective_value(key, normalize_safety_mode(environ.get(key)))
+        now = effective_value(key, normalize_safety_mode(  # as ``get_safety_mode`` reads outside a task, on this read
+            environ.get(key) or (settings.get(key) if key == OWNER_COVERAGE_KEY else None)))
         result[name] = {**choice, "effective": now, "current_process": now, "applies": "next_task",
                         "active_task_snapshot": running, "pending": running or choice.get("next_task", now) != now}
         if not unreadable:

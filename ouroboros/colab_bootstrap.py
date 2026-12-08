@@ -164,10 +164,18 @@ def build_colab_settings(
     from before the optional cap reads the 1 an earlier first launch wrote as blank.
     ``drive_document_present`` says whether that Drive file existed (default: a
     non-empty ``existing``): an existing document keeps the finite optional bounds it
-    ran under when it lacks them (``config.defaults_for_settings_document``).
+    ran under when it lacks them (``config.defaults_for_settings_document``). A new
+    document's two Safety levels follow every creating write (``config.prepare_settings_for_persist``):
+    own life ``full``, owner work ``light`` unless the operator's ``OUROBOROS_SAFETY_MODE``
+    or a deployment floor decides it, which then leaves the key out.
     """
+    from ouroboros.deployment_policy import choice_refusal
+
     present = bool(existing) if drive_document_present is None else bool(drive_document_present)
     settings = defaults_for_settings_document(present)
+    if not present and (os.environ.get("OUROBOROS_SAFETY_MODE")
+                        or choice_refusal("OUROBOROS_SAFETY_MODE", settings["OUROBOROS_SAFETY_MODE"])):
+        settings.pop("OUROBOROS_SAFETY_MODE")
     document: Dict[str, Any] = dict(existing or {})
     for key, value in secrets.items():
         # Only overwrite when the freshly collected secret is non-empty, so a

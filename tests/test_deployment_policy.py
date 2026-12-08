@@ -443,18 +443,49 @@ def test_choices_the_policy_allows_still_save(install, monkeypatch):
 
 
 def test_a_wizard_form_with_blank_managed_fields_completes_a_fresh_install(install, monkeypatch):
-    """The setup form writes every model slot it shows; a blank Safety field over no saved value authors nothing."""
+    """The setup form writes every model slot it shows; a blank Safety field over no saved value authors nothing.
+    Under a ``full`` floor the write that creates the file saves no ``light``: own life ``full`` alone."""
     from ouroboros import config
     from ouroboros.gateway.owner_settings import _owner_write_settings
 
     manage(install, monkeypatch)
     form = {**config.load_settings(), "OUROBOROS_MODEL_SAFETY": "", "OUROBOROS_MODEL": "openai@mine::main"}
-    _owner_write_settings(form, authored_keys=("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"),
-                          allow_safety_lowering=True)
+    _owner_write_settings(form, allow_safety_lowering=True)  # the setup's own write authors no coverage
     saved = stored(install)
     assert saved["OUROBOROS_MODEL"] == "openai@mine::main"
     assert "OUROBOROS_MODEL_SAFETY" not in saved and "OUROBOROS_SAFETY_MODE" not in saved, "no effective value authored"
+    assert saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full"
     assert config.load_settings()["OUROBOROS_MODEL_SAFETY"] == CHECKER
+    assert config.get_safety_mode() == "full"
+
+
+@pytest.mark.parametrize("floor", ["full", "light"])
+@pytest.mark.parametrize("writer", ["owner_field", "save_settings"])
+def test_a_coverage_floor_decides_a_new_install_and_its_first_save(install, monkeypatch, floor, writer):
+    """A ``full`` floor reads ``full`` on a new install, on its Settings page and in its tasks, and the write that
+    creates the file saves no ``light``. A ``light`` floor leaves the new install its ``light``, which that write
+    saves, so no first save moves it to an existing file's ``full`` (a partial owner save included)."""
+    from ouroboros import config
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.safety_config import supervisor_levels
+    from ouroboros.settings_integrity import task_settings_scope
+    from ouroboros.subagent_runtime import apply_task_start_settings
+
+    manage(install, monkeypatch, {"version": 1, "safety": {"min_coverage": floor}})
+    levels = (floor, "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
+    assert supervisor_levels(None, environ={})["OUROBOROS_SAFETY_MODE"] == {
+        "source": "deployment_policy" if floor == "full" else "default", "next_task": floor}
+    if writer == "owner_field":
+        _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 25.0}))
+    else:
+        config.save_settings({**config.load_settings(), "TOTAL_BUDGET": 25.0})
+    saved = stored(install)
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        "light" if floor == "light" else None, "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
+    with task_settings_scope(apply_task_start_settings()):
+        assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
 
 
 @pytest.mark.parametrize("managed", [True, False])
