@@ -960,7 +960,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     room_fact = None  # the start's Max room, named by a view lowered from Max
 
     held = (kept or {}).get(shown_mode) or floor.inherited_level(snapshot)  # a start's: whole, or a child's parent's
-    whole_memory = (story_chars(snapshot), room_chars(snapshot)) if snapshot and held_heads else (0, 0)
+    whole_memory = (story_chars(snapshot, floor.inherited_level(snapshot)), room_chars(snapshot)) if snapshot and held_heads else (0, 0)
     before = choose_level(snapshot, held) if snapshot and choose_level is not None else held
     story_before, room_before = (story_chars(snapshot, before), room_chars(snapshot, before)) if snapshot else (0, 0)
 
@@ -1211,12 +1211,12 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 def _whole_request(core, governance, mode, current_messages=None, texts=None):
     """Uncut selected request for a route's comparable density witness, before any floor step: the request with
     one-letter memory texts (``texts``: the story and room to stand there instead) and the characters the whole
-    story and room add beyond those letters."""
+    story (a child's at its parent's level, where its start begins) and room add beyond those letters."""
     from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
-    from ouroboros.memory_floor import program_history_head
+    from ouroboros.memory_floor import inherited_level, program_history_head
 
     snapshot = snapshot_from_json(core.memory_view_json) if core.memory_view_json else None
-    story, room = (story_chars(snapshot), room_chars(snapshot)) if snapshot else (0, 0)
+    story, room = (story_chars(snapshot, inherited_level(snapshot)), room_chars(snapshot)) if snapshot else (0, 0)
     form = "low" if mode == "nano" else mode  # the governance a frame carries: the Body Map steps only below Max
     blocks = governance[form] if governance is not None else _governance_blocks(None, core, mode=form)
     messages = _request_rows(_system_blocks(core, blocks, *(texts or ("s" if story else "", "r" if room else "")), mode),

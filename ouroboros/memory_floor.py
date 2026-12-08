@@ -736,10 +736,10 @@ def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
     floor: Dict[str, Any] = {"F3": sorted(chosen.get("F3", ()))}
     for step in PLACED_STEPS:
         runs: List[List[List[int]]] = []
-        last = None  # the position of the run's last form in this step's order
+        last = None  # the position of the run's last form in this step's order; a run never spans two stages
         for n, ident in enumerate(table.ids.get(step, ())):
             if ident in chosen.get(step, ()) and (step, ident) in places:
-                if last == n - 1:
+                if last == n - 1 and places[step, ident][0] == runs[-1][1][0]:
                     runs[-1][1] = places[step, ident]
                 else:
                     runs.append([places[step, ident], places[step, ident]])

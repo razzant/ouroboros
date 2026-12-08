@@ -445,6 +445,29 @@ def test_a_childs_inherited_story_keeps_records_sealed_since_whole_and_outlives_
     assert "A carried story floor of other forms is not read" in caplog.text
 
 
+def test_a_carried_run_of_lead_tellings_never_spans_two_stages():
+    """A step's order lists its stages one after another: the lead tellings of pages with a lead rule, then the first
+    sentences of pages without one. A parent holding the last of the one and the first of the other carries two runs,
+    so a page of the first stage that its parent never listed (a fold withdrawn between the captures) is not taken
+    for one of the second's run and comes whole; every form its parent held is found again."""
+    import dataclasses
+
+    story = syn.placed_pages(10, 3_000)
+    for page in story[6:]:
+        page.pop("lead_rule")  # first sentences: the later stage of the same step
+    held = {("F5l", page["id"]) for page in story[3:8]}  # the last three lead tellings and the first two openings
+    parent = syn.snapshot(story=story)
+    carried = mf.story_floor_of(syn.held_plan(parent, mf._elements(parent).level(held)), "max")
+    assert [[mf.STAGES[place[0]] for place in run] for run in carried["F5l"]] == [
+        ["story_ordinary", "story_ordinary"], ["story_openings", "story_openings"]]
+    withdrawn = {**story[5], "id": "page-unfolded", "text": "Unfolded page. " + syn.prose(3_000),
+                 "floor_order": [1_006, 99]}  # after the held lead tellings, read by the parent's capture
+    child = dataclasses.replace(syn.snapshot(role="child", story=[*story, withdrawn]),
+                                story_floor=mf.carried_story_floor(carried))
+    assert held <= mf.inherited_pairs(child) and ("F5l", "page-unfolded") not in mf.inherited_pairs(child)
+    assert withdrawn["text"] in mv.render_story(child, mf.inherited_level(child))
+
+
 def test_a_childs_inherited_story_leaves_out_exactly_the_owner_quotes_its_parent_held_by_address():
     """My human's words carried on a page (F7 story quotes) are found again by their index on the page: a child starts
     without exactly the quotes its parent's level held by their address, and every quote its parent kept stays in its

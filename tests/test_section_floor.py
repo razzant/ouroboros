@@ -783,6 +783,26 @@ def test_a_default_childs_start_prices_its_host_sections_beside_the_memory_it_st
     assert shown == [("max", ["runtime"], True), ("max", [], True)]
 
 
+def test_a_default_childs_uncut_request_holds_my_story_at_its_parents_level(tmp_path):
+    """The uncut request a route's density witness is looked up at (``context_fit._whole_request``) and a held start's
+    price (``held_note_request_tokens``, its pair in ``_view_projections``) hold the story where a start can begin: a
+    default child's at its parent's level, which no walk of it takes back; any other view's whole."""
+    from ouroboros.held_notes import HeldNoteSection
+
+    story, level, carried = _held_floor([("F5", n) for n in range(30)])
+    memory, held = {}, {}
+    for name, floor in (("seeded", carried), ("plain", {})):
+        child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=floor)
+        head = HeldNoteSection("held_topic", "## Held note\n\nkept", topic="topic")
+        core = dataclasses.replace(_core(tmp_path / name, [head], snapshot=child), delegated_focus=True)
+        memory[name] = fit._whole_request(core, None, "max")[1]
+        held[name] = _plan(core, 1_000_000, "max").projection("max").memory_facts["held_note_request_tokens"]
+    plain = syn.snapshot(role="child", story=story)
+    shortened = memory_view.story_chars(plain) - memory_view.story_chars(plain, level)
+    assert memory["plain"] - memory["seeded"] == shortened > 0
+    assert held["plain"] - held["seeded"] == pytest.approx(shortened / 4, abs=2), (held, shortened)
+
+
 def test_the_body_maps_test_counts_only_what_a_childs_own_walk_took_below_a_telling():
     """Wave-4 C2: where the window holds my tellings but not with the work's room, the Map stays whole while this
     start's own walk takes nothing below a telling. The addresses a child starts with from its parent's level of my
