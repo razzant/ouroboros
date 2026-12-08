@@ -110,6 +110,8 @@ At receipt, `owner_relay` mails every live tree member and `delegate_interaction
 
 **Run shape.** `subagents.delegated_run_shape` serves starts, dispatch and review seats; optional `mode=ask|plan|agent` (`delegate_start`, configured-session `schedule_subagent`) lowers ask/plan to readonly; API children keep ordinary execution and refuse explicit mode.
 
+**Standing start.** `delegate_start` stands among a Low/Max work's initial tools where the work can start an agent session itself: `tool_policy.agent_sessions_configured` reads the task-start subagent catalog (switched on, holding a switched-on agent-session row; the room's Subagents choice is not read). A catalog that cannot be read is unknown, not none: the tool stands and its own result names why a start cannot run. A work answers once (`TaskSettingsSnapshot.answers`), so its `tools[]` and Block B stay the same from round to round; a catalog saved later reaches the next work.
+
 | task authority | access | mode | isolation | `execution.delegated` |
 |---|---|---|---|---|
 | acting subagent (valid write surface); ordinary root with a validated external workspace or selected Project room; top-level task selecting an exact skill payload (`root="skill_payload"`); research or reviewer seat without write authority (investigation) | captured `full` or `workspace_write` | `agent` | `live` | `true` |
