@@ -13,7 +13,14 @@ from ouroboros.contracts.chat_id_policy import (
     is_project_chat_id,
     project_chat_id,
 )
-from ouroboros.project_lease import candidate_is_leasable, folder_projects, lane_folder, lane_holders, lane_wait
+from ouroboros.project_lease import (
+    candidate_is_leasable,
+    folder_projects,
+    lane_folder,
+    lane_holders,
+    lane_wait,
+    wait_folder,
+)
 
 
 def _task(project_id="", role="", tid="t1"):
@@ -90,19 +97,19 @@ def test_works_wait_for_each_other_only_over_a_shared_folder():
         assert lane_wait(foreign, holders, {}) == {}, "a helper waits with its tree and names nobody"
 
 
-@pytest.mark.parametrize("mode", [
-    "",  # no folder recorded
-    "self_worktree",  # an acting child's own copy
-    "genesis",  # an acting child's new project
-    "read_only",  # a read-only focus
-    "external_workspace",  # an acting child's in-place surface: never a top-level row's lane
-])
-def test_only_a_recorded_external_folder_is_a_top_level_rows_lane(mode):
-    """The lane folder is read from the row only (#4538): ``external`` names the shared folder a root's tools
-    write; every other mode names none."""
+@pytest.mark.parametrize("mode", ["external", "read_only", "self_worktree", "External"])
+def test_a_top_level_rows_lane_is_the_root_its_tools_bind_whatever_the_mode_string(mode):
+    """The lane folder is read from the row only (#4538), and it is the root a top-level row's tools bind to:
+    ``ToolContext.is_workspace_mode`` binds any non-empty mode beside a root, and ``/api/tasks`` takes a free mode
+    string, so two such roots in one folder still take turns. No mode, no folder; a subagent's own copy or focus
+    is its own (its tree's folder is the one it waits for)."""
     row = {**_in("p", "r1"), "workspace_root": "/work/shared", "workspace_mode": mode}
-    assert lane_folder(row) == ""
-    assert lane_folder({**row, "workspace_mode": "external"}) == "/work/shared"
+    assert lane_folder(row) == "/work/shared"
+    holders = lane_holders([_meta(row)], [])
+    assert not candidate_is_leasable({**row, "id": "r2", "root_task_id": "r2"}, holders), "a second root waits"
+    assert lane_folder({**row, "workspace_mode": ""}) == ""
+    helper = {**row, "id": "k1", "root_task_id": "other", "delegation_role": "subagent"}
+    assert wait_folder(helper) == ("/work/shared" if mode == "external" else "")
 
 
 def test_explicit_system_repo_roots_wait_for_the_checkout_only_where_body_work_edits_it_in_place(tmp_path, monkeypatch):

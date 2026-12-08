@@ -12,7 +12,7 @@ so a swarm never deadlocks against itself, and a queued subagent of another tree
 works in (``wait_folder``). A conversation-lane turn (an owner's room turn, a wake, a Presence body) holds none:
 it answers beside the room's work, so a Resume or Continue it grants starts at once.
 
-A lane compares the string a row records, as admission normalized it: its ``workspace_root`` in ``external`` mode
+A lane compares the string a row records, as admission normalized it: the ``workspace_root`` its tools bind to
 (a pending move's ``_placement_folder`` stands for the one its readmission selects), else, for a row admitted with
 an explicit ``system_repo`` intent on an install whose body work edits the serving checkout in place (no Git body:
 ``body_candidate._serving_worktree``), that checkout as this process read it once, outside the queue lock
@@ -84,7 +84,12 @@ def _tree(task: Any) -> str:
 
 
 def _recorded_folder(task: Dict[str, Any]) -> str:
-    return str(task.get("workspace_root") or "") if task.get("workspace_mode") == "external" else ""
+    """The shared root a row's tools bind to: a top-level row's ``workspace_root`` beside any mode, as
+    ``ToolContext.is_workspace_mode`` binds it (every door but ``/api/tasks``'s free string records ``external``); a
+    subagent's only in ``external`` mode (its copies and read-only focuses are task-owned)."""
+    mode = str(task.get("workspace_mode") or "").strip()
+    bound = mode == "external" or bool(mode) and _is_lane_occupant(task)
+    return str(task.get("workspace_root") or "") if bound else ""
 
 
 def _intent(task: Dict[str, Any]) -> Dict[str, Any]:
