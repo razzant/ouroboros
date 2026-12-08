@@ -206,8 +206,9 @@ document.addEventListener('focusin', (event) => {
 });
 // The place the last navigation sync showed: the room a handover leaves (shell_motion.js).
 let lastScene = { page: 'chat', project: null };
-let panelExits = 0;  // the latest close of the Project panel; a reopen voids an older one's put-away
-let panelExit = null;  // the running exit of a closed Project's panel: every sync during it waits for this one motion
+// The running exit of a closed Project's panel: every sync during it waits for this one motion; an open, or a new layout
+// (its own motion), voids it, and a voided exit puts nothing away.
+let panelExit = null;
 let releaseMobileKeyboardForDrawer = () => {};
 
 // The room on screen when the chat page shows: the open Project's, else Main.
@@ -439,7 +440,6 @@ function syncNavigationState() {
     let leaving = false;  // a closed Project is still on its way out: in every sync until its panel is hidden
     if (projectPanel) {
         if (activeProjectId) {
-            panelExits += 1;
             panelExit = null;
             projectPanel.hidden = false;
             if (projectPanelBackdrop) projectPanelBackdrop.hidden = false;
@@ -452,11 +452,10 @@ function syncNavigationState() {
             // motion: a wait armed again on a property that has already ended would run out its whole duration.
             leaving = true;
             if (!panelExit) {
-                const closing = ++panelExits;
                 projectPanel.classList.remove('open');
                 projectPanelBackdrop?.classList.remove('open');
-                panelExit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(projectPanel, { property }).done)).then(() => {
-                    if (closing !== panelExits || navState.activeProjectId) return;
+                const mine = panelExit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(projectPanel, { property }).done)).then(() => {
+                    if (panelExit !== mine || navState.activeProjectId) return;
                     panelExit = null;
                     projectPanel.hidden = true;
                     if (projectPanelBackdrop) projectPanelBackdrop.hidden = true;
@@ -473,8 +472,8 @@ function syncNavigationState() {
     // Project panel's layer, modal only where it covers the room (the phone's card, a finger's docked column, where the
     // sidebar beside it stays live); only the covered room's inert (the whole room restyles) waits for the motion that
     // covers it, the phone's card or the docked panel's arrival. Another Project is a new layer: its room takes the focus.
-    // A leaving Project keeps the room it covered inert until its own exit has ended, in whichever sync runs meanwhile
-    // (each waits for its own `exit`): a press where its × stood reaches nothing of Main (#4814, owner 2026-12-08, 1A).
+    // A leaving Project keeps the room it covered inert until its exit has ended, in whichever sync runs meanwhile (each
+    // waits for that one `exit`): a press where its × stood reaches nothing of Main (#4814, owner 2026-12-08, 1A).
     const covers = roomCoversMain();
     rooms.rememberSelection(mainChat);  // Main beside a docked panel: WebKit's focus handover can clear its range.
     layers.batch(() => {
@@ -560,6 +559,7 @@ function focusProjectRoom() {
 onLayoutChange((layout) => {
     if (layout === 'docked') navState.mobileDrawerOpen = false;
     shellMotion.cancel();
+    panelExit = null;  // a leaving panel now runs the new layout's motion: the exit waits for that one
     syncNavigationState();
 });
 
@@ -1100,10 +1100,10 @@ projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim', 'proj
 for (const place of [projectPanel, projectPanelBackdrop]) place?.addEventListener('mousedown', (event) => {
     if (!navState.activeProjectId) event.preventDefault();
 });
-// While a closed Project leaves, its scrim is nobody's room: a file dragged over it is refused, and the browser never
-// opens it. An open Project's scrim keeps the browser's own drop.
-for (const type of ['dragover', 'drop']) projectPanelBackdrop?.addEventListener(type, (event) => {
-    if (navState.activeProjectId || !isFileDrag(event)) return;
+// While a closed Project leaves, a file released where no room takes it (its scrim, or under a phone's card the Main
+// that waits for the exit) is refused, and the browser never opens it. Otherwise the browser keeps its own drop.
+for (const type of ['dragover', 'drop']) document.addEventListener(type, (event) => {
+    if (event.defaultPrevented || navState.activeProjectId || !projectPanel || projectPanel.hidden || !isFileDrag(event)) return;
     event.preventDefault();
     if (type === 'dragover' && event.dataTransfer) event.dataTransfer.dropEffect = 'none';
 });

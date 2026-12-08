@@ -51,15 +51,18 @@ def _room(shell_ui, layout, direction="ltr"):
     sent = []
     page.goto(shell_ui["url"])
     page.wait_for_selector("#chat-messages .chat-message-reply")
-    page.evaluate("d => { document.documentElement.dir = d; }", direction)
     page.evaluate(OPEN_PROJECT, PROJECT)
     page.wait_for_selector("#project-panel.open .chat-message-reply")
     page.wait_for_timeout(600)
+    # Set on the settled page: the English paint removes `dir` once the language answers (web/modules/i18n.js).
+    page.evaluate("d => { document.documentElement.dir = d; }", direction)
+    page.wait_for_timeout(100)
     page.evaluate(PROBE)
     transport.sockets[-1].on_message(lambda raw: sent.append(json.loads(raw)))
     box = page.locator("#project-panel-close").bounding_box()
     point = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-    shape = page.evaluate("() => ({ shell: document.documentElement.dataset.layout, pointer: document.documentElement.dataset.pointer || '' })")
+    shape = page.evaluate("() => ({ shell: document.documentElement.dataset.layout, pointer: document.documentElement.dataset.pointer || '',"
+                          " written: getComputedStyle(document.documentElement).direction })")
     return page, transport, sent, point, shape
 
 
@@ -134,6 +137,7 @@ def test_a_press_where_a_leaving_projects_close_stood_reaches_nothing(shell_ui, 
             page.wait_for_function("n => window.__commits > n", arg=commits, timeout=span / 2)
             facts["synced"] = page.evaluate(PANEL)
         facts["after_press"] = _press_through(page, press, point, since, span)
+        facts["written_at_press"] = page.evaluate("() => getComputedStyle(document.documentElement).direction")
         page.wait_for_timeout(300)
         facts["leaving"] = {"clicks": page.evaluate("window.__presses.splice(0)"), "panic": _panics(sent)}
         facts["settled_panics"] = _settled_panic(page, press, sent)
@@ -141,6 +145,7 @@ def test_a_press_where_a_leaving_projects_close_stood_reaches_nothing(shell_ui, 
         record(f"project-exit-press-{how}-{layout}-{direction}-{shell_ui['engine']}", facts)
         page.close()
     assert facts["shell"] == ("stack" if layout == "phone" else "docked"), ("the case: the layout", facts)
+    assert facts["written"] == facts["written_at_press"] == direction, ("the case: the writing direction", facts)
     assert (facts["pointer"] == "coarse") == touch, ("the case: the primary input", facts)
     assert facts["closed"] == {**facts["closed"], "hidden": False, "open": False}, ("the case: the Project is leaving", facts)
     if how == "close-during-arrival":
@@ -303,7 +308,8 @@ SCRIM_DROP = """(kind) => { const main = document.querySelector('#page-chat').ge
 
 
 @pytest.mark.parametrize("layout,phase,kind", [("desk-window", "leaving", "file"), ("desk-wide", "leaving", "file"),
-                                               ("desk-window", "leaving", "link"), ("desk-window", "open", "file")])
+                                               ("phone", "leaving", "file"), ("desk-window", "leaving", "link"),
+                                               ("desk-window", "open", "file")])
 def test_a_file_dropped_on_the_scrim_while_a_project_leaves_is_refused(shell_ui, layout, phase, kind):
     """The desk's scrim takes the pointer until the leaving Project is hidden, so a file released over the Main it still
     covers reaches the scrim: the drop is cancelled (the browser never opens the file) and no room stages it or shows a
@@ -314,7 +320,7 @@ def test_a_file_dropped_on_the_scrim_while_a_project_leaves_is_refused(shell_ui,
     try:
         if phase == "leaving":
             page.evaluate(SLOW, EXIT_MS)
-            page.mouse.click(*point)
+            (page.touchscreen.tap if LAYOUTS[layout][2] else page.mouse.click)(*point)
             page.wait_for_timeout(EXIT_MS / 3)
         facts["drop"] = page.evaluate(SCRIM_DROP, kind)
     finally:
@@ -322,7 +328,8 @@ def test_a_file_dropped_on_the_scrim_while_a_project_leaves_is_refused(shell_ui,
         page.close()
     drop = facts["drop"]
     assert drop["panel"]["hidden"] is False, ("the case: the Project still shows", facts)
-    assert drop["reached"] == "project-panel-backdrop", ("the scrim takes the pointer over the Main it covers", facts)
+    if layout != "phone":  # a phone has no scrim: the card lets the point through to the Main that waits for the exit
+        assert drop["reached"] == "project-panel-backdrop", ("the scrim takes the pointer over the Main it covers", facts)
     refused = phase == "leaving" and kind == "file"
     assert drop["cancelled"]["dragover"] == refused and drop["cancelled"]["drop"] == refused, (
         "a leaving Project's scrim refuses a file, and only a file; an open one keeps the browser's drop", facts)
@@ -365,12 +372,19 @@ def test_in_the_mac_window_a_double_press_at_a_leaving_projects_close_never_reac
         page.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, delay=33)
         facts["after"] = page.evaluate(PANEL)
         facts["leaving"] = page.evaluate(TITLE_BAR)[len(facts["open"]):]
+        point = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+        page.wait_for_function("([x, y]) => document.elementFromPoint(x, y)?.id === 'project-panel-backdrop'",
+                               arg=point, polling="raf", timeout=EXIT_MS)
+        page.mouse.click(*point)
+        facts["scrim"] = {**page.evaluate(PANEL), "posted": page.evaluate(TITLE_BAR)[len(facts["open"]):]}
     finally:
         record(f"project-exit-mac-title-bar-{shell_ui['engine']}", facts)
         page.close()
     assert facts["surface"] and facts["open"] == ["drag"], ("an open Project's bar is the window's title bar", facts)
     assert facts["after"]["hidden"] is False and facts["after"]["open"] is False, ("the case: the Project is leaving", facts)
     assert facts["leaving"] == [], ("the second press stays the page's: the window neither zooms nor minimizes", facts)
+    assert facts["scrim"]["hidden"] is False, ("the case: a press on the scrim inside the exit", facts)
+    assert facts["scrim"]["posted"] == [], ("the leaving scrim is no title bar either", facts)
 
 
 def test_a_sync_after_the_fade_has_ended_releases_main_when_the_move_ends(shell_ui):
@@ -387,14 +401,14 @@ def test_a_sync_after_the_fade_has_ended_releases_main_when_the_move_ends(shell_
             new MutationObserver(() => { if (!panel.classList.contains('open') && t.closed === null) t.closed = performance.now();
                 if (panel.hidden && t.hidden === null) t.hidden = performance.now(); }).observe(panel, { attributes: true });
             panel.addEventListener('transitionend', (e) => { if (e.target === panel && e.propertyName === 'opacity') t.faded = performance.now(); });
-            window.__ouroLayers.onChange(() => { if (t.faded !== null && t.synced === null) t.synced = performance.now(); }); }""",
+            window.__ouroLayers.onChange(() => { if (t.faded !== null && t.synced === null) { t.synced = performance.now();
+                t.syncedHidden = panel.hidden; } }); }""",
                       [close_ms, fade_ms])
         page.touchscreen.tap(*point)
         page.wait_for_function("() => window.__times.faded !== null", timeout=20000)
         transport.projects = [PROJECT, {**OTHER_PROJECT, "name": "Renamed after the fade ended"}]
         transport.send({"type": "projects_changed"})
         page.wait_for_function("() => window.__times.synced !== null", timeout=20000)
-        facts["synced"] = page.evaluate(PANEL)
         page.wait_for_function("() => window.__times.hidden !== null", timeout=20000)
         page.wait_for_timeout(150)
         facts["times"] = page.evaluate("window.__times")
@@ -408,11 +422,11 @@ def test_a_sync_after_the_fade_has_ended_releases_main_when_the_move_ends(shell_
         record(f"project-exit-late-sync-{shell_ui['engine']}", facts)
         page.close()
     t = facts["times"]
-    assert facts["synced"]["hidden"] is False and t["closed"] < t["faded"] < t["synced"] < t["hidden"], (
+    assert t["syncedHidden"] is False and t["closed"] < t["faded"] < t["synced"] < t["hidden"], (
         "the case: a sync after the fade has ended, while the card still moves", facts)
     # The move's own end hides it (its transitionend, or the same motion's bound a frame later); a fresh wait on the
     # ended fade would have held it until a whole fade after the sync.
-    assert t["closed"] + close_ms - 100 <= t["hidden"] < t["synced"] + fade_ms, ("hidden when the move ends", facts)
+    assert t["closed"] + close_ms - 100 <= t["hidden"] <= t["closed"] + close_ms + 800, ("hidden when the move ends", facts)
     assert not facts["moved"]["mainInert"], ("Main is released with the exit", facts)
     assert facts["panics"] == 1, ("Main's Panic sends once the exit has ended", facts)
 
@@ -470,3 +484,58 @@ def test_a_press_on_a_leaving_projects_scrim_leaves_the_other_layers_alone(shell
     assert facts["pressed"]["hidden"] is False, ("the case: the press lands inside the exit", facts)
     assert facts["pressed"]["layers"] == facts["leaving"], ("the press dismisses no other layer", facts)
     assert facts["pressed"]["panic"] == [], ("nothing is sent", facts)
+
+
+def test_a_project_opened_again_while_it_leaves_and_closed_again_runs_its_own_exit(shell_ui):
+    """Opened again while its panel leaves, the Project voids that exit; closed again, it runs an exit of its own: the
+    panel is hidden when that one ends, Main is released and its Panic sends once."""
+    page, transport, sent, point, shape = _room(shell_ui, "phone")
+    facts = {"engine": shell_ui["engine"], **shape}
+    try:
+        page.evaluate(SLOW, EXIT_MS)
+        page.touchscreen.tap(*point)
+        page.wait_for_timeout(EXIT_MS / 4)
+        facts["first"] = page.evaluate(PANEL)
+        page.evaluate(OPEN_PROJECT, PROJECT)
+        page.wait_for_function("() => document.querySelector('#project-panel').classList.contains('open')", polling="raf")
+        page.wait_for_timeout(EXIT_MS)
+        facts["again"] = page.evaluate(PANEL)
+        closed = time.monotonic()
+        page.touchscreen.tap(*point)
+        page.wait_for_function("() => document.querySelector('#project-panel').hidden", timeout=EXIT_MS * 3)
+        facts["exit_s"] = time.monotonic() - closed
+        facts["settled_panics"] = _settled_panic(page, page.touchscreen.tap, sent)
+        facts["after"] = page.evaluate(PANEL)
+    finally:
+        record(f"project-exit-reopen-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["first"]["hidden"] is False and facts["first"]["open"] is False, ("the case: a first exit runs", facts)
+    assert facts["again"]["open"] and not facts["again"]["hidden"], ("the case: opened again during it", facts)
+    assert facts["exit_s"] < EXIT_MS * 2 / 1000, ("the second close is hidden by its own exit", facts)
+    assert not facts["after"]["mainInert"] and facts["settled_panics"] == 1, ("Main is released; its Panic sends", facts)
+
+
+def test_a_new_layout_during_the_exit_puts_the_panel_away_after_its_own_motion(shell_ui):
+    """A window narrowed across the docked width while a closed Project leaves: the panel now runs the stack layout's
+    motion, and the exit waits for that one, not for the bound of the motion it replaced."""
+    page, transport, sent, point, shape = _room(shell_ui, "desk-window")
+    facts = {"engine": shell_ui["engine"], **shape}
+    try:
+        page.evaluate(SLOW, EXIT_MS)
+        page.evaluate("""() => { const panel = document.querySelector('#project-panel'); const t = window.__times = { hidden: null };
+            new MutationObserver(() => { if (panel.hidden && t.hidden === null) t.hidden = performance.now(); })
+                .observe(panel, { attributes: true, attributeFilter: ['hidden'] }); }""")
+        page.mouse.click(*point)
+        page.wait_for_timeout(EXIT_MS / 2)
+        page.set_viewport_size({"width": 600, "height": 722})
+        page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'", polling="raf")
+        facts["switched"] = {**page.evaluate(PANEL), "at": page.evaluate("performance.now()")}
+        page.wait_for_function("() => window.__times.hidden !== null", timeout=EXIT_MS * 3)
+        facts["hidden_at"] = page.evaluate("window.__times.hidden")
+    finally:
+        record(f"project-exit-new-layout-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["switched"]["hidden"] is False and facts["switched"]["open"] is False, (
+        "the case: the layout changes while the Project leaves", facts)
+    # The replaced motion's bound would have hidden it about half an exit after the switch.
+    assert facts["hidden_at"] - facts["switched"]["at"] >= EXIT_MS * 0.8, ("put away after the new motion", facts)
