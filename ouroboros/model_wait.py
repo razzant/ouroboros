@@ -866,7 +866,7 @@ class TaskModelWait:
 
     def _control_reason(self, *, strict_current: bool) -> str | None:
         """Existing task controls and explicit calendar bounds, never model prose."""
-        from ouroboros.cancel_intents import immediate_stop_pending
+        from ouroboros.cancel_intents import immediate_stop
         from ouroboros.config import resolve_task_execution_timeout_sec
         from ouroboros.deadline_utils import seconds_until
         from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
@@ -877,7 +877,8 @@ class TaskModelWait:
         control_gap = None
         if self.owner_control is None:
             try:
-                if immediate_stop_pending(self.canonical_root, self.task_id):
+                if (stop := immediate_stop(self.canonical_root, self.task_id)) is not None:
+                    self.control_origin = stop  # the read Stop's source and policy: a Restart's is the host's
                     return "cancelled"
             except StoreBusy as exc:
                 control_gap = exc  # No wait here; known Stop wins, then clocks, then an admission gap.
@@ -896,18 +897,17 @@ class TaskModelWait:
         ceiling = resolve_task_execution_timeout_sec(self.task)  # None = unlimited; 0 = exhausted
         if ceiling is not None and self.executed_seconds() >= ceiling:
             return "absolute_ceiling"
-        # The loop owns delivery. A private seen copy leaves that ownership
-        # intact and excludes an already-drained or superseded stop control.
+        # The loop owns delivery: a private seen copy leaves it intact and excludes a drained or superseded stop.
         from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-        from supervisor.owner_stop import _owner_stop_control_is_current
+        from supervisor.owner_stop import _owner_stop_control_is_current, host_stop_origin, host_stop_source
 
         seen = set(getattr(self.tool_context, "_loop_mailbox_seen_ids", ()) or ())
-        entries = drain_owner_entries(pathlib.Path(self.drive_root), self.task_id, seen,
-                                      kinds={KIND_FINALIZE_NOW})
-        for entry in entries:
+        for entry in drain_owner_entries(pathlib.Path(self.drive_root), self.task_id, seen, kinds={KIND_FINALIZE_NOW}):
             reason = str(entry.get("text") or "").splitlines()[0].strip()
             if reason != REASON_OWNER_REQUESTED_FINALIZATION or _owner_stop_control_is_current(
                     self.tool_context, self.canonical_root, self.task_id, entry.get("msg_id", "")):
+                self.control_cause = reason  # its typed cause: my human's Wrap up or the host's ceiling or deadline
+                self.control_origin = host_stop_origin(host_stop_source(entry.get("text")))  # a teardown's, else none
                 return "finalize_requested"
         if strict_current and control_gap is not None:
             raise control_gap  # only after every control readable here: a busy store hides no local Stop

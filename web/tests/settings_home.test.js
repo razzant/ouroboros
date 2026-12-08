@@ -13,7 +13,9 @@ test('a door names its destination, without adding words to an internal row', ()
 });
 
 import { STATUS_READ_LIFETIME_MS, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
-import { getContributions } from '../modules/contributions.js';
+import { createContributionsStore, getContributions } from '../modules/contributions.js';
+import { createHolds } from '../modules/holds.js';
+import { createHostModules } from '../modules/host_modules.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { initSettings } from '../modules/settings.js';
@@ -22,6 +24,7 @@ import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows } fr
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
+import { shareStatusRead, updateReadTicket } from '../modules/update_status.js';
 import { ANSWERS, STARTS, Stub, settle, world } from './helpers/settings_dom.js';
 // The MCP servers page registers its family when it is imported (in the app, extensions.js imports it):
 // the home's Extensions door and its status writer are tested here without the section itself.
@@ -319,6 +322,153 @@ test('a state read from before an outage never repaints the card: the page\'s on
     await shown;
     await settle();
     assert.equal(word(), 'Chat ready · starting executors', 'an older generation never paints over a newer one');
+});
+
+// A page module that stopped or is held in this page is a standing case (host_modules.js `pageModuleCases`): one entry
+// each on Ouroboros's card with its own action, and the count on Extensions' one door beside its present answer, whose
+// MCP sign-in keeps its own mark and entries.
+const moduleFacts = ({ held = [], faults = [], stopped = false } = {}) => ({ stopped,
+    held: held.map((key) => ({ key, revision: 'r1', skill: 'voice', skill_label: 'Voice', label: key.split(':')[1], reason: 'start' })),
+    faults: faults.map((key) => ({ key, revision: 'r1', skill: 'voice', skill_label: 'Voice', label: key.split(':')[1], reason: 'boom', current: true })) });
+
+test('each page-module case is an entry with its action, and the Extensions row counts cases beside MCP sign-in', () => {
+    const signIn = { enabled: true, servers: [{ id: 'slack', name: 'Slack', enabled: true, tool_count: 0, sign_in: { state: 'needed' } }] };
+    const skills = { skills: [{ name: 'voice' }] };
+    const door = (pageModules, tools = undefined) => homeAnswers({ skills, tools, pageModules })['page:skills'];
+    assert.deepEqual(door(moduleFacts()), { text: '1 skill', owner: false }, 'no case: the answer as it was');
+    assert.deepEqual(door(undefined), { text: '1 skill', owner: false });
+    assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'] })), { text: '1 skill · 1 needs you', owner: true });
+    assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] })), { text: '1 skill · 2 need you', owner: true },
+        'two modules of one skill are two cases');
+    assert.deepEqual(door(moduleFacts(), signIn), { text: '1 skill · 1 of 1 MCP server on', owner: true }, 'a sign-in keeps its own mark');
+    assert.deepEqual(door(moduleFacts({ held: ['voice:tts'] }), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs you', owner: true });
+    assert.deepEqual(homeAnswers({ pageModules: moduleFacts({ held: ['voice:tts'] }) })['page:skills'], { text: '1 needs you', owner: true },
+        'a case is known in this page before any read');
+
+    const rows = needRows({ tools: signIn, pageModules: moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }) });
+    assert.deepEqual(kinds(rows), ['tool-sign-in:slack', 'page-module:voice:stt@r1', 'page-module:voice:tts@r1'], 'sign-in keeps its entry');
+    assert.deepEqual(rows.slice(1).map((row) => [row.owner, row.text, row.note, row.action, row.skill, row.start?.key, row.start?.revision]), [
+        [true, 'stt (Voice) stopped working', 'boom', 'Open', 'voice', undefined, undefined],
+        [true, 'tts (Voice) did not start', 'Held back: the page stopped while this was starting last time.', 'Start it', undefined, 'voice:tts', 'r1'],
+    ]);
+    const stopped = needRows({ pageModules: moduleFacts({ held: ['voice:tts'], stopped: true }) });
+    assert.deepEqual(stopped.map((row) => [row.action, row.skill, row.start, row.note]),
+        [['Open', 'voice', undefined, 'Reload this page to restore it.']], 'after Panic no Start it is offered');
+    assert.deepEqual(needRows({ pageModules: moduleFacts() }), []);
+});
+
+test('the card and the Extensions row follow the page\'s module facts in place; Start it and Open act on their own case', async (t) => {
+    const { env, content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    let facts = moduleFacts();
+    const listeners = new Set();
+    const started = [];
+    const modules = { pageModuleFacts: () => facts, onFactsChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        startHeldModule(key, revision) { started.push([key, revision]); return true; } };
+    const tell = (next) => { facts = next; listeners.forEach((fn) => fn()); };
+    const home = mountSettingsHome(content, { open() {}, store, modules,
+        ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({ supervisor_ready: true }) } } });
+    await home.refresh();
+    await settle();
+    const card = content.querySelector('[data-settings-card]');
+    const entries = () => card.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
+    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    assert.deepEqual(entries(), []);
+    assert.equal(door(), '1 skill · No MCP servers');
+    // Facts that arrive while the home is on screen are painted there, without a reopen or a read.
+    const calls = env.calls.length;
+    tell(moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }));
+    assert.deepEqual(entries(), ['voice:stt@r1', 'voice:tts@r1']);
+    assert.equal(door(), '1 skill · No MCP servers · 2 need you');
+    assert.equal(card.querySelector('[data-being-count]').textContent, '2 things need you');
+    assert.equal(env.calls.length, calls, 'nothing is read for them');
+    const press = (id) => card.fire('click', { target: card.querySelector(`[data-need-id="${id}"]`).querySelector('[data-need-action]') });
+    const opened = [];
+    const onOpen = (event) => opened.push(event.detail);
+    env.window.addEventListener('ouro:open-skills', onOpen);
+    t.after(() => env.window.removeEventListener('ouro:open-skills', onOpen));
+    await press('voice:stt@r1');
+    assert.deepEqual(opened, [{ skill: 'voice' }], 'Open asks Extensions for that skill\'s card');
+    assert.deepEqual(started, []);
+    await press('voice:tts@r1');
+    assert.deepEqual(started, [['voice:tts', 'r1']], 'Start it starts that module, for the revision it was drawn for');
+    tell(moduleFacts({ faults: ['voice:stt'] }));
+    assert.deepEqual(entries(), ['voice:stt@r1'], 'the started case leaves, and only it');
+    assert.equal(door(), '1 skill · No MCP servers · 1 needs you');
+    assert.equal(card.querySelector('[data-being-count]').textContent, 'One thing needs you');
+    home.dispose();
+    assert.equal(listeners.size, 0, 'the home lets the runtime go');
+});
+
+test('the Extensions row keeps no count of a case that is gone, also before its skills and MCP reads settled', async (t) => {
+    const { content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    let facts = moduleFacts({ faults: ['voice:stt'] });
+    const listeners = new Set();
+    const modules = { pageModuleFacts: () => facts, onFactsChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+    // Mounted and not yet on screen: nothing is read, so the case alone answers the row.
+    const home = mountSettingsHome(content, { open() {}, store, modules, ctx: { ws: { isConnected: () => true } } });
+    t.after(() => home.dispose());
+    const row = content.querySelector('[data-settings-open="page:skills"]');
+    const said = () => [row.querySelector('[data-settings-answer]').textContent, row.querySelector('.settings-door-mark').dataset.hue || ''];
+    assert.deepEqual(said(), ['1 needs you', 'owner']);
+    facts = moduleFacts();
+    listeners.forEach((fn) => fn());
+    assert.deepEqual(said(), ['', 'ink'], 'the case cleared: the row says nothing of it and has no owner mark from it');
+    assert.equal(row.querySelector('.settings-door-mark').hidden, true);
+});
+
+test('a row whose fact is not read keeps what it shows: only Extensions drops a count that is gone', async (t) => {
+    const { content } = world(t);
+    // One account read through the real store; then the home's settings read is held while the next status read fails.
+    let ok = true, finish;
+    const payload = { daemon: { state: 'running' }, harnesses: [], quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
+        profiles: { profiles: [{ profile: { harness_id: 'codex', profile_id: 'fixture', enabled: true }, status: { verification: 'passed' }, identity: {} }] } };
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok, status: ok ? 200 : 503, json: async () => payload }) });
+    const home = mountSettingsHome(content, { open() {}, store, ctx: { readSettings: () => new Promise((resolve) => { finish = resolve; }) } });
+    t.after(() => { home.dispose(); store.dispose(); });
+    await store.refresh();
+    const answer = () => content.querySelector('[data-settings-open="accounts"]').querySelector('[data-settings-answer]').textContent;
+    const pending = home.refresh(['settings']);
+    assert.equal(answer(), '1 account');
+    ok = false;
+    await store.refresh();
+    assert.equal(answer(), '1 account', 'the read failed and settings are not read yet: the row keeps its last words');
+    finish({ _meta: { connections: [] } });
+    await pending;
+    assert.equal(answer(), '0 API keys', 'and says the new fact once one is read');
+});
+
+test('after this page\'s Panic a skill that leaves takes its case off the card and the Extensions row', async (t) => {
+    const { content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    // The page's real runtime over a real contributions store, holding everything on this load.
+    const held = { key: 'voice:tts', skill: 'voice', skill_label: 'Voice', label: 'Reading', revision: 'r1',
+        render: { kind: 'host', url: '/api/extensions/voice/ui/r1/ui/tts.js' } };
+    let payload = { contributions: [held] };
+    const contributions = createContributionsStore({ client: { uiContributions: async () => payload } });
+    await contributions.refresh();
+    const win = { location: { href: 'http://127.0.0.1:8765/?hold=all#chat' }, addEventListener() {}, removeEventListener() {} };
+    const modules = createHostModules({ store: contributions, win, holds: createHolds({ win }), notice: () => null }).start();
+    t.after(() => modules.destroy());
+    const home = mountSettingsHome(content, { open() {}, store, modules,
+        ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({ supervisor_ready: true }) } } });
+    t.after(() => home.dispose());
+    await home.refresh();
+    await settle();
+    const entries = () => content.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
+    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    assert.deepEqual(entries(), ['voice:tts@r1']);
+    assert.equal(door(), '1 skill · No MCP servers · 1 needs you');
+    modules.stop();  // this page's Panic
+    assert.deepEqual(entries(), ['voice:tts@r1'], 'the case stays, with Open');
+    payload = { contributions: [] };
+    await contributions.refresh();
+    assert.deepEqual(entries(), [], 'the skill left: no entry on the card');
+    assert.equal(door(), '1 skill · No MCP servers', 'and no count on the Extensions row');
 });
 
 test('showing the home reads only what is passive: no catalogue, no review pool, no wake, no refresh, no status poll', async (t) => {
@@ -980,6 +1130,67 @@ test('the Settings shell drops held list reads off screen, keeps a press beside 
     env.window.dispatchEvent({ type: 'pagehide', persisted: false });
 });
 
+test('the Updates row takes the update status the version row or the Updates page read, with no read of its own; an older answer, a failed read and a channel left say nothing', async (t) => {
+    const { env, content } = world(t);
+    const gates = [];
+    env.routes.set('/api/update/status', () => { const gate = deferred(); gates.push(gate); return gate.promise; });
+    const shared = [];
+    env.window.addEventListener('ouro:update-status-read', ({ detail }) => shared.push(`${detail.source}:${detail.status.update_channel}`));
+    const { home, answer } = listHome(t, content);
+    const qa = (facts = {}) => ({ managed: true, update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null, warnings: [], ...facts });
+    const found = qa({ available: true, safe_to_apply: true, latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z', check_ok: true });
+    void home.refresh(['update']);             // the home's own read, asked now and answered last
+    await settle();
+    const own = gates.shift();
+    shareStatusRead(found, updateReadTicket(), 'row');        // the version row's read, asked after it
+    await settle();
+    const seen = { taken: answer('dashboard:updates') };
+    own.resolve(reply(qa({ warnings: ['official_status_requires_check'] })));
+    await settle();
+    seen.olderOwn = answer('dashboard:updates');
+    shareStatusRead(qa({ warnings: ['status_error:fatal: index.lock'] }), updateReadTicket(), 'page');
+    await settle();
+    seen.failedShared = answer('dashboard:updates');
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply(found));
+    await settle();
+    seen.shared = shared.slice();
+    // A new channel saved: nothing the left one said stands, and an answer of it asked before the save is not taken.
+    const late = updateReadTicket();
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'updates', row: 'OUROBOROS_UPDATE_CHANNEL' } }));
+    await settle();
+    seen.saved = answer('dashboard:updates');
+    shareStatusRead(found, late, 'row');
+    await settle();
+    seen.leftAnswer = answer('dashboard:updates');
+    assert.deepEqual(seen, { taken: '7.13.3 → 7.14.0', olderOwn: '7.13.3 → 7.14.0', failedShared: '7.13.3 → 7.14.0',
+        shared: ['row:qa', 'home:qa'], saved: 'Update status is unknown', leftAnswer: 'Update status is unknown' });
+    assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 2, 'only the home\'s own reads went out');
+});
+
+test('the Updates row orders its own answers like the other readers\': a status the server could not read (HTTP 200) leaves the check it knew and says the attempt it read, and an answer still reading an earlier stage takes back no restart', async (t) => {
+    const { env, content } = world(t);
+    const gates = [];
+    env.routes.set('/api/update/status', () => { const gate = deferred(); gates.push(gate); return gate.promise; });
+    const { home, answer } = listHome(t, content);
+    const qa = (facts = {}) => ({ managed: true, update_channel: 'qa', current_version: '7.13.3', latest_version: '', available: false, safe_to_apply: false,
+        check_ok: null, warnings: [], update_tx: { active: false }, update_progress: {}, ...facts });
+    const found = qa({ available: true, safe_to_apply: true, latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z' });
+    const unread = (facts = {}) => qa({ warnings: ['status_error:fatal: Unable to create index.lock'], ...facts });
+    const resolution = (tx) => ({ ...found, update_tx: { active: true, attempt_id: 'tx-7', task_id: 'resolve-1', restart_required: false, ...tx },
+        update_progress: { operation_id: 'op-7', active: false, result: 'assisted_started', stage: 'applying', outcome: '', tx_attempt_id: 'tx-7',
+            started_at: '2026-12-06T12:11:00Z', stage_started_at: '2026-12-06T12:11:30Z', current_generation: true } });
+    const read = async (body) => { void home.refresh(['update']); await settle(); gates.shift().resolve(reply(body)); await settle(); return answer('dashboard:updates'); };
+    const seen = { found: await read(found), unread: await read(unread()) };
+    seen.passed = await read(resolution({ phase: 'pending_boot_smoke', pre_restart_smoke: 'passed' }));
+    seen.earlierStage = await read(resolution({ phase: 'committing_assisted' }));
+    seen.unreadAttempt = await read(unread({ update_progress: { operation_id: 'op-8', active: true, stage: 'applying', current_generation: true, tx_attempt_id: 'tx-8',
+        started_at: '2026-12-06T12:31:00Z', stage_started_at: '2026-12-06T12:31:30Z' } }));
+    assert.deepEqual(seen, { found: '7.13.3 → 7.14.0', unread: '7.13.3 → 7.14.0', passed: 'An update is waiting for a restart to finish',
+        earlierStage: 'An update is waiting for a restart to finish', unreadAttempt: 'Applying the update…' });
+});
+
 test('one read of a source at a time: asked again in flight it starts no second request and runs once more after; off screen it is dropped', async (t) => {
     const { env, content } = world(t);
     const signals = [];
@@ -1143,4 +1354,34 @@ test('the row of a page that is left reads its sources again, a setting\'s row a
     assert.equal(count('/api/settings'), afterWidth + 1, 'the first press after resizing still leaves Rules');
     await go('ouro:settings-page-shown', { path: 'models/role/main' });
     assert.equal(count('/api/settings'), afterWidth + 1, 'a level of the same page still reads nothing');
+});
+
+test('the Updates row\'s own read that fails (503) erases nothing and outranks nothing: the reading it held stays, an earlier-asked whole read arriving after it is taken, and with nothing held the row says Not checked', async (t) => {
+    const { env, content } = world(t);
+    const gates = [];
+    env.routes.set('/api/update/status', () => { const gate = deferred(); gates.push(gate); return gate.promise; });
+    const { home, answer } = listHome(t, content);
+    const qa = (facts = {}) => ({ managed: true, update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null, warnings: [], ...facts });
+    const found = qa({ available: true, safe_to_apply: true, latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z', check_ok: true });
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply({ error: 'starting' }, 503));
+    await settle();
+    const seen = { firstFailed: answer('dashboard:updates') };
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply(found));
+    await settle();
+    seen.read = answer('dashboard:updates');
+    const page = updateReadTicket();                  // the Updates page's read, asked before the home's next one
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply({ error: 'starting' }, 503));
+    await settle();
+    seen.ownFailed = answer('dashboard:updates');
+    shareStatusRead(qa({ available: true, safe_to_apply: true, latest_version: '7.14.1', checked_at: '2026-12-06T12:55:00Z', check_ok: true }), page, 'page');
+    await settle();
+    seen.lateWhole = answer('dashboard:updates');
+    assert.deepEqual(seen, { firstFailed: 'Not checked', read: '7.13.3 → 7.14.0', ownFailed: '7.13.3 → 7.14.0', lateWhole: '7.13.3 → 7.14.1' });
+    assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 3);
 });

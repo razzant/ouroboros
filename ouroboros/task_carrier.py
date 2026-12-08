@@ -9,9 +9,14 @@ worker process; ``inline_degraded`` / ``inline_call``: a thread of the server
 process). Old records carry neither: a direct or Presence row without an
 executor ran in the process that admitted it, as every direct turn once did,
 and a pooled row without one ran in a worker.
+
+A direct owner turn whose worker never recorded its own facts keeps, from its
+admission, only its opening row's identity (``admitted_opening``).
 """
 
 LANE_PROJECT = "project"
+# An admitted direct owner turn's opening row ref, kept for reading alone (``admitted_opening``).
+ADMITTED_OPENING_REF = "admitted_opening_ref"
 LANE_CONVERSATION = "conversation"
 EXECUTOR_WORKER = "worker"
 EXECUTOR_INLINE_DEGRADED = "inline_degraded"
@@ -54,6 +59,26 @@ def carrier_executor(task) -> str:
     """The recorded executor class, or "" for a record that predates the carrier facts."""
     executor = execution_owner(task).get("executor")
     return executor if executor in EXECUTORS else ""
+
+
+def admitted_opening(task, current, incoming) -> dict:
+    """A write's fields (``write_task_result``'s ``_field_projector`` over the stored ``current``) for the
+    ``task`` its supervisor or carrier admitted: ``incoming``, plus, for a direct owner turn (the owner door's own
+    root turn: no Presence, agent's note, live call, Continue successor or child, owner work, its ref in its own chat)
+    whose stored row would still lack the facts its worker records, the direct-turn flag or beside it the chat, that
+    door's ref to the row that opened it (``ADMITTED_OPENING_REF``). Never its words, nor the ``origin_message_ref``,
+    flag, chat or metadata Continue, delivery and listings read: only the own clock's interrupted-turn lines read it
+    (``consciousness_observation_views``), whose exclusions such an early row cannot carry are applied here."""
+    ref, meta, row = task.get("origin_message_ref"), _mapping(task.get("metadata")), {**current, **incoming}
+    own = str(task.get("id") or "")
+    if (task.get("_is_direct_chat") is not True or task.get("_presence_turn") or task.get("admission_author")
+            or task.get("parent_task_id") or str(task.get("root_task_id") or own) != own
+            or meta.get("execution_transport") is not None or carrier_executor(task) == EXECUTOR_INLINE_CALL
+            or meta.get("work_kind") != "owner" or not isinstance(ref, dict) or not ref
+            or ref.get("chat_id") != task.get("chat_id")
+            or "_is_direct_chat" in row and (row["_is_direct_chat"] is not True or row.get("chat_id") is not None)):
+        return incoming
+    return {**incoming, ADMITTED_OPENING_REF: dict(ref)}
 
 
 def inline_execution(task) -> bool:

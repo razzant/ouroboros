@@ -11,7 +11,7 @@ import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    lineReason, memberState, openWorkControls, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, reasonText, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -25,12 +25,14 @@ import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { whenLabel } from './storage_format.js';
 import { showToast } from './toast.js';
 import { activityConsciousnessHtml } from './consciousness_status.js';
-import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
+import { turnConsciousness } from './consciousness_switch.js';
 import { waitForConsciousnessPosition } from './consciousness_api.js';
-import { continuedRunName as runName } from './task_episodes.js';
+import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.js';
+import { patchMarkupRows } from './kept_rows.js';
 
 const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
+const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;  // words a row already says in the owner's language
 
 /** How long a task has run, in words (DESIGN §6): «45s», «9 min», «1 h 30 min», from a whole day «3 d 18 h»; never
  * «1700s» or «90 h 28 min». A duration the row does not carry is '' — unknown is never «0s». */
@@ -100,7 +102,7 @@ function lateWorkSub(a, late, work = null) {
     const when = iso ? ` <time datetime="${esc(iso)}" title="${esc(iso)}">${esc(whenLabel(iso))}</time>` : '';
     const line = work ? workLine(work) : '';
     // The state leads: a narrow row's ellipsis may cut the time, never what waits.
-    return `${expired ? `${esc(deadlineExpiredWord())} · ` : ''}Remaining work ${lateState(a, work)} · answer delivered${when}${line ? ` · ${esc(line)}` : ''}`;
+    return `${expired ? `${esc(deadlineExpiredWord())} · ` : ''}Remaining work ${lateState(a, work)} · answer delivered${when}${line ? ` · ${said(line)}` : ''}`;
 }
 
 /** The name of the work a Presence turn's id belongs to ('' when no work names it): its correspondent's words never are. */
@@ -124,8 +126,6 @@ function closeButtonHtml(taskId, token, nameId = '') {
     return `<button type="button" class="btn btn-sm btn-default" data-act="close-expired" data-id="${esc(taskId)}" data-close-expired="${esc(token)}"${nameId ? ` aria-describedby="${esc(nameId)}"` : ''}>${escapeHtml(tr('task.control.close_expired', 'Close'))}</button>`;
 }
 
-let nameSeq = 0;
-
 export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume = false, work = null) {
     const tailOnly = a === null;
     a ??= {};
@@ -140,9 +140,10 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const presence = a.kind === 'presence';
     // A Presence turn or tail-only row says its work's name, an answered root its own, another census row its producer's
     // suggested_name; a continuation, in every phase, as its work is named.
-    const named = runName({ suggested_name: late ? a.late_work.title : presence || tailOnly ? work?.name : a.suggested_name }, work);
+    const projected = late || presence || tailOnly ? null : verifiedRunTitle(a, a.activity_id, a.task_attempt);
+    const named = runName({ suggested_name: late ? a.late_work.title : presence || tailOnly ? work?.name : a.suggested_name,
+        title: projected ? a.title : undefined }, work, projected);
     const line = presence && work ? workLine(work) : truth?.secondary || '';
-    const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;
     const target = tailOnly ? work.episode.task_id : a.activity_id;
     const close = workCloseOffer(work, target) || closeExpiredOffer(a.close_expired, target);
     // Close is one more action beside the row's own: what the host grants (Stop) stays, a dead Resume never does.
@@ -159,14 +160,14 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const tail = tailOnly ? ` data-tail-work="${esc(work.work_id)}"` : '';
     // A work the server marks with an accepted unbound start (#3428): its Stop confirmation says the request.
     const unbound = work?.unbound_start ? ' data-unbound-start="1"' : '';
-    const nameId = `activity-name-${nameSeq += 1}`;
+    const nameId = `activity-name-${target}`;  // the row's own, so a row said again keeps its name
     const control = (presence && a.cancelable === false) || !offers || (expired && !granted) ? ''
         : `<button type="button" class="btn btn-sm btn-default" data-act="task-control" data-id="${esc(target || '')}" data-root="1"${tail}${unbound}${expired || a.phase === 'budget_paused' ? ' data-budget-paused="1"' : ''}${resume && !expired ? ' data-resume="1"' : ''} data-task-control-direct="1">${esc(taskControlTriggerLabel(actions))}</button>`;
     const trigger = close || control
         ? `<div class="ui-row-actions activity-row-actions">${close ? closeButtonHtml(target, close, nameId) : ''}${control}</div>` : '';
-    return `<div class="ui-row activity-row">
-                <span class="ui-row-title activity-name"${close ? ` id="${nameId}"` : ''}${named ? ' data-i18n-authored' : ''}>${esc(named || (late ? 'Answered task' : names[tailOnly ? 'managed_task' : a.kind] || 'Live turn'))}</span>
-                <span class="ui-row-meta activity-sub">${late || `${mark}${outcome ? `${slot(outcome)}${line ? ` · ${said(line)}` : ''}`
+    return `<div class="ui-row activity-row"${target ? ` data-row-key="${esc(target)}"` : ''}>
+                <span class="ui-row-title activity-name"${close ? ` id="${esc(nameId)}"` : ''}${named ? ' data-i18n-authored' : ''}>${esc(named || (late ? 'Answered task' : names[tailOnly ? 'managed_task' : a.kind] || 'Live turn'))}</span>
+                <span class="ui-row-meta activity-sub">${late || `${mark}${outcome ? `${slot(outcome, target)}${line ? ` · ${said(line)}` : ''}`
                     : said([truth ? truth.word : censusWords(a), line].filter(Boolean).join(' · '))}${elapsed}`}</span>
                 ${trigger}
             </div>`;
@@ -255,7 +256,8 @@ function scheduleRunHtml(s, timeZone) {
         const quiet = outcome.quiet === true && outcome.notice !== true;
         const state = quiet && outcome.state === 'completed' ? tr('schedule.outcome.quiet', 'ran · no message') : outcome.state;
         // The line is the host's notice, else the run's own words (its sentence, or the end of its answer).
-        const line = outcome.line ? ` · ${outcome.notice ? `notice: ${esc(outcome.line)}` : `<span data-i18n-authored>${esc(outcome.line)}</span>`}` : '';
+        const line = outcome.line ? ` · ${outcome.notice ? said(fmt('notice: {text}', { text: outcome.line }))
+            : `<span data-i18n-authored>${esc(outcome.line)}</span>`}` : '';
         // The settled run's room, not the schedule's editable destination, owns its card.
         const reference = outcome.chat_id == null ? '' : taskReferenceHtml(outcome.task_id, outcome.chat_id);
         const door = reference ? ` ${reference}` : '';
@@ -264,7 +266,7 @@ function scheduleRunHtml(s, timeZone) {
     // Why the row did not do its job, as stored (a note whose chat write was not confirmed is consumed and never
     // retried, so this is the only place it says so) — once: a run whose own line already says it is not repeated.
     const error = String(s.last_error || '').trim();
-    if (error && error !== String(outcome?.line || '').trim()) parts.push(`last error: ${esc(error)}`);
+    if (error && error !== String(outcome?.line || '').trim()) parts.push(said(fmt('last error: {error}', { error })));
     if (s.previous_run_open) {
         parts.push(`previous run still open${s.previous_run_open.task_id ? `: ${esc(s.previous_run_open.task_id)}` : ''}`);
     }
@@ -349,7 +351,7 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     })();
     const text = (note ? s.notification?.text : s.task?.text || s.task?.objective) || s.description || s.objective_preview || '';
     const title = s.display_name || s.name || s.id || 'schedule';
-    return `<div class="ui-row activity-row activity-schedule">
+    return `<div class="ui-row activity-row activity-schedule"${s.id ? ` data-row-key="schedule:${id}"` : ''}>
         <span class="ui-row-title activity-name" data-i18n-authored>${esc(title)}</span>
         <div class="ui-row-meta activity-lines"><span class="activity-sub">${sub}</span>${scheduleRunHtml(s, timeZone)}</div>
         <div class="ui-row-actions activity-row-actions">${lifecycle}
@@ -418,15 +420,15 @@ export function keptServiceRowHtml(service) {
 }
 
 /** The kept services under Background: every row, then what the read could not see. An unreadable list says so. */
-export function keptServicesHtml(data) {
+function keptServiceRows(data) {
     if (!data || !Array.isArray(data.services)) {
-        return '<div class="activity-empty">Kept services could not be read. Whether any still run is unknown.</div>';
+        return ['<div class="activity-empty">Kept services could not be read. Whether any still run is unknown.</div>'];
     }
     const rows = data.services.map(keptServiceRowHtml);
     if (data.complete === false) {
         rows.push(`<div class="activity-empty">Kept services may be missing from this list: ${esc(data.note || 'custody could not be read whole')}.</div>`);
     }
-    return rows.join('');
+    return rows;
 }
 
 /** The Stop confirmation: what a stop does, never a promise its outputs will be kept (the receipt says). */
@@ -465,31 +467,23 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     const switchReads = new AbortController();
     let refreshRevision = 0;
     let migrationTimer = null, destroyed = false;
-    // Remembered across re-renders: whether each disclosure (a group, a row's Details) is open, by its key. A refresh
-    // rebuilds the markup, so a poll that silently re-collapsed what the owner just opened (and dropped the focus they
-    // had inside it), or reopened what they folded, would read as the app undoing their action.
+    // Whether each disclosure (a group, a row's Details) is open, by its key: a read or a dictionary redraws a changed row,
+    // and one that re-collapsed what the owner just opened, or reopened what they folded, would undo their action.
     let openState = new Map();
     const isOpen = (key, byDefault = false) => openState.get(key) ?? byDefault;
     const openIf = (key, byDefault = false) => (isOpen(key, byDefault) ? ' open' : '');
     // One Dashboard tab body; each section is a card whose rows are trays (docs/DESIGN.md principle 2).
-    mount.innerHTML = `<div class="dashboard-body scroll-fade-y activity-body">
-        <section class="ui-card activity-section" data-activity-section="queue"><h3 class="dashboard-card-title">Running &amp; queued</h3></section>
-        <section class="ui-card activity-section" data-activity-section="background"><h3 class="dashboard-card-title">Background</h3></section>
-        <section class="ui-card activity-section" data-activity-section="schedules"><h3 class="dashboard-card-title">Scheduled</h3></section>
-    </div>`;
-    const sections = ['queue', 'background', 'schedules'].map((name) => {
-        const root = mount.querySelector(`[data-activity-section="${name}"]`);
-        const status = document.createElement('div');
-        status.className = 'ui-status activity-read-status';
-        status.setAttribute('role', 'status');
-        const content = document.createElement('div');
-        content.className = 'activity-section-content';
-        root.append(status, content);
-        return { root, status, content, loaded: false };
-    });
-    // Known-outcome chips of the last queue render; paintTaskPhase writes them into
-    // their slots once the markup is mounted. The words come from the translation seam.
-    let phaseViews = [];
+    const titles = { queue: 'Running &amp; queued', background: 'Background', schedules: 'Scheduled' };
+    mount.innerHTML = `<div class="dashboard-body scroll-fade-y activity-body">${Object.entries(titles).map(([name, title]) => `
+        <section class="ui-card activity-section" data-activity-section="${name}">
+            <h3 class="dashboard-card-title">${title}</h3>
+            <div class="ui-status activity-read-status" role="status"></div>
+            <div class="activity-section-content"></div>
+        </section>`).join('')}</div>`;
+    const sections = [...mount.querySelectorAll('[data-activity-section]')].map((root) => ({
+        root, status: root.querySelector('.activity-read-status'), content: root.querySelector('.activity-section-content'),
+    }));
+    const phaseViews = new Map();  // A task's phase slot stays put when neighbours come and go.
     // The bodies the queue was last drawn from — set the moment each accepted read settles, so a work's controls
     // and an expired helper's Stop recheck read the latest accepted state without waiting for unrelated sections.
     let lastCensus = null;
@@ -505,8 +499,11 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     // The state read the last refresh performed: the ONE accepted state. A Resume settles against this very
     // read — the same one its repaint draws from — never a second GET of its own.
     let stateRead = Promise.resolve(null);
-    const phaseSlot = (view) => `<span class="activity-phase" data-i18n-skip><span data-activity-phase="${
-        phaseViews.push(view) - 1}"></span><span class="chat-live-phase-secondary" hidden></span></span>`;
+    const phaseSlot = (view, taskId) => {
+        const key = taskId ? `task:${taskId}` : `anonymous:${phaseViews.size}`;
+        phaseViews.set(key, view);
+        return `<span class="activity-phase" data-i18n-skip><span data-activity-phase="${esc(key)}"></span><span class="chat-live-phase-secondary" hidden></span></span>`;
+    };
     // A group of one list by its records' state (paused work, finished schedules): its label and count from the caller.
     const groupHtml = (key, label, rows, { attrs = '', open = false } = {}) => `<details class="ui-disclosure activity-group" data-open-key="${key}"${attrs}${openIf(key, open)}>
             <summary>${esc(label)}</summary>
@@ -515,28 +512,29 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     // Order by state: active, waiting, queued, healthy paused under its count, then expired parks apart under theirs.
     const RANKS = { working: 0, waiting: 1, unknown: 1, queued: 2, paused: 3, expired: 4 };
 
-    function renderQueue(queue, census) {
+    function renderQueue(queue, census, fresh = true) {
         if (!Array.isArray(queue?.running) || !Array.isArray(queue?.pending)) throw new Error('Queue unavailable');
-        if (census !== lastCensus) acceptCensus(census);
+        if (fresh && census !== lastCensus) acceptCensus(census);  // a drawn pair said again accepts nothing: doors read the newest
+        const [closeOffers, expiredIds] = census === lastCensus ? [lastCloseOffers, lastExpiredIds] : [indexCloseOffers(census), indexDeadlineExpired(census)];
         const { running, pending } = queue;
         const activities = Array.isArray(census?.active_chat_activities) ? census.active_chat_activities : [];
         const phases = new Map(activities.map((a) => [String(a?.activity_id || ''), a]));
         // Resume is offered only on a task a work's Resume control names (the server's door decision).
         const resumable = resumeTargets(census);
-        phaseViews = [];
+        phaseViews.clear();
         const row = (q, kind) => {
             const t = (q && q.task) || {};
             const ownId = String(q.id || t.id || '');
             const id = esc(ownId);
             const ownWork = workOfEpisode(census, ownId);
-            // A Presence turn's words are its correspondent's, never its name: its saved work says its work's name.
-            // Any other run is named as its card is (its suggested_name; a continuation, its work's), never by its order.
-            const named = t._presence_turn ? presenceWorkName(census, ownId) : runName(t, ownWork);
+            const censusRow = ownId ? phases.get(ownId) : undefined;
+            // A Presence turn's words are its correspondent's; its saved work supplies its name.
+            // For other rows, use only this queue attempt's projected name, else the existing queue name.
+            const named = t._presence_turn ? presenceWorkName(census, ownId)
+                : runName(t, ownWork, verifiedRunTitle(censusRow, ownId, q.attempt));
             const label = esc(named || (t._presence_turn ? 'Live turn' : q.type || ownId || 'task'));
             // The queue and census are independent reads. Compare the same task's attempts; a helper's witness
             // comes from its own member state, not its root. If they cannot be joined, keep the known phase by itself.
-            // Names, orders and control targets still address the task, not its attempt.
-            const censusRow = ownId ? phases.get(ownId) : undefined;
             const member = ownWork ? null : memberState(census, ownId);
             const projected = ownWork || member;
             const censusAttempt = censusRow?.task_attempt ?? member?.queue_attempt;
@@ -550,9 +548,9 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const shown = censusBehind ? null : projected;  // the state the row may say; the controls keep `projected`
             const view = workRowView(shown || { activity: 'unknown', confirmed: false });
             const parked = projected?.activity === 'paused';
-            const close = !censusBehind && (lastCloseOffers.get(ownId) || '');
+            const close = !censusBehind && (closeOffers.get(ownId) || '');
             // The same body's word that THIS attempt's deadline passed; an older census says nothing of a newer one.
-            const expired = !censusBehind && (Boolean(close) || lastExpiredIds.has(ownId));
+            const expired = !censusBehind && (Boolean(close) || expiredIds.has(ownId));
             const kindLabel = expired && !shown ? deadlineExpiredWord() : view.word;
             const outcome = ownId && !censusBehind && ownOutcomePhase(censusRow,
                 view.outcome || (shown?.activity === 'working' && shown.transition === 'none') ? '' : kindLabel);
@@ -562,14 +560,13 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             // keep its specific cause readable after the Continue toast expires.
             const waiting = hideQueueFacts ? null : t._budget_pause_hold;
             const heldFacts = shown?.confirmed !== false && shown?.because?.[0]?.code === 'earlier_work_unconfirmed'
-                && waiting?.reason === 'continuation_writer_unsettled' && !waiting.selected ? heldWorkFacts(waiting.blockers) : '';
-            const meta = `${outcome ? phaseSlot(outcome) : `${stateMark(view)}${esc(kindLabel)}`}${secondary ? ` · ${esc(secondary)}` : ''}${heldFacts ? ` · ${esc(heldFacts)}` : ''}${q.type && q.type !== 'task' ? ` · ${esc(q.type)}` : ''}${rt}`;
-            const hold = hideQueueFacts ? null : t.project_admission_hold;
+                && waiting?.reason === 'continuation_writer_unsettled' && !waiting.selected ? heldWorkFacts(waiting.blockers, 3, { localized: true }) : '';
+            const meta = `${outcome ? phaseSlot(outcome, ownId) : stateMark(view)}${said(`${outcome ? '' : kindLabel}${secondary ? ` · ${secondary}` : ''}${heldFacts ? ` · ${heldFacts}` : ''}${q.type && q.type !== 'task' ? ` · ${q.type}` : ''}${rt}`)}`;
+            const hold = hideQueueFacts ? null : t.project_admission_hold;  // its sentence read by its code, its detail as written
             const holdDetail = hold?.detail || hold?.reason || '';
-            const said = secondary ? lineReason(shown) : null;  // the one reason its line says, as workLine chose it
-            const labelShown = said?.code === 'project_admission' && said.text === hold?.label;
-            const projectWait = hold?.label && (!labelShown || holdDetail)
-                ? ` · ${esc([labelShown ? '' : hold.label, holdDetail].filter(Boolean).join(': '))}` : '';
+            const lineSaid = secondary ? lineReason(shown) : null, labelShown = lineSaid?.code === 'project_admission' && lineSaid.text === hold?.label;  // the one reason its line says, as workLine chose it
+            const projectWait = hold?.label && (!labelShown || holdDetail) ? said(` · ${[labelShown ? ''
+                : reasonText({ code: 'project_admission', text: hold.label }), holdDetail].filter(Boolean).join(': ')}`) : '';
             // The trigger says what the press offers: a root's work controls, else the card-state set (click handler).
             const root = phases.has(ownId) || isRootTaskRow(t, ownId);
             const work = root ? ownWork : null;
@@ -584,14 +581,14 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const helperAttempt = expired && !root && !work ? confirmedPausedHelperAttempt(q, census, ownId) : null;
             const granted = work ? workControls(work).stop.length > 0
                 : root ? censusRow?.cancelable === true : helperAttempt !== null;
-            const control = (expired && !granted) || (censusBehind && lastExpiredIds.has(ownId)) ? ''
+            const control = (expired && !granted) || (censusBehind && expiredIds.has(ownId)) ? ''
                 : `<button type="button" class="btn btn-sm btn-default" data-act="task-control" data-id="${id}"${budgetPaused || expired ? ' data-budget-paused="1"' : ''}${resumable.has(ownId) && !expired ? ' data-resume="1"' : ''}${root ? ' data-root="1"' : ''}${expired && helperAttempt !== null ? ` data-helper-expired-attempt="${helperAttempt}"` : ''}${work?.unbound_start ? ' data-unbound-start="1"' : ''} data-task-control-direct="1">${esc(taskControlTriggerLabel(actions))}</button>`;
-            const nameId = `activity-name-${nameSeq += 1}`;
+            const nameId = `activity-name-${ownId}`;
             // The whole order is the record: it waits behind the row's Details (owner seed S2).
             const order = t._presence_turn ? '' : String(t.description || t.objective || t.text || '');
             // The held cause is what the owner reads before Resume: it wraps, never ellipsized.
-            const html = `<div class="ui-row activity-row${shown?.activity === 'waiting' ? ' activity-held' : ''}">
-                <span class="ui-row-title activity-name"${close ? ` id="${nameId}"` : ''}${named ? ' data-i18n-authored' : ''}>${label}</span>
+            const html = `<div class="ui-row activity-row${shown?.activity === 'waiting' ? ' activity-held' : ''}"${ownId ? ` data-row-key="${id}"` : ''}>
+                <span class="ui-row-title activity-name"${close ? ` id="${esc(nameId)}"` : ''}${named ? ' data-i18n-authored' : ''}>${label}</span>
                 <span class="ui-row-meta activity-sub">${meta}${projectWait}</span>
                 <div class="ui-row-actions activity-row-actions">
                     ${close ? closeButtonHtml(ownId, close, nameId) : ''}${control}
@@ -627,16 +624,16 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             // projection (an unreadable delegated custody) can hide an ended task's unconfirmed helper
             // (#3428), so the unknown side says what is unknown — never "nothing".
             const turns = census?.active_chat_activities_complete === true;
-            return turns && census?.works_complete !== false
+            return [turns && census?.works_complete !== false
                 ? '<div class="activity-empty">Nothing running or queued.</div>'
-                : `<div class="activity-empty">Queue empty; ${turns ? 'work status' : 'live turns'} unknown.</div>`;
+                : `<div class="activity-empty">Queue empty; ${turns ? 'work status' : 'live turns'} unknown.</div>`];
         }
         const ordered = items.map((item, index) => ({ ...item, index })).sort((a, b) => a.rank - b.rank || a.index - b.index);
         const paused = ordered.filter((item) => item.rank === RANKS.paused).map((item) => item.html);
         const expired = ordered.filter((item) => item.rank === RANKS.expired).map((item) => item.html);
         return [...ordered.filter((item) => item.rank !== RANKS.paused && item.rank !== RANKS.expired).map((item) => item.html),
-            paused.length ? groupHtml('paused', `Paused (${paused.length})`, paused, { open: true }) : '',
-            expired.length ? groupHtml('expired', `${deadlineExpiredWord()} (${expired.length})`, expired, { open: true }) : ''].join('');
+            paused.length ? groupHtml('paused', `Paused (${paused.length})`, paused, { open: true, attrs: ' data-row-key="group:paused"' }) : '',
+            expired.length ? groupHtml('expired', `${deadlineExpiredWord()} (${expired.length})`, expired, { open: true, attrs: ' data-row-key="group:expired"' }) : ''].filter(Boolean);
     }
 
     // The standing promises first: what will run, then what waits or is held, then what is withdrawn or switched off.
@@ -645,7 +642,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     function renderSchedules(data) {
         if (!Array.isArray(data?.tasks)) throw new Error('Schedules unavailable');
         const tasks = data.tasks;
-        if (!tasks.length) return '<div class="activity-empty">No scheduled tasks.</div>';
+        if (!tasks.length) return ['<div class="activity-empty">No scheduled tasks.</div>'];
         // Finished and withdrawn rows stay reachable without padding the standing schedules.
         const standing = [];
         const retained = [];
@@ -655,8 +652,8 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         const parts = standing.length
             ? standing.map((s, index) => ({ s, index })).sort((a, b) => rank(a.s) - rank(b.s) || a.index - b.index).map(({ s }) => rowOf(s))
             : ['<div class="activity-empty">No active or disabled schedules.</div>'];
-        if (retained.length) parts.push(groupHtml('history', retainedLabel(retained), retained.map(rowOf), { attrs: ' data-activity-history' }));
-        return parts.join('');
+        if (retained.length) parts.push(groupHtml('history', retainedLabel(retained), retained.map(rowOf), { attrs: ' data-row-key="group:history" data-activity-history' }));
+        return parts;
     }
 
     function rememberDisclosure() {
@@ -664,45 +661,56 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             .map((node) => [node.dataset.openKey, Boolean(node.open ?? node.hasAttribute('open'))]));
     }
 
-    function focusedControl() {
-        const active = document.activeElement;
-        return active && mount.contains?.(active) ? active.closest('[data-act]') : null;
-    }
+    // A control by what it is for, a fold's summary by its fold: a repaint may replace its node.
+    const controlKey = (el) => el && JSON.stringify(el.dataset.act ? [el.dataset.act, el.dataset.id || '', el.dataset.holdId || ''] : [el.parentElement?.dataset.openKey]);
+    const controlOf = (key) => destroyed ? null : [...mount.querySelectorAll('[data-act], summary')].find((el) => controlKey(el) === key);
+    const focusedControl = () => (mount.contains?.(document.activeElement) ? document.activeElement.closest('[data-act], summary') : null);
 
-    function restoreFocus(previous) {
-        if (!previous) return;
-        const target = [...mount.querySelectorAll('[data-act]')].find((el) => (
-            el.dataset.act === previous.act && (el.dataset.id || '') === previous.id
-            && (el.dataset.holdId || '') === previous.holdId));
-        if (!target) return;
-        // Focus lives inside a collapsed group (a retained row, paused work): open it rather
-        // than focusing a control the owner cannot see.
-        for (let details = target.closest?.('details'); details; details = details.parentElement?.closest?.('details')) {
-            if (!details.open) details.open = true;
+    // Focus that goes back into a collapsed group (a retained row, paused work), after a draw or a question, opens it rather
+    // than reaching a control the owner cannot see. A summary's own fold stays as the owner left it.
+    function reveal(target) {
+        for (let details = target?.closest?.('details'); details; details = details.parentElement?.closest?.('details')) {
+            if (!details.open && details !== target.parentElement) details.open = true;
         }
-        target.focus?.({ preventScroll: true });
+        return target;
     }
+    const restoreFocus = (key) => (key ? reveal(controlOf(key)) : null)?.focus?.({ preventScroll: true });
 
-    // Each section's renderer, over what its own reads produced: the queue's rows with the accepted state,
-    // Background's state with the kept services, the schedules' list.
+    // Each section's renderer over its own reads: the queue's rows with their state, Background's state and kept services.
     const renderers = [
-        ({ rows, census }) => renderQueue(rows?.queue, census),
-        ({ state, kept }) => activityConsciousnessHtml(state, {
-            canTurn: Boolean(ws?.send), canOpen: Boolean(openDashboardTab), reading: switchReading,
-        }) + keptServicesHtml(kept),
+        ({ rows, census }, fresh) => renderQueue(rows?.queue, census, fresh),
+        ({ state, kept }) => [activityConsciousnessHtml(state, {
+            canTurn: Boolean(ws?.send && sections[1].fresh), canOpen: Boolean(openDashboardTab), reading: switchReading,
+        }), ...keptServiceRows(kept)],
         renderSchedules,
     ];
+
+    // One draw, from a read (`fresh`) or from the reads a section last drew whole: the place the owner is on now and the folds
+    // they opened or closed meanwhile stay, and a work's row keeps the nodes of what it still says (its folds are the owner's).
+    function draw(index, value, fresh) {
+        const section = sections[index], focusedKey = controlKey(focusedControl());
+        rememberDisclosure();
+        patchMarkupRows(section.content, renderers[index](value, fresh));
+        for (const el of section.content.querySelectorAll('details[data-open-key]')) el.toggleAttribute('open', isOpen(el.dataset.openKey, el.hasAttribute('open')));
+        section.content.querySelectorAll('[data-activity-phase]').forEach((el) => paintTaskPhase(el, phaseViews.get(el.dataset.activityPhase), el.nextElementSibling));
+        restoreFocus(focusedKey);
+        section.drawn = value;
+    }
+
+    const redraw = (section, index) => {
+        if (!destroyed && section.drawn) draw(index, section.drawn, false);
+    };
+
 
     async function refresh({ confirmedState } = {}) {
         if (destroyed) return;
         clearTimeout(migrationTimer); migrationTimer = null;
         const revision = ++refreshRevision;
-        rememberDisclosure();
         // A refresh says nothing while it reads (aria-busy only): a line that came and went under each heading moved
         // every row below it (DESIGN principle 6). Only the first read and a failure speak.
-        sections.forEach(({ root, status, loaded }) => {
+        sections.forEach(({ root, status, drawn }) => {
             root.setAttribute('aria-busy', 'true');
-            if (!loaded) setInlineStatus(status, 'Loading…');
+            if (!drawn) setInlineStatus(status, 'Loading…');
         });
         // One read per endpoint. Each section paints from its own reads as they settle — the queue from its rows
         // and the accepted state, Background from the state and the kept services, Scheduled from its list — so no
@@ -730,41 +738,29 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             getJson('/api/schedules'),
         ];
         const paintSection = (index, outcome) => {
-            const section = sections[index];
-            const { root, status, content } = section;
-            // Keep the control focused now: a return may have restored it while this section's read was pending.
-            const focused = focusedControl();
-            const focusedKey = focused && { act: focused.dataset.act, id: focused.dataset.id || '', holdId: focused.dataset.holdId || '' };
+            const section = sections[index], { root, status } = section;
             root.removeAttribute('aria-busy');
             try {
                 if ('reason' in outcome) throw outcome.reason;
-                // Disclosure is an owner choice too.  Capture it at the render
-                // boundary, after the async reads, so opening/closing a group or
-                // a row's Details while a poll is pending is not undone by a stale snapshot.
-                rememberDisclosure();
-                content.innerHTML = renderers[index](outcome.value);
-                content.querySelectorAll('[data-activity-phase]').forEach((el) => paintTaskPhase(
-                    el, phaseViews[Number(el.dataset.activityPhase)], el.nextElementSibling));
-                section.loaded = true;
+                section.fresh = true;
+                draw(index, outcome.value, true);
                 setInlineStatus(status, '');
             } catch (error) {
                 // Last-known Background details may still help; an unread current switch provides no next action.
-                const staleSwitch = content.querySelector?.('[data-act="bg-toggle"]');
-                if (staleSwitch) staleSwitch.disabled = true;
+                section.fresh = false;
+                if (index === 1) redraw(section, index);
                 if (isStoreMigrating(error)) {
                     setInlineStatus(status, 'Saved tasks are being upgraded…');
                     migrationTimer ??= setTimeout(refresh, 700);
                 } else {
-                    setInlineStatus(status, section.loaded
+                    setInlineStatus(status, section.drawn
                         ? 'Could not refresh. Previously loaded values shown; current state is unknown. Reopen Activity to try again.'
                         : 'Could not load. Current state is unknown. Reopen Activity to try again.', 'error');
                 }
             }
-            restoreFocus(focusedKey);
         };
         await Promise.all(reads.map(async (read, index) => {
-            let outcome;
-            try { outcome = { value: await read }; } catch (reason) { outcome = { reason }; }
+            const outcome = await read.then((value) => ({ value }), (reason) => ({ reason }));
             if (destroyed || revision !== refreshRevision) return;
             paintSection(index, outcome);
         }));
@@ -799,7 +795,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     }
 
     mount.addEventListener('click', async (event) => {
-        if (openTaskReference(event)) return;
+        if (destroyed || openTaskReference(event)) return;
         const btn = event.target.closest('[data-act]');
         if (!btn || busy || btn.dataset.act === 'schedule-text') return;
         const act = btn.dataset.act;
@@ -819,12 +815,8 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 && Number.isSafeInteger(helperAttempt) && helperAttempt >= 0
                 && confirmedHelperAttemptInQueue(lastQueue, lastHelperCensus, id) === helperAttempt;
             if (hasHelperAttempt && !canStopHelper(true)) return;
-            // S3 (Q2/HQ1): owner product-wide parity — the SAME three-action
-            // dropdown as the Chat card (one shared module: same actions,
-            // endpoint bindings, request-id retry, and typed refusals).
-            // Dismissing the menu continues the run. The durable detail decides
-            // whether a cancel intent is pending (then only the hard escalation
-            // is offered and hurry is never shown).
+            // Read durable detail for pending cancel. Chat and Activity share the action contract
+            // (including dismissal and escalation) in task_control_menu.js.
             let stored = null;
             try {
                 stored = await getJson(`/api/tasks/${encodeURIComponent(id)}`);
@@ -876,12 +868,9 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                             reread = true;
                             return;
                         }
-                        // Same declared semantics as the chat card (v6.82): the
-                        // task AND its live subtree, so stopping an orchestrator
-                        // never orphans its running subagents. A soft stop answers
-                        // 202 with the intent open; an immediate stop answers 200
-                        // once torn down or 202 pending while the intent is still
-                        // being driven — either way the refresh shows honest state.
+                        // Stop targets the task and its live subtree, including the orchestrator's helpers.
+                        // Refresh after the request: 202 leaves the intent pending (soft or immediate stop);
+                        // 200 for immediate stop confirms teardown.
                         await requestStop(id, action);
                     } catch (exc) {
                         // A 404 is the documented completion race (the run
@@ -897,10 +886,25 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             });
             return;
         }
+        const confirming = ['schedule-delete', 'schedule-assign', 'kept-stop'].includes(act);
+        const switching = act === 'bg-toggle';
+        const key = controlKey(btn);
+        // Only a confirmed action reads again; a refused one returns the focus to this control as it stands by then, shown.
+        const ask = (options) => openConfirmDialog({ ...options, returnFocus: () => reveal(controlOf(key)) });
+        const name = btn.dataset.name || 'this service';
+        const captureOnly = btn.dataset.captureOnly === '1';
         busy = true;
-        btn.disabled = true;
         let confirmedState;
+        let shouldRefresh = !confirming && !switching;
+        // Busy blocks a second action; focus the enabled opener for engines where a click does not focus it.
+        if (!shouldRefresh) btn.focus({ preventScroll: true });
         try {
+            if (act === 'kept-stop') {
+                const label = captureOnly ? 'Save outputs' : 'Stop';
+                shouldRefresh = await ask({ title: `${label} ${name}`, body: keptStopConfirmBody(name, captureOnly),
+                    confirmLabel: label, danger: true });
+                if (!shouldRefresh) return;
+            } else if (!confirming && !switching) btn.disabled = true;
             if (act === 'schedule-delete' || act === 'schedule-assign') {
                 const taking = act === 'schedule-assign', waits = btn.dataset.ownTime === '1';
                 const noun = btn.dataset.note === '1' ? 'reminder' : 'schedule';
@@ -910,10 +914,11 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                     : noun === 'reminder' ? 'Future reminders from “{name}” become your assignment. It stays a reminder and starts no task. Its other settings and any hold on it stay as they are.'
                     : btn.dataset.peer === '1' ? 'Future runs of “{name}” become your assignment. The linked letter, its limits and the existing Safety checks for Ouroboros’s own life stay in place. Other holds and runs already admitted stay as they are.' : waits ? 'Future runs of “{name}” become your assignment. They no longer wait for Consciousness to be on or use its autonomy setting and daily allowance. Future runs follow your Safety settings for assigned work. Other holds, saved work limits and runs already admitted stay as they are.'
                     : 'Future runs of “{name}” become your assignment and follow your Safety settings for assigned work. Other holds, saved work limits and runs already admitted stay as they are.';
-                if (!await openConfirmDialog({
+                shouldRefresh = await ask({
                     title: taking ? label : `Delete ${noun}`, body,
                     bodyParams: taking ? { name: btn.dataset.name } : null, confirmLabel: label, danger: !taking,
-                })) return;
+                });
+                if (!shouldRefresh) return;
                 await scheduleAction(id, taking ? 'make_owner' : 'delete', `owner confirmed ${label} from Activity`, '', {
                     word: taking ? 'assignment' : 'delete', done: taking ? 'is now your assignment' : '', revision,
                 });
@@ -924,16 +929,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 await scheduleAction(id, action, `owner chose ${action} from Activity`, btn.dataset.holdId || '',
                     { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '' });
             } else if (act === 'kept-stop') {
-                const name = btn.dataset.name || 'this service';
-                const captureOnly = btn.dataset.captureOnly === '1';
-                const action = captureOnly ? 'Save outputs' : 'Stop';
-                const confirmed = await openConfirmDialog({
-                    title: `${action} ${name}`,
-                    body: keptStopConfirmBody(name, captureOnly),
-                    confirmLabel: action,
-                    danger: true,
-                });
-                if (!confirmed) return;
                 const receipt = await fetchJson(`/api/services/kept/${encodeURIComponent(id)}/stop`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -941,17 +936,21 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                         : 'the owner stopped it from Activity › Background' }),
                 });
                 showToast(...keptStopToast(receipt, name));
-            } else if (act === 'bg-toggle') {
+            } else if (switching) {
                 // The one switch (consciousness_switch.js): it names what changes, then sends the Dashboard's /bg.
+                const enable = btn.dataset.enabled !== '1';
                 switchReading = true;
-                btn.textContent = switchReadingWords();
+                redraw(sections[1], 1);
                 const done = () => {
                     switchReading = false;
-                    const current = mount.querySelector('[data-act="bg-toggle"]');
-                    if (current) current.textContent = switchActionWords(current.dataset.enabled === '1');
+                    redraw(sections[1], 1);
+                    const current = controlOf(key);
+                    if (current && !current.disabled && [null, document.body].includes(document.activeElement)) {
+                        current.focus({ preventScroll: true });
+                    }
                 };
-                const enable = btn.dataset.enabled !== '1';
-                if (await turnConsciousness(enable ? 'on' : 'off', { ws, onRead: done }) && !destroyed) {
+                shouldRefresh = await turnConsciousness(enable ? 'on' : 'off', { ws, onRead: done, ask });
+                if (shouldRefresh && !destroyed) {
                     try {
                         confirmedState = await waitForConsciousnessPosition(enable, { signal: switchReads.signal });
                     } catch {
@@ -960,17 +959,17 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 }
             }
         } catch (exc) {
-            // A 404 is the documented completion race (the run finished on its own)
-            // and the refresh below tells that story. Anything else is a real
-            // failure — a refused cancel must not read as a silent no-op click.
+            // Refresh reveals a run that finished before the action (404).
+            // Show other failures so that refusals don't look like no-ops.
             if (exc?.status !== 404) {
                 showToast(`Action failed: ${exc?.message || exc}`, 'error');
             }
+            shouldRefresh = true;
         } finally {
             busy = false;
             switchReading = false;
-            btn.disabled = false;
-            await refresh({ confirmedState });
+            if (!confirming && !switching) btn.disabled = false;
+            if (shouldRefresh && !destroyed) await refresh({ confirmedState });
         }
     });
 
@@ -983,8 +982,10 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         settling = true;
         queueMicrotask(() => { settling = false; if (mount.getClientRects().length) refresh(); });
     };
-    const visits = ['ouro:dashboard-subtab-shown', 'ouro:page-shown'];
-    visits.forEach((type) => window.addEventListener(type, shown));
+    // Its words are said here, never by the page overlay (`said`): a dictionary that arrives says what each section drew again.
+    const resay = () => sections.forEach(redraw);
+    const listeners = [['ouro:dashboard-subtab-shown', shown], ['ouro:page-shown', shown], ['ouro:language-changed', resay]];
+    listeners.forEach(([type, fn]) => window.addEventListener(type, fn));
 
     return { refresh, destroy() {
         destroyed = true;
@@ -994,6 +995,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         lastCloseOffers = new Map();
         lastExpiredIds = new Set();
         clearTimeout(migrationTimer);
-        visits.forEach((type) => window.removeEventListener(type, shown));
+        listeners.forEach(([type, fn]) => window.removeEventListener(type, fn));
     } };
 }

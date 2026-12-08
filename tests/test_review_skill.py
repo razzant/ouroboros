@@ -977,7 +977,7 @@ def test_a_hub_install_reviews_in_the_background_and_settles_the_kept_update_aft
     record = review_ledger.load_record(harness.drive, state.record_id)
     assert record["brief"]["skill"]["source"] == "skills" and record["task_id"] == "marketplace_install"
     assert checkpoints[0]["record_id"] == state.record_id and checkpoints[0]["wave_id"] == record["review_wave_id"]
-    assert settled == [("weather", {"expected_digest": digest, "landing_failed": False}, "clean")]
+    assert settled == [("weather", {"expected_digest": digest, "landing_failed": False, "expected_update": {}}, "clean")]
 
 
 def test_install_from_hub_links_automatic_review_before_the_first_send(harness, tmp_path):
@@ -1195,6 +1195,26 @@ def _until(predicate, timeout=90.0):
         time.sleep(0.05)
 
 
+def _at_once(call, timeout=30.0):
+    """``call`` on its own thread: an answer that waits for a held seat fails here, never at the whole test's timeout."""
+    import threading
+
+    box = {}
+
+    def run():
+        try:
+            box["value"] = call()
+        except BaseException as exc:  # surfaced below, never lost in the thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    assert box, "the call waits for the running reviewer"
+    assert "error" not in box, box["error"]
+    return box["value"]
+
+
 @pytest.fixture
 def leaving(harness):
     """The ``skill_review`` tool's author under a real model-wait scope with a real owner mailbox; seat t1
@@ -1330,7 +1350,7 @@ def test_live_job_reference_survives_install_rollback_and_worker_restart(leaving
                                and row.get("type") in {"skill_review_failed", "skill_review_finish_skipped"}
                                for row in iter_jsonl_objects(events)))
             assert not read_review_job(h.drive, "weather"), "a detached worker recreated the rolled-back checkpoint"
-        read = _handle_review_skill(resumed, skill="weather", review_reference=job_ref)
+        read = _at_once(lambda: _handle_review_skill(resumed, skill="weather", review_reference=job_ref))
         assert read.startswith("Recorded skill review read at $0"), read
         record = json.loads(read.split("\n", 1)[1])
         assert record["skill_review_reference"] == linked
@@ -1338,11 +1358,91 @@ def test_live_job_reference_survives_install_rollback_and_worker_restart(leaving
     assert len(_physical_sends(h)) == 1
 
 
+def test_a_bare_read_never_joins_a_seat_its_liveness_probe_missed(leaving):
+    """#5020: a seat may register in this process after any liveness probe. The author's bare reference still
+    returns at once, sends nothing and leaves the seat open; only ``rejoin`` waits, and the job still finishes it."""
+    from ouroboros import review_state_custody
+    from ouroboros.tools.skill_exec import _handle_review_skill
+
+    h = leaving.h
+    linked = _leave(leaving)
+    h.monkeypatch.setattr(review_state_custody, "wave_has_live_review_operation", lambda *_a, **_k: False)
+    resumed = ToolContext(repo_dir=h.system, system_repo_dir=h.system, drive_root=h.drive, task_id=h.ctx.task_id)
+    read = _at_once(lambda: _handle_review_skill(resumed, skill="weather", review_reference=linked))
+    assert read.startswith("Recorded skill review read at $0"), read
+    payload, _ = json.JSONDecoder().raw_decode(read.split("\n", 1)[1])
+    assert payload["state"] == "pending" and all(map(review_ledger.seat_open, payload["rows"]))
+    assert len(_physical_sends(h)) == 1
+    leaving.gate.set()
+    assert _until(lambda: _settled_record(h, linked["record_id"])) and len(_physical_sends(h)) == 1
+
+
 def _settled_notices(L):
     from ouroboros.owner_mailbox import drain_owner_entries
 
     return [entry for entry in drain_owner_entries(L.h.drive, "task-skill", set(), 1, include_acknowledged=True)
             if str(entry.get("msg_id") or "").startswith("skill-review-settled:")]
+
+
+def test_the_authors_read_takes_a_neighbours_saved_answer_while_another_seat_still_answers(leaving):
+    """The author left a wave of two seats. While t1 still answers in this process, s1's producer has saved its answer
+    and the ledger, written when the last seat ends, does not hold it yet. The author's bare reference returns at once
+    with s1's words under its original operation and t1 open; it offers what the author can continue and sends nothing.
+    The originating job still finishes the wave and its setup once t1 answers."""
+    import threading
+
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.tools import review_change, review_collection
+
+    L, h, neighbour = leaving, leaving.h, threading.Event()
+
+    def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
+        assert (neighbour if slot.slot_id == "s1" else L.gate).wait(120), "the seat was never released"
+        actor.raw_text = HARD if slot.slot_id == "s1" else CLEAN
+        return actor
+
+    h.monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(h.sends, answer=answer))
+
+    def rows(record):
+        return {row["seat_id"]: row for row in record["rows"]}
+
+    def read():
+        text = L.join(*L.call(review_reference=reference), timeout=30)  # t1 is held: a read that joins it fails here
+        assert text.startswith("Recorded skill review read at $0"), text
+        assert len(_physical_sends(h)) == 2, "no second send"
+        payload, _ = json.JSONDecoder().raw_decode(text.split("\n", 1)[1])  # a ready-outcome notice may follow it
+        return payload, review_ledger.load_record(h.drive, reference["record_id"])
+
+    try:
+        text = L.join(*L.call(reviewers=["t1", "s1"], reason="two readers"))
+        reference = json.loads(text.rsplit("Review reference: ", 1)[1])
+        _until(lambda: len(_physical_sends(h)) == 2)
+        _, unanswered = read()
+        assert all(map(review_ledger.seat_open, unanswered["rows"])), "nothing saved: both seats stay unknown"
+        operation = rows(unanswered)["s1"]["operation_id"]
+        neighbour.set()
+        _until(call_manifest_path(custody_root(h.ctx), h.ctx.task_id, f"{operation}_response").exists)
+        assert review_ledger.seat_open(rows(review_ledger.load_record(h.drive, reference["record_id"]))["s1"])
+        stop, real = {"seat_id": "s1", "operation_id": operation, "run_id": "run-stopped"}, review_change.review_result
+        with h.monkeypatch.context() as offered:  # an offer of this record, as the author's own roster check returns it
+            offered.setattr(review_change, "review_result",
+                            lambda record, *, reused: {**real(record, reused=reused), "continuable_seats": [dict(stop)]})
+            offered.setattr(review_collection, "offered_now", lambda *_a: {"continuable_seats": [dict(stop)]})
+            payload, record = read()
+        assert payload["state"] == record["state"] == "pending" and payload["continuable_seats"] == [stop]
+        known = rows(record)
+        assert review_ledger.seat_open(known["t1"]) and rows(payload)["t1"]["status"] != "responded"
+        assert rows(payload)["s1"]["status"] == "responded" and known["s1"]["operation_id"] == operation
+        [source] = [ref for ref in known["s1"]["source_refs"] if ref["role"] == "response"]
+        assert review_ledger.read_source(h.drive, h.ctx.task_id, source) == HARD.encode("utf-8")
+        L.gate.set()
+        settled = _until(lambda: _settled_record(h, reference["record_id"]))
+        assert settled["verdict"]["aggregate"] == "FAIL" and not any(map(review_ledger.seat_open, settled["rows"]))
+        _until(lambda: _state(h).record_id == reference["record_id"] and L.tail["settle"])
+        assert _state(h).status == "blockers" and len(_physical_sends(h)) == 2
+    finally:
+        neighbour.set()
 
 
 def _finish_binding(h):
@@ -1404,7 +1504,7 @@ def test_left_wave_sends_one_completion_and_runs_setup_once(leaving, answer, sta
     state = _state(h)
     assert (state.status, state.record_id) == (status, reference["record_id"])
     assert [len(calls) for calls in L.tail.values()] == [1, 1, 1, 1], L.tail
-    assert L.tail["settle"] == [("weather", {"expected_digest": reference["content_hash"], "landing_failed": False})]
+    assert L.tail["settle"] == [("weather", {"expected_digest": reference["content_hash"], "landing_failed": False, "expected_update": {}})]
     assert _read_review_job(review_job_state_path(h.drive, "weather"))["job_id"] == reference["job_id"]
     assert [entry for entry in phases if entry[1] in {"completed", "failed", "cancelled"}] == [
         (reference["job_id"], "completed")]
@@ -1881,8 +1981,11 @@ def test_free_read_of_access_failure_names_recovery(harness, failure, page, code
     assert not h.sends and review_ledger.load_record(h.drive, record["record_id"]) == record
 
 
-@pytest.mark.parametrize("retained", [True, False])
-def test_skill_rejoin_before_first_record_uses_original_billing_wave(harness, retained):
+@pytest.mark.parametrize("opened", [True, False], ids=["reservation", "before-reservations"])
+@pytest.mark.parametrize("retained", [True, False], ids=["request-kept", "request-gone"])
+def test_skill_rejoin_before_settlement_uses_original_billing_wave(harness, opened, retained):
+    """A crash between the send and the settlement. The record opened at the reservation is no verdict and names the
+    original purchase by itself; a wave sent before records opened there has only its retained request to name it."""
     from dataclasses import replace
     from ouroboros.review_state import load_state
     from ouroboros.review_waiting import _recorded_wait_wave
@@ -1898,26 +2001,36 @@ def test_skill_rejoin_before_first_record_uses_original_billing_wave(harness, re
 
     def crash(ctx, wave, facts, outcome, *args, **kwargs):
         captured["wave"] = wave
-        raise SystemExit("before first ledger write")
+        raise SystemExit("before settlement")
 
     with h.monkeypatch.context() as fault:
         fault.setattr(review_change, "_prepare_wave", before_upgrade)
         fault.setattr(review_change, "_settle", crash)
-        with pytest.raises(SystemExit, match="before first ledger write"):
+        with pytest.raises(SystemExit, match="before settlement"):
             _review(h, reviewers=["t1"], reason="fixture")
     [attempt] = load_state(h.drive).filter_attempts(tool_name="review_skill")
     wave = captured["wave"]
-    assert not review_ledger.load_record(h.drive, wave.record_id)
+    [row] = attempt.triad_raw_results
+    record = review_ledger.load_record(h.drive, wave.record_id)
+    assert (record["revision"], record["state"], record["review_wave_id"], record["task_id"]) == (
+        0, "pending", legacy_wave, h.ctx.task_id)
+    assert record["verdict"]["aggregate"] == "NOT_PERFORMED" and record["cost"]["unknown"] is True
+    assert [(seat["seat_id"], seat["operation_id"], seat["operation_state"]) for seat in record["rows"]] == [
+        ("t1", row["operation_id"], "pending_dispatch")]
+    if not opened:
+        review_ledger.record_path(h.drive, wave.record_id).unlink()
     if not retained:
         def missing(*args, **kwargs):
             raise FileNotFoundError("retained request unavailable")
         h.monkeypatch.setattr("ouroboros.tools.review_change_custody.recorded_commit_assignment", missing)
     recovered = review_change._rejoin_wave(h.ctx, wave, attempt)
     facts = review_change.wave_facts(h.ctx, recovered, outcome={}, forensic={})
-    assert facts["review_wave_id"] == (legacy_wave if retained else "")
-    [row] = attempt.triad_raw_results
-    record = review_ledger.write_record(h.drive, {"record_id": wave.record_id, "review_wave_id": facts["review_wave_id"],
-        "surface": "skill", "state": "pending", "subject": {"skill": "weather"}, "task_id": h.ctx.task_id,
-        "verdict": {"aggregate": "NOT_PERFORMED"}, "rows": [{"seat_id": "t1", "operation_id": row["operation_id"]}]})
+    known = opened or retained
+    assert facts["review_wave_id"] == (legacy_wave if known else "") and recovered.record_id == wave.record_id
+    if not opened:
+        record = review_ledger.write_record(h.drive, {"record_id": wave.record_id, "review_wave_id": facts["review_wave_id"],
+            "surface": "skill", "state": "pending", "subject": {"skill": "weather"}, "task_id": h.ctx.task_id,
+            "verdict": {"aggregate": "NOT_PERFORMED"}, "rows": [{"seat_id": "t1", "operation_id": row["operation_id"]}]})
     entry = SimpleNamespace(task_id=h.ctx.task_id, review_wave_id=legacy_wave, review_slot_id="t1")
-    assert _recorded_wait_wave(h.ctx, h.drive, entry, row["operation_id"]) == (record if retained else None)
+    assert _recorded_wait_wave(h.ctx, h.drive, entry, row["operation_id"]) == (record if known else None)
+    assert len(h.sends) == 1

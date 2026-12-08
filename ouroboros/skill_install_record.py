@@ -27,6 +27,7 @@ import pathlib
 import re
 import shutil
 import stat
+import uuid
 from typing import Any, Dict, List, Optional
 
 from ouroboros.skill_loader import skill_state_dir, skill_state_dir_path
@@ -201,6 +202,9 @@ def read_update_snapshot(drive_root: pathlib.Path, name: str) -> tuple[Any, Dict
         if pathlib.Path(data["target_dir"]).resolve() != target.resolve() or (
                 backup is not None and pathlib.Path(data["backup_dir"]).resolve() != backup.resolve()):
             raise ValueError("mismatched stored path")
+        if data.get("changed_files") and not re.fullmatch(
+                re.escape(f"skills/{bucket}/.rollback/{name}.changed-") + r"[0-9a-f]{12}", str(data["changed_files"])):
+            raise ValueError("invalid place of the changed files")
     except (KeyError, TypeError, ValueError, OSError):
         log.warning("Update snapshot paths do not match the bucket and name for %s; kept evidence at %s",
                     name, update_backup_path(drive_root, name), exc_info=True)
@@ -225,20 +229,105 @@ def discard_update_snapshot(drive_root: pathlib.Path, name: str) -> None:
         update_backup_path(drive_root, name).unlink()
 
 
+def changed_without_admission(loaded: Any, pending: Dict[str, Any], target: pathlib.Path) -> bool:
+    """Whether the files at the update's own ``target`` are no longer the landed release and no ordinary gate
+    admits them on their own. A folder discovery no longer reads (or another same-name copy) is such a change.
+    Cyber Pro's authority is the mode, not evidence about these bytes."""
+    if loaded is None or pathlib.Path(loaded.skill_dir).resolve() != pathlib.Path(target).resolve():
+        return True
+    return loaded.content_hash != pending["digest"] and not (
+        not loaded.load_error and loaded.content_hash
+        and loaded.review.gate_for(loaded.content_hash, ordinary_only=True)["executable_review"])
+
+
+def pending_files_set_aside(drive_root: pathlib.Path, name: str, loaded: Any) -> bool:
+    """Whether settling the kept update of ``name`` would set the installed files aside: an update holds them and
+    they changed since it landed without an admission of their own. Setup (packages, turning on, the extension)
+    never runs for such files."""
+    snapshot, data = read_update_snapshot(drive_root, name)
+    if snapshot is None or data.get("restore_started"):
+        return snapshot is not None
+    record = read_install_record(drive_root, name) or {}
+    return record.get("pending_update") == data["pending_update"] and changed_without_admission(
+        loaded, data["pending_update"], snapshot.target_dir)
+
+
+_HOST_CACHES = frozenset({".ouroboros_env", "__pycache__", ".DS_Store"})  # written by the host or the OS, rebuilt
+
+
+def _only_the_release(target: pathlib.Path, digest: str) -> bool:
+    """Whether ``target`` provably holds only the landed release: its release digest matches and it has nothing
+    that digest leaves out besides the host's caches (an editor, VCS or package folder, a link). File modes are
+    not compared."""
+    from ouroboros.skill_loader import _SKILL_DIR_CACHE_NAMES
+    from ouroboros.skill_source_catalog import tree_release_digest
+
+    try:
+        for root, dirs, files in os.walk(target):
+            if any(name in _SKILL_DIR_CACHE_NAMES - _HOST_CACHES or os.path.islink(os.path.join(root, name))
+                   for name in dirs + files):
+                return False
+            dirs[:] = [name for name in dirs if name not in _HOST_CACHES]
+        return tree_release_digest(target) == digest
+    except Exception:
+        return False  # files that no longer read as a release have changed too
+
+
+def _keep_changed_files(snapshot: Any, data: Dict[str, Any], path: pathlib.Path) -> bool:
+    """Before a restore replaces them, move files changed since the update landed whole to
+    ``.rollback/<name>.changed-<id>``; False replaces nothing and leaves the next settlement to try again."""
+    target, name = snapshot.target_dir, snapshot.skill_name
+    if not data.get("changed_files"):
+        landed = (read_install_record(snapshot.drive_root, name) or {}).get("pending_update") == data["pending_update"]
+        if not landed or not os.path.lexists(target) or (
+                snapshot.backup_dir is not None and not snapshot.backup_dir.is_dir()):
+            return True  # an unfinished landing, nothing to keep, or a restore that stops before replacing anything
+        if _only_the_release(target, data["pending_update"]["digest"]):
+            return True
+        data["changed_files"] = (target.parent / ".rollback" / f"{name}.changed-{uuid.uuid4().hex[:12]}").relative_to(
+            snapshot.drive_root).as_posix()
+        atomic_write_json(path, data)  # the place is recorded before the move, so a crash between them loses nothing
+    aside = snapshot.drive_root / data["changed_files"]
+    if not os.path.lexists(target):
+        return True  # moved before an interrupted restore
+    try:
+        if os.path.lexists(aside):
+            raise FileExistsError(f"{aside} already exists")
+        aside.parent.mkdir(parents=True, exist_ok=True)
+        target.rename(aside)
+    except OSError:
+        log.exception("The changed files of %s could not move to %s; they stay installed", name, aside)
+        return False
+    log.warning("The update of %s is rolled back; the files changed since it landed are kept at %s", name, aside)
+    return True
+
+
+def _only_rename_left(snapshot: Any, data: Dict[str, Any]) -> bool:
+    """A restore interrupted after the changed files moved aside and before the previous release moved back: the
+    recorded aside and the still-owned previous release both exist and the live path is empty, so renaming the
+    previous release back replaces nothing. Any other interrupted state stays as evidence."""
+    return bool(data.get("changed_files")) and os.path.lexists(snapshot.drive_root / data["changed_files"]) \
+        and not os.path.lexists(snapshot.target_dir) and snapshot.backup_dir is not None \
+        and snapshot.backup_dir.is_dir() and not snapshot.backup_dir.is_symlink()
+
+
 def restore_update_snapshot(drive_root: pathlib.Path, name: str, reason: str) -> bool:
-    """Restore once, retry state-only failures, and retain evidence on an ambiguous partial restore."""
+    """Restore once, retry state-only failures, and retain evidence on an ambiguous partial restore. Files changed
+    since the update landed are kept aside first (``_keep_changed_files``)."""
     from ouroboros.marketplace.install import restore_payload_state
 
     snapshot, data = read_update_snapshot(drive_root, name)
     if snapshot is None:
         return False
-    if data.get("restore_started") and not snapshot.payload_restored:
+    if data.get("restore_started") and not snapshot.payload_restored and not _only_rename_left(snapshot, data):
         log.error("Update restore for %s was interrupted; kept evidence at %s; payload will not be replaced again",
                   name, update_backup_path(drive_root, name))
         return False
+    path = update_backup_path(drive_root, name)
+    if not snapshot.payload_restored and not _keep_changed_files(snapshot, data, path):
+        return False
     restored_at = data.get("restored_at") if data.get("restore_started") and snapshot.payload_restored else ""
     data.update(restore_started=True, rejection_reason=data.get("rejection_reason") or reason)
-    path = update_backup_path(drive_root, name)
     if not restored_at:
         atomic_write_json(path, data)
     try:
@@ -249,7 +338,8 @@ def restore_update_snapshot(drive_root: pathlib.Path, name: str, reason: str) ->
             atomic_write_json(path, data)
         pending = data["pending_update"]
         rejected = {"version": pending["version"], "digest": pending["digest"],
-                    "reason": data["rejection_reason"], "at": restored_at}
+                    "reason": data["rejection_reason"], "at": restored_at,
+                    **({"changed_files": data["changed_files"]} if data.get("changed_files") else {})}
         record = read_install_record(drive_root, name)
         if record is not None and ("pending_update" in record or record.get("update_rejected") != rejected):
             update_install_record(drive_root, name, pending_update=None, update_rejected=rejected)
@@ -283,8 +373,14 @@ def keep_previous_payload(path: Optional[pathlib.Path], name: str) -> None:
 
 def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_digest: str = "",
                           force: bool = False, landing_failed: bool = False,
-                          replaced_update: Optional[dict] = None) -> Dict[str, Any]:
-    """Settle the kept update snapshot inside the existing lifecycle lane, regardless of review caller."""
+                          replaced_update: Optional[dict] = None,
+                          expected_update: Optional[dict] = None) -> Dict[str, Any]:
+    """Settle the kept update snapshot inside the existing lifecycle lane, regardless of review caller.
+
+    Files changed since the landing stay as a repair only when admitted on their own; for any other change the
+    previous release returns (``restore_update_snapshot`` keeps the changed files). ``expected_update`` is the
+    exact ``pending_update`` whose review ended ({} when it kept none): its end settles no later one.
+    """
     from ouroboros.config import get_skills_repo_path, load_settings
     from ouroboros.skill_loader import find_skill
     from ouroboros.skill_review_runner import _running_job_interrupt_reason, review_job_state_path
@@ -297,6 +393,8 @@ def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_diges
     pending = data["pending_update"]
     if expected_digest and expected_digest != pending["digest"]:
         return {"status": "superseded"}
+    if expected_update is not None and expected_update != pending:
+        return {"status": "superseded"}  # a later landing holds the snapshot; its own review settles it
     record = read_install_record(drive_root, name) or {}
     release = record.get("release") or {}
     matches = record.get("pending_update") == pending and release.get("digest") == pending["digest"]
@@ -311,17 +409,19 @@ def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_diges
         return {"status": "superseded"}
     repo_path = get_skills_repo_path()
     loaded = find_skill(drive_root, name, repo_path=repo_path)
-    current = not interrupted_landing and loaded is not None and release.get("digest") == pending["digest"]
-    if current and not data.get("restore_started") and not loaded.load_error and loaded.content_hash and (
-            loaded.skill_dir.resolve() == snapshot.target_dir.resolve() and loaded.content_hash != pending["digest"]):
-        # The repair owns the installed files. Clear the pending marker first so even a crash
+    changed = changed_without_admission(loaded, pending, snapshot.target_dir)  # only the snapshot's own folder counts
+    current = not interrupted_landing and loaded is not None and release.get("digest") == pending["digest"] and (
+        pathlib.Path(loaded.skill_dir).resolve() == snapshot.target_dir.resolve())
+    if current and not changed and not data.get("restore_started") and not loaded.load_error and loaded.content_hash \
+            and loaded.content_hash != pending["digest"]:
+        # The admitted repair owns the installed files. Clear the pending marker first so even a crash
         # between these writes cannot let startup restore the previous release over the repair.
         update_install_record(drive_root, name, pending_update=None)
         discard_update_snapshot(drive_root, name)
         return {"status": "superseded"}
-    if replaced_update is not None:
+    if replaced_update is not None and not changed:
         return {"status": "pending"}  # the pending bytes still exist or their replacement was not proved
-    if not landing_failed and not data.get("restore_started") and current and not loaded.load_error \
+    if not landing_failed and not data.get("restore_started") and current and not changed and not loaded.load_error \
             and loaded.review.gate_for(loaded.content_hash)["executable_review"]:
         update_install_record(drive_root, name, pending_update=None, update_rejected=None)
         keep_previous_payload(snapshot.backup_dir, name)
