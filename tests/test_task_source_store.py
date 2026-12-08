@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -299,6 +300,18 @@ def test_search_from_a_child_drive_layout_folder_finds_its_container_checkpoint(
     for folder in folders:
         out = core._code_search(ctx, needle, path=folder, root="runtime_data")
         assert f"{ref['path']}:1:" in out, (folder, out)
+    if os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0:
+        return  # the rest needs a folder this process cannot enter
+    # A child whose result storage cannot be entered still answers with its loose files.
+    (drive / "logs").mkdir()
+    (drive / "logs" / "build.log").write_text(f"{needle} in a loose log\n", encoding="utf-8")
+    (drive / "task_results").chmod(0)
+    try:
+        for folder in folders[:-1]:
+            out = core._code_search(ctx, needle, path=folder, root="runtime_data")
+            assert "logs/build.log:1:" in out and "TOOL_ERROR" not in out, (folder, out)
+    finally:
+        (drive / "task_results").chmod(0o755)
 
 
 def test_retirement_vacuum_unlink_and_rollback_export(tmp_path):

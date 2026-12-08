@@ -591,6 +591,14 @@ def retry_pending_container_unlink(
             report["deferred"] = 1
 
 
+def _holds_artifacts(drive: pathlib.Path) -> bool:
+    """Whether ``drive`` has a ``task_results/artifacts`` folder; one that cannot be entered holds none to search."""
+    try:
+        return (drive / "task_results" / "artifacts").is_dir()
+    except OSError:
+        return False
+
+
 def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[float] = None) -> List[pathlib.Path]:
     """Return admitted ``<drive>`` roots holding ``task_results/artifacts/`` beneath or enclosing ``search_root``."""
     roots: List[pathlib.Path] = []
@@ -599,13 +607,12 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
     sr = pathlib.Path(search_root)
     if sr.name == "artifacts" and sr.parent.name == "task_results":
         return [sr.parent.parent]
-    if sr.name == "task_results" and sr.joinpath("artifacts").is_dir():
+    if sr.name == "task_results" and _holds_artifacts(sr.parent):
         return [sr.parent]
-    if (sr / "task_results" / "artifacts").is_dir():
+    if _holds_artifacts(sr):
         roots.append(sr)
     headless_drive = sr / "data"  # one drive of ``state/headless_tasks``, searched from its own folder
-    if (sr.parent.name == "headless_tasks" and sr.parent.parent.name == "state"
-            and (headless_drive / "task_results" / "artifacts").is_dir()):
+    if sr.parent.name == "headless_tasks" and sr.parent.parent.name == "state" and _holds_artifacts(headless_drive):
         roots.append(headless_drive)
     layouts = [(sr / "task_drives", ()), (sr / "state" / "headless_tasks", ("data",))]
     if sr.name == "task_drives":  # the child-drive layout folders themselves admit the drives beneath them
@@ -624,7 +631,7 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
                 if not entry.is_dir(follow_symlinks=False):
                     continue
                 cand = pathlib.Path(entry.path).joinpath(*tail) if tail else pathlib.Path(entry.path)
-                if (cand / "task_results" / "artifacts").is_dir():
+                if _holds_artifacts(cand):
                     roots.append(cand)
     return roots
 
