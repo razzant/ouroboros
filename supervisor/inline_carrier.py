@@ -309,10 +309,12 @@ class InlineExecutorUnavailable(RuntimeError):
 
 def arm_inline_stop(task_id: str) -> None:
     """Write the finalize control of a live inline turn once, quietly (a pool teardown or a managed
-    update stopping the executor's thread); the body reads it at its next control boundary."""
+    update stopping the executor's thread); the body reads it at its next control boundary. The control
+    itself names the host's stop (``owner_stop.HOST_STOP_PREFIX``), which every reader of that frame
+    records as its origin: no one's Stop, and no further call."""
     from supervisor import queue as q
     from supervisor import workers
-    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+    from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN
     from supervisor.task_reaper import request_finalization_grace
 
     turn = workers.direct_chat_turn(task_id)
@@ -320,7 +322,8 @@ def arm_inline_stop(task_id: str) -> None:
         return
     workers.arm_direct_chat_turn(task_id, lambda live: request_finalization_grace(
         pathlib.Path(q.DRIVE_ROOT), task_id, REASON_OWNER_STOPPED_DIRECT_TURN,
-        chat_id=int(live.get("chat_id") or 0), stamp=int(time.time()), toast_text="", quiet=True))
+        chat_id=int(live.get("chat_id") or 0), stamp=int(time.time()), toast_text="", quiet=True,
+        control_text=f"{REASON_OWNER_STOPPED_DIRECT_TURN}\n{HOST_STOP_PREFIX}server_shutdown"))
 
 
 def refused_carrier_reason() -> str:

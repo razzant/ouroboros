@@ -515,6 +515,8 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
         "reason_code": REASON_FINALIZATION_INCOMPLETE, "terminal_host_notice": notice,
         "finalization_recovery": {"cause": str(cause or ""), "answer": answer["basis"],
                                   "delivery_id": answer["delivery_id"], "attempt": attempt,
+                                  # This attempt's registered Stop, Wrap up or hold (``task_finalization.ended_by``).
+                                  **({"ended_by": answer["ended_by"]} if answer.get("ended_by") else {}),
                                   **({"delivery_bound": False}
                                      if origin == "model_final" or (not origin and answer["basis"] != "unreadable")
                                      else {})},
@@ -538,10 +540,13 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     if answer["text"] and origin:  # the producer's stamp travels; an unstamped legacy row claims none
         fields["terminal_origin"] = origin
     from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.task_carrier import admitted_opening
 
     delivery, presence = answer.get("presence_delivery"), is_presence_task(task or {})
 
     def keep_delivery(existing: Dict[str, Any], projected: Dict[str, Any]) -> Dict[str, Any]:
+        # My human's direct turn adopted before its worker placed it keeps its opening ref (``admitted_opening``).
+        projected = admitted_opening(task or {}, existing, projected)
         # A RUNNING row may still carry an older terminal's origin. Unconfirmed
         # bytes never inherit that source; an unnumbered legacy row stays unstamped.
         if "terminal_origin" not in projected and "terminal_origin" in existing:

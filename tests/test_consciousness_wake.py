@@ -12,6 +12,7 @@ import pytest
 
 from ouroboros import consciousness_wake as wake, dialogue_store as ds
 from tests._bindings import load_bindings, save_bindings
+from tests._cancel_intents_shared import qenv  # noqa: F401 - the shared reaper fixture
 from tests._dialogue import import_all
 from tests._store_shared import read_result, result_exists, seed_result
 from tests._wake_summary_shared import seed_wake
@@ -650,7 +651,7 @@ def test_moved_failed_turn_names_the_answer_receipt_and_continue_separately(tmp_
     ("model_final", False, "confirmed"), ("host_salvage", False, "unknown"), ("model_final", True, "unknown"),
 ], ids=["native-final", "host-salvage", "legacy-without-room-proof"])
 def test_recovered_project_receipt_only_confirms_a_model_final(tmp_path, monkeypatch, origin, legacy, expected):
-    from ouroboros.consciousness_observation_views import interrupted_project_turn
+    from ouroboros.consciousness_observation_views import interrupted_turn
     from ouroboros.task_finalization import prepare_terminal_send_event, register_final_answer_owed
     from ouroboros.task_status import execution_owner_record
     from ouroboros.terminal_time import source_task_attempt
@@ -690,7 +691,7 @@ def test_recovered_project_receipt_only_confirms_a_model_final(tmp_path, monkeyp
     else:
         assert stored["terminal_origin"] == origin
     assert (event.get("role") == "system") is (origin == "host_salvage")
-    assert f"; project room answer {expected}; " in interrupted_project_turn(tmp_path, tid, stored, {}, "just now")
+    assert f"; project room answer {expected}; " in interrupted_turn(tmp_path, tid, stored, {}, "just now")[1]
 
 
 @pytest.mark.parametrize("stored", ["integer", "fraction", "text"])
@@ -1191,6 +1192,956 @@ def test_an_unreadable_project_binding_is_a_gap_and_only_that_transition_is_aske
     assert not any(gap.startswith("project binding of") for gap in second.gaps)
     accepted, _ = _bind(tmp_path, second, "fixture-wake-b")
     assert "Interrupted project work" not in _wake(tmp_path, accepted, T0 + 120).full_text()
+
+
+def _main_turn(root, task_id, words="Please finish the synthetic disk report.", *, cmid="fixture-main", chat=1,
+               source="web", reply_to=None, **fields):
+    """My human's own turn in Main as its ingress admits it: the stored inbound row (in ``chat`` from ``source``, with
+    the host's ``reply_to`` if given) and its identity by value (``owner_relay.owner_row_source``) on the turn and in
+    its metadata (``worker_chat_lane._seed_task``), ended as ``fields`` say (a provider failure by default; ``metadata``
+    adds to the ingress's). Returns the row's address."""
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.owner_relay import owner_row_source
+    from tests._dialogue import chat_rows
+
+    ds.append(root, "chat", {**_owner(words, T0 - 300, chat_id=chat, cmid=cmid), "source": source,
+                             **({"reply_to": reply_to} if reply_to is not None else {})})
+    stored = chat_rows(root)[-1]
+    ref = owner_row_source(stored)[0]
+    metadata = {"client_message_id": cmid, "origin_message_ref": ref, **fields.pop("metadata", {})}
+    _write(root, task_id, **{"_is_direct_chat": True, "chat_id": chat, "ts": _iso(T0 - 300), "updated_at": _iso(T0 - 30),
+                             "status": "failed", "reason_code": "provider_unavailable", "terminal_origin": "host_notice",
+                             "description": "Synthetic disk report", "origin_message_ref": ref, "metadata": metadata,
+                             "_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "worker"},
+                             **fields})
+    return format_address(row_address(stored))
+
+
+def _main_lines(observation):
+    return [line for kind, _, line in observation.events if kind == "interrupted_main_turn"]
+
+
+@pytest.mark.parametrize("case", ["partial", "second-point-closed-later", "late-card-answer"])
+def test_a_main_turn_that_ended_technically_names_its_opening_row_and_main_reads_on_from_it(tmp_path, case):
+    """My human asked two things in one Main row; the turn answered the first, then ended technically. The next wake
+    names it once in every form with the row that opened it, a fact to read; nothing is retried, started or sent.
+    Read with that address as both endpoints, Main gives that row alone; read on from it without a task filter, Main
+    shows the same partial reply, and, once a later turn closed the second point, that answer too: whether anything
+    remains is the reader's judgment. A late card answer the host spoke as my human's message is named alike. The
+    accepted wake does not repeat it."""
+    import re
+
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from tests._dialogue import chat_rows
+
+    tid, cmid, extra = "fixturemain001", "fixture-main", {}
+    words = "Please do two things: bring the synthetic tasks back, and tidy the synthetic memory."
+    if case == "late-card-answer":
+        words, cmid = "2. Use the synthetic archive", "quiz_late_answer:fixture-asker:fixture-quiz"
+        extra = {"metadata": {"late_answer": {"task_id": "fixture-asker", "quiz_id": "fixture-quiz"}}}
+    _main_turn(tmp_path, tid, words, cmid=cmid, **extra)
+    partial = "Synthetic memory is tidied; the tasks come next."
+    ds.append(tmp_path, "chat", {"ts": _iso(T0 - 200), "direction": "out", "chat_id": 1, "task_id": tid, "text": partial})
+    closing = "Synthetic tasks are back."
+    if case == "second-point-closed-later":
+        ds.append(tmp_path, "chat", _owner("And the tasks?", T0 - 25, cmid="fixture-again"))
+        ds.append(tmp_path, "chat", {"ts": _iso(T0 - 20), "direction": "out", "chat_id": 1, "task_id": "fixture-later",
+                                     "text": closing})
+    rows, result = len(chat_rows(tmp_path)), read_result(tmp_path, tid)
+    observation = _wake(tmp_path, None, T0)
+    line, = _main_lines(observation)
+    assert line.startswith(f'- Interrupted Main turn "Synthetic disk report" ({tid}), ')
+    address = re.search(r"my human's opening row (row:\S+): ", line).group(1)
+    reader = (f"memory_read(rows=true, room_id='1', from={address!r}, to={address!r}) reads that row; "
+              f"from={address!r} alone reads Main on from it, every turn's rows")
+    assert (f": provider_unavailable, as recorded, neither a request nor authority to resume; Main answer unknown; "
+            f"Continue open (provider_unavailable); my human's opening row {address}: {reader}; "
+            f"get_task_result(task_id='{tid}')") in line
+    for form in (observation.full_text(), observation.overview_text({}), observation.overview_text({}, mine=False)):
+        assert form.count(line) == 1
+    context = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="fixture-wake", current_chat_id=1)
+    exact = _memory_read(context, rows=True, room_id="1", **{"from": address, "to": address})
+    assert words in exact and partial not in exact and closing not in exact  # that row alone
+    read = _memory_read(context, rows=True, room_id="1", **{"from": address})
+    assert read.startswith(f"room 1; rows; from {address}\n")  # no task filter: every turn's rows
+    assert words in read and partial in read
+    assert (closing in read) is (case == "second-point-closed-later")
+    assert len(chat_rows(tmp_path)) == rows and read_result(tmp_path, tid) == result  # nothing sent, retried or started
+    accepted, _ = _bind(tmp_path, observation, "fixture-wake-a")
+    assert "Interrupted Main turn" not in _wake(tmp_path, accepted, T0 + 60).full_text()
+
+
+def _recovered(tid, answer, *, attempt=1, chat=1, origin="model_final", **recovery):
+    """An adopted final as ``working_checkpoint.adopt_registered_answer`` stores it after only finalization broke,
+    its delivery bound by ``terminal_projection.bind_recovered_answer_delivery`` (``chat``) unless ``recovery`` says."""
+    from supervisor.terminal_delivery import delivery_id_for
+
+    return {"reason_code": "finalization_incomplete", "terminal_origin": origin, "result": answer,
+            "task_attempt": attempt, "outcome_axes": {"execution": {"status": "infra_failed",
+                                                                   "reason_code": "finalization_incomplete"}},
+            "finalization_recovery": {"cause": "worker_crash", "answer": "owed", "attempt": 1,
+                                      "delivery_id": delivery_id_for(tid, answer), "delivery_bound": True,
+                                      "chat_id": chat, **recovery}}
+
+
+@pytest.mark.parametrize(("case", "answer", "offer"), [
+    ("delivered-final", "confirmed", "Continue refused (final_answer_delivered)"),
+    ("round-limit-partial", "confirmed", "Continue open (round_limit)"),
+    ("other-chat", "unknown", "Continue refused (final_answer_delivered)"),
+    ("host-salvage", "unknown", "Continue refused (finalization_delivery_unconfirmed)"),
+    ("not-bound", "unknown", "Continue refused (finalization_delivery_unconfirmed)"),
+    ("silent", "unknown", "Continue refused (final_answer_delivered)"),
+])
+def test_a_main_turns_delivered_final_reads_as_its_canonical_delivery_and_never_hides_the_turn(
+        tmp_path, case, answer, offer):
+    """A model final, even one recovery bound to its send after only finalization broke, proves that send, never that
+    the work was complete (a forced best effort is stamped ``model_final`` too): the turn stays named beside the
+    Continue refusal the card shows. Its delivery is the one the project line reads too
+    (``terminal_projection.current_answer_delivery``), whose only binding writer checks the recovered answer's identity
+    and attempt first (``bind_recovered_answer_delivery``); another chat's binding, a host salvage's, an unbound send's
+    or a silent wake's proof confirms nothing."""
+    from supervisor.terminal_delivery import delivery_id_for
+
+    tid, words = "fixturemain001", "Synthetic model answer."
+    fields = {
+        "delivered-final": _recovered(tid, words),
+        "round-limit-partial": {"status": "completed", "reason_code": "round_limit", "terminal_origin": "model_final",
+                                "result": words},
+        "other-chat": _recovered(tid, words, chat=7),
+        "host-salvage": _recovered(tid, words, origin="host_salvage"),
+        "not-bound": _recovered(tid, words, delivery_bound=False, chat_id=None),
+        "silent": {**_recovered(tid, words), "wake_silent": True},
+    }[case]
+    _main_turn(tmp_path, tid, **fields)
+    if case == "round-limit-partial":
+        _write(tmp_path, tid, terminal_delivery={"state": "delivered", "delivery_id": delivery_id_for(tid, words),
+                                                 "chat_id": 1})
+    line, = _main_lines(_wake(tmp_path, None, T0))
+    assert (f": {fields['reason_code']}, as recorded, neither a request nor authority to resume; Main answer {answer}; "
+            f"{offer}; my human's opening row ") in line
+
+
+def test_only_my_humans_own_unmoved_main_turn_that_ended_technically_is_named(tmp_path):
+    """My human's Stop, their Stop or Wrap up before the turn started (recorded with no cancel origin), a required
+    extension's hold, a normal finish, a child, a live call, an own-clock wake, an agent's note and a turn whose work is
+    not my human's keep their earlier event; a Main turn moved into a project is its move's line alone. A turn an app
+    stop fenced (``snapshot_restore``) is named by that recorded cause alone, never read as a request or authority to
+    resume. Panic writes no cause of its own on a task: the boot fence that ends a Panic-cut turn records this same
+    ``snapshot_restore``, so such a turn reads alike, its intent unknown (the residual this fixture cannot stage)."""
+    from ouroboros.deployment_extensions import HOLD_REASON
+    from ouroboros.dialogue_provenance import recorded_author
+    from ouroboros.outcomes import infra_failed_axes
+
+    def before_start(control, status="cancelled"):
+        return {"status": status, "reason_code": control,
+                "outcome_axes": infra_failed_axes(control, lifecycle=status, review_trigger="before_task_start")}
+
+    for task_id, patch in [
+        ("stopped", {"status": "cancelled", "reason_code": "", "cancel_origin": {"source": "owner"}}),
+        ("stopped-unstarted", before_start("cancelled")),
+        ("wrapped-unstarted", before_start("finalize_requested")),
+        ("held", before_start(HOLD_REASON, "failed")),
+        ("done", {"status": "completed", "reason_code": ""}),
+        ("child", {"parent_task_id": "other-fixture"}),
+        ("call", {"_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "inline_call"}}),
+        ("own-clock", {"metadata": wake.wake_task_metadata("act", "heartbeat")}),
+        ("note", {"admission_author": {"author": recorded_author("Fixture agent"), "row_address": ""}}),
+        ("not-mine", {"metadata": {"work_kind": "consciousness"}}),
+        ("fenced", {"status": "cancelled", "reason_code": "",
+                    "cancel_origin": {"source": "snapshot_restore", "reason": "server_shutdown"}}),
+    ]:
+        _main_turn(tmp_path, task_id, f"Synthetic request {task_id}.", cmid=f"fixture-{task_id}", **patch)
+    _promoted_turn(tmp_path, "moved", chat_id=1, metadata={"work_kind": "owner"})
+    observation = _wake(tmp_path, None, T0)
+    named, = _main_lines(observation)
+    assert named.startswith('- Interrupted Main turn "Synthetic disk report" (fenced), ')
+    assert ": snapshot_restore, as recorded, neither a request nor authority to resume; " in named
+    moved, = (line for kind, _, line in observation.events if kind == "interrupted_project_turn")
+    assert "(moved) in \"Fixture project\"" in moved
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("metadata-only", ""),
+    ("suppressed", "no complete Main identity recorded"),
+    ("legacy-without-stamp", "no complete Main identity recorded"),
+    ("not-stored", "no single stored row has its identity"),
+])
+def test_a_main_turns_opening_row_is_found_only_by_its_recorded_identity(tmp_path, case, expected):
+    """The turn's own ``origin_message_ref`` (its metadata copy as Continue reads it, or, for a turn whose worker never
+    wrote its running row, the admitting row's ref a terminal keeps beside it in its own field,
+    ``task_carrier.admitted_opening``) through the indexed owner-source reader is the only way to its row: the owner
+    door's designed absence of one, one without client id or stamp (which only a walk of the room could resolve) or no
+    stored row is said unavailable, never guessed."""
+    from ouroboros.owner_relay import owner_row_source
+
+    tid = "fixturemain001"
+    address = _main_turn(tmp_path, tid)
+    row = read_result(tmp_path, tid)
+    ref = row.pop("origin_message_ref")  # "metadata-only": the turn keeps the ingress's copy alone
+    if case == "suppressed":  # a message the owner door never logged: its stamp, no identity by design
+        row["metadata"] = {"work_kind": "owner", "client_message_id": "fixture-main", "origin_suppressed": True}
+    elif case in ("legacy-without-stamp", "not-stored"):
+        row["origin_message_ref"] = row["metadata"]["origin_message_ref"] = (
+            {"chat_id": 1, "client_message_id": "", "ts": "", "text_sha256": ref["text_sha256"]}
+            if case == "legacy-without-stamp" else
+            owner_row_source(_owner("Never stored words.", T0 - 280, cmid="fixture-gone"))[0])
+    seed_result(tmp_path, tid, row)
+    line, = _main_lines(_wake(tmp_path, None, T0))
+    if expected:
+        assert f"; opening row unavailable ({expected}); get_task_result(task_id='{tid}')" in line and "row:1@" not in line
+    else:
+        assert (f"; my human's opening row {address}: memory_read(rows=true, room_id='1', from={address!r}, "
+                f"to={address!r}) reads that row; ") in line
+
+
+def test_a_main_turns_unreadable_opening_row_is_asked_again_by_the_next_wake(tmp_path, monkeypatch):
+    """History unreadable or still importing proves nothing either way: the wake names no line for that turn, states
+    the gap and keeps its transition out of the accepted inventory, so the next wake, the row readable, names the
+    turn once; no task is retried and nothing is sent."""
+    from ouroboros import project_dialogue
+    from ouroboros.store import StoreError
+    from tests._dialogue import chat_rows
+
+    tid = "fixturemain001"
+    address = _main_turn(tmp_path, tid)
+    rows, result = len(chat_rows(tmp_path)), read_result(tmp_path, tid)
+
+    def unreadable(*_args, **_kwargs):
+        raise StoreError("fixture: dialogue store unreadable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_dialogue, "resolve_owner_message_source", unreadable)
+        first = _wake(tmp_path, None, T0)
+    assert _main_lines(first) == []
+    gap, = (gap for gap in first.gaps if gap.startswith(f"opening row of {tid} unreadable (StoreError)"))
+    assert gap.endswith(f"get_task_result(task_id='{tid}')") and gap in first.full_text()
+    assert not any(key.startswith(f"terminal:{tid}:") for key in first.boundary["transitions"]["inventory"][tid])
+    accepted, _ = _bind(tmp_path, first, "fixture-wake-a")
+    second = _wake(tmp_path, accepted, T0 + 60)
+    line, = _main_lines(second)
+    assert f"; my human's opening row {address}: " in line
+    assert not any(gap.startswith("opening row of") for gap in second.gaps)
+    assert len(chat_rows(tmp_path)) == rows and read_result(tmp_path, tid) == result
+    accepted, _ = _bind(tmp_path, second, "fixture-wake-b")
+    assert "Interrupted Main turn" not in _wake(tmp_path, accepted, T0 + 120).full_text()
+
+
+@pytest.mark.parametrize("case", ["telegram-bridge", "other-transport", "late-answer-copy", "card-press-copy",
+                                  "project-chat-number", "telegram-at-a-project-number",
+                                  "telegram-reply-given-that-project", "telegram-reply-kept-in-its-conversation"])
+def test_a_turn_outside_mains_own_chat_is_named_as_its_opening_row_reads_in_main(tmp_path, case):
+    """Outside Main's own chat a turn is my human's Main turn only as the room rule Main's reader admits by
+    (``room_membership.row_rooms``, over one strict reservations read) puts the row that opened it in Main, never by a
+    client id's prefix: the Telegram bridge's owner row, the copy the host spoke there of a late card answer or of a
+    card press, and an owner row from another transport in a chat no Project holds are each named with that row's
+    physical address, from which Main's reader reads it. A chat bearing a Project's number keeps a row that is not the
+    bridge's in that Project: no Main turn. A bridge conversation may bear a Project's number too (review round 3, N1):
+    its ordinary owner row, and a Reply the host kept in that conversation (``telegram_room_chat_id`` 0), are Main's
+    turns, named; the exact Reply the host gave that Project at its acceptance opened that Project's turn
+    (``server_owner_routing``) in the same chat number, though its row reads in Main too: no Main turn, decided on that
+    row alone. The registry is confirmed as first boot confirms it."""
+    from ouroboros.projects_registry import create_project
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    tid, chat, words = "fixturetg001", 424242, "Please finish the synthetic report from my phone."
+    source, cmid, metadata, reply_to = "skill:telegram", f"tg:{chat}:77", {"work_kind": "owner"}, None
+    if case == "other-transport":
+        source = "skill:other"
+    elif case == "late-answer-copy":
+        source, cmid = "web", "quiz_late_answer:fixture-asker:fixture-quiz"
+        metadata["late_answer"] = {"task_id": "fixture-asker", "quiz_id": "fixture-quiz"}
+    elif case == "card-press-copy":
+        cmid = "card_input:fixture-asker:fixture-card"
+    elif case == "project-chat-number":
+        chat, source, cmid = create_project(tmp_path, "fixture-project", name="Fixture project")["chat_id"], "web", "x"
+    elif case.startswith("telegram-") and case != "telegram-bridge":  # the bridge's conversation bears that number
+        chat = create_project(tmp_path, "fixture-project", name="Fixture project")["chat_id"]
+        cmid = f"tg:{chat}:77"
+        if case.startswith("telegram-reply-"):  # ``message_ingress``: the room decided once, on the accepted row
+            room = chat if case == "telegram-reply-given-that-project" else 0
+            reply_to = {"task_id": "fixture-project-work", "target_home": "work", "telegram_room_chat_id": room}
+    address = _main_turn(tmp_path, tid, words, cmid=cmid, chat=chat, source=source, metadata=metadata,
+                         reply_to=reply_to)
+    lines = _main_lines(_wake(tmp_path, None, T0))
+    if case in ("project-chat-number", "telegram-reply-given-that-project"):
+        assert lines == []
+        return
+    line, = lines
+    assert address.startswith(f"row:{chat}@") and line.startswith(f'- Interrupted Main turn "Synthetic disk report" ({tid}), ')
+    assert (f"; my human's opening row {address}: memory_read(rows=true, room_id='1', from={address!r}, "
+            f"to={address!r}) reads that row; ") in line
+    read = _memory_read(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="fixture-wake", current_chat_id=1),
+                        rows=True, room_id="1", **{"from": address, "to": address})
+    assert words in read
+
+
+def test_one_wake_reads_the_room_rule_once_whatever_the_number_of_opening_rows_it_judges(tmp_path, monkeypatch):
+    """Review round 3 (N2): a wake judging one, two or three Telegram turns outside Main's own chat reads the
+    reservations the room rule decides by (``project_admission.reserved_rooms``) the same number of times: once, at its
+    first such row (``RoomRuleRead``), never once per row. Each turn is still named."""
+    from ouroboros import project_admission
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    reads, real = [], project_admission.reserved_rooms
+    monkeypatch.setattr(project_admission, "reserved_rooms", lambda *a, **k: reads.append(1) or real(*a, **k))
+    counts = []
+    for n in range(3):
+        _main_turn(tmp_path, f"fixturetg00{n}", f"Please finish synthetic report {n}.", cmid=f"tg:424242:{70 + n}",
+                   chat=424242, source="skill:telegram", metadata={"work_kind": "owner"})
+        reads.clear()
+        assert len(_main_lines(_wake(tmp_path, None, T0))) == n + 1
+        counts.append(len(reads))
+    assert counts[0] == counts[1] == counts[2], counts
+
+
+def _admitted_turn(root, task_id, words, *, when):
+    """My human's Main turn as the owner door admits it (``server_owner_routing``: owner work, its row's identity by
+    value) and the lane seeds and owns it (``worker_chat_lane._seed_task``, ``conversation_lane``): the stored inbound
+    row and the dispatched task, no task row yet. Returns ``(task, address)``."""
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.owner_relay import owner_row_source
+    from tests._dialogue import chat_rows
+
+    ds.append(root, "chat", _owner(words, when, cmid="fixture-writer"))
+    stored = chat_rows(root)[-1]
+    return _admitted_task(task_id, words, owner_row_source(stored)[0]), format_address(row_address(stored))
+
+
+def _admitted_task(task_id, words, ref):
+    """The dispatched task ``_admitted_turn`` seeds from its admitting row's ``ref``, its owner bound to this task and
+    attempt as the lane binds it (``conversation_lane.admit_turn``, ``task_status.execution_owner_record``); no store
+    is touched."""
+    return {"id": task_id, "type": "task", "chat_id": 1, "text": words, "_is_direct_chat": True, "_attempt": 1,
+            "root_task_id": task_id, "origin_message_ref": dict(ref), "origin_message_text": words,
+            "metadata": {"client_message_id": "fixture-writer", "work_kind": "owner", "origin_message_ref": ref,
+                         "origin_message_text": words},
+            "_execution_owner": {"kind": "direct", "task_id": task_id, "task_attempt": 1, "lane": "conversation",
+                                 "executor": "worker"}}
+
+
+@pytest.mark.parametrize(("case", "kept", "cause"), [
+    ("budget-before-start", True, "budget_exhausted"),
+    ("stopped-before-start", False, None),
+    ("restart-before-start", True, "owner_restart"),
+    ("wrapped-before-start", False, None),
+    ("held-before-start", False, None),
+    ("exception-before-stub", True, "task_exception"),
+    ("exception-after-stub", True, "task_exception"),
+    ("exception-after-running-row", False, "task_exception"),
+    ("refusal-before-running-row", True, "attachment_admission_rejected"),
+    ("adopted-refusal-before-stub", True, "finalization_incomplete"),
+    ("held-by-its-worker", True, None),
+    ("adopted-hold-of-its-worker", True, None),
+    ("reaper-hard-timeout", True, "absolute_ceiling"),
+    ("reaper-wedge-then-fence", True, "snapshot_restore"),
+    ("shutdown-before-stub", True, "server_shutdown"),
+    ("shutdown-after-stub", True, "server_shutdown"),
+    ("restart-kill-before-stub", True, "owner_restart"),
+    ("restore-fence-after-stub", True, "snapshot_restore"),
+    ("stopped-kill-after-stub", True, None),
+])
+def test_the_terminal_of_a_main_turn_its_worker_never_placed_keeps_only_its_opening_ref_for_the_wake(
+        qenv, monkeypatch, case, kept, cause):  # noqa: F811
+    """Each real writer that ends my human's admitted Main turn before its worker recorded the turn's room (the
+    spent budget before the start, an exception before or after the origin stub, the carrier's refusal before the
+    running row or recovery's adoption of that refusal once registered, the reaper's hard timeout, or its wedge's
+    running row a boot fence settles alone, a graceful shutdown's settle or a Restart's kill of its carrier, a boot
+    fence's miss lane over the stub alone) keeps the admitting row's ref beside its own fields
+    (``task_carrier.admitted_opening``; the origin stub writes it first) and adds no room fact of its own: a stub
+    keeps its chat and ref, a refusal its own direct-turn flag, a never-started cancel its queue address. A Stop or
+    Wrap up before the start and a terminal over the worker's own running row keep nothing; a Stop now after the stub
+    keeps the stub's ref, never read; a required extension's hold, the lane's or the worker's own
+    (``worker_process._held_terminal``), is never named, by its type, whatever ref it keeps, even once recovery
+    adopted its registered notice (``finalization_recovery.ended_by``). Continue reads the row
+    alike with and without the field, no frame carries it, and the next wake names exactly the technical ones with
+    their opening row, which Main's reader returns; nothing is sent, retried or started by the wake."""
+    import queue
+    import time
+
+    import ouroboros.agent_task_pipeline as pipeline
+    import ouroboros.tools.services as services
+    from ouroboros.agent_startup_checks import persist_early_origin_stub
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.deployment_extensions import HOLD_REASON
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.owner_continue import offer_view, owner_sources
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from supervisor import task_reaper, worker_chat_lane, workers
+    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor.queue_snapshot import _fence_snapshot_running_rows
+    from supervisor.worker_process import _held_terminal
+    from tests._dialogue import chat_rows
+
+    class Died(BaseException):
+        """The worker's death once its answer is registered, before its result row."""
+
+    def died(*_args, **_kwargs):
+        raise Died
+
+    root, tid, started = qenv.drive, "fixturewriter001", time.time()
+    words = "Please do two things: bring the synthetic tasks back, and tidy the synthetic memory."
+    task, address = _admitted_turn(root, tid, words, when=started - 300)
+    frames, events = queue.Queue(), []
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=root, repo_dir=root, drive_path=lambda rel: root / rel),
+                            memory=None, llm=None, tools=SimpleNamespace(_ctx=None), _task_started_ts=started)
+    stub = case.endswith("-after-stub")
+    if case.startswith(("shutdown-", "restart-", "restore-", "stopped-kill")):  # the pool's own root and bus
+        monkeypatch.setattr(workers, "DRIVE_ROOT", root)
+        monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: SimpleNamespace(put=frames.put))
+    if stub:  # the worker's first write (``agent_dispatch._persist_early_origin_stub``)
+        persist_early_origin_stub(root, task)
+    elif case == "exception-after-running-row":  # the worker's own row (``agent._persist_running_record``)
+        write_task_result(root, tid, STATUS_RUNNING, _is_direct_chat=True, chat_id=1, metadata=task["metadata"],
+                          origin_message_ref=task["origin_message_ref"])
+    if case in ("refusal-before-running-row", "adopted-refusal-before-stub"):
+        monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *_a, **_k: None)
+        refusal = worker_chat_lane.ConversationRefusal(
+            "attachment_admission_rejected", "Not started: the attachments could not be staged (1 file)")
+        if case == "refusal-before-running-row":
+            events = worker_chat_lane.refusal_terminal(actor, task, refusal, frames)
+        else:  # dead once its notice is registered: recovery adopts that notice (``worker_health``), no store
+            monkeypatch.setattr(pipeline, "_store_task_result", died)
+            with pytest.raises(Died):
+                worker_chat_lane.refusal_terminal(actor, task, refusal, frames)
+            assert adopt_registered_answer(root, task, tid, attempt=1, cause="worker_crash")
+    elif case.endswith("hold-of-its-worker") or case == "held-by-its-worker":  # ``worker_process._run_task_body``
+        monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *_a, **_k: None)
+        if case == "held-by-its-worker":  # a required extension holds it here
+            events = _held_terminal(actor, task, frames)
+        else:  # dead once its hold notice is registered: recovery adopts it, the hold's type with it
+            monkeypatch.setattr(pipeline, "_store_task_result", died)
+            with pytest.raises(Died):
+                _held_terminal(actor, task, frames)
+            adopted = adopt_registered_answer(root, task, tid, attempt=1, cause="worker_crash")
+            assert adopted["finalization_recovery"]["ended_by"] == HOLD_REASON
+    elif case.startswith("reaper-"):
+        monkeypatch.setattr(task_reaper, "_kill_and_confirm_worker_dead",
+                            lambda *_a, **_k: case == "reaper-hard-timeout")
+        monkeypatch.setattr(task_reaper, "_deliver_reap_salvage", lambda *_a, **_k: None)
+        monkeypatch.setattr(task_reaper, "send_with_budget", lambda *a, **k: events.append((a, k)))
+        monkeypatch.setattr(services, "archive_task_service_logs", lambda *_a, **_k: None)
+        monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=frames.put))
+        monkeypatch.setattr(qenv.q, "reconstruct_task_cost", lambda *_a, **_k: {
+            "cost_accounting_status": "available", "cost_final": True, "cost_usd": 0.0})
+        task_reaper.reap_timed_out_task({
+            "worker_id": 0, "proc": None, "task_id": tid, "task": task, "task_type": "chat", "attempt": 1,
+            "terminal_reason": "absolute_ceiling", "owner_chat_id": 0, "runtime_sec": 10.0, "ceiling_reached": True})
+        if case == "reaper-wedge-then-fence":  # its running row alone: the next boot fences it, custody settles it
+            assert read_result(root, tid)["status"] == "running"
+            assert _fence_snapshot_running_rows([{"id": tid, "task": task}], restored_ids=set()) == [tid]
+            assert qenv.tl.cancel_task_custody(tid) == qenv.tl.CANCEL_CANCELLED
+    elif case.startswith("shutdown-"):  # a graceful shutdown settles the turn its pool held (``kill_workers``)
+        assert workers._settle_terminalization_task(task, reason="Server shutdown stopped this task.", status="cancelled",
+                                                    trigger="worker_pool_kill", stop_source="server_shutdown")
+    elif case.endswith("-kill-before-stub") or case.endswith("-kill-after-stub"):  # custody kills its carrier
+        qenv.workers.WORKERS[0] = SimpleNamespace(wid=0, busy_task_id=tid, reaping=False, proc=SimpleNamespace(
+            pid=None, is_alive=lambda: False, join=lambda timeout=None: None))
+        qenv.q.RUNNING[tid] = {"task": task, "worker_id": 0}
+        if case.startswith("restart-"):  # the intent ``server_restart`` records for the work it stops
+            request_cancel(root, tid, reason="Owner restart", source="owner_restart", requested_by="owner",
+                           requested_stop_policy="immediate", allow_settled_target=True)
+        else:  # my human's Stop now (``tests.test_owner_stop_terminal_command._press``)
+            request_cancel(root, tid, source="http_single", requested_stop_policy="immediate")
+        assert qenv.tl.cancel_task_custody(tid) == qenv.tl.CANCEL_CANCELLED
+    elif case == "restore-fence-after-stub":  # the next boot fences the stub its snapshot names; custody settles it
+        assert _fence_snapshot_running_rows([{"id": tid, "task": task}], restored_ids=set()) == [tid]
+        assert qenv.tl.cancel_task_custody(tid) == qenv.tl.CANCEL_CANCELLED
+    else:
+        control = {"budget-before-start": "budget_exhausted", "stopped-before-start": "cancelled",
+                   "restart-before-start": "cancelled", "wrapped-before-start": "finalize_requested",
+                   "held-before-start": HOLD_REASON}.get(case)
+        probe = None
+        if case == "restart-before-start":  # Restart's immediate intent the pre-start probe selected (F1, Astra)
+            from ouroboros.cancel_intents import settle_intent
+            from ouroboros.model_wait import dispatch_control_reason, task_model_wait_scope
+
+            request_cancel(root, tid, reason="Owner restart", source="owner_restart", requested_by="owner",
+                           requested_stop_policy="immediate", allow_settled_target=True)
+            with task_model_wait_scope(task=task, drive_root=root, event_queue=None, worker_slot_held=False) as probe:
+                assert dispatch_control_reason(probe, before_task_start=True) == "cancelled"
+            # Custody settles the intent before this turn's terminal: nothing is read again there (C14 F1).
+            assert settle_intent(root, tid, outcome="not_found")  # no row of it exists yet
+        exc = PhysicalDispatchInterrupted(control) if control else OSError("fixture: storage unavailable")
+        if control or case == "exception-before-stub":  # ``agent.handle_task``'s stamps before the body
+            exc.before_task_start = True
+            exc.control_origin = getattr(probe, "control_origin", {})
+        worker_chat_lane.conversation_exception_terminal(actor, task, exc, frames, root)
+    row = read_result(root, tid)
+    assert row["status"] in {"failed", "cancelled"} and row.get(ADMITTED_OPENING_REF) == (
+        task["origin_message_ref"] if kept else None)
+    assert row.get("chat_id") == (1 if stub or case in {"exception-after-running-row", "restart-kill-before-stub"}
+                                  else None)
+    stored = {"refusal-before-running-row", "exception-after-running-row", "held-by-its-worker"}  # flag and ref stated
+    assert row.get("_is_direct_chat") is (True if case in stored else None)
+    assert row.get("origin_message_ref") == (task["origin_message_ref"] if stub or case in stored else None)
+    assert (row.get("reason_code") == HOLD_REASON) is case.startswith("held-")
+    without = {key: value for key, value in row.items() if key != ADMITTED_OPENING_REF}
+    assert offer_view(row, tid) == offer_view(without, tid)
+    assert owner_sources(root, row, tid) == owner_sources(root, without, tid)
+    assert ADMITTED_OPENING_REF not in json.dumps([*frames.queue, *events], default=str)
+    rows = len(chat_rows(root))
+    observation = wake.observe_wake(root, boundary=None, since=started - 60, now=time.time() + 60, reason="heartbeat")
+    lines = _main_lines(observation)
+    assert not any(gap.startswith(f"opening row of {tid}") for gap in observation.gaps)
+    if cause is None:
+        assert lines == []
+    else:
+        line, = lines
+        assert f": {cause}, as recorded, neither a request nor authority to resume; " in line
+        assert (f"; my human's opening row {address}: memory_read(rows=true, room_id='1', from={address!r}, "
+                f"to={address!r}) reads that row; ") in line
+        read = _memory_read(ToolContext(repo_dir=root, drive_root=root, task_id="fixture-wake", current_chat_id=1),
+                            rows=True, room_id="1", **{"from": address, "to": address})
+        assert words in read
+    assert len(chat_rows(root)) == rows and read_result(root, tid) == row
+
+
+def test_answers_adopted_while_the_registry_was_unreadable_share_one_lazy_registry_read_per_wake(
+        tmp_path, monkeypatch):
+    """C14 F3 over the real ``observe_wake``: two Main turns whose answers were adopted while the delivery registry
+    was unreadable (``finalization_recovery.answer`` unreadable, no decided end). A wake reads the registry once, at
+    the first row that needs it (``consciousness_observation_views.RegistryRead``). Still unreadable, each key is a
+    gap the wake leaves unconsumed; the next wake, the registry back, names the turn no Stop or Wrap up ended, with
+    its opening row, and names nothing for the one my human's registered Wrap up of this same attempt ended. Read
+    only: the registry's bytes and the rows stay as they were; nothing is bound, sent or continued."""
+    import json
+    import time
+
+    from ouroboros.task_results import write_task_result
+    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor import terminal_delivery as td
+    from tests._dialogue import chat_rows
+
+    root, started, real = tmp_path, time.time(), td._read_registry
+    calls = []
+
+    def offline(*_args, **_kwargs):
+        calls.append("offline")
+        raise OSError("synthetic: the delivery registry is offline")
+
+    def counted(drive_root):
+        calls.append("read")
+        return real(drive_root)
+
+    addresses, delivery_ids = {}, {}
+    for tid, ended in (("fixtureadopt001", None),
+                       ("fixtureadopt002", {"cause": "owner_requested_finalization", "task_attempt": 1})):
+        task, addresses[tid] = _admitted_turn(root, tid, f"Synthetic request {tid}.", when=started - 300)
+        write_task_result(root, tid, "running", chat_id=1, task_attempt=1, _is_direct_chat=True,
+                          origin_message_ref=task["origin_message_ref"], metadata=task["metadata"])
+        text = "the authored answer"
+        delivery_ids[tid] = td.delivery_id_for(tid, text)
+        assert td.register_pending_delivery(root, {
+            "type": "send_message", "task_id": tid, "chat_id": 1, "text": text, "terminal_origin": "model_final",
+            "delivery_id": delivery_ids[tid], "task_attempt": 1, **({"ended_by": ended} if ended else {})})
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(td, "_read_registry", offline)
+            adopted = adopt_registered_answer(root, task, tid, attempt=1, cause="worker_crash")
+        assert adopted["finalization_recovery"]["answer"] == "unreadable"
+        assert not adopted["finalization_recovery"].get("ended_by")
+    path = root / "state" / "terminal_deliveries.json"
+    registry, rows, results = path.read_bytes(), len(chat_rows(root)), {tid: read_result(root, tid) for tid in addresses}
+    calls.clear()
+    monkeypatch.setattr(td, "_read_registry", offline)
+    first = wake.observe_wake(root, boundary=None, since=started - 60, now=time.time() + 60, reason="heartbeat")
+    assert calls == ["offline"] and _main_lines(first) == []
+    for tid in addresses:
+        assert any(gap.startswith(f"delivery registry of {tid} unreadable") for gap in first.gaps)
+    # The file is readable, but this owed ID's row is not. Keep only its key unasked, even beside a healthy turn.
+    damaged = json.loads(registry)
+    damaged["pending"][delivery_ids["fixtureadopt002"]] = "synthetic unreadable row"
+    damaged["pending"][td.delivery_id_for("unrelated", "answer")] = "irrelevant unreadable row"
+    damaged_bytes = json.dumps(damaged).encode()
+    path.write_bytes(damaged_bytes)
+    calls.clear()
+    monkeypatch.setattr(td, "_read_registry", counted)
+    second = wake.observe_wake(root, boundary=first.boundary, since=started - 60, now=time.time() + 60,
+                               reason="heartbeat")
+    assert calls == ["read"]
+    assert [gap.split()[3] for gap in second.gaps if gap.startswith("delivery registry of ")] == ["fixtureadopt002"]
+    line, = _main_lines(second)
+    address = addresses["fixtureadopt001"]
+    assert "(fixtureadopt001)" in line and "fixtureadopt002" not in line
+    assert f"; my human's opening row {address}: memory_read(rows=true, room_id='1', from={address!r}, " in line
+    assert path.read_bytes() == damaged_bytes
+    path.write_bytes(registry)
+    calls.clear()
+    third = wake.observe_wake(root, boundary=second.boundary, since=started - 60, now=time.time() + 60,
+                              reason="heartbeat")
+    assert calls == ["read"] and not any("delivery registry" in gap for gap in third.gaps)
+    assert _main_lines(third) == [] and path.read_bytes() == registry and len(chat_rows(root)) == rows
+    assert {tid: read_result(root, tid) for tid in addresses} == results
+
+
+def test_a_main_turn_whose_first_row_is_its_hurry_card_keeps_its_opening_ref_through_a_restore_fence(
+        qenv):  # noqa: F811
+    """Fourth panel (F3): my human's admitted Main turn whose first saved row is the control seed a Hurry writes
+    (``queue.ensure_control_task_result`` over ``task_results.initial_card``), before its worker recorded anything,
+    then the next boot fences that card its snapshot names and custody settles it. The card keeps the admitting row's
+    ref for the wake alone (``task_carrier.admitted_opening``), so the wake names the turn once with its opening row,
+    which Main's reader returns; Continue reads the row alike without it; nothing is sent, retried or started."""
+    import time
+
+    from ouroboros.owner_continue import offer_view, owner_sources
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from supervisor.queue_snapshot import _fence_snapshot_running_rows
+    from tests._dialogue import chat_rows
+
+    root, tid, started = qenv.drive, "fixturehurry001", time.time()
+    words = "Please do two things: bring the synthetic tasks back, and tidy the synthetic memory."
+    task, address = _admitted_turn(root, tid, words, when=started - 300)
+    qenv.q.RUNNING[tid] = {"task": task, "worker_id": 0, "attempt": 1, "started_at": started - 200}
+    card = qenv.q.ensure_control_task_result(tid)  # a Hurry pressed before the worker's first write
+    assert card["status"] == "running" and card[ADMITTED_OPENING_REF] == task["origin_message_ref"]
+    del qenv.q.RUNNING[tid]  # the process that held it is gone; the next boot's snapshot still names it
+    assert _fence_snapshot_running_rows([{"id": tid, "task": task}], restored_ids=set()) == [tid]
+    assert qenv.tl.cancel_task_custody(tid) == qenv.tl.CANCEL_CANCELLED
+    row = read_result(root, tid)
+    assert row["status"] == "cancelled" and row[ADMITTED_OPENING_REF] == task["origin_message_ref"]
+    without = {key: value for key, value in row.items() if key != ADMITTED_OPENING_REF}
+    assert offer_view(row, tid) == offer_view(without, tid)
+    assert owner_sources(root, row, tid) == owner_sources(root, without, tid)
+    rows = len(chat_rows(root))
+    observation = wake.observe_wake(root, boundary=None, since=started - 60, now=time.time() + 60, reason="heartbeat")
+    line, = _main_lines(observation)
+    assert ": snapshot_restore, as recorded, neither a request nor authority to resume; " in line
+    assert f"; my human's opening row {address}: memory_read(rows=true, room_id='1', from={address!r}, " in line
+    read = _memory_read(ToolContext(repo_dir=root, drive_root=root, task_id="fixture-wake", current_chat_id=1),
+                        rows=True, room_id="1", **{"from": address, "to": address})
+    assert words in read and len(chat_rows(root)) == rows and read_result(root, tid) == row
+
+
+def test_a_main_turn_ended_over_its_origin_stub_then_moved_is_named_once_as_project_work(qenv):  # noqa: F811
+    """My human's Main turn ended by a real early writer over its origin stub (no running row: no direct-turn flag,
+    only the stub's admitting ref says whose turn it was), then my human's move took it into a project before the next
+    wake. Its one cause, judged on the observed turn, names it once as interrupted project work and Main does not;
+    the record alone (``_ended_root`` over the raw row) would name nothing. Continue reads the row alike with and
+    without the ref; nothing is sent, retried or started."""
+    import queue
+    import time
+
+    from ouroboros.agent_startup_checks import persist_early_origin_stub
+    from ouroboros.consciousness_observation_views import _ended_root, _observed_turn
+    from ouroboros.owner_continue import offer_view, owner_sources
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF
+    from supervisor import worker_chat_lane
+    from tests._dialogue import chat_rows
+
+    root, tid, started = qenv.drive, "fixturemoved001", time.time()
+    words = "Please do two things: bring the synthetic tasks back, and tidy the synthetic memory."
+    task, _address = _admitted_turn(root, tid, words, when=started - 300)
+    persist_early_origin_stub(root, task)
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=root, repo_dir=root, drive_path=lambda rel: root / rel),
+                            memory=None, llm=None, tools=SimpleNamespace(_ctx=None), _task_started_ts=started)
+    worker_chat_lane.conversation_exception_terminal(actor, task, OSError("fixture: storage unavailable"),
+                                                     queue.Queue(), root)
+    project = create_project(root, "fixture-project", name="Fixture project")
+    move_task_to_project(root, tid, project["id"], origin={"ref": task["origin_message_ref"], "text": words},
+                         initiated_by="owner", basis=placement_basis(root, tid, project["id"]), running={}, pending=[])
+    row = read_result(root, tid)
+    assert row.get(ADMITTED_OPENING_REF) == task["origin_message_ref"] and "_is_direct_chat" not in row
+    assert _ended_root(row, tid) == "" and _ended_root(_observed_turn(row), tid) == "task_exception"
+    without = {key: value for key, value in row.items() if key != ADMITTED_OPENING_REF}
+    assert offer_view(row, tid) == offer_view(without, tid)
+    assert owner_sources(root, row, tid) == owner_sources(root, without, tid)
+    rows = len(chat_rows(root))
+    observation = wake.observe_wake(root, boundary=None, since=started - 60, now=time.time() + 60, reason="heartbeat")
+    assert _main_lines(observation) == [] and not any(tid in gap for gap in observation.gaps)
+    line, = (line for kind, _, line in observation.events if kind == "interrupted_project_turn")
+    assert f"({tid}) in \"Fixture project\"" in line and ": task_exception; project room answer " in line
+    assert len(chat_rows(root)) == rows and read_result(root, tid) == row
+
+
+@pytest.mark.parametrize("button", ["wrap_up", None])
+def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alone_is_named(
+        tmp_path, monkeypatch, button):
+    """My human's Main turn waits on a provider whose answer is unknown. Their Wrap up, pressed and drained through
+    the real mailbox, ends the wait on the provider's no-resend terminal: the row keeps the provider's cause, facts and
+    flags, and its forced rail's record (``trace_refs``) the accepted control beside them, so the next wake names
+    nothing and the work does not stand (one test, ``task_finalization.owner_ended``). The same outage with no
+    control is named once, with the row that opened the turn, and stands. Continue reads each row alike with and
+    without the control."""
+    import time
+
+    from ouroboros.consciousness_standing import ended_without_success
+    from ouroboros.owner_continue import offer_view
+    from tests.test_owner_stop_provider_terminal import _stop_during_unknown_wait
+
+    started = time.time()
+    task, address = _admitted_turn(tmp_path, "t-death", "Synthetic two-part request: report, then tidy.",
+                                   when=started - 300)
+    stored, _final, _accepted = _stop_during_unknown_wait(tmp_path, monkeypatch, button, task=task)
+    forced = stored["trace_refs"]["forced_finalization"]
+    assert (stored["reason_code"], stored["status"], forced["source"]) == (
+        "provider_unavailable", "failed", "provider_outcome_unknown_no_resend")
+    assert forced.get("control_reason") == ("owner_requested_finalization" if button else None)
+    assert "cancel_origin" not in stored
+    without = {**stored, "trace_refs": {**stored["trace_refs"], "forced_finalization": {
+        key: value for key, value in forced.items() if key != "control_reason"}}}
+    assert offer_view(stored, "t-death") == offer_view(without, "t-death")
+    assert ended_without_success(stored) is (button is None) and ended_without_success(without)
+    lines = _main_lines(wake.observe_wake(tmp_path, boundary=None, since=started - 60, now=time.time() + 60,
+                                          reason="heartbeat"))
+    if button:
+        assert lines == []
+    else:
+        line, = lines
+        assert ": provider_unavailable, as recorded, neither a request nor authority to resume; " in line
+        assert f"; my human's opening row {address}: " in line
+
+
+@pytest.mark.parametrize(("button", "attempt", "basis"), [
+    ("wrap_up", 1, "owed"), ("wrap_up", 1, "delivered"), ("wrap_up", 1, "exhausted"), ("stop_now", 1, "owed"),
+    ("stop_now", 1, "delivered"), (None, 1, "owed"), (None, 1, "delivered"), ("wrap_up", 2, "owed"),
+])
+def test_my_humans_stop_or_wrap_up_registered_with_its_answer_survives_the_answers_adoption(
+        tmp_path, monkeypatch, button, attempt, basis):
+    """Review round 3 (N4): the same outage, but the worker dies once the turn's answer is registered, before its
+    result row; recovery adopts that registered answer (``adopt_registered_answer``) instead of storing it. The
+    registration's decided end (``task_finalization.ended_by_event``: the accepted Wrap up, or the Stop now its usage
+    stamped) rides with that answer, owed, given up, or sent before the adoption by the outbox's replay through the
+    real send handler, whose record keeps it (``events_chat_delivery._send_message``,
+    ``terminal_delivery._capture_emitted_answer``), and comes back for the same attempt alone
+    (``finalization_recovery.ended_by``): the next wake names nothing and the work does not stand. Without a control,
+    or adopted for another attempt, the end is named once with the opening row and stands. Adoption is otherwise
+    unchanged: the same delivery identity and basis, nothing resent, Continue reads the row alike."""
+    import time
+
+    import ouroboros.agent_task_pipeline as pipeline
+    from ouroboros.consciousness_standing import ended_without_success
+    from ouroboros.owner_continue import offer_view
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from ouroboros.terminal_outbox import registered_answer
+    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor import terminal_delivery as td
+    from tests._cancel_intents_shared import _CaptureQueue
+    from tests.test_owner_stop_provider_terminal import _stop_during_unknown_wait
+    from tests.test_presence_explicit_final import supervise
+
+    class Died(BaseException):
+        """The worker's death once its answer is registered, before its result row."""
+
+    def died(*_args, **_kwargs):
+        raise Died
+
+    started = time.time()
+    task, address = _admitted_turn(tmp_path, "t-death", "Synthetic two-part request: report, then tidy.",
+                                   when=started - 300)
+    # The worker's own row (``_persist_running_record``).
+    write_task_result(tmp_path, "t-death", STATUS_RUNNING, _is_direct_chat=True, chat_id=1, metadata=task["metadata"],
+                      origin_message_ref=task["origin_message_ref"])
+    monkeypatch.setattr(pipeline, "_store_task_result", died)
+    with pytest.raises(Died):
+        _stop_during_unknown_wait(tmp_path, monkeypatch, button, task=task)
+    (owed,) = [row for row in td.pending_deliveries(tmp_path, strict=True) if row.get("task_id") == "t-death"]
+    if basis == "delivered":  # sent before the adoption: the outbox's replay, through the supervisor's own handler
+        monkeypatch.setattr(td, "_REPLAY_MIN_AGE_SEC", 0.0)
+        bus = _CaptureQueue()
+        td.replay_pending_deliveries(tmp_path, event_queue=bus)
+        supervise(tmp_path, monkeypatch, bus.events)
+    elif basis == "exhausted":
+        td._retire_exhausted(tmp_path, [owed])
+    assert td.terminal_answer_receipts(tmp_path, "t-death")["state"] == basis
+    registered = registered_answer(tmp_path, "t-death", attempt=attempt)
+    assert registered["basis"] == basis
+    adopted = adopt_registered_answer(tmp_path, task, "t-death", attempt=attempt, cause="worker_crash")
+    ended = {"wrap_up": "owner_requested_finalization", "stop_now": "http_single"}.get(button) if attempt == 1 else None
+    recovery = adopted["finalization_recovery"]
+    assert (adopted["status"], adopted["reason_code"]) == ("failed", "finalization_incomplete")
+    assert registered.get("ended_by") == recovery.get("ended_by") == ended
+    assert (recovery["delivery_id"], recovery["answer"]) == (registered["delivery_id"], registered["basis"])
+    without = {**adopted, "finalization_recovery": {key: value for key, value in recovery.items() if key != "ended_by"}}
+    assert offer_view(adopted, "t-death") == offer_view(without, "t-death")
+    assert ended_without_success(adopted) is (ended is None) and ended_without_success(without)
+    lines = _main_lines(wake.observe_wake(tmp_path, boundary=None, since=started - 60, now=time.time() + 60,
+                                          reason="heartbeat"))
+    if ended:
+        assert lines == []
+    else:
+        line, = lines
+        assert ": finalization_incomplete, as recorded, neither a request nor authority to resume; " in line
+        assert f"; my human's opening row {address}: " in line
+
+
+@pytest.mark.parametrize(("button", "attempt"), [
+    ("wrap_up", 1), ("stop_now", 1), (None, 1), ("held", 1), ("wrap_up", 2)])
+def test_a_delivered_host_receipts_decided_end_survives_its_unreadable_source(tmp_path, monkeypatch, button, attempt):
+    """Fourth panel (F1): the host's own terminal of my human's Main turn (the outage's notice or salvage after their
+    Wrap up or Stop now or with no control, a required extension's hold) is registered, the worker dies before its
+    result row, the outbox's replay sends it through the real handler, and then its retained source cannot be read
+    when recovery adopts it. The host receipt keeps its origin and the decided end of its producing attempt, never
+    the attempt that would bind model bytes (``terminal_outbox.exact_sender_fields``), so the adoption keeps that end
+    for the same attempt alone, with no words, no source retry and no model answer identity. My human's end is not
+    named and does not stand; a hold stands unnamed; no control, or another attempt, is named once with the row that
+    opened the turn."""
+    import queue
+    import time
+
+    import ouroboros.agent_task_pipeline as pipeline
+    from ouroboros import artifacts
+    from ouroboros.consciousness_standing import ended_without_success
+    from ouroboros.deployment_extensions import HOLD_REASON
+    from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from ouroboros.terminal_outbox import model_answer_receipt_identity, read_emitted_answer, registered_answer
+    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor import terminal_delivery as td
+    from supervisor.worker_process import _held_terminal
+    from tests._cancel_intents_shared import _CaptureQueue
+    from tests.test_owner_stop_provider_terminal import _stop_during_unknown_wait
+    from tests.test_presence_explicit_final import supervise
+
+    class Died(BaseException):
+        """The worker's death once its terminal is registered, before its result row."""
+
+    def died(*_args, **_kwargs):
+        raise Died
+
+    started = time.time()
+    task, address = _admitted_turn(tmp_path, "t-death", "Synthetic two-part request: report, then tidy.",
+                                   when=started - 300)
+    write_task_result(tmp_path, "t-death", STATUS_RUNNING, _is_direct_chat=True, chat_id=1, metadata=task["metadata"],
+                      origin_message_ref=task["origin_message_ref"])
+    monkeypatch.setattr(pipeline, "_store_task_result", died)
+    with pytest.raises(Died):
+        if button == "held":  # ``worker_process._run_task_body``: a required extension holds it
+            monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *_a, **_k: None)
+            actor = SimpleNamespace(env=SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path,
+                                                        drive_path=lambda rel: tmp_path / rel),
+                                    memory=None, llm=None, tools=SimpleNamespace(_ctx=None), _task_started_ts=started)
+            _held_terminal(actor, task, queue.Queue())
+        else:
+            _stop_during_unknown_wait(tmp_path, monkeypatch, button, task=task)
+    monkeypatch.setattr(td, "_REPLAY_MIN_AGE_SEC", 0.0)
+    bus = _CaptureQueue()
+    td.replay_pending_deliveries(tmp_path, event_queue=bus)
+    supervise(tmp_path, monkeypatch, bus.events)
+    receipt, = td.terminal_answer_receipts(tmp_path, "t-death")["delivered"]
+    decided = {"wrap_up": "owner_requested_finalization", "stop_now": "http_single", "held": HOLD_REASON}.get(button)
+    origin = read_emitted_answer(tmp_path, "t-death", receipt)["terminal_origin"]
+    assert origin in HOST_AUTHORED_TERMINAL_ORIGINS and "task_attempt" not in receipt
+    assert receipt.get("terminal_origin") == (origin if decided else None)  # a host receipt's origin rides its end
+    assert model_answer_receipt_identity(receipt) is None
+    assert receipt.get("ended_by") == ({"cause": decided, "task_attempt": 1} if decided else None)
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("fixture: the retained source is unreadable")
+
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", unreadable)
+    ended = decided if attempt == 1 else None
+    registered = registered_answer(tmp_path, "t-death", attempt=attempt)
+    assert (registered["basis"], registered["text"], registered["delivery_id"]) == (
+        "delivered", "", receipt["delivery_id"])
+    assert "source_pending" not in registered and registered.get("ended_by") == ended
+    adopted = adopt_registered_answer(tmp_path, task, "t-death", attempt=attempt, cause="worker_crash")
+    recovery = adopted["finalization_recovery"]
+    assert recovery.get("ended_by") == ended and recovery["delivery_id"] == receipt["delivery_id"]
+    assert ended_without_success(adopted) is (ended in (None, HOLD_REASON))
+    lines = _main_lines(wake.observe_wake(tmp_path, boundary=None, since=started - 60, now=time.time() + 60,
+                                          reason="heartbeat"))
+    if ended:
+        assert lines == []
+    else:
+        line, = lines
+        assert ": finalization_incomplete, as recorded, neither a request nor authority to resume; " in line
+        assert f"; my human's opening row {address}: " in line
+
+
+@pytest.mark.parametrize(("variant", "kept"), [
+    ("no-row", True), ("origin-stub", True), ("refusal-row", True), ("running-row", False), ("not-direct-row", False),
+    ("presence", False), ("agent-note", False), ("live-call", False), ("call-transport", False),
+    ("continue-successor", False), ("child", False), ("not-owner-work", False), ("ref-in-another-chat", False),
+])
+def test_only_a_root_owner_turn_the_wake_could_name_keeps_its_opening_ref(variant, kept):
+    """The writers' one projector (``task_carrier.admitted_opening``) keeps the admitting row's ref only for my human's
+    root direct turn, judged by the admitted task, whose stored row still lacks the facts its worker records: never for
+    Presence, an agent's note, a live call, a Continue successor, a child, work not my human's or a ref in another
+    chat (the wake's own exclusions, which such an early row cannot carry), and never over a row that states its
+    direct-turn flag with its chat, or a false flag."""
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF, admitted_opening
+
+    task = _admitted_task("fixturewriter001", "Synthetic words.", {"chat_id": 1, "client_message_id": "fixture-writer",
+                                                                    "ts": _iso(T0 - 300)})
+    ref, current, incoming = task["origin_message_ref"], {}, {"status": "failed", "reason_code": "task_exception"}
+    if variant == "origin-stub":  # ``agent_startup_checks.persist_early_origin_stub``: no flag
+        current = {"status": "running", "chat_id": 1, "origin_message_ref": ref, "origin_message_text": ""}
+    elif variant in ("refusal-row", "not-direct-row"):  # ``agent_task_pipeline._store_task_result``: no chat
+        incoming["_is_direct_chat"] = variant == "refusal-row"
+    elif variant == "running-row":
+        current = {"status": "running", "_is_direct_chat": True, "chat_id": 1, "origin_message_ref": ref}
+    elif variant == "continue-successor":  # ``continuation_admission``: its own root id, no direct-turn flag
+        del task["_is_direct_chat"]
+        task.update(root_task_id=task["id"], metadata={
+            **task["metadata"], "continuation": {"predecessor_task_id": "fixture-predecessor"}})
+    else:
+        task.update({"presence": {"_presence_turn": True}, "agent-note": {"admission_author": {"author": "agent"}},
+                     "live-call": {"_execution_owner": {**task["_execution_owner"], "executor": "inline_call"}},
+                     "call-transport": {"metadata": {**task["metadata"], "execution_transport": {"kind": "call"}}},
+                     "child": {"parent_task_id": "fixture-parent"},
+                     "not-owner-work": {"metadata": {**task["metadata"], "work_kind": "consciousness"}},
+                     "ref-in-another-chat": {"chat_id": 7}}.get(variant, {}))
+    assert admitted_opening(task, current, dict(incoming)) == (
+        {**incoming, ADMITTED_OPENING_REF: ref} if kept else incoming)
+
+
+@pytest.mark.parametrize("damage", ["missing", "unreadable"])
+def test_a_registry_lost_beside_its_witness_leaves_a_reserved_chats_opening_row_unknown_until_it_returns(
+        tmp_path, damage):
+    """A physical chat bearing a Project's number keeps the Telegram bridge's owner row in Main and a typed row in
+    that Project. While the registry is missing or unreadable beside its surviving commit witness, the room rule's one
+    strict reservations read (``project_admission.reserved_rooms``) proves neither: no turn there becomes Main or
+    absent, each is a gap the next wake asks again. The registry back, the bridge's turn is named with its row, which
+    Main's own reader returns, and the Project's turn is not; nothing is sent, retried or started."""
+    from ouroboros.project_registry_recovery import registry_path, witness_path
+    from ouroboros.projects_registry import create_project
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from tests._dialogue import chat_rows, confirm_first_use
+
+    confirm_first_use(tmp_path)
+    chat = create_project(tmp_path, "fixture-project", name="Fixture project")["chat_id"]
+    words = "Please finish the synthetic report from my phone."
+    bridge = _main_turn(tmp_path, "fixturebridge01", words, cmid=f"tg:{chat}:77", chat=chat, source="skill:telegram",
+                        metadata={"work_kind": "owner"})
+    _main_turn(tmp_path, "fixtureroom0001", "Please tidy the synthetic notes.", cmid="fixture-room", chat=chat,
+               metadata={"work_kind": "owner"})
+    registry, turns = registry_path(tmp_path), ("fixturebridge01", "fixtureroom0001")
+    saved, rows = registry.read_bytes(), len(chat_rows(tmp_path))
+    results = {tid: read_result(tmp_path, tid) for tid in turns}
+    assert witness_path(tmp_path).is_file()
+    if damage == "missing":
+        registry.unlink()
+    else:
+        registry.write_bytes(b'{"torn":')
+    first, error = _wake(tmp_path, None, T0), "FileNotFoundError" if damage == "missing" else "JSONDecodeError"
+    assert _main_lines(first) == []
+    for tid in turns:
+        gap, = (gap for gap in first.gaps if f" of {tid} unreadable (" in gap)
+        assert gap.startswith(f"opening row of {tid} unreadable ({error}): the next wake decides its interruption line")
+        assert gap.endswith(f"get_task_result(task_id='{tid}')") and gap in first.full_text()
+        assert not any(key.startswith(f"terminal:{tid}:") for key in first.boundary["transitions"]["inventory"][tid])
+    registry.write_bytes(saved)
+    accepted, _ = _bind(tmp_path, first, "fixture-wake-a")
+    second = _wake(tmp_path, accepted, T0 + 60)
+    line, = _main_lines(second)
+    assert "(fixturebridge01)" in line and f"; my human's opening row {bridge}: " in line
+    assert not any(" unreadable (" in gap for gap in second.gaps)
+    read = _memory_read(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="fixture-wake", current_chat_id=1),
+                        rows=True, room_id="1", **{"from": bridge, "to": bridge})
+    assert words in read
+    assert len(chat_rows(tmp_path)) == rows and all(read_result(tmp_path, tid) == results[tid] for tid in turns)
 
 
 def _telegram_fixture(ident, text, *, account="47", room="-620", thread="", actor=52, **message):
