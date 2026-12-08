@@ -217,6 +217,12 @@ class TestAliasProducerFanOutSweep:
         ("ouroboros/tools/delegate_terminal_evidence.py", "cost_usd", "_reported_peer_cost"): ("delegate terminal evidence rows for a peer letter's cost booked by the receiving Ouroboros", 3),
         ("ouroboros/tools/review_admission.py", "cost_usd", "triad_not_dispatched_records"): ("review admission receipt", 1),
         ("ouroboros/tools/review_change.py", "cost_usd", "run_system_review"): ("system review seat receipt, the ledger's triad_raw input; the record stores usd", 1),
+        # The seat receipt of a recorded wave (#3418), in the attempt row (review state) or on its way into the ledger, whose
+        # reducer stores it as the row's usd; the review card shows cost {kind, usd} (review_projection._seat_cost).
+        ("ouroboros/review_operation.py", "cost_usd", "collect_recorded_review_actor"): ("collected seat of an unreached or proven unsent reservation keeps its own attempt row's reported cost, an absent one stays absent", 1),
+        ("ouroboros/review_owner_custody.py", "cost_usd", "_settle_lost_rows"): ("dead owner's attempt row before the paid stamp: a known $0 only where no cost was reported", 1),
+        ("ouroboros/tools/review_change_custody.py", "cost_usd", "_withdraw"): ("withdrawn reservation's attempt row: no worker started, a known $0", 1),
+        ("ouroboros/tools/review_collection.py", "cost_usd", "_recorded_producers"): ("saved producer's measured cost (None when not measured), the ledger reducer's input only", 1),
         ("ouroboros/reviewer_slot_config.py", "cost_usd", "review_cost_facts"): ("reviewer seat cost receipt (the triad record's cost_usd + cost_kind pair) on ledger, plan, skill-review and slot-execution seats; /api/review-pool converts it at its boundary to the review card's cost {kind, usd} (public_slot_executions), while plan-record ask participants (GET /api/tasks, /api/tasks/{id}) and the skill-review response's raw_actor_records pass it through as nested review receipts (outcomes.py pass-through)", 1),
         # evolution checkpoint plane (durable state files, never a gateway payload;
         # the campaign HISTORY row producer left this list in fix-round-3)
