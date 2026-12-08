@@ -747,18 +747,21 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # Review history changes only the two full review_status / review_change descriptions in Main's three Low/Max forms:
 # the status names the original wave, and read=true never sends a previously chosen continuation.
 # The five paired reads (read_archive, chat_history, journal_read, inspect_route, tree_read) then join the Low/Max
-# standing seed and leave the cold built-ins: the helper's three Low/Max forms, which origin/ouroboros fff7b5429
-# still gives as recorded (b33acd3e, 6d65fb59, 48eb793f), are renewed with that change; Nano forms do not move.
+# standing seed and leave the cold built-ins, and delegate_start's line (a cold built-in's here, where no agent session
+# is configured) states a direct start's facts. Every form is this test's own computation on that change merged with
+# origin/ouroboros 07c90605e, which by itself still gives the forms recorded before it: Main's three Low/Max forms lose
+# the five lines and take the new delegate_start line, the helper's three (names only) lose the five names, both count
+# five fewer cold built-ins; Nano forms do not move.
 BASE_MAPS = {
-    "main": ("7fb3a02b12e161e047d758519b01497daa7d8a9fa9dd772189aa1b9e652001b7",
+    "main": ("c71d62b766b29543c00cc16515daa380d065f62701b578b3fe32ac993750c855",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("aaa82bd3c493cf4088c1ee504b4fd32939912ed20c2e11f2a1de20c6023b07cd",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("67885ff244eaf828b332a34ce8088b051f11ab7a9259b1d66c5696226f3d6398",
+    "main without list_available_tools": ("58d5add39f2cd6d15df324487878b3b991fad6a0c38963acc0c69747cccb8d8e",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("374038f1c384610b1b2b14cbec4f914ff1bcfe84445444f48e0ac2f27fcf6ad7",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("bbe98434a6c50b11a0de27149c24fa484470f68a124c64bde842bc647e0babfb",
+    "main without enable_tools": ("f295da8249e5d42fa449acc35f285c5c6a07420e30119c8c089e58679a5978e0",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("3f4726dfe217bb0072e241d3e89c765150dfc67589865cc6c327adc5d6463abf",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
