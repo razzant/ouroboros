@@ -1846,6 +1846,84 @@ def test_the_default_limit_is_one_for_a_local_engine_and_none_elsewhere_unless_c
     assert (mc._cap(True), mc._cap(False)) == (2, 2)
 
 
+def _two_sends(route, root):
+    """Two background sends on ``route``, the first holding its send until the second has either answered or waits in
+    line behind it. Returns whether the second was held there and the cut each send was bound to."""
+    from ouroboros import net_transport
+
+    holding, release, cuts = threading.Event(), threading.Event(), {}
+
+    def send(name):
+        def body():
+            cuts[name] = net_transport._SEND_CUT.get()
+            if name == "first":
+                holding.set()
+                release.wait(30)
+            return name
+        return body
+
+    first = threading.Thread(target=mc.limit_physical_send(route, send("first")), name="background-first")
+    first.start()
+    second = None
+    try:
+        assert holding.wait(30)
+        second = threading.Thread(target=mc.limit_physical_send(route, send("second")), name="background-second")
+        second.start()
+        _until(lambda: not second.is_alive() or _records(root, "ticket"))
+        return second.is_alive(), cuts
+    finally:
+        release.set()
+        for thread in (first, second):
+            if thread is not None:
+                thread.join(30)
+
+
+@pytest.mark.parametrize("base_url, proxied, recorded, worker, engine", [
+    ("http://192.168.1.50:8080/v1", True, None, False, False),
+    ("http://192.168.1.50:8080/v1", False, None, False, True),
+    ("http://127.0.0.1:8080/v1", True, None, False, True),
+    ("http://192.168.1.50:11434", True, True, False, True),
+    ("http://192.168.1.50:11434", True, False, False, False),
+    ("http://192.168.1.50:8080/v1", True, None, True, True),
+], ids=["lan-proxied", "lan-direct", "loopback-proxied", "ollama-no-proxy", "ollama-proxied", "no-proxy-worker"])
+def test_a_stated_engine_queues_and_is_cut_only_where_this_process_reaches_it_directly(
+        monkeypatch, isolated_queue, base_url, proxied, recorded, worker, engine):
+    """Fable Н1: an own server that stated itself a local engine but that this process reaches only through a
+    configured proxy gets the plain client, whose sends record no connection and cannot be cut; there a blank limit
+    keeps no queue, as before the queue (a second send is not held, no cut is bound), and a chosen number queues it
+    per model, uncut, as before. Reached directly (no proxy, a loopback address, or the send's own no-proxy setting:
+    the one its check recorded on the target, else this process's) it is queued and cut. The queue and both client
+    choices read one fact (``net_transport.reaches_directly``); the built-in model stays an engine."""
+    from ouroboros import llm_attempt, llm_ollama, net_transport, utils
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: proxied)
+    monkeypatch.setattr(utils, "transport_no_proxy", lambda: worker)
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    route = {"provider": "openai-compatible", "base_url": base_url, "api_key": "k",
+             "usage_model": "openai-compatible::m",
+             "ollama_record": {"protocol": "ollama", "local_model": True}}  # stated itself a local engine
+    if recorded is not None:
+        route["ollama_probe_no_proxy"] = recorded  # as its check before the send records it (``llm_ollama._gate``)
+    no_proxy = worker if recorded is None else recorded  # the send's own, as ``llm.chat`` passes it on
+
+    def recording(transport):
+        return isinstance(getattr(getattr(transport, "_pool", None), "_network_backend", None),
+                          net_transport._RecordingBackend)
+
+    assert mc.stated_local_engine(route) and mc._local_engine(False, route) is engine
+    assert mc._local_engine(False, {"provider": "local"}) and mc._local_engine(True, None)
+    assert recording(llm_ollama._client_options(route, no_proxy, 2.0).get("transport")) is engine
+    client = net_transport.make_no_proxy_client(route, 2.0)[1] if no_proxy else net_transport.sdk_http_client(route)
+    assert recording(getattr(client, "_transport", None)) is engine
+    held, cuts = _two_sends(route, isolated_queue)
+    assert held is engine and all(isinstance(cut, net_transport.SendCut) is engine for cut in cuts.values()), cuts
+    if not engine:
+        monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+        held, cuts = _two_sends(route, isolated_queue)
+        assert held and all(cut is None for cut in cuts.values()), cuts
+
+
 def test_a_yield_keeps_the_work_on_its_route():
     """``capacity_refusal`` reads a yielded attempt as the install's own queue: no failure of the model, so no
     fallback (``loop_transport.fallback_chain_allowed``). The code it reads is the one ``loop_llm_call`` stamps from the

@@ -100,7 +100,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | Consciousness model (empty inherits) |
 | OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage (not owner-guarded; `fallback_cooldown.py`; blank = none) |
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Redos when another model answers (0-5) |
-| OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint, a local engine's per server (awaited turns first, a background call on a local engine yields to one when every slot is taken, always with blank; blank: 1 for the built-in model, its count and Test, and an own server that stated itself a local engine (`model_concurrency.stated_local_engine`), unlimited elsewhere; ≤0 off everywhere; live in Settings › Models › More; Claudexor owns its queue) |
+| OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint, a local engine's per server (awaited turns first, a background call on a local engine yields to one when every slot is taken, always with blank; blank: 1 for the built-in model, its count and Test, and an own server that stated itself a local engine (`model_concurrency.stated_local_engine`) and that this process reaches directly (`net_transport.reaches_directly`: only there can a send be cut), unlimited elsewhere; ≤0 off everywhere; live in Settings › Models › More; Claudexor owns its queue) |
 | OUROBOROS_PROJECT_NAMING_TIMEOUT_SEC | 60 | Project-naming ceiling |
 | OUROBOROS_PROJECT_NAMING_ASYNC_TIMEOUT_SEC | 8 | Inline naming bound on card→project (`gateway/projects.py`) |
 | OUROBOROS_UI_TRANSLATION_TIMEOUT_SEC | 120 | Translation batch ceiling, slot wait + call (`ui_translation.py`) |

@@ -267,9 +267,9 @@ test('the model concurrency row refuses a fraction and accepts zero, negative an
     assert.deepEqual(server.posts.at(-1), { [row.id]: '' });
     assert.match(view.line(row), /^Saved.*was 7/);
     assert.equal(view.field(row).getAttribute('placeholder'), 'Not set');
-    assert.match(view.meta(row), /Not set: 1 for the built-in model and for your own server once it has said it is a local engine \(llama\.cpp, vLLM, LM Studio, Ollama\), no limit for API models\. 0 or less: no limit for any\./);
+    assert.match(view.meta(row), /Not set: 1 for the built-in model and for your own server once it has said it is a local engine \(llama\.cpp, vLLM, LM Studio, Ollama\) and the app reaches it directly, no limit for API models\. 0 or less: no limit for any\./);
     // A background request gives the model up only when every slot is taken (model_concurrency.must_yield).
-    assert.match(row.more, /On a local engine your own turn goes first: when every slot is taken \(always, with Not set\), a background request already running gives the model up and runs again after it\./);
+    assert.match(row.more, /On a local engine the app reaches directly, your own turn goes first: when every slot is taken \(always, with Not set\), a background request already running gives the model up and runs again after it\./);
     // Room for its own word goes to this row alone: a row with a "No limit" button keeps its fixed width.
     assert.match(settingsRow(row, {}), / size="8"/);
     assert.doesNotMatch(settingsRow(rowById('OUROBOROS_MAX_WORKERS'), {}), / size="/);

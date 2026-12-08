@@ -209,8 +209,18 @@ def stated_local_engine(target) -> bool:
 
 
 def _local_engine(use_local: bool, route: dict | None) -> bool:
-    """The built-in model, or a route to a server that stated itself a local engine; read once per slot."""
-    return use_local or stated_local_engine(route)
+    """The built-in model, or a route to a server that stated itself a local engine and that this process reaches
+    directly (``net_transport.reaches_directly``, by the send's own no-proxy setting where its check recorded one,
+    ``llm_ollama._gate``, else this process's): only such a send can be cut, so elsewhere a blank limit keeps no queue,
+    as before. Read once per slot."""
+    if use_local or not stated_local_engine(route):
+        return use_local
+    if str(route.get("provider") or "").strip().lower() == "local":
+        return True  # the built-in model, wherever its route is spelled
+    from ouroboros.net_transport import reaches_directly
+    from ouroboros.utils import transport_no_proxy
+
+    return reaches_directly(route, route.get("ollama_probe_no_proxy", transport_no_proxy()))
 
 
 @contextlib.contextmanager

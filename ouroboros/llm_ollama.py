@@ -45,16 +45,16 @@ from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum
 
 def _client_options(target, no_proxy, timeout, *, async_client=False):
     """A client of the connection's own server. Its requests open their own connections, recorded where they open, so
-    a send can be cut (``net_transport.cuttable_transport``; ``model_concurrency``): at a loopback address always,
-    elsewhere unless a proxy the client would honor is configured (its mounts need the default transport)."""
+    a send can be cut (``net_transport.cuttable_transport``; ``model_concurrency``) wherever this process reaches the
+    server directly (``net_transport.reaches_directly``: ``no_proxy``, the one the send's check recorded on the target
+    as ``ollama_probe_no_proxy``, which the queue reads too)."""
     from ouroboros.credential_refusal import require_key
-    from ouroboros.net_transport import cuttable_transport, env_proxies_configured, verify_kwargs
-    from ouroboros.transport_custody import is_loopback_base_url
+    from ouroboros.net_transport import cuttable_transport, reaches_directly, verify_kwargs
     require_key(target)
     headers = dict(target.get("default_headers") or {})
     if str(target.get("api_key") or "").strip():
         headers["Authorization"] = "Bearer " + target["api_key"]
-    direct = no_proxy or is_loopback_base_url(target.get("base_url")) or not env_proxies_configured()
+    direct = reaches_directly(target, no_proxy)
     return dict(headers=headers, trust_env=not no_proxy, follow_redirects=False, timeout=llm_transport_timeout_sec(timeout),
                 **({"transport": cuttable_transport(async_client, trust_env=not no_proxy)} if direct else verify_kwargs()))
 
