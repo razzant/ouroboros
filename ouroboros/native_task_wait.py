@@ -181,13 +181,15 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
     and, when it holds one, the folder each selected queued id will wait for at its own selection (a queued row's
     pending move's, ``project_placement.queued_lane_folder``; a RUNNING one's recorded). A queue that cannot say,
     or an id its record calls queued that the queue does not list yet, keeps the sleep from arming."""
-    from ouroboros.project_lease import lane_folder, lane_holders
+    from ouroboros.project_lease import lane_folder, lane_holders, note_serving_body
     from ouroboros.project_placement import queued_lane_folder
     from ouroboros.store_bindings import projection
     from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
     from ouroboros.tools.control_task_results import _status_root
 
+    if own != "":  # the lanes below read whether this process's serving checkout is edited in place
+        note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
     root = _status_root(ctx)
     snapshot = {} if own == "" else _load_queue_snapshot(root)
     if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):

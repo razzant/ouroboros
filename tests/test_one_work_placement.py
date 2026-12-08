@@ -123,11 +123,13 @@ def test_running_move_waits_for_boundary_and_destination_lease(runtime, tmp_path
     if preselect:
         assert refresh_pending_placement(root, work)
         assert work["project_id"] == "room" and work["workspace_root"] == str(repo)
-    workers.RUNNING["other"] = {"task": {"id": "other", "project_id": "room"}}
+    workers.RUNNING["other"] = {"task": {"id": "other", "project_id": "room", "workspace_root": str(current_folder),
+                                         "workspace_mode": "external"}}  # the room's work in the folder it selects
     assert not readmit_placement(root, work, repo_dir=repo, running=workers.RUNNING, pending=workers.PENDING)
     assert work["workspace_root"] == str(repo)
-    workers.RUNNING.clear()
-    assert readmit_placement(root, work, repo_dir=repo, running=workers.RUNNING, pending=workers.PENDING)
+    workers.RUNNING["other"] = {"task": {"id": "other", "project_id": "room"}}  # the room's work, with no folder
+    assert readmit_placement(root, work, repo_dir=repo, running=workers.RUNNING, pending=workers.PENDING), \
+        "#4538: a work of the room that shares no folder keeps nothing out"
     assert work["workspace_root"] == str(current_folder) and work["workspace_mode"] == "external"
     assert work["_project_admission"]["project"]["routing_generation"] == get_project(root, "room")["routing_generation"]
 
@@ -320,7 +322,8 @@ def test_real_assignment_acquires_destination_before_changing_folder(host, tmp_p
                          basis=placement_basis(host.root, "one", "room"),
                          running=workers.RUNNING, pending=host.pending)
     sent = worker(host, monkeypatch)
-    workers.RUNNING["occupant"] = {"task": {"id": "occupant", "project_id": "room"}}
+    workers.RUNNING["occupant"] = {"task": {"id": "occupant", "project_id": "room", "workspace_root": str(folder),
+                                            "workspace_mode": "external"}}
     workers.assign_tasks()
     assert not sent and task.get("workspace_root") == before
     workers.RUNNING.clear()
@@ -477,9 +480,9 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     shared = str((tmp_path / "shared").resolve())
 
-    def root(tid, project="p", **fields):
+    def root(tid, project="p", **fields):  # every work here records the shared folder unless it says otherwise
         return {"id": tid, "type": "task", "chat_id": 0, "_attempt": 1, "project_id": project, "root_task_id": tid,
-                "metadata": {}, **fields}
+                "metadata": {}, "workspace_root": shared, "workspace_mode": "external", **fields}
 
     def waits(running=(), pending=()):
         workers.RUNNING.clear()
@@ -489,7 +492,7 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
             return dispatch_choice.lane_waits()
 
     queued, holder = root("q"), root("x")
-    behind_x = {"lane": "project", "task_id": "x", "project_id": "p"}
+    behind_x = {"lane": "folder", "task_id": "x", "project_id": "p", "folder": shared}
     assert waits([{"task": holder}], [queued]) == {"q": behind_x}, "the pool is full and nothing walked: it is said"
     for reason in ("owner", "budget"):  # the owner's Pause or the spending limit gives the lane back
         assert waits([], [root("x", _budget_pause={"reason": reason}), queued]) == {}, reason
@@ -500,18 +503,19 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     assert waits([member], [asleep, queued]) == {"q": behind_x}, "a sleeping tree with a running member keeps it"
     assert waits([{"task": holder, "lane": "conversation"}], [queued]) == {}, "a conversation turn holds no lane"
     assert waits([], [root("x", _launch_claim={"token": "t"}), queued]) == {"q": behind_x}, "a claimed launch holds"
-    for row in (root("q-kid", delegation_role="subagent", root_task_id="y"), root("q", project="")):
-        assert waits([{"task": holder}], [row]) == {}, row
+    assert waits([{"task": holder}], [root("q-kid", delegation_role="subagent", root_task_id="y")]) == {}, "a helper"
+    assert waits([{"task": holder}], [root("q", project="")]) == {"q": behind_x}, "whatever the waiting row's scope"
+    assert waits([{"task": holder}], [root("q", workspace_root="", workspace_mode="")]) == {}, "no folder: no wait"
     monkeypatch.setattr(conversation_lane, "resumes_on_lane", lambda row: row.get("id") == "q")
-    assert waits([{"task": holder}], [queued]) == {}, "a returned turn takes no project lane"
+    assert waits([{"task": holder}], [queued]) == {}, "a returned turn takes no folder lane"
     monkeypatch.undo()
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
-    # Folder lane: another Project's tree in the recorded folder; the Project's lane wins when both hold.
+    # Another Project's tree in the recorded folder; of two acting in it, the first in sorted order is named.
     folder = {"workspace_root": shared, "workspace_mode": "external"}
     other = {"task": root("o", project="other", **folder)}
     assert waits([other], [root("q", **folder)]) == {"q": {"lane": "folder", "task_id": "o", "project_id": "other",
                                                            "folder": shared}}
-    assert waits([other, {"task": root("x", **folder)}], [root("q", **folder)]) == {"q": behind_x}
+    assert waits([other, {"task": root("x", **folder)}], [root("q", **folder)])["q"]["task_id"] == "o"
     # A sleeper granted back to a folder it already holds waits only for those acting in it (one still parked waits
     # for its sleep, below).
     sleeper = root("s", project="s", _budget_pause_resume={"pause": {"reason": "sleep"}}, **folder)
@@ -526,9 +530,9 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     woken = {"task": root("t", project="t", **folder)}
     assert waits([kid, woken], [sleeper]) == {"s": {"lane": "folder", "task_id": "t", "project_id": "t",
                                                     "folder": shared}}
-    # A moved row whose own resource is unread keeps its Project's answer; its folder lane reads none meanwhile.
+    # A moved row whose own resource is unread reads no folder meanwhile: it names nobody.
     unread = {_OWN: {"bound_at": "2026-11-21T00:00:00Z", "kind": "move"}, "_placement_folder": ""}
-    assert waits([{"task": root("x")}], [root("q", **unread)]) == {"q": behind_x}
+    assert waits([{"task": root("x")}], [root("q", **unread)]) == {}
     assert waits([other], [root("q", **folder, **unread)]) == {}
     # A folder is said while it answers for the room memory admitted the row to: that room's recorded folder, or an
     # intent that keeps its own; a row whose room changed and whose folder facts did not yet says none of it.
@@ -540,7 +544,7 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     assert waits([other], [root("q", **folder, **admitted(shared))]) == by_folder
     assert waits([other], [root("q", **folder, **admitted("/elsewhere", "explicit_resource"))]) == by_folder
     assert waits([other], [root("q", **folder, **admitted("/elsewhere"))]) == {}
-    assert waits([other, {"task": root("x")}], [root("q", **folder, **admitted("/elsewhere"))]) == {"q": behind_x}
+    assert waits([other, {"task": root("x")}], [root("q", **folder, **admitted("/elsewhere"))]) == {}
     # Only a row the chooser's own memory gates would admit waits for its lane (``_candidate_ineligible`` with no
     # lanes and no stat reads): its pause, sleep, hold, the owner's hold, a launch claim or its root's fence first.
     running = [{"task": root("x")}]
@@ -557,13 +561,23 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     queue.BUDGET_ROOT_FENCES.clear()
     resumed = root("q", _budget_pause_resume={"pause_id": "pz", "grant_id": "g1", "authority": "explicit_resume"})
     assert waits(running, [resumed]) == {"q": behind_x}, "Astra B3: its Resume was granted"
+    # The serving checkout body work edits in place (#4538) answers in any room: its wait is said whatever the
+    # admitted room's folder.
+    from ouroboros import project_lease
+
+    monkeypatch.setattr(project_lease, "_SERVING_BODY", ["/srv/body"])
+    body = {"workspace_root": "", "workspace_mode": "", "metadata": {"resource_intent": {"kind": "system_repo"}}}
+    in_room = {"_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": "/elsewhere"}}}
+    assert waits([{"task": root("b", **body)}], [root("q", **body, **in_room)]) == {
+        "q": {"lane": "folder", "task_id": "b", "project_id": "p", "folder": "/srv/body"}}
 
 
 def test_a_moved_row_names_no_holder_of_the_folder_it_left_until_the_chooser_reads_its_new_one(tmp_path, monkeypatch):
     """Review round 3 (Astra B1) and round 4: a move gives a queued row its new room at once and its folder facts
     only at the chooser's next look (``project_placement`` writes no lane fact), so meanwhile its folder is said
     only while it answers for that room (``dispatch_choice._folder_answers``): it names no holder of the folder it
-    left, its Project's answer stays, and after the chooser's look it names the holder of its new room's folder."""
+    left, nor its new room's work without a folder (#4538), and after the chooser's look it names the holder of its
+    new room's folder."""
     from supervisor import dispatch_choice, evolution_lifecycle, state
     from tests._budget_pause_exact_helpers import _install_queue
 
@@ -596,7 +610,7 @@ def test_a_moved_row_names_no_holder_of_the_folder_it_left_until_the_chooser_rea
     place(data, "q", "dest", workers)
     assert said() == {}, "right after the move it names no holder of the folder it left"
     holder("z", "dest")
-    assert said() == {"q": {"lane": "project", "task_id": "z", "project_id": "dest"}}, "its Project's answer stays"
+    assert said() == {}, "its new room's work without a folder keeps nothing from it"
     del workers.RUNNING["z"], workers.RUNNING["x"]
     holder("y", "other", new)
     assert dispatch_choice.choose(queue, 100.0, ()) == [], "the chooser's look: its new room's folder is held"

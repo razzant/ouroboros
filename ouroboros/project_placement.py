@@ -449,22 +449,23 @@ def settle_resource(task: dict, basis: dict, own: bool, body: bool) -> bool:
 def queued_lane_folder(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> str:
     """Off Q, for a queued row as a queue publication shows it: the folder lane it holds or waits for, as the
     chooser reads it (a pending move's ``placement_folder`` from its durable binding and that room's row, else
-    its recorded folder). A readmitted or RUNNING row's lane is its recorded folder (``project_lease.lane_folder``)."""
-    from ouroboros.project_lease import lane_folder
+    its recorded folder; a subagent's, its tree's). A readmitted or RUNNING row's lane is its recorded folder
+    (``project_lease.lane_folder``)."""
+    from ouroboros.project_lease import wait_folder
     from ouroboros.projects_registry import get_project
 
     task = {key: value for key, value in task.items() if key != "_placement_folder"}
     binding = pending_placement(drive_root, task, bindings_snapshot=bindings_snapshot)
     if not binding:
-        return lane_folder(task)
+        return wait_folder(task)
     moved = {**task, "project_id": binding["project_id"]}
     room = get_project(drive_root, binding["project_id"], strict=True)
-    return lane_folder({**moved, "_placement_folder": placement_folder(drive_root, moved, room)})
+    return wait_folder({**moved, "_placement_folder": placement_folder(drive_root, moved, room)})
 
 
 def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | None = None,
                               lane: bool = False) -> bool:
-    """Refresh pending lease identity before selection, keeping folder access unchanged.
+    """Refresh a pending move's room identity before selection, keeping folder access unchanged.
 
     ``lane`` (the chooser's stat read, ``worker_assignment._candidate_ineligible``): the folder lane meanwhile reads
     ``_placement_folder``, the folder this work's readmission will select, so the chooser waits for the folder it
@@ -516,12 +517,12 @@ def keeps_own_resource(drive_root: Any, task: dict) -> tuple[bool, bool]:
 
 
 def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: Any, pending: Any) -> bool:
-    """Under Q, acquire the selected room's lease and its folder's before changing execution resources.
+    """Under Q, wait for the lane of the folder the selected resource works in before changing execution resources.
 
     ``running``: what holds lanes now, RUNNING with the launches claimed beside it
     (``worker_assignment._started_projection``); a mapping is read by its values."""
     from ouroboros.project_admission import project_admission_basis, project_admission_guard
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, running_project_ids
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders
     from ouroboros.workspace_admission import validate_workspace_root
     from supervisor.conversation_lane import resumes_on_lane
 
@@ -531,13 +532,10 @@ def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: An
     if not refresh_pending_placement(drive_root, task, binding=binding, lane=False):
         return False
     running = list(running.values() if hasattr(running, "values") else running or ())
-    leased, holders = running_project_ids(running), lane_holders(running, pending)
-    # My human's returned turn holds no room lease, as on its lane (``resumes_on_lane``) and as a fresh turn: neither
-    # the room's running writer nor a tree that keeps its lane holds it; pooled work still serializes on both. The
-    # room's lane is read first, as before; the folder's once the resource below is selected.
+    holders = lane_holders(running, pending)
+    # My human's returned turn takes no folder lane, as on its lane (``resumes_on_lane``) and as a fresh turn; pooled
+    # work waits for the folder the resource below selects, whichever room holds it.
     pooled = not resumes_on_lane(task)
-    if pooled and not candidate_is_leasable({**task, "_placement_folder": ""}, leased, holders=holders):
-        return False
     metadata = task.setdefault("metadata", {})
     kind = (metadata.get("resource_intent") or {}).get("kind")
     pinned, body = keeps_own_resource(drive_root, task)  # the launch reads it afresh, as it always did
@@ -549,7 +547,7 @@ def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: An
             folder = validate_workspace_root(project.get("working_dir"), system_repo_dir=repo_dir, drive_root=drive_root)
             workspace = {"root": str(folder or ""), "mode": "external" if folder else ""}
         selected = workspace["root"] if workspace["mode"] == "external" else ""
-        if pooled and not candidate_is_leasable({**task, "_placement_folder": selected}, leased, holders=holders):
+        if pooled and not candidate_is_leasable({**task, "_placement_folder": selected}, holders):
             # The folder it would select is held: nothing of this work changed; the chooser waits for that folder.
             task["_placement_folder"] = placement_folder(drive_root, task, project, own=pinned)
             return False

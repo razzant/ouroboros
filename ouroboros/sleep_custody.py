@@ -62,7 +62,8 @@ def transferable_pairs(root: Any, task_id: str, *, panel_keeps_reviews: bool = F
 
 
 def request_fields(ctx: Any, row: dict) -> dict:
-    """Open custody keeps the tree's project lane whatever a run may write (``project_lease.lane_holders``)."""
+    """Open custody of work with a Project keeps its tree's folder lane whatever a run may write
+    (``project_lease.lane_holders``)."""
     from ouroboros.delegate_custody import custody_root
 
     pairs = transferable_pairs(custody_root(ctx), str(ctx.task_id), panel_keeps_reviews=row.get("reason") == "authority")

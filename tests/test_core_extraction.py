@@ -190,8 +190,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # `place` (skill-sign-in/<skill>/<service>) instead of `url`, so `url` leaves the item's required keys and the
     # description says so; every other entry is byte-identical (d2e98c6b... before).
     # Rolled for #3769: show_card's description distinguishes submitted values from independently entered text.
+    # Rolled for #4538 (lanes are shared folders only): escalate's wait_for_answer description says a waiting work
+    # keeps its folder's lane, no longer its project's; nothing else changed (bc2d3c0e... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "bc2d3c0e56e9693ce0c8fbdcb7557f830db8865de0ca4ba61fa4b79139df9a93"
+        "d5662d98bbf27e60244ab2ef3eef47d8e3a65dab9a26ebb91968b065b6d962a7"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
