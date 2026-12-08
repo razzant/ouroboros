@@ -13,6 +13,7 @@ from ouroboros.model_wait import monotonic_now
 
 from dataclasses import asdict, replace
 from functools import partial
+import copy
 import logging
 import pathlib
 import time
@@ -605,21 +606,27 @@ class ReviewCoordinator:
         response_ref: Dict[str, Any] = {}
         start = time.time()
         attempt_history = _ReviewAttemptHistory(incoming_capture=last_physical_attempt_capture())
+        prompt_write: Optional[Dict[str, Any]] = None
         try:
             # A collector must not replace the original immutable prompt with
             # today's reconstruction or a redacted projection of the raw request.
-            prompt_ref = read_call_payload(self._custody_drive_root(), task_id=request.task_id or "review",
-                                           call_id=f"{call_id}_prompt")[2] if exact_recovery else persist_call(
-                self._custody_drive_root(),
-                task_id=request.task_id or "review",
-                call_id=f"{call_id}_prompt",
-                call_type=f"{base_call_type}_prompt",
-                payload={"request": asdict(request), "slot": asdict(slot), **prompt_projection},
-                manifest={"surface": request.surface, "slot_id": slot.slot_id, "model": slot.model,
-                          "review_operation_binding": binding},
-            )
+            if exact_recovery:
+                prompt_ref = read_call_payload(self._custody_drive_root(), task_id=request.task_id or "review",
+                                               call_id=f"{call_id}_prompt")[2]
+            else:
+                prompt_write = {
+                    "call_type": f"{base_call_type}_prompt",
+                    "payload": {"request": asdict(request), "slot": asdict(slot), **prompt_projection},
+                    "manifest": {"surface": request.surface, "slot_id": slot.slot_id, "model": slot.model,
+                                 "review_operation_binding": binding},
+                }
+                prompt_ref = persist_call(self._custody_drive_root(), task_id=request.task_id or "review",
+                                          call_id=f"{call_id}_prompt", **prompt_write)
+                prompt_write = None
         except Exception:
             prompt_ref = {}
+            # Its first write failed: these exact pre-send words are saved before the outcome counts as saved.
+            prompt_write = copy.deepcopy(prompt_write) if prompt_write else None
         owner_deadline = str(getattr(request, "deadline_at", "") or "")
         from ouroboros.config import get_finalization_grace_sec
         from ouroboros.deadline_utils import owner_deadline_exhausted
@@ -728,6 +735,7 @@ class ReviewCoordinator:
             )
             finalize_review_actor(actor, operation_id=call_id)
             self._finalize_outcome(request, slot, actor)
+            self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type, {"message": msg, "usage": usage})
             return actor
@@ -767,6 +775,7 @@ class ReviewCoordinator:
             # A stopped session's whole output is retained evidence (``session_transcript``), never a verdict.
             partial = {key: value for key, value in (("session_transcript", getattr(exc, "review_partial_output", "")),
                        ("session_transcript_gap", getattr(exc, "review_partial_output_gap", ""))) if value}
+            self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type,
                 {"error_type": type(exc).__name__, "error": actor.error, **({"message": {"content": "", **partial}} if partial else {})})
@@ -783,9 +792,15 @@ class ReviewCoordinator:
         from ouroboros.review_seat_outcome import ensure_producer_prompt, publish_seat_execution
 
         complete = bool(actor.outcome and actor.response_ref)
+        held_prompt = getattr(actor, "_unsaved_prompt", None)
         self._finalize_outcome(request, slot, actor)
+        if producer and (not complete or held_prompt):
+            # A saved answer whose prompt is still unsaved is not settled: only the prompt is written
+            # (from its pre-send words); a failure here keeps the answer held, never sent again.
+            actor.prompt_ref = ensure_producer_prompt(self._custody_drive_root(), request, slot, actor,
+                                                      original=held_prompt, write=persist_call)
+            actor._unsaved_prompt = None
         if producer and not complete:
-            actor.prompt_ref = ensure_producer_prompt(self._custody_drive_root(), request, slot, actor)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, actor.operation_id, request.call_type or f"{request.surface}_review",
                 getattr(actor, "_producer_payload", {"message": {"content": actor.raw_text}, "error": actor.error}))
@@ -799,6 +814,20 @@ class ReviewCoordinator:
                 review_execution(request, slot, actor, self.usage_ctx, fallback_root=self._custody_drive_root())
             except Exception:
                 log.debug("review measurement unavailable", exc_info=True)
+
+    def _save_held_prompt(self, request, slot, actor, prompt_write):
+        """Retry a prompt whose first write failed, with its own pre-send words, before its outcome is written."""
+        if not prompt_write:
+            return
+        from ouroboros.review_seat_outcome import ensure_producer_prompt
+
+        actor._unsaved_prompt = prompt_write
+        try:
+            actor.prompt_ref = ensure_producer_prompt(self._custody_drive_root(), request, slot, actor,
+                                                      original=prompt_write, write=persist_call)
+            actor._unsaved_prompt = None
+        except Exception:
+            log.warning("Review %s prompt is still unsaved; its answer waits for it", actor.operation_id, exc_info=True)
 
     def _persist_producer_outcome(self, request, actor, call_id, call_type, payload):
         """Stamp the completed producer beside its existing full response body."""

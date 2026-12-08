@@ -1,10 +1,15 @@
 """The lead instruction and its delivery fact, shared by tool schemas and send receipts.
 
-Only the description of the chronicle tool in the final host projection proves delivery.
-For an external engine that projection is the list handed to its interface; its own
-internal transformations are unobserved. No instruction in messages proves this fact.
+Only the host's own description of the chronicle tool, where the host delivered it, proves delivery: a schema of
+the final host projection, or the host's own entry for it in the built-in subsection of the connections map the
+request's verified layout locates in the sent text (an MCP tool of the same short name proves nothing). For an
+external engine that projection is what is handed to its interface; its own internal transformations are unobserved.
+No instruction in messages proves this fact.
 """
-from collections.abc import Mapping
+import logging
+from collections.abc import Iterable, Mapping
+
+log = logging.getLogger(__name__)
 
 LEAD_RULE_VERSION = 1
 LEAD_RULE = (
@@ -14,8 +19,9 @@ LEAD_RULE = (
 )
 
 
-def delivered_lead_rule(candidate: Mapping) -> int | None:
-    """The revision delivered by this attempt, or None; missing delivery never forbids a write."""
+def delivered_lead_rule(candidate: Mapping, layout: Iterable = ()) -> int | None:
+    """The revision delivered by this attempt, or None; missing delivery never forbids a write. ``layout``: the
+    request's ``context_assembly_trace.verified_layout``."""
     projections = [candidate]
     for event in candidate.get("events") or ():
         if isinstance(event, Mapping):
@@ -31,4 +37,25 @@ def delivered_lead_rule(candidate: Mapping) -> int | None:
             if (isinstance(schema, Mapping) and schema.get("name") == "chronicle_write"
                     and LEAD_RULE in str(schema.get("description") or "")):
                 return LEAD_RULE_VERSION
-    return None
+    try:
+        return LEAD_RULE_VERSION if _in_connections(candidate, layout) else None
+    except Exception:  # an unreadable layout proves nothing and never stops the seal
+        log.debug("Block B lead delivery not read", exc_info=True)
+        return None
+
+
+def _in_connections(candidate: Mapping, layout: Iterable) -> bool:
+    """Whether a located block's connections map, in its own range of the sent text, holds the tool's entry among
+    its built-in subsection's entries (``tool_connections.builtin_entries``); a block not located proves nothing."""
+    from ouroboros.context_assembly_trace import located_text
+    from ouroboros.tool_connections import builtin_entries, builtin_entry
+
+    entry = builtin_entry("chronicle_write", LEAD_RULE)
+    for block in layout or ():
+        groups = [g for g in (block.get("groups") or () if isinstance(block, Mapping) else ()) if isinstance(g, Mapping)
+                  and g.get("family") == "connections" and type(g.get("start")) is type(g.get("chars")) is int]
+        text = located_text(candidate, block) if groups else None
+        if text is not None and any(line.startswith(entry) for g in groups
+                                    for line in builtin_entries(text[g["start"]:g["start"] + g["chars"]])):
+            return True
+    return False

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.task_carrier import conversation_origin, execution_kind, inline_execution
+from ouroboros.task_carrier import admitted_opening, conversation_origin, execution_kind, inline_execution
 
 from ouroboros.config import runtime_setting
 
@@ -66,7 +66,8 @@ from ouroboros.subagents import (
     envelope_from_task,  # noqa: F401 -- the agent module keeps its historical import surface for the dispatch leaf
 )
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
-from ouroboros.subagent_messages import initiator_meta, subagent_message_meta
+from ouroboros.project_placement import live_card_origin_meta
+from ouroboros.subagent_messages import subagent_message_meta
 
 
 _worker_boot_logged = False
@@ -140,8 +141,8 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
         loop_outcome = derive_loop_outcome(text, usage, llm_trace)
         write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=(lambda current, incoming: None if current.get("status") in _TRULY_TERMINAL_STATUSES
-                              else incoming) if keep_terminal else None,
+            _field_projector=lambda row, new: (None if keep_terminal and row.get("status") in _TRULY_TERMINAL_STATUSES
+                                               else admitted_opening(task, row, new)),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
             # A start that failed before its own record (``_persist_running_record``) left no row naming this attempt, and
             # copy-back refuses a replica naming none beside a canonical row that does (``replica_attempt_matches``).
@@ -943,10 +944,7 @@ class OuroborosAgent:
     def _bind_task_progress_for_task(self, task: Dict[str, Any]) -> Callable[[str], Any]:
         task_id = str(task.get("id") or "")
         task_meta = subagent_message_meta(self._current_task_metadata, task_id=task_id, event="progress")
-        task_meta.update(initiator_meta(self._current_task_metadata))
-        if not (self._current_task_metadata.get("parent_task_id") or self._current_task_metadata.get("project_id")):
-            from ouroboros.project_placement import card_role_meta
-            task_meta.update(card_role_meta({**task, "chat_id": self._current_chat_id, "metadata": self._current_task_metadata}, drive_root=self._current_task_metadata.get("budget_drive_root") or task.get("budget_drive_root") or getattr(self.env, "budget_drive_root", None) or self.env.drive_root))
+        task_meta.update(live_card_origin_meta(task, self._current_task_metadata))
         return self._bind_task_progress(task_id, self._current_chat_id, task_meta, task.get("_attempt"),
                                         record_only=schedule_report_run(task))
 
@@ -989,9 +987,8 @@ class OuroborosAgent:
             self._bind_turn(task)  # a turn that waits for storage stays the live target of its own controls
             try:
                 settings_snapshot, scope = self._prepare_task_start(task, start_settings)
-                # A read can wait inside SQLite and then succeed without unwinding
-                # through retry_presend. Observe controls accepted during that read
-                # before starting the body; only this bounded probe may repeat.
+                # A read can wait inside SQLite and succeed without unwinding through retry_presend: observe
+                # controls accepted during that read before starting the body; only this bounded probe may repeat.
                 from ouroboros._usage_wait import retry_presend
                 from ouroboros.model_wait import dispatch_control_reason
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
@@ -1002,6 +999,8 @@ class OuroborosAgent:
                     raise PhysicalDispatchInterrupted(reason)
             except Exception as exc:
                 exc.before_task_start = True  # this attempt's body never ran; a continuation it resumes still governs
+                exc.control_cause = getattr(waiter, "control_cause", "")  # a selected finalization's typed cause
+                exc.control_origin = getattr(waiter, "control_origin", {})  # a selected immediate Stop's own origin
                 from ouroboros.budget_pause import prestart_pause_event
                 if event := prestart_pause_event(task, exc, waiter):
                     if not task.get("_is_direct_chat"):
@@ -1022,10 +1021,11 @@ class OuroborosAgent:
         body runs once afterwards. The direct lane's strict money gate now shares this owner."""
         from ouroboros._usage_wait import retry_presend
         from ouroboros.config import task_settings_scope
+        from ouroboros.place_intake import budget_asked_at_door
         from ouroboros.settings_integrity import actor_settings_snapshot
         from ouroboros.usage_origin import task_usage_scope
 
-        if task.get("_is_direct_chat"):
+        if task.get("_is_direct_chat") and not budget_asked_at_door(task):
             from supervisor.state import budget_remaining, load_state
             from supervisor.worker_assignment import needs_paid_admission
             from ouroboros.llm_attempt import PhysicalDispatchInterrupted
@@ -1053,7 +1053,8 @@ class OuroborosAgent:
                 # finalization reads no unrelated history; an absent row alone proves nothing (#1528).
                 from ouroboros.task_results import STATUS_REQUESTED, write_task_result
                 try:
-                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True),
+                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True,
+                                                            _field_projector=lambda *row: admitted_opening(task, *row)),
                                   check=False, before_task_start=True)
                 except ValueError:  # a quarantined identity: the pin below refuses it as before
                     log.warning("Fresh fan-out base not written for %s", task_id, exc_info=True)
@@ -1519,7 +1520,7 @@ class OuroborosAgent:
         task_id = str(self._current_task_id or metadata.get("subagent_task_id") or metadata.get("task_id") or "")
         meta = subagent_message_meta(metadata, task_id=task_id, event=event or "progress")
         # The origin label rides every progress/heartbeat frame of the turn.
-        meta.update(initiator_meta(metadata))
+        meta.update(live_card_origin_meta(None, metadata))
         return meta
 
     def _start_task_heartbeat_loop(self, task_id: str) -> Optional[threading.Event]:

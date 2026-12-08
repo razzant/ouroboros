@@ -23,6 +23,8 @@ import { EXTERNAL_LINK_MARK, SHELL_ICONS } from './page_icons.js';
 import { installedTime } from './ui_helpers.js';
 import { revealPastFade } from './scroll_fade.js';
 import { HELD_LINES } from './holds.js';
+import { pageModuleCases } from './host_modules.js';
+import { statusMarkHtml } from './status_mark.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
 import { signInMetaHtml, signInTray } from './skill_sign_in.js';
 import {
@@ -299,6 +301,37 @@ export function renderRequirementNotice(deployment) {
     </section>`;
 }
 
+const paintedCases = new WeakMap();  // a Skills card -> the markup it was last given
+/**
+ * The card that starts Skills (`#skills-page-modules`): one row per standing page-module case (`pageModuleCases`), in
+ * the words Settings says it with, its action beside it — Start it in place, or Open the skill's own card. Hidden
+ * when there is no case; it is not a skill's card, so the Installed filter and search leave it alone.
+ */
+export function paintPageModuleCases(card, facts) {
+    if (!card) return;
+    const rows = pageModuleCases(facts).map((item) => {
+        const words = `skills-page-module-${item.id}`.replace(/[^\w-]/g, '-');
+        const attrs = item.action === 'start'
+            ? `${actionAttrs(item.skill, 'start_host_module')} ${heldModuleAttrs(item)}`
+            : `data-skills-reveal="${escapeHtml(item.skill)}"`;
+        return `<div class="ui-row" data-page-module-case="${escapeHtml(item.id)}">`
+            + `<p class="ui-row-title" id="${words}" data-i18n-fmt="skills.page_module">${statusMarkHtml('', { shape: 'dot', hue: 'owner' })}${escapeHtml(item.text)}</p>`
+            + `<p class="ui-row-meta" data-i18n-fmt="skills.page_module">${escapeHtml(item.note)}</p>`
+            + `<div class="ui-row-actions"><button type="button" class="btn btn-default btn-sm" ${attrs} aria-describedby="${words}">${escapeHtml(item.label)}</button></div></div>`;
+    }).join('');
+    // Compared with the markup this card was last given, never with the browser's serialization of it (which writes
+    // an escaped apostrophe back as itself): an unchanged case keeps its node and the focus on its button.
+    if (paintedCases.get(card) !== rows) {
+        card.innerHTML = rows;
+        paintedCases.set(card, rows);
+    }
+    card.hidden = !rows;
+}
+
+// The held module a Start it starts, by key and the revision it was drawn for: a replaced revision starts nothing.
+const heldModuleAttrs = (item) => `data-host-module-key="${escapeHtml(item.key)}"`
+    + (item.revision === undefined ? '' : ` data-host-module-revision="${escapeHtml(item.revision)}"`);
+
 const actionAttrs = (name, action, extra = '') => `data-skill="${escapeHtml(name)}" data-skill-action="${escapeHtml(action)}"${extra ? ` ${extra}` : ''}`;
 const smallButton = (label, name, action, extra = '') => buttonHtml(label, { tone: 'default', attrs: actionAttrs(name, action, extra) });
 const skipButton = (name, label = 'Skip review') => skipReviewButtonHtml(actionAttrs(name, 'attest_review'), label);
@@ -343,7 +376,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
             ? trayHtml({ tone: 'warn', sentence: `Its page module is held in this window (${escapeHtml(HELD_LINES[page.reason] || 'Held back in this window.')})`,
                 note: 'Reload this page to restore it.' })
             : trayHtml({ tone: 'warn', sentence: `Its page module is held in this window (${escapeHtml(HELD_LINES[page.reason] || 'Held back in this window.')})`,
-                actions: smallButton('Start it', name, 'start_host_module', `data-host-module-key="${escapeHtml(page.key)}"`) });
+                actions: smallButton('Start it', name, 'start_host_module', heldModuleAttrs(page)) });
 
     // An in-flight lifecycle job (serialized lane) takes precedence, so the card
     // shows "Turning off…" instead of the stale persisted state. A job in flight

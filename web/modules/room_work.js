@@ -24,6 +24,7 @@ import { compareHistoryPosition } from './chat_history_replay.js';
 import { createHistoryReveal } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
 import { fmt, tr, tx } from './i18n.js';
+import { verifiedRunTitle, workTitle } from './task_episodes.js';
 import { questionPresentation, questionWords } from './question_presentation.js';
 import { taskCancelPending } from './log_events.js';
 import { desiredLiveCardPhase, replayTerminalPhase } from './task_phase_chip.js';
@@ -333,18 +334,23 @@ export function createRoomWork({
     }
 
     // `text` is the bounded visible name; `full` is the whole one, for the accessible name and the details.
-    // Its card's coined name first (the newest), then the work's own name (never a Continue's "Continue: …"
-    // title), then the card's title.
+    // Its card's name first; a root without a card can use the same census's proven run name. The work's own
+    // name follows (never a Continue's "Continue: …" title).
     function nameOf(item, bubble) {
         const named = (full, source) => ({ text: clip(full, NAME_CHARS), full, source });
         const coinedOnCard = clean(item.record?.suggestedName);
-        if (coinedOnCard) return named(coinedOnCard, 'card');
+        if (coinedOnCard) return named(workTitle(coinedOnCard, item.record.ownTimeTitle), 'card');
+        const early = names.get(item.episode);
+        const runName = item.runTitle;
+        if (runName && !early?.adopted && !early?.coinedName) return named(workTitle(runName.text, runName.own_time_title), 'work');
         const work = clean(item.work?.name);
         if (work) return named(work, 'work');
         const own = clean(item.record?.titleEl?.textContent);
         if (own) return named(own, 'card');
-        const coined = clean(names.get(item.episode)?.name || names.get(item.id)?.name);
-        if (coined) return named(coined, 'task_named');
+        // Before a first root has a census name, the early notification can name it in its own right.
+        const coined = clean(early?.name);
+        if (coined) return named(workTitle(coined, early.ownTimeTitle && item.id === item.episode
+            && (item.attempt == null || item.attempt <= 1)), 'task_named');
         const read = clean(detailNames.get(item.id));
         if (read) return named(read, 'task_detail');
         const said = clean(bubble?.querySelector?.('.message')?.textContent);
@@ -380,8 +386,13 @@ export function createRoomWork({
             const shown = current ? work : { ...work, activity: 'unknown', because: [], tails: [], last_resume: undefined,
                 turn: [], confirmed: false, mark: 'ring' };
             const view = workRowView(shown, { stopping: records.get(episode)?.cancelPendingPolicy || '' });
+            const attempt = state.attempts?.get(episode) ?? null;
+            const memberAttempt = state.memberStates?.get(episode)?.queue_attempt;
+            const runTitle = current && work.confirmed !== false && work.episode?.live === true && id === episode
+                && (memberAttempt == null || memberAttempt === attempt)
+                ? verifiedRunTitle(state.runTitles?.get(episode), episode, attempt) : null;
             items.push({ id, kind: work.kind === 'task' ? 'task' : 'direct', work, record: workCard(work, records), view,
-                episode, attempt: state.attempts?.get?.(episode) ?? null, activity: current ? String(work.activity || '') : 'unknown',
+                episode, attempt, runTitle, activity: current ? String(work.activity || '') : 'unknown',
                 online: current, confirmed: current && work.confirmed !== false, cmid: String(work.client_message_id || ''),
                 startedAt: Number(work.since) || 0 });
         }

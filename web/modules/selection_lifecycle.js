@@ -120,3 +120,78 @@ export function writeUnselected(node, state, onDomWrite, write, stale = () => fa
     };
     paint();
 }
+
+function nearestMatch(text, words, near) {
+    const left = text.lastIndexOf(words, near), right = text.indexOf(words, near);
+    return left < 0 || (right >= 0 && right - near < near - left) ? right : left;
+}
+
+// A range crossing this Text also selects a reworded prefix or suffix, so matching all of its local words cannot work.
+// Look for the longest unchanged context right next to the endpoint on either side, preferring the selected side on a
+// tie. Bound the context and binary-search its length rather than diffing the log or trying all its substrings.
+function keptEdge(before, after, at, startsInside, fallback) {
+    const find = (left) => {
+        let lo = 0, hi = Math.min(64, left ? at : before.length - at);
+        const fragment = (length) => left ? before.slice(at - length, at) : before.slice(at, at + length);
+        while (hi > lo) {
+            const mid = Math.ceil((lo + hi) / 2);
+            if (after.includes(fragment(mid))) lo = mid;
+            else hi = mid - 1;
+        }
+        const shift = left ? lo : 0;
+        return { length: lo, offset: lo ? nearestMatch(after, fragment(lo), at - shift) + shift : fallback };
+    };
+    const selected = find(!startsInside), other = find(startsInside);
+    return (other.length > selected.length ? other : selected).offset;
+}
+
+// Unchanged head and tail keep their place; selected words in the middle are found again when possible. An endpoint
+// outside this Text is `null` and stays where it is.
+function keptOffsets(before, after, from, to, startsInside) {
+    let head = 0;
+    while (head < before.length && head < after.length && before[head] === after[head]) head += 1;
+    let tail = 0;
+    while (tail < before.length - head && tail < after.length - head
+        && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
+    const place = (at, end = false) => (at <= head ? at
+        : at >= before.length - tail ? at + after.length - before.length : end ? after.length - tail : head);
+    if (from === null || to === null) {
+        const at = from ?? to, fallback = place(at, !startsInside);
+        const kept = at > head && at < before.length - tail ? keptEdge(before, after, at, startsInside, fallback) : fallback;
+        return from === null ? [null, kept] : [kept, null];
+    }
+    if (from === to) return [place(from), place(to)];
+    const [lo, hi] = from < to ? [from, to] : [to, from];
+    let [start, end] = [place(lo), place(hi, true)];
+    if (hi > head && lo < before.length - tail) {
+        const words = before.slice(lo, hi), found = nearestMatch(after, words, start);
+        if (found >= 0) [start, end] = [found, found + words.length];
+    }
+    return from < to ? [start, end] : [end, start];
+}
+
+/** Write `value` as the one line of text `node` shows, in place (docs/DESIGN.md principle 6: fresh data rewrites only
+ *  what changed and holds the reading place): an equal line is not written again, and while the document's one
+ *  selection has an end in its text node, that end keeps the words it held, never an old character index. Other
+ *  content is replaced whole. */
+export function writeTextInPlace(node, value) {
+    if (node.textContent === value) return;
+    const leaf = node.firstChild;
+    if (leaf?.nodeType !== 3 || node.childNodes.length !== 1) { node.textContent = value; return; }
+    writeTextNodeInPlace(leaf, value, node.ownerDocument);
+}
+
+/** The same write for a Text beside other retained children, e.g. a headline's status mark. */
+export function writeTextNodeInPlace(leaf, value, doc = leaf.ownerDocument) {
+    const before = leaf.data;
+    if (before === value) return;
+    const selection = doc?.getSelection?.();
+    const anchor = selection?.anchorNode, focus = selection?.focusNode;
+    const at = selection?.anchorOffset, to = selection?.focusOffset;
+    const held = selection?.rangeCount === 1 && (anchor === leaf || focus === leaf);
+    const startsInside = held && anchor !== focus && selection.getRangeAt?.(0)?.startContainer === leaf;
+    leaf.data = value;
+    if (!held) return;
+    const [base, extent] = keptOffsets(before, value, anchor === leaf ? at : null, focus === leaf ? to : null, startsInside);
+    selection.setBaseAndExtent?.(anchor, base ?? at, focus, extent ?? to);
+}

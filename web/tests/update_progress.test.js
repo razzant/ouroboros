@@ -14,7 +14,8 @@ const CAVEAT_GLYPH = fluentIcon('warning', 16, 'filled');
 const STAGE_GLYPH = fluentIcon('arrow-sync', 16, 'filled');
 const RESTART_GLYPH = fluentIcon('arrow-clockwise', 16, 'regular');
 const UNRESOLVED_GLYPH = fluentIcon('alert', 16, 'filled');
-import { bindUpdateRefreshEvents, checkFailure, updateVerdict } from '../modules/updates.js';
+import { bindUpdateRefreshEvents } from '../modules/update_status.js';
+import { checkFailure, updateVerdict } from '../modules/updates.js';
 import { apiClient } from '../modules/api_client.js';
 
 const VERSION = 'v7.11.1-alpha.0';
@@ -1163,6 +1164,22 @@ test('a check answer delayed in transit cannot erase an attempt or a needed rest
         await settle();
         assert.equal(parts().pill.textContent, 'Resolving update…',
             'the transaction the row read still belongs to its attempt');
+    });
+});
+
+test('an answer carrying the end the executor gave the running attempt is the later reading, though no stamp moved', async () => {
+    // The executor ends an attempt (`active: false` and its result) without a new stamp; the same moment, a further step.
+    const running = { operation_id: 'attempt-same', generation: 'server-a', stage: 'applying', active: true,
+        started_at: '2026-11-21T21:00:00Z', stage_started_at: '2026-11-21T21:00:05Z' };
+    await withIndicator(async ({ parts, show, world }) => {
+        await show({ managed: true, available: false, checked_at: 't0' });
+        parts().check.click();
+        await show({ managed: true, available: false, checked_at: 't0', update_progress: running });
+        assert.equal(parts().pill.textContent, 'Applying update…');
+        world.checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't1',
+            update_progress: { ...running, active: false, result: 'restart_required', restart_required: true } });
+        await settle();
+        assert.equal(parts().pill.textContent, 'Restart needed', 'the end of that moment takes the row from its running stage');
     });
 });
 

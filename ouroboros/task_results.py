@@ -12,6 +12,7 @@ from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.cost_projection import COST_ALIAS_PAIRS, COST_OPENNESS_FIELDS, normalize_task_result_cost_planes
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_store import list_documents, patch_document, read_document
 from ouroboros.utils import utc_now_iso
 # Projection owner retains read custody; this historical import remains compatible.
@@ -167,7 +168,7 @@ def initial_card(row: Dict[str, Any]) -> Dict[str, Any]:
         "metadata", "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")}
     fields["root_task_id"] = resolve_task_lineage(row.get("id"), **lineage)["root_task_id"]
     fields["description"] = row.get("description") or row.get("text") or ""
-    return fields
+    return admitted_opening(row, {}, fields)  # my human's direct turn: its opening ref, read by the wake alone
 
 
 def resolve_ctx_lineage(ctx: Any, task_id: str = "") -> Dict[str, Any]:
@@ -650,15 +651,29 @@ def write_task_result(
             # writes its own finish counts nothing. A row stored before the rule is never rewritten (``memory_reading``).
             from ouroboros.memory_reading import NOTHING
             projected_fields["read_spans"] = dict(NOTHING)
+        renamed = "suggested_name" in projected_fields or bool(projected_fields.get("title"))
         if ((existing.get("wake_summary") or existing.get("suggested_name")) and not projected_fields.get("wake_summary")
+                and not (existing.get("own_time_title") is True and renamed)
                 and (transition.get("terminal") or task_attempt_witness(existing)
                      != task_attempt_witness({**existing, **projected_fields}))):
+            from ouroboros.consciousness_authority import WAKE_CAUSE_OWN_CLOCK, wake_cause
             from ouroboros.task_finalization import wake_cause_title
 
-            title = wake_cause_title(projected_fields.get("metadata", existing.get("metadata")) or {})
+            metadata = projected_fields.get("metadata", existing.get("metadata")) or {}
+            title = wake_cause_title(metadata)
+            own_clock = wake_cause(metadata) == WAKE_CAUSE_OWN_CLOCK
             if title or existing.get("wake_summary"):
-                projected_fields.update(wake_summary=None, fold_read=None,
-                                        suggested_name=title or existing.get("title") or None)
+                projected_fields.update(wake_summary=None, fold_read=None)
+                if not (own_clock and (renamed or existing.get("title"))):
+                    projected_fields["suggested_name"] = title or existing.get("title") or None
+                    # Only a fresh host default has new proof; a same-name legacy row has none.
+                    if own_clock and title and existing.get("suggested_name") != title:
+                        projected_fields["own_time_title"] = True
+        # An identical author title is still a replacement.
+        if existing.get("own_time_title") is True or projected_fields.get("own_time_title") is True:
+            if (projected_fields.get("title", existing.get("title")) or projected_fields.get("wake_summary")
+                    or renamed and projected_fields.get("own_time_title") is not True):
+                projected_fields["own_time_title"] = False
         if "suggested_name" in projected_fields and "model_coined_name" not in projected_fields:
             if existing.get("model_coined_name") and projected_fields["suggested_name"] != existing.get("model_coined_name"):
                 projected_fields["model_coined_name"] = None

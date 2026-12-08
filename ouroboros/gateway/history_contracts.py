@@ -140,6 +140,12 @@ class WorkTitleField(TypedDict, total=False):
     title: str
 
 
+class ActivityRunTitle(TypedDict):
+    text: str
+    task_attempt: int  # the outward census/queue attempt, not an inferred result attempt
+    own_time_title: NotRequired[Literal[True]]  # only this exact text is the host title
+
+
 class CompletionLineFields(TypedDict, total=False):
     """A finished work's closing sentence, live, in history and frozen (``completion_gist``): ``wake_summary`` is its
     first sentence, the words a name is compared with (a Project root's, for its Main portal too); ``wake_line``,
@@ -165,7 +171,10 @@ class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     terminal_time: Dict[str, Any]
     terminal_delivery: Dict[str, Any]
     suggested_name: str
+    own_time_title: bool
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
@@ -318,8 +327,13 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     delegated_runs_unreconciled: List[str]
     peer_letter_card: PeerLetterCardFact  # a letter's card, a progress row of its own (never the task's carrier)
     review_projection: Dict[str, Any]
+    review_overrides: Dict[str, Any]
+    completion_notice: Dict[str, Any]
     suggested_name: str
+    own_time_title: bool
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
