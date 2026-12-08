@@ -94,7 +94,9 @@ class StartOutput:
             self.copier.join(timeout=COPY_SETTLE_SEC)
             data = bytes(self.tail)
             if len(data) >= OUTPUT_TAIL_BYTES:  # the kept tail was cut: its first line is a part of one
-                data = data.partition(b"\n")[2]
+                _part, cut, rest = data.partition(b"\n")
+                if cut and rest.strip():  # ...unless that line is all it holds (one line longer than the tail)
+                    data = rest
             text = data.decode("utf-8", errors="replace")
             if not text.strip():
                 return ""

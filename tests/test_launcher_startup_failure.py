@@ -126,6 +126,15 @@ def test_the_excerpt_is_the_last_lines_and_a_line_the_tail_cut_is_dropped(tmp_pa
     assert sum(len(line) + 1 for line in shown) <= OUTPUT_TAIL_BYTES
 
 
+@pytest.mark.parametrize("ending", [b"", b"\n"], ids=["no-newline", "final-newline"])
+def test_one_line_longer_than_the_kept_tail_shows_its_end(tmp_path, ending):
+    """The kept tail cut inside one last line: dropping that cut line would leave nothing, so its end is shown."""
+    line = b"one-line dump " + b"x" * OUTPUT_TAIL_BYTES + b" end of the line" + ending
+    shown = StartupFailure.of(_start(tmp_path, line), True, "", tmp_path).output
+    assert shown.endswith("x end of the line") and len(shown) <= OUTPUT_TAIL_BYTES
+    assert "one-line dump" not in shown, "only the kept tail: the line's start was never kept"
+
+
 def test_the_output_is_masked_and_the_page_escapes_it(tmp_path):
     start = _start(tmp_path, f"token {SECRET}\n</textarea><script>alert(1)</script>\n".encode())
     failure = StartupFailure.of(start, True, "1.2.3", tmp_path)
