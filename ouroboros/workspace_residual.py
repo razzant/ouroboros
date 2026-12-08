@@ -79,20 +79,6 @@ def _keeps_commits(row: Dict[str, Any], tip: str, base: str) -> Optional[bool]:
     return True if held else None
 
 
-def _confined_workspace_path(root: pathlib.Path, rel: str) -> pathlib.Path:
-    pure = pathlib.PurePosixPath(str(rel))
-    if not str(rel) or pure.is_absolute() or ".." in pure.parts:
-        raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"unconfined workspace relative path: {rel!r}")
-    root_res = root.resolve(strict=False)
-    candidate = root.joinpath(*pure.parts)
-    target = candidate.resolve(strict=False)
-    try:
-        target.relative_to(root_res)
-    except ValueError as exc:
-        raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"path escapes workspace: {rel!r}") from exc
-    return candidate
-
-
 def _container_target(root: pathlib.Path, task_id: str, fallback_key: str) -> Tuple[str, Optional[pathlib.Path]]:
     tid = str(task_id or "").strip()
     if tid:
@@ -252,7 +238,7 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
             return {"remove": True, "keep_branch": False, "reason": "no_unique_work"}
         for rel in unique_paths:
             try:
-                st = _confined_workspace_path(path, rel).lstat()
+                st = (path / rel).lstat()  # the leaf itself: a link is captured as a link, wherever it points
             except FileNotFoundError:
                 continue
             if stat.S_ISDIR(st.st_mode):

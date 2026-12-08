@@ -303,6 +303,24 @@ def test_a_good_capture_lets_text_links_modes_and_an_edited_binary_go(copies):
     assert sw._record_at(handle.path, copies[0]) is None
 
 
+def test_an_untracked_link_pointing_outside_the_copy_is_saved_as_a_link_and_the_copy_goes(copies):
+    """The link is the copy's work, its target is not: the capture records the link itself and the copy is released."""
+    from ouroboros import task_source_store as tss
+
+    handle = _copy(copies)
+    path = Path(handle.path)
+    outside = copies[0].parent / "outside.txt"
+    outside.write_text("not the copy's\n", encoding="utf-8")
+    (path / "away").symlink_to(outside)
+    assert _capture(copies, handle)["status"] == "ready_with_changes"
+    assert _prune(copies)["removed"] == 1 and not path.exists()
+    manifests = [json.loads(tss.get_source_bytes(copies[0], "finished", s["path"]).decode("utf-8"))
+                 for s in tss.list_sources(copies[0], "finished", category="workspace_residual")
+                 if s["path"].endswith("/manifest.json")]
+    assert [m["files"]["away"] for m in manifests] == [{"type": "symlink", "target": str(outside)}]
+    assert outside.read_text(encoding="utf-8") == "not the copy's\n"
+
+
 def _big(size=5 * 1024 * 1024 + 1):
     return (b"long line of generated text\n" * (size // 28 + 1))[:size]
 
