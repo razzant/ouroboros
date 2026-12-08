@@ -155,13 +155,7 @@ CASES = {
                                                                "any_mail": True}}}}, {}, {},
     ),
     # Owner 21.11.2026 («5A»): a queued root says behind which listed work it stands, by that work's name, as the
-    # census reads the queue now (``dispatch_choice.lane_waits``): its Project's lane, or a folder another Project keeps.
-    "queued_behind_project": (
-        [_row("qh", suggested_name="Add Ollama support"), _row("qp", "queued", started_at=90.0)],
-        {"qh": {**_RUNNING, "suggested_name": "Add Ollama support"},
-         "qp": {"suggested_name": "Check CI after the merge",
-                "lane_wait": {"lane": "project", "task_id": "qh", "project_id": "nano"}}}, {}, {},
-    ),
+    # census reads the queue now (``dispatch_choice.lane_waits``): the folder another work keeps (#4538: folders only).
     "queued_behind_folder": (
         [_row("qh", suggested_name="Add Ollama support"), _row("qf", "queued", started_at=90.0)],
         {"qh": {**_RUNNING, "suggested_name": "Add Ollama support"},
@@ -173,11 +167,11 @@ CASES = {
     "queued_behind_retry": (
         [_row("qh-r2", original_task_id="qh", root_task_id="qh"), _row("qr", "queued", started_at=90.0)],
         {"qh-r2": {**_RUNNING, "original_task_id": "qh", "root_task_id": "qh", "suggested_name": "Add Ollama support"},
-         "qr": {"lane_wait": {"lane": "project", "task_id": "qh", "project_id": "nano"}}}, {}, {},
+         "qr": {"lane_wait": {"lane": "folder", "task_id": "qh", "project_id": "nano", "folder": "/work/shared"}}}, {}, {},
     ),
     "queued_behind_derived_name": (
         [_row("qh", suggested_name="Add Ollama support"), _row("qd", "queued", started_at=90.0)],
-        {"qh": _RUNNING, "qd": {"lane_wait": {"lane": "project", "task_id": "qh", "project_id": "nano"}}}, {}, {},
+        {"qh": _RUNNING, "qd": {"lane_wait": {"lane": "folder", "task_id": "qh", "project_id": "nano", "folder": "/work/shared"}}}, {}, {},
     ),
     # Review round 2: a helper queued before its root never names the work; a retry named only by its request is
     # named by its episode's census row.
@@ -186,18 +180,18 @@ CASES = {
          _row("qh-r2", original_task_id="qh", root_task_id="qh"), _row("qs", "queued", started_at=90.0)],
         {"qk": {"parent_task_id": "qh", "root_task_id": "qh", "title": "Scan one file"},
          "qh-r2": {**_RUNNING, "original_task_id": "qh", "root_task_id": "qh", "title": "Build index"},
-         "qs": {"lane_wait": {"lane": "project", "task_id": "qh", "project_id": "nano"}}}, {}, {},
+         "qs": {"lane_wait": {"lane": "folder", "task_id": "qh", "project_id": "nano", "folder": "/work/shared"}}}, {}, {},
     ),
     "queued_behind_request_retry": (
         [_row("qh-r2", original_task_id="qh", root_task_id="qh", suggested_name="Build index from source"),
          _row("qt", "queued", started_at=90.0)],
         {"qh-r2": {**_RUNNING, "original_task_id": "qh", "root_task_id": "qh"},
-         "qt": {"lane_wait": {"lane": "project", "task_id": "qh", "project_id": "nano"}}}, {}, {},
+         "qt": {"lane_wait": {"lane": "folder", "task_id": "qh", "project_id": "nano", "folder": "/work/shared"}}}, {}, {},
     ),
     # The holder the wait names is not a work the list holds: nothing is claimed.
     "queued_behind_unlisted": (
         [_row("qu", "queued", started_at=90.0)],
-        {"qu": {"lane_wait": {"lane": "project", "task_id": "gone", "project_id": "nano"}}}, {}, {},
+        {"qu": {"lane_wait": {"lane": "folder", "task_id": "gone", "project_id": "nano", "folder": "/work/shared"}}}, {}, {},
     ),
     "unknown": ([_row("u", "unknown")], {}, {}, {}),
     "ended_with_runs": ([], {}, {"r": {"task_id": "r", "status": "done", "chat_id": 42}}, {"r": ["run-1", "run-2"]}),

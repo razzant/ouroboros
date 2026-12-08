@@ -2547,176 +2547,6 @@
    "works_complete": true,
    "works_gaps": []
   },
-  "queued_behind_project": {
-   "works": [
-    {
-     "work_id": "qh",
-     "room": 42,
-     "name": "Add Ollama support",
-     "episode": {
-      "task_id": "qh",
-      "live": true
-     },
-     "activity": "working",
-     "transition": "none",
-     "call": "working",
-     "because": [],
-     "tails": [],
-     "live": true,
-     "turn": [],
-     "release": "self",
-     "stop": {},
-     "refusal": {},
-     "members": {
-      "ids": [
-       "qh"
-      ],
-      "states": {
-       "qh": {
-        "activity": "working",
-        "transition": "none",
-        "call": "working",
-        "live": true,
-        "release": "self",
-        "confirmed": true,
-        "turn": [],
-        "because": [],
-        "tails": [],
-        "mark": "moving"
-       }
-      }
-     },
-     "confirmed": true,
-     "mark": "moving",
-     "kind": "task",
-     "project_id": "",
-     "since": 100.0,
-     "controls": [
-      {
-       "action": "wrap_up",
-       "target": "qh"
-      },
-      {
-       "action": "hurry",
-       "target": "qh"
-      },
-      {
-       "action": "pause",
-       "target": "qh"
-      },
-      {
-       "action": "stop",
-       "target": "qh",
-       "scope": "cascade"
-      }
-     ],
-     "convertible_to_project": false
-    },
-    {
-     "work_id": "qp",
-     "room": 42,
-     "name": "Check CI after the merge",
-     "episode": {
-      "task_id": "qp",
-      "live": true
-     },
-     "activity": "queued",
-     "transition": "none",
-     "call": "",
-     "because": [
-      {
-       "code": "queued",
-       "text": "behind “⁨Add Ollama support⁩”",
-       "behind": {
-        "task_id": "qh",
-        "lane": "project",
-        "name": "Add Ollama support"
-       }
-      }
-     ],
-     "tails": [],
-     "live": false,
-     "turn": [],
-     "release": "self",
-     "stop": {},
-     "refusal": {},
-     "members": {
-      "ids": [
-       "qp"
-      ],
-      "states": {
-       "qp": {
-        "activity": "queued",
-        "transition": "none",
-        "call": "",
-        "live": false,
-        "release": "self",
-        "confirmed": true,
-        "turn": [],
-        "because": [
-         {
-          "code": "queued",
-          "text": "behind “⁨Add Ollama support⁩”",
-          "behind": {
-           "task_id": "qh",
-           "lane": "project",
-           "name": "Add Ollama support"
-          }
-         }
-        ],
-        "tails": [],
-        "mark": "still"
-       }
-      }
-     },
-     "confirmed": true,
-     "mark": "still",
-     "kind": "task",
-     "project_id": "",
-     "since": 90.0,
-     "controls": [
-      {
-       "action": "pause",
-       "target": "qp"
-      },
-      {
-       "action": "stop",
-       "target": "qp",
-       "scope": "cascade"
-      }
-     ],
-     "convertible_to_project": false
-    }
-   ],
-   "rooms": {
-    "42": {
-     "activity": "working",
-     "transition": "none",
-     "call": "working",
-     "turn": [],
-     "amber": false,
-     "mark": "moving",
-     "confirmed": true,
-     "works": [
-      "qh",
-      "qp"
-     ]
-    }
-   },
-   "work_summary": {
-    "counts": {
-     "working": 1,
-     "queued": 1,
-     "waiting": 0,
-     "paused": 0,
-     "unknown": 0
-    },
-    "turn": 0,
-    "confirmed": true
-   },
-   "works_complete": true,
-   "works_gaps": []
-  },
   "queued_behind_folder": {
    "works": [
     {
@@ -2976,8 +2806,9 @@
        "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Add Ollama support"
+        "lane": "folder",
+        "name": "Add Ollama support",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -3006,8 +2837,9 @@
           "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Add Ollama support"
+           "lane": "folder",
+           "name": "Add Ollama support",
+           "folder": "/work/shared"
           }
          }
         ],
@@ -3146,8 +2978,9 @@
        "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Add Ollama support"
+        "lane": "folder",
+        "name": "Add Ollama support",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -3176,8 +3009,9 @@
           "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Add Ollama support"
+           "lane": "folder",
+           "name": "Add Ollama support",
+           "folder": "/work/shared"
           }
          }
         ],
@@ -3339,8 +3173,9 @@
        "text": "behind “⁨Build index⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Build index"
+        "lane": "folder",
+        "name": "Build index",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -3369,8 +3204,9 @@
           "text": "behind “⁨Build index⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Build index"
+           "lane": "folder",
+           "name": "Build index",
+           "folder": "/work/shared"
           }
          }
         ],
@@ -3514,8 +3350,9 @@
        "text": "behind “⁨Build index from source⁩”",
        "behind": {
         "task_id": "qh",
-        "lane": "project",
-        "name": "Build index from source"
+        "lane": "folder",
+        "name": "Build index from source",
+        "folder": "/work/shared"
        }
       }
      ],
@@ -3544,8 +3381,9 @@
           "text": "behind “⁨Build index from source⁩”",
           "behind": {
            "task_id": "qh",
-           "lane": "project",
-           "name": "Build index from source"
+           "lane": "folder",
+           "name": "Build index from source",
+           "folder": "/work/shared"
           }
          }
         ],

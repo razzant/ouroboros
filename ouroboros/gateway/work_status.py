@@ -108,7 +108,7 @@ def sleep_reason(sleep: Any, names: Mapping[str, str], **base: Any) -> Dict[str,
     return entry
 
 
-# A queued root another tree keeps out of its Project's or folder's lane now (``dispatch_choice.lane_waits``),
+# A queued root another tree keeps out of its folder's lane now (``dispatch_choice.lane_waits``),
 # said by that work's name. Browser twin: work_status.js reasonText (the web fixture pins both).
 QUEUED_BEHIND = "behind “{name}”"
 
@@ -122,7 +122,7 @@ def queued_reason(wait: Any, names: Mapping[str, str]) -> Dict[str, Any]:
     holder, lane = str(wait.get("task_id") or ""), str(wait.get("lane") or "")
     name = names.get(holder, "") if holder else ""
     if name:
-        folder = str(wait.get("folder") or "") if lane == "folder" else ""
+        folder = str(wait.get("folder") or "")
         entry.update(text=QUEUED_BEHIND.format(name=isolated(name)),
                      behind={"task_id": holder, "lane": lane, "name": name, **({"folder": folder} if folder else {})})
     return entry

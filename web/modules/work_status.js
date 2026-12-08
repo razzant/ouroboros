@@ -305,14 +305,12 @@ export function reasonText(reason) {
     return tr(`work.because.${code}`, text);
 }
 
-/** For a queued work's details: the id of the work it stands behind and the lane the scheduler recorded, its Project
- *  or a folder by its path; '' for any other work or one without a recorded holder. */
+/** For a queued work's details: the id of the work it stands behind and the folder the scheduler recorded, by its
+ *  path (#4538: a lane is a shared folder); '' for any other work or one without a recorded holder. */
 export function behindWords(work = {}) {
     const behind = work?.activity === 'queued' ? list(work.because)[0]?.behind : null;
-    if (!behind?.task_id) return '';
-    const lane = behind.lane === 'folder' && behind.folder ? fmt('the folder {path}', { path: String(behind.folder) })
-        : tr('work.behind.project', 'its Project');
-    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane });
+    if (!behind?.task_id || !behind.folder) return '';
+    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane: fmt('the folder {path}', { path: String(behind.folder) }) });
 }
 
 /** A moment in the viewer's clock (epoch seconds or an ISO instant): its time today, its date as well on another day,
