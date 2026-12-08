@@ -155,9 +155,15 @@ async def retry_presend_async(function, *, check=True):
         episode.close()
 
 
-def _check() -> None:
+def caller_left() -> bool:
+    """The caller a worker thread serves stopped awaiting it: ``_CANCEL``, set on that caller's cancellation by
+    ``presend_off_loop`` and by ``LLMClient.chat_async``'s built-in model worker."""
     cancel = _CANCEL.get()
-    if cancel is not None and cancel.is_set():
+    return cancel is not None and cancel.is_set()
+
+
+def _check() -> None:
+    if caller_left():
         raise asyncio.CancelledError()
     from ouroboros.llm_attempt import require_physical_dispatch_window
 

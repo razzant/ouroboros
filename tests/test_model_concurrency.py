@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import multiprocessing
 import os
 import queue
+import socket
 import threading
 import time
 
@@ -401,7 +403,16 @@ def test_the_same_turn_s_work_after_its_answer_queues_as_background(tmp_path):
 
 
 def test_async_cancellation_has_no_orphan_ticket(monkeypatch, isolated_queue):
+    """An async waiter cancelled in line leaves no ticket; an async sender in line (``limit_physical_send``) does not
+    begin its send before its slot and the checks after it, and sends once admitted."""
+    from ouroboros import llm_attempt
+
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    started = []
+
+    async def send():
+        started.append(len(_records(isolated_queue, "slot")))
 
     async def run():
         async def wait():
@@ -418,6 +429,15 @@ def test_async_cancellation_has_no_orphan_ticket(monkeypatch, isolated_queue):
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert not _records(isolated_queue, "ticket")
+            queued = asyncio.ensure_future(mc.limit_physical_send({**ROUTE, "usage_model": "model"}, send)())
+            for _ in range(100):
+                if _records(isolated_queue, "ticket"):
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.2)  # several of the waiter's polls
+            assert _records(isolated_queue, "ticket") and not started, "the send began before its slot"
+        await queued
+        assert started == [1]  # sent once, holding the slot it waited for
         async with mc.model_call_slot_async("model", route=ROUTE):
             assert len(_records(isolated_queue, "slot")) == 1
     asyncio.run(run())
@@ -618,21 +638,22 @@ def no_controls(monkeypatch):
     ({}, BUILTIN, 1),                                                  # no number chosen: the count takes the one slot
     ({KEY: "", "_model_cap_format": 1}, BUILTIN, 1),
     ({KEY: 3}, BUILTIN, 1),                                            # the 3 an earlier release saved by itself is no choice
-    ({KEY: 2, "_model_cap_format": 1}, BUILTIN, 0),                    # an owner's number keeps the count outside the queue
-    ({KEY: 1, "_model_cap_format": 1}, BUILTIN, 0),
+    ({KEY: 1, "_model_cap_format": 1}, BUILTIN, 1),                    # the owner's one: the same one request at a time
+    ({KEY: 2, "_model_cap_format": 1}, BUILTIN, 0),                    # another number keeps the count outside the queue
     ({KEY: 0, "_model_cap_format": 1}, BUILTIN, 0),                    # zero or less: no queue at all
     ({KEY: -1, "_model_cap_format": 1}, BUILTIN, 0),
     ({}, {"provider": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1", "usage_model": "served"}, 0),  # Ollama
     ({}, {"provider": "openrouter", "base_url": "https://provider.invalid/v1", "usage_model": "model"}, 0),       # cloud API
     ({}, {"provider": "claudexor", "source": "managed", "usage_model": "model"}, 0),                              # the engine's
-], ids=["blank", "blank-marked", "shipped-3", "number-2", "number-1", "zero", "negative", "external-ollama", "cloud-api",
+], ids=["blank", "blank-marked", "shipped-3", "number-1", "number-2", "zero", "negative", "external-ollama", "cloud-api",
         "managed-engine"])
-def test_only_a_blank_limit_queues_the_built_in_servers_count(monkeypatch, isolated_queue, no_controls, document, route,
-                                                              held):
-    """The count (``/extras/measure_chat``) waits on the server's inference lock like a generation. With no number of
-    the owner's it takes the one slot the server computes with, in its waiting and its once-only form alike; an
-    owner's number (zero or less included) and every other route keep it outside the queue, and no slot or ticket
-    outlives it."""
+def test_one_request_at_a_time_queues_the_built_in_servers_count(monkeypatch, isolated_queue, no_controls, document,
+                                                                 route, held):
+    """The count (``/extras/measure_chat``) waits on the server's inference lock like a generation. While the server
+    computes one request at a time (no number of the owner's, or the owner's one) it takes that one slot, in its waiting
+    and its once-only form alike, so it never stands on the lock unseen behind a background generation; any other
+    number (zero or less included) and every other route keep it outside the queue, and no slot or ticket outlives
+    it."""
     from ouroboros.utils import atomic_write_json
 
     monkeypatch.delenv(KEY)
@@ -806,3 +827,1112 @@ def test_a_saved_shipped_three_reads_blank_once_and_the_next_save_ends_it(tmp_pa
     assert stored[KEY] == read and stored[MODEL_CAP_FORMAT_KEY] == 1
     config.save_settings({**config.load_settings(), KEY: 3})  # the owner types 3: from now on it is a choice
     assert config.load_settings()[KEY] == 3 and mc._cap(False) == 3
+
+
+# A background call on a local engine gives its slot to a turn the owner awaits (``_YieldWatch``).
+
+ENGINE = {"provider": "local", "usage_model": "local-model", "base_url": "http://127.0.0.1:8766/v1"}
+
+
+class _FakeCut:
+    """``net_transport.SendCut`` as the queue sees it: ``cut()`` once, remembered."""
+
+    def __init__(self):
+        self.cut_at, self.done = None, threading.Event()
+
+    def cut(self):
+        self.cut_at = self.cut_at or time.monotonic()
+        self.done.set()
+
+
+def _hold(name, cut, entered, release, errors, route=ENGINE):
+    try:
+        with mc.model_call_slot("model", route=route, cut=cut):
+            entered.put(name)
+            release.wait(30)
+    except BaseException as error:  # pragma: no cover - reported to the test
+        errors.append(error)
+
+
+def test_a_background_holder_gives_its_slot_to_a_turn_the_owner_awaits(monkeypatch, isolated_queue):
+    """One slot: a background call holds it with a cut; a call of a turn the owner awaits arrives and waits; the
+    holder's watch cuts its send (the event), and the awaited call takes the slot once the holder lets go."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+    holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
+    holder.start()
+    assert entered.get(timeout=30) == "background"
+    assert not cut.done.wait(0.3)  # alone, the holder keeps its slot
+    owner = threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner-1")
+    owner.start()
+    assert cut.done.wait(10), "the background holder was not cut"
+    assert entered.empty()  # the owner's call waits until the holder lets go of the slot
+    release.set()
+    assert entered.get(timeout=30) == "owner"
+    for thread in (holder, owner):
+        thread.join(30)
+    assert not errors
+
+
+def test_an_awaited_holder_and_a_free_slot_take_no_cut(monkeypatch, isolated_queue):
+    """An awaited holder never yields; with a free slot the owner's call takes it and nothing is cut."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    cuts, entered, release, errors = [_FakeCut(), _FakeCut()], queue.Queue(), threading.Event(), []
+    threads = [threading.Thread(target=_hold, args=(name, cut, entered, release, errors), name=name)
+               for name, cut in (("owner-holder", cuts[0]), ("background", cuts[1]))]
+    for thread in threads:
+        thread.start()
+        entered.get(timeout=30)
+    late = threading.Thread(target=_hold, args=("owner-late", None, entered, release, errors), name="owner-late")
+    late.start()
+    _until(lambda: len(_records(isolated_queue, "ticket")) == 1)  # both slots are held: it waits
+    assert cuts[1].done.wait(10) and not cuts[0].done.is_set()  # the background holder yields, the owner's never
+    release.set()
+    assert entered.get(timeout=30) == "owner-late"
+    for thread in (*threads, late):
+        thread.join(30)
+    assert not errors
+    release.clear()
+    cut = _FakeCut()
+    holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
+    holder.start()
+    entered.get(timeout=30)
+    owner = threading.Thread(target=_hold, args=("owner-free", None, entered, release, errors), name="owner-free")
+    owner.start()
+    assert entered.get(timeout=30) == "owner-free" and not cut.done.wait(0.3)  # a slot was free
+    release.set()
+    for thread in (holder, owner):
+        thread.join(30)
+    assert not errors
+
+
+def test_with_every_slot_held_only_the_latest_started_background_holders_yield(monkeypatch, isolated_queue):
+    """Two slots held by background calls, one owner's call waiting: the one that started last yields."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    first, second, entered, release, errors = _FakeCut(), _FakeCut(), queue.Queue(), threading.Event(), []
+    threads = []
+    for name, cut in (("background-1", first), ("background-2", second)):
+        threads.append(threading.Thread(target=_hold, args=(name, cut, entered, release, errors), name=name))
+        threads[-1].start()
+        assert entered.get(timeout=30) == name
+    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner"))
+    threads[-1].start()
+    assert second.done.wait(10) and not first.done.wait(0.3)
+    release.set()
+    for thread in threads:
+        thread.join(30)
+    assert not errors
+
+
+def test_only_a_holder_that_can_give_way_is_asked_to(monkeypatch, isolated_queue):
+    """Two background holders at a limit of two: an earlier one whose send can be cut, and a later one under one strict
+    send (``transport_custody.single_physical_send``), which is never cut and holds ``.held``. A call of a turn the
+    owner awaits arrives: the one that can give way yields, never the held one, which admission still counts as a
+    holder (the owner's call waits until a slot frees). A ``.held`` left by a process that ended is swept by the next
+    admission as a slot is."""
+    from ouroboros.transport_custody import single_physical_send
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    armed, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+
+    def strict(name):
+        with single_physical_send(lambda _reservation: None):
+            _hold(name, None, entered, release, errors)  # as ``limit_physical_send``: no cut under one strict send
+
+    threads = [threading.Thread(target=_hold, args=("background-armed", armed, entered, release, errors),
+                                name="background-armed"),
+               threading.Thread(target=strict, args=("background-strict",), name="background-strict")]
+    for thread in threads:
+        thread.start()
+        entered.get(timeout=30)
+    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner"))
+    threads[-1].start()
+    assert armed.done.wait(10), "the holder that can give way was not asked to"
+    assert entered.empty() and len(_records(isolated_queue, "ticket")) == 1  # the held slot still counts
+    assert len(_records(isolated_queue, "slot")) == len(_records(isolated_queue, "held")) == 1
+    release.set()
+    for thread in threads:
+        thread.join(30)
+    assert not errors and not _records(isolated_queue, "held")
+    [directory] = (isolated_queue / "state" / "model_concurrency").iterdir()
+    gone = directory / f"{mc._BACKGROUND + 1:020d}-999999-left.held"
+    gone.touch()
+    monkeypatch.setattr(mc.platform_layer, "pid_is_alive", lambda pid: pid != 999999)
+    with mc.model_call_slot("model", route=ENGINE):
+        assert not gone.exists()
+
+
+@pytest.fixture(params=["native", "windows"])
+def cut_path(request, monkeypatch):
+    """Both ways a cut wakes a send's read: ``native`` as this platform does it (on macOS and Linux the shutdown wakes
+    the read), ``windows`` as Windows does it, taken on any platform (``net_transport._WINDOWS_CUT``: a sync read
+    checks its cut between slices, an async connection is closed on its loop) with a shutdown that sends its FIN but
+    wakes no read, as there (``SHUT_WR``). On Windows both are its own path; only Windows CI shows its sockets and its
+    Proactor loop behave so."""
+    from ouroboros import net_transport
+
+    if request.param == "windows":
+        monkeypatch.setattr(net_transport, "_WINDOWS_CUT", True)
+        monkeypatch.setattr(net_transport, "_SHUT_HOW", socket.SHUT_WR)
+    return request.param
+
+
+@contextlib.contextmanager
+def _deaf_server(tls=None):
+    """A loopback server that takes each request (answering one whose path starts ``/answer``, after a pause longer
+    than a read slice, ``net_transport._READ_SLICE_SEC``) and then holds its connection without reading it again until
+    released: its client leaving (a FIN, a close) changes nothing here, so a send it holds ends only by a wake-up on the
+    client's own side, never by the server closing. Yields its base URL and a queue of the paths it holds; on exit it
+    lets them go and stops."""
+    import http.server
+
+    held, release = queue.Queue(), threading.Event()
+
+    class Deaf(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.path.startswith("/answer"):
+                time.sleep(0.2)  # a model's pause before its first token: a slice that times out never ends the read
+                self.send_response(200)
+                self.send_header("content-length", "11")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            held.put(self.path)
+            release.wait(60)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Deaf)
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, name="deaf-server", daemon=True)
+    thread.start()
+    try:
+        yield f"{'https' if tls else 'http'}://127.0.0.1:{server.server_address[1]}", held
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()  # joins every handler
+        thread.join(30)
+
+
+async def _held(held, bound=30):
+    """The next path ``_deaf_server`` holds, awaited without blocking the loop."""
+    until = time.monotonic() + bound
+    while held.empty():
+        assert time.monotonic() < until, "the server never held the request"
+        await asyncio.sleep(0.01)
+    return held.get_nowait()
+
+
+async def _no_task_left(bound=10):
+    """Every other task of this loop has ended, a cut's close on it among them (``net_transport._LOOP_CLOSES``)."""
+    from ouroboros import net_transport
+
+    until = time.monotonic() + bound
+    while asyncio.all_tasks() - {asyncio.current_task()} or net_transport._LOOP_CLOSES:
+        assert time.monotonic() < until, "a task outlived its send"
+        await asyncio.sleep(0.01)
+
+
+def _the_cut_woke(error, cut_path):
+    """``error`` is that of a read its cut woke on this side, a connection closed, never the client's own 30 s
+    timeout a read the cut did not wake would end in; as Windows does it, the cut's own ``httpcore.ReadError``
+    (``net_transport._RecordedStream.read``, or the connection closed on its loop)."""
+    import httpx
+
+    if cut_path == "windows":
+        return type(error) is httpx.ReadError
+    return isinstance(error, (httpx.ReadError, httpx.RemoteProtocolError))
+
+
+def _cut_background(monkeypatch, after_cut, cut_path, route=ENGINE):
+    """A background send on ``route`` blocked waiting for its answer from a loopback server that never notices its
+    client leave (``_deaf_server``), and a send of a turn the owner awaits on the same queue: the holder's cut wakes
+    its read on this side (``net_transport.cuttable_transport``), and ``after_cut`` takes the error that read raised
+    and ends the send. Returns both outcomes (an error as itself) and that error (``woken``)."""
+    import httpx
+
+    from ouroboros import llm_attempt, net_transport
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    results = {}
+    with _deaf_server() as (base, held):
+        def blocked_send():
+            with httpx.Client(transport=net_transport.cuttable_transport(), timeout=30) as client:
+                try:
+                    return client.post(base + "/background", json={})
+                except httpx.TransportError as error:  # the read the cut woke
+                    results["woken"] = error
+                    return after_cut(error)
+
+        def run(name, send):
+            try:
+                results[name] = mc.limit_physical_send(route, send)()
+            except BaseException as error:
+                results[name] = error
+
+        threads = [threading.Thread(target=run, args=("background", blocked_send), name="background")]
+        threads[0].start()
+        try:
+            assert held.get(timeout=30) == "/background"
+            threads.append(threading.Thread(target=run, args=("owner", lambda: "answer"), name="owner"))
+            threads[1].start()
+        finally:
+            for thread in threads:
+                thread.join(60)
+    assert _the_cut_woke(results.get("woken"), cut_path), results
+    return results
+
+
+def _as_it_is(error):
+    raise error
+
+
+def test_a_cut_send_raises_yielded_and_an_awaited_send_is_never_cut(monkeypatch, isolated_queue, cut_path):
+    """Through the physical sender: a background send to the built-in model carries a cut; cut, its error is the typed
+    yield, raised without a cause and naming the connection's error; a send of a turn the owner awaits answers."""
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    results = _cut_background(monkeypatch, _as_it_is, cut_path)
+    assert results["owner"] == "answer"
+    assert isinstance(results["background"], YieldedToOwnerTurn)
+    assert results["background"].__cause__ is None
+    assert results["background"].cut_error == type(results["woken"]).__name__
+
+
+def _cut_where_the_server_ignores_it(base, held, cut_path):
+    """Against ``_deaf_server`` at ``base``, sync and async: a send blocked on its answer ends by its cut with its own
+    error (``_the_cut_woke``: never the client's own 30 s timeout, the server never closing), no task left behind; a
+    send whose cut came before its connection opened ends there, the server holding no request of it (as Windows does
+    it, an async one closed before its request is written: ``httpx.ConnectError``); an answer the server gave and its
+    client read whole stays the answer, and a cut after it severs nothing (its client closed the connection)."""
+    import httpx
+
+    from ouroboros import net_transport
+
+    def post(cut, path, outcome):
+        with net_transport.send_cut_scope(cut):
+            try:
+                with httpx.Client(transport=net_transport.cuttable_transport(), timeout=30) as client:
+                    outcome.append(client.post(base + path, json={}))
+            except httpx.TransportError as error:
+                outcome.append(error)
+
+    cut, outcome = net_transport.SendCut(), []
+    thread = threading.Thread(target=post, args=(cut, "/deaf", outcome), name="deaf-send")
+    thread.start()
+    try:
+        assert held.get(timeout=30) == "/deaf"
+        cut.cut()
+    finally:
+        thread.join(60)
+    assert _the_cut_woke(outcome[0], cut_path) and cut.severed, outcome
+    early, outcome = net_transport.SendCut(), []
+    early.cut()
+    post(early, "/early", outcome)
+    assert isinstance(outcome[0], httpx.TransportError) and early.severed, outcome
+    answered, outcome = net_transport.SendCut(), []
+    post(answered, "/answer", outcome)
+    assert held.get(timeout=30) == "/answer"
+    answered.cut()
+    assert outcome[0].json() == {"ok": True} and not answered.severed, outcome
+
+    async def post_async(cut, path):
+        with net_transport.send_cut_scope(cut):
+            async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
+                return await client.post(base + path, json={})
+
+    async def cut_async():
+        cut = net_transport.SendCut()
+        task = asyncio.ensure_future(post_async(cut, "/deaf-async"))
+        assert await _held(held) == "/deaf-async"
+        cut.cut()
+        with pytest.raises(httpx.TransportError) as woken:
+            await asyncio.wait_for(task, 60)
+        early = net_transport.SendCut()
+        early.cut()
+        with pytest.raises(httpx.TransportError) as stopped:
+            await post_async(early, "/early-async")
+        answered = net_transport.SendCut()
+        reply = await post_async(answered, "/answer-async")
+        assert await _held(held) == "/answer-async"
+        answered.cut()
+        await asyncio.sleep(0)  # a close the cut asked of this loop has run
+        await _no_task_left()
+        return cut, woken.value, early, stopped.value, answered, reply
+
+    cut, woken, early, stopped, answered, reply = asyncio.run(cut_async())
+    assert _the_cut_woke(woken, cut_path) and cut.severed, woken
+    assert early.severed and held.empty(), stopped
+    assert cut_path != "windows" or type(stopped) is httpx.ConnectError, stopped
+    assert reply.json() == {"ok": True} and not answered.severed
+
+
+def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_connected(cut_path):
+    """``net_transport.cuttable_transport``: a request blocked waiting for its answer on a loopback server is cut at
+    once and the server sees its client leave; a cut made before the connection opens stops it there; with no cut
+    bound the request answers. Sync and async alike. The cut comes once the server holds the request: one made
+    between the connection opening and the request being written ends it before the server reads a request line, and
+    ``http.server`` closes such a connection without a handler (a loaded machine can pause the sender just there).
+    A server that never notices its client leave changes nothing: the cut wakes the read on this side
+    (``_cut_where_the_server_ignores_it``), both as this platform cuts and as Windows does (``cut_path``)."""
+    import http.server
+    import json as _json
+    import socket as _socket
+
+    import httpx
+
+    from ouroboros import net_transport
+
+    seen, holding = [], threading.Event()
+
+    class Holding(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.path != "/quick":
+                holding.set()  # the request is in: its client waits for the answer
+            started, gone = time.monotonic(), None
+            self.connection.settimeout(0.05)
+            while time.monotonic() - started < (0.0 if self.path == "/quick" else 10.0):
+                try:
+                    if self.connection.recv(1, _socket.MSG_PEEK) == b"":
+                        gone = time.monotonic() - started
+                        break
+                except _socket.timeout:
+                    pass
+                except OSError:
+                    gone = time.monotonic() - started
+                    break
+            seen.append((self.path, gone))
+            if gone is None:
+                body = _json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Holding)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        def post(path, cut, outcome):
+            with net_transport.send_cut_scope(cut):
+                try:
+                    with httpx.Client(transport=net_transport.cuttable_transport(), timeout=30) as client:
+                        outcome.append(client.post(base + path, json={}).json())
+                except httpx.TransportError as error:
+                    outcome.append(error)
+
+        cut, outcome = net_transport.SendCut(), []
+        thread = threading.Thread(target=post, args=("/hold", cut, outcome))
+        thread.start()
+        assert holding.wait(30)
+        assert len(cut._sockets) == 1  # its one connection, recorded where it opened
+        cut.cut()
+        thread.join(10)
+        assert isinstance(outcome[0], httpx.TransportError)
+        _until(lambda: any(path == "/hold" for path, _ in seen))
+        assert [gone for path, gone in seen if path == "/hold"][0] is not None
+        early, outcome = net_transport.SendCut(), []
+        early.cut()
+        post("/early", early, outcome)
+        assert isinstance(outcome[0], httpx.TransportError)
+        outcome = []
+        post("/quick", None, outcome)
+        assert outcome == [{"ok": True}]
+
+        async def async_post(cut):
+            with net_transport.send_cut_scope(cut):
+                async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
+                    return await client.post(base + "/async", json={})
+
+        async def cut_later(cut):
+            task = asyncio.ensure_future(async_post(cut))
+            until = time.monotonic() + 30
+            while not holding.is_set() and time.monotonic() < until:
+                await asyncio.sleep(0.01)
+            assert holding.is_set() and len(cut._sockets) == 1
+            cut.cut()
+            with pytest.raises(httpx.TransportError):
+                await asyncio.wait_for(task, 10)
+
+        holding.clear()
+        asyncio.run(cut_later(net_transport.SendCut()))
+        _until(lambda: any(path == "/async" for path, _ in seen))
+        assert [gone for path, gone in seen if path == "/async"][0] is not None
+    finally:
+        server.shutdown()
+    with _deaf_server() as (deaf, held):
+        _cut_where_the_server_ignores_it(deaf, held, cut_path)
+
+
+def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path, cut_path):
+    """An own server on HTTPS: TLS moves the connection's descriptor into a new socket object, so the socket recorded
+    where the connection opened shuts nothing; the one the TLS stream reads is recorded too (``net_transport.
+    _RecordedStream``), and a request blocked on its answer is cut at once, the server seeing its client leave. Sync and
+    async alike, on a throwaway certificate the client trusts for this test only; against a server that never notices
+    its client leave too (``_cut_where_the_server_ignores_it``), as this platform cuts and as Windows does."""
+    import http.server
+    import socket as _socket
+    import ssl
+
+    import httpx
+
+    from ouroboros import net_transport
+    from tests._throwaway_ca import throwaway_ca
+
+    ca_pem, cert_pem, key_pem = throwaway_ca(tmp_path)
+    monkeypatch.setattr(net_transport, "verify_kwargs", lambda: {"verify": ssl.create_default_context(cafile=str(ca_pem))})
+    holding, seen = threading.Event(), []
+
+    class Holding(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            holding.set()
+            started, gone = time.monotonic(), None
+            self.connection.settimeout(0.05)
+            while gone is None and time.monotonic() - started < 10:
+                try:
+                    if self.connection.recv(1) == b"":
+                        gone = time.monotonic() - started
+                except _socket.timeout:
+                    continue
+                except OSError:  # an SSL read of a connection its client shut
+                    gone = time.monotonic() - started
+            seen.append(gone)
+
+        def log_message(self, *args):
+            pass
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_pem), str(key_pem))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Holding)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"https://127.0.0.1:{server.server_address[1]}/hold"
+    try:
+        def post(cut, outcome):
+            with net_transport.send_cut_scope(cut):
+                try:
+                    with httpx.Client(transport=net_transport.cuttable_transport(), timeout=30) as client:
+                        outcome.append(client.post(url, json={}))
+                except httpx.TransportError as error:
+                    outcome.append(error)
+
+        cut, outcome = net_transport.SendCut(), []
+        thread = threading.Thread(target=post, args=(cut, outcome))
+        thread.start()
+        assert holding.wait(10)
+        cut.cut()
+        thread.join(10)
+        assert outcome and isinstance(outcome[0], httpx.TransportError) and cut.severed
+        _until(lambda: seen, timeout=10)
+        assert seen[0] is not None
+
+        async def cut_later(cut):
+            async def post_async():
+                with net_transport.send_cut_scope(cut):
+                    async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
+                        return await client.post(url, json={})
+
+            task = asyncio.ensure_future(post_async())
+            while not holding.is_set():
+                await asyncio.sleep(0.01)
+            cut.cut()
+            with pytest.raises(httpx.TransportError):
+                await asyncio.wait_for(task, 10)
+
+        holding.clear()
+        asyncio.run(cut_later(net_transport.SendCut()))
+        _until(lambda: len(seen) == 2, timeout=10)
+        assert seen[1] is not None
+    finally:
+        server.shutdown()
+        server.server_close()
+    with _deaf_server(context) as (deaf, held):
+        _cut_where_the_server_ignores_it(deaf, held, cut_path)
+
+
+def test_a_reply_that_arrived_stays_and_only_an_exception_becomes_the_yield(monkeypatch, isolated_queue, cut_path):
+    """A send whose reply came back while its connection was shut returns that reply, never a yield; a cut send
+    ending with a cancellation or an exit (no ``Exception``) keeps it: those have their own paths."""
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    assert _cut_background(monkeypatch, lambda _error: "late answer", cut_path)["background"] == "late answer"
+    for ending in (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+        def end(_error, ending=ending):
+            raise ending()
+
+        outcome = _cut_background(monkeypatch, end, cut_path)["background"]
+        assert type(outcome) is ending and not isinstance(outcome, YieldedToOwnerTurn)
+
+
+def test_a_stream_cut_after_its_first_token_yields_a_known_end(monkeypatch, isolated_queue, cut_path):
+    """Main and consciousness stream from the person's own server too: a stream cut after its first token raises the
+    stream's own unknown-outcome error. The yield carries none of it (no cause), so the chain reads no unknown
+    outcome and a settled capture's end is known: the request may go again and its record is settled."""
+    from types import SimpleNamespace
+
+    from ouroboros.llm_stream import IncompleteProviderStream
+    from ouroboros.transport_custody import (
+        YieldedToOwnerTurn, attempt_end_known, outcome_unknown_on_chain, stream_incomplete_on_chain)
+
+    def cut_stream(_error):
+        error = IncompleteProviderStream("the stream ended after its first token")
+        error.stream_receipt = {"model_output_received": True}
+        raise error
+
+    yielded = _cut_background(monkeypatch, cut_stream, cut_path)["background"]
+    assert isinstance(yielded, YieldedToOwnerTurn) and yielded.cut_error == "IncompleteProviderStream"
+    assert yielded.__cause__ is None and not stream_incomplete_on_chain(yielded)
+    assert outcome_unknown_on_chain(yielded) is False
+    assert attempt_end_known(SimpleNamespace(state="settled", provider_status_code=None), yielded) is True
+    raised = IncompleteProviderStream("the same error as a cause")
+    raised.stream_receipt = {"model_output_received": True}
+    chained = YieldedToOwnerTurn("chained")
+    chained.__cause__ = raised  # why ``from None``: as a cause it would read as an unknown outcome
+    assert outcome_unknown_on_chain(chained) is True
+
+
+def test_one_strict_send_is_never_cut_and_a_send_no_cut_reached_keeps_its_error(monkeypatch, isolated_queue):
+    """Under one strict send (``single_physical_send``: Resume, a timeout repeat) no cut is armed, so nothing makes
+    its send go twice. A send whose client recorded no connection (a client built without ``cuttable_transport``)
+    is not reached by a cut, and its own error stays its own."""
+    from ouroboros import llm_attempt, net_transport
+    from ouroboros.transport_custody import single_physical_send
+
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    seen = {}
+
+    def send():
+        seen["cut"] = net_transport._SEND_CUT.get()
+        return "answer"
+
+    with single_physical_send(lambda reservation: None):
+        assert mc.limit_physical_send(ENGINE, send)() == "answer"
+    assert seen["cut"] is None
+    cut = net_transport.SendCut()
+    cut.cut()
+    assert not cut.severed and mc._yielded(cut, ConnectionError("its own")).__class__ is ConnectionError
+    near, far = __import__("socket").socketpair()
+    try:
+        cut.record(near)  # a connection opened after the cut is shut at once: the send's error is the cut's
+        error = ConnectionError("cut")
+        error._physical_timing = {"attempt_id": "a1", "duration_ms": 1234}  # its dispatch's own time, for the record
+        yielded = mc._yielded(cut, error)
+        assert cut.severed and type(yielded).__name__ == "YieldedToOwnerTurn"
+        assert yielded._physical_timing is error._physical_timing and yielded.cut_error == "ConnectionError"
+    finally:
+        near.close()
+        far.close()
+
+
+def test_a_cut_after_the_connection_closed_severs_nothing_and_an_answer_stays_its_own():
+    """Review r6 (Б2): ``SendCut.severed`` says the cut shut a live connection of this send. One its client already
+    closed (a refusal or an answer read whole) is no cut, recorded before the cut or after it, and the send's error
+    stays its own. Whatever the cut reached, an answer the server gave (a status it sent back, a stream's error frame,
+    complete wire judged unusable) is never rewritten as the yield; a broken connection is."""
+    import socket
+
+    import httpx
+    import openai
+
+    from ouroboros import net_transport
+    from ouroboros.llm_stream import ProviderStreamError, RejectedProviderStream
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    request = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
+    refusal = httpx.HTTPStatusError("400", request=request, response=httpx.Response(400, request=request))
+    closed = net_transport.SendCut()
+    for when in ("before", "after"):
+        near, far = socket.socketpair()
+        near.close()
+        far.close()
+        if when == "after":
+            closed.cut()
+        closed.record(near)
+    closed.cut()
+    assert not closed.severed and mc._yielded(closed, refusal) is refusal
+    live, (near, far) = net_transport.SendCut(), socket.socketpair()
+    try:
+        live.record(near)
+        live.cut()
+        assert live.severed
+        answers = (refusal, openai.BadRequestError("400", response=httpx.Response(400, request=request), body=None),
+                   ProviderStreamError({"error": {"code": 400, "message": "too long"}}),
+                   ProviderStreamError({"error": {"message": "overloaded"}}), RejectedProviderStream("no usable body"))
+        assert [mc._yielded(live, answer) is answer for answer in answers] == [True] * len(answers)
+        assert isinstance(mc._yielded(live, httpx.ReadError("shut", request=request)), YieldedToOwnerTurn)
+    finally:
+        near.close()
+        far.close()
+
+
+def test_a_windows_read_returns_what_arrives_and_only_a_slice_after_the_cut_ends_it(monkeypatch):
+    """``net_transport._RecordedStream.read`` as Windows reads (``_WINDOWS_CUT``), in slices: what arrives returns as
+    it is, after the cut too; slices that timed out before the cut never end the read, one after it ends it as the
+    cut's ``ReadError``, and the caller's own timeout as ``ReadTimeout``; a read that does not wait, and every read
+    elsewhere, is the stream's own. The async wrapper reads with its stream's own ``read`` (a sliced sync one would
+    hand back a coroutine with one slice for its timeout)."""
+    import httpcore
+
+    from ouroboros import net_transport
+
+    class Inner:
+        def __init__(self, timeouts):
+            self.timeouts, self.calls = timeouts, []
+
+        def read(self, max_bytes, timeout=None):
+            self.calls.append(timeout)
+            if len(self.calls) > self.timeouts:
+                return b"answer"
+            time.sleep(timeout)
+            raise httpcore.ReadTimeout("timed out")
+
+    def read(inner, cut, timeout=30):
+        return net_transport._RecordedStream(inner, cut).read(10, timeout=timeout)
+
+    severed, (near, far) = net_transport.SendCut(), socket.socketpair()
+    try:
+        severed.record(near)
+        severed.cut()
+        assert severed.severed
+        monkeypatch.setattr(net_transport, "_WINDOWS_CUT", True)
+        waiting = Inner(3)
+        assert read(waiting, net_transport.SendCut()) == b"answer" and len(waiting.calls) == 4
+        assert max(waiting.calls) <= net_transport._READ_SLICE_SEC
+        assert read(Inner(0), severed) == b"answer"
+        with pytest.raises(httpcore.ReadError, match="connection cut"):
+            read(Inner(10**6), severed)
+        with pytest.raises(httpcore.ReadTimeout):
+            read(Inner(10**6), net_transport.SendCut(), timeout=0.12)
+        for timeout, windows in ((0, True), (30, False)):
+            monkeypatch.setattr(net_transport, "_WINDOWS_CUT", windows)
+            whole = Inner(0)
+            assert read(whole, severed, timeout) == b"answer" and whole.calls == [timeout]
+    finally:
+        near.close()
+        far.close()
+    inner = Inner(0)
+    assert net_transport._RecordedAsyncStream(inner, severed).read == inner.read
+
+
+def test_a_cut_keeps_a_tls_record_that_arrived_readable(tmp_path, monkeypatch):
+    """``net_transport._shut`` shuts an ``ssl.SSLSocket`` through ``socket.socket``: the shutdown ``SSLSocket`` adds
+    drops its SSL object, after which its read takes the raw socket and returns TLS records as plain bytes. Shut as on
+    Windows (its FIN only, ``SHUT_WR``, so what arrived stays in the socket), a reply that arrived before the cut still
+    reads as the reply."""
+    import select
+    import ssl
+
+    from ouroboros import net_transport
+    from tests._throwaway_ca import throwaway_ca
+
+    ca_pem, cert_pem, key_pem = throwaway_ca(tmp_path)
+    serving = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    serving.load_cert_chain(str(cert_pem), str(key_pem))
+    monkeypatch.setattr(net_transport, "_SHUT_HOW", socket.SHUT_WR)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        accepted = []
+        server = threading.Thread(target=lambda: accepted.append(
+            serving.wrap_socket(listener.accept()[0], server_side=True)), name="tls-accept")
+        server.start()
+        client = ssl.create_default_context(cafile=str(ca_pem)).wrap_socket(
+            socket.create_connection(listener.getsockname(), timeout=30), server_hostname="127.0.0.1")
+        server.join(30)
+        try:
+            accepted[0].sendall(b"reply")
+            assert select.select([client], [], [], 30)[0]
+            cut = net_transport.SendCut()
+            cut.record(client)
+            cut.cut()
+            assert cut.severed and client.recv(5) == b"reply"
+        finally:
+            client.close()
+            for sock in accepted:
+                sock.close()
+
+
+def test_an_async_background_send_yields_and_an_outside_cancellation_stays_one(monkeypatch, isolated_queue, cut_path):
+    """``dispatch_async``: the same cut, made from the holder's watch thread, wakes the event-loop read of a request a
+    loopback server holds without ever noticing its client leave (``_deaf_server``), and the send raises the yield with
+    no task left behind; a task cancelled from outside while it holds the slot ends cancelled, never as a yield."""
+    import httpx
+
+    from ouroboros import llm_attempt, net_transport
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    results = {}
+    with _deaf_server() as (base, held):
+        async def blocked_send():
+            async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
+                try:
+                    return await client.post(base + "/background", json={})
+                except httpx.TransportError as error:  # the read the cut woke
+                    results["woken"] = error
+                    raise
+
+        async def background_send():
+            try:
+                return await mc.limit_physical_send(ENGINE, blocked_send)()
+            finally:
+                await _no_task_left()
+
+        def background():
+            try:
+                results["background"] = asyncio.run(background_send())
+            except BaseException as error:
+                results["background"] = error
+
+        threads = [threading.Thread(target=background, name="background")]
+        threads[0].start()
+        try:
+            assert held.get(timeout=30) == "/background"
+            threads.append(threading.Thread(
+                target=lambda: results.setdefault("owner", mc.limit_physical_send(ENGINE, lambda: "answer")()),
+                name="owner"))
+            threads[1].start()
+        finally:
+            for thread in threads:
+                thread.join(60)
+        assert results["owner"] == "answer" and isinstance(results["background"], YieldedToOwnerTurn), results
+        assert _the_cut_woke(results["woken"], cut_path), results
+
+        async def cancelled():
+            task = asyncio.ensure_future(mc.limit_physical_send(ENGINE, blocked_send)())
+            assert await _held(held) == "/background"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(cancelled())
+    assert not _records(isolated_queue, "slot") + _records(isolated_queue, "ticket")
+
+
+def test_after_the_cap_is_lowered_every_background_holder_the_owners_call_needs_yields(monkeypatch, isolated_queue):
+    """Two background calls hold two slots, the owner lowers the limit to one, and a call of a turn the owner awaits
+    arrives: it needs both slots given up (``live slots + waiting awaited calls - cap``), so both yield at once."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    cuts, entered, release, errors = [_FakeCut(), _FakeCut()], queue.Queue(), threading.Event(), []
+    threads = []
+    for index, cut in enumerate(cuts):
+        threads.append(threading.Thread(target=_hold, args=(f"background-{index}", cut, entered, release, errors),
+                                        name=f"background-{index}"))
+        threads[-1].start()
+        assert entered.get(timeout=30) == f"background-{index}"
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner"))
+    threads[-1].start()
+    assert all(cut.done.wait(10) for cut in cuts)
+    release.set()
+    assert entered.get(timeout=30) == "owner"
+    for thread in threads:
+        thread.join(30)
+    assert not errors
+
+
+def test_an_awaited_ticket_whose_process_ended_cuts_no_one(monkeypatch, isolated_queue):
+    """The ticket of an owner's call whose process died (a crashed worker) is no waiting call: the background holder
+    keeps its slot, and the next admission sweeps the file."""
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+    holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
+    holder.start()
+    assert entered.get(timeout=30) == "background"
+    ended = subprocess.Popen([sys.executable, "-c", "pass"])
+    ended.wait(30)
+    directory = _records(isolated_queue, "slot")[0].parent
+    (directory / f"{1:020d}-{ended.pid}-{'0' * 32}.ticket").touch()
+    assert not cut.done.wait(0.5)
+    release.set()
+    holder.join(30)
+    assert not errors
+
+
+def _awaited_worker(root, entered, release):
+    from ouroboros import config
+    config.SETTINGS_PATH = root / "settings.json"
+    os.environ["OUROBOROS_DATA_DIR"] = str(root)
+    os.environ["OUROBOROS_MODEL_MAX_CONCURRENCY"] = ""
+    mc._owner_awaits = lambda: True  # a call of a turn the owner awaits, in its own process
+    with mc.model_call_slot("local-model", True, route=ENGINE):
+        entered.put("owner")
+        assert release.wait(60), "parent did not release owned child"
+
+
+def test_a_call_the_owner_awaits_in_another_process_takes_the_slot_from_a_background_holder(isolated_queue,
+                                                                                            monkeypatch, processes):
+    """No number chosen: the built-in model computes one request at a time. A background call of this process holds
+    its slot; a call of a turn the owner awaits from another process waits in the same queue (the server's address
+    names it), the holder is cut, and the owner's call takes the slot once the holder lets go."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
+    ctx, _start = processes
+    cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+    holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
+    holder.start()
+    assert entered.get(timeout=30) == "background"
+    child_entered, child_release = ctx.Queue(), ctx.Event()
+    child = ctx.Process(target=_awaited_worker, args=(isolated_queue, child_entered, child_release))
+    child.start()
+    try:
+        assert cut.done.wait(30), "the background holder was not cut"
+        with pytest.raises(queue.Empty):
+            child_entered.get(timeout=0.3)  # it waits until the holder lets go
+        release.set()
+        holder.join(30)
+        assert child_entered.get(timeout=30) == "owner"
+    finally:
+        child_release.set()
+        child.join(30)
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+    assert not errors and child.exitcode == 0
+
+
+def _before(model, route):
+    """The queue's name of a route before local engines had their own: every route that is none keeps it."""
+    import hashlib
+    import json
+
+    endpoint = str(route.get("base_url") or "").strip().rstrip("/")
+    account = {key: str(route.get(key) or "") for key in ("api_key", "user", "password", "credential_profile_id")}
+    identity = [str(route.get("provider") or "unknown"), str(route.get("source") or ""), endpoint, account, model]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def test_a_local_engines_queue_is_its_servers_and_every_other_route_keeps_its_own():
+    """A local engine's queue is named by its server alone: ``/v1`` and the native path, its loopback names, its
+    models and credentials are one queue; another port is another. The built-in model's send and count meet there.
+    Every other route, an unstated private gateway and Claudexor included, keeps its name byte for byte."""
+    def engine(base, model="qwen", key="k"):
+        return mc._route_digest(model, False, {"provider": "openai-compatible", "base_url": base, "api_key": key}, True)
+
+    one = engine("http://127.0.0.1:11434/v1")
+    assert one == engine("http://localhost:11434") == engine("http://[::1]:11434/v1/", model="other", key="other")
+    assert one != engine("http://127.0.0.1:11435/v1") and one != engine("http://192.168.1.30:11434/v1")
+    assert mc._route_digest("local-model", True, mc.built_in_route(8766)) == engine("http://localhost:8766/v1")
+    assert mc._route_digest("local-model", True, None) == mc._route_digest("x", True, mc.built_in_route())
+    for route in (ROUTE, {"provider": "openai-compatible", "base_url": "http://10.0.0.5:4000/v1", "api_key": "k"},
+                  {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "api_key": "k"},
+                  {"provider": "claudexor", "base_url": "", "credential_profile_id": "p"}):
+        assert mc._route_digest("m", False, route) == _before("m", route)
+
+
+def _stated_route(tmp_path, base, model="qwen", **more):
+    route = {"provider": "openai-compatible", "base_url": base, "api_key": "k", "resolved_model": model,
+             "usage_model": f"openai-compatible::{model}",
+             "capability_route": {"provider": "openai-compatible", "model": f"openai-compatible::{model}",
+                                  "base_url": base, "dispatch_base_url": base}}
+    return {**route, **more}
+
+
+def _window_stated(tmp_path, route):
+    """The server's own window for ``route``, as a window read records it (``server_metadata``)."""
+    from ouroboros import capability_evidence as ce
+
+    identity = route["capability_route"]
+    fp = ce.route_fingerprint(provider=identity["provider"], model=identity["model"], base_url=identity["base_url"])
+    ce._store_evidence(tmp_path, "probes", fp, ce.CapabilityEvidence(
+        80000, ce.STATUS_CONFIRMED, ce.SOURCE_SERVER_METADATA, fp, identity["model"], identity["provider"],
+        ts=ce.utc_now_iso()).to_json())
+
+
+def test_a_local_engine_is_one_that_stated_itself_and_native_ollama_by_its_own_record(monkeypatch, tmp_path):
+    """``model_concurrency.stated_local_engine``, read from records alone: the built-in model; a private compatible server
+    by its own window or by the program its last check named; native Ollama by its record of the model alone, so an
+    unloaded model (no window) is one and a cloud model (with a window) is none. A gateway that stated nothing, a
+    public API and an unreadable record are none."""
+    from ouroboros import capability_evidence as ce, llm_ollama_guard
+    from ouroboros.llm_ollama_policy import native_target_key
+    from ouroboros.model_concurrency import stated_local_engine
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    assert stated_local_engine({"provider": "local"}) and not stated_local_engine(None)
+    assert not stated_local_engine({"provider": "openai", "base_url": "https://api.openai.com/v1", "api_key": "k"})
+    gateway = _stated_route(tmp_path, "http://192.168.1.30:4000/v1")
+    assert not stated_local_engine(gateway)
+    windowed = _stated_route(tmp_path, "http://192.168.1.31:8080/v1")
+    _window_stated(tmp_path, windowed)
+    assert stated_local_engine(windowed) and not stated_local_engine(gateway)
+    named = _stated_route(tmp_path, "http://127.0.0.1:1234/v1", connection="studio")
+    llm_ollama_guard.note_check(named, "LM Studio")  # its last check before a send named it: a first cold call
+    assert stated_local_engine(named)
+    llm_ollama_guard.note_check(named, llm_ollama_guard.UNIDENTIFIED)
+    assert not stated_local_engine(named)
+    unloaded = _stated_route(tmp_path, "http://127.0.0.1:11434", model="qwen3.5:9b")
+    ce._store_evidence(tmp_path, "native_protocols", native_target_key(unloaded),
+                       {"protocol": "ollama", "version": "0.40.16", "local_model": True})
+    assert stated_local_engine(unloaded)  # no window: the model is not loaded now
+    cloud = _stated_route(tmp_path, "http://127.0.0.1:11434", model="gpt-oss:120b-cloud")
+    ce._store_evidence(tmp_path, "native_protocols", native_target_key(cloud),
+                       {"protocol": "ollama", "version": "0.40.16", "local_model": False})
+    _window_stated(tmp_path, cloud)
+    assert not stated_local_engine(cloud)  # a window stated for a cloud model makes it no local engine
+    older = _stated_route(tmp_path, "http://127.0.0.1:11434", model="llama3:8b")
+    ce._store_evidence(tmp_path, "native_protocols", native_target_key(older), {"protocol": "ollama", "version": "0.40.16"})
+    _window_stated(tmp_path, older)
+    assert not stated_local_engine(older)  # a record kept before the fact: none until /api/show is read again
+    assert stated_local_engine({**older, "ollama_record": {"protocol": "ollama", "local_model": True}})  # the send's own
+    monkeypatch.setattr(ce, "_read", lambda root: (_ for _ in ()).throw(OSError("unreadable")))
+    assert not stated_local_engine(unloaded)
+
+
+def test_an_unloaded_native_ollama_model_queues_and_yields_and_a_cloud_one_does_not(monkeypatch, isolated_queue):
+    """No number chosen. Native Ollama whose record says its model runs here, unloaded or not: one request at a time,
+    and a background call yields to the owner's. A cloud model on the same server: no queue, nothing to yield."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    local = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:11434", "api_key": "k",
+             "resolved_model": "qwen3.5:9b", "ollama_record": {"protocol": "ollama", "local_model": True}}
+    cloud = {**local, "resolved_model": "gpt-oss:120b-cloud", "ollama_record": {"protocol": "ollama", "local_model": False}}
+    cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+    holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors, local), name="background")
+    holder.start()
+    assert entered.get(timeout=30) == "background" and len(_records(isolated_queue, "slot")) == 1
+    owner = threading.Thread(target=_hold, args=("owner", None, entered, release, errors, local), name="owner-1")
+    owner.start()
+    assert cut.done.wait(10), "the background holder was not cut"
+    release.set()
+    assert entered.get(timeout=30) == "owner"
+    for thread in (holder, owner):
+        thread.join(30)
+    assert not errors
+    other = _FakeCut()
+    with mc.model_call_slot("gpt-oss", route=cloud, cut=other) as queued:
+        assert queued is None and not _records(isolated_queue, "slot")  # outside any queue: as before
+    assert not other.done.is_set()
+
+
+def test_the_default_limit_is_one_for_a_local_engine_and_none_elsewhere_unless_chosen(monkeypatch, isolated_queue):
+    """Not chosen: one request at a time on a local engine, no limit on any other route; the owner's number holds
+    everywhere, 0 or less turning the queue (and with it every yield) off on the built-in model too."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
+    assert (mc._cap(True), mc._cap(False), mc.enabled(True), mc.enabled(False)) == (1, 0, True, False)
+    with mc.model_call_slot("model", route=ENGINE):
+        assert len(_records(isolated_queue, "slot")) == 1
+    with mc.model_call_slot("model", route=ROUTE):
+        assert not _records(isolated_queue, "slot")
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "0")
+    assert (mc._cap(True), mc._cap(False)) == (0, 0)
+    with mc.model_call_slot("model", route=ENGINE) as queued:
+        assert queued is None and not _records(isolated_queue, "slot")
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
+    assert (mc._cap(True), mc._cap(False)) == (2, 2)
+
+
+def _two_sends(route, root):
+    """Two background sends on ``route``, the first holding its send until the second has either answered or waits in
+    line behind it. Returns whether the second was held there and the cut each send was bound to."""
+    from ouroboros import net_transport
+
+    holding, release, cuts = threading.Event(), threading.Event(), {}
+
+    def send(name):
+        def body():
+            cuts[name] = net_transport._SEND_CUT.get()
+            if name == "first":
+                holding.set()
+                release.wait(30)
+            return name
+        return body
+
+    first = threading.Thread(target=mc.limit_physical_send(route, send("first")), name="background-first")
+    first.start()
+    second = None
+    try:
+        assert holding.wait(30)
+        second = threading.Thread(target=mc.limit_physical_send(route, send("second")), name="background-second")
+        second.start()
+        _until(lambda: not second.is_alive() or _records(root, "ticket"))
+        return second.is_alive(), cuts
+    finally:
+        release.set()
+        for thread in (first, second):
+            if thread is not None:
+                thread.join(30)
+
+
+@pytest.mark.parametrize("base_url, proxied, recorded, worker, engine", [
+    ("http://192.168.1.50:8080/v1", True, None, False, False),
+    ("http://192.168.1.50:8080/v1", False, None, False, True),
+    ("http://127.0.0.1:8080/v1", True, None, False, True),
+    ("http://192.168.1.50:11434", True, True, False, True),
+    ("http://192.168.1.50:11434", True, False, False, False),
+    ("http://192.168.1.50:8080/v1", True, None, True, True),
+], ids=["lan-proxied", "lan-direct", "loopback-proxied", "ollama-no-proxy", "ollama-proxied", "no-proxy-worker"])
+def test_a_stated_engine_queues_and_is_cut_only_where_this_process_reaches_it_directly(
+        monkeypatch, isolated_queue, base_url, proxied, recorded, worker, engine):
+    """Fable Н1: an own server that stated itself a local engine but that this process reaches only through a
+    configured proxy gets the plain client, whose sends record no connection and cannot be cut; there a blank limit
+    keeps no queue, as before the queue (a second send is not held, no cut is bound), and a chosen number queues it
+    per model, uncut, as before. Reached directly (no proxy, a loopback address, or the send's own no-proxy setting:
+    the one its check recorded on the target, else this process's) it is queued and cut. The queue and both client
+    choices read one fact (``net_transport.reaches_directly``); the built-in model stays an engine."""
+    from ouroboros import llm_attempt, llm_ollama, net_transport, utils
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: proxied)
+    monkeypatch.setattr(utils, "transport_no_proxy", lambda: worker)
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    route = {"provider": "openai-compatible", "base_url": base_url, "api_key": "k",
+             "usage_model": "openai-compatible::m",
+             "ollama_record": {"protocol": "ollama", "local_model": True}}  # stated itself a local engine
+    if recorded is not None:
+        route["ollama_probe_no_proxy"] = recorded  # as its check before the send records it (``llm_ollama._gate``)
+    no_proxy = worker if recorded is None else recorded  # the send's own, as ``llm.chat`` passes it on
+
+    def recording(transport):
+        return isinstance(getattr(getattr(transport, "_pool", None), "_network_backend", None),
+                          net_transport._RecordingBackend)
+
+    assert mc.stated_local_engine(route) and mc._local_engine(False, route) is engine
+    assert mc._local_engine(False, {"provider": "local"}) and mc._local_engine(True, None)
+    assert recording(llm_ollama._client_options(route, no_proxy, 2.0).get("transport")) is engine
+    client = net_transport.make_no_proxy_client(route, 2.0)[1] if no_proxy else net_transport.sdk_http_client(route)
+    assert recording(getattr(client, "_transport", None)) is engine
+    held, cuts = _two_sends(route, isolated_queue)
+    assert held is engine and all(isinstance(cut, net_transport.SendCut) is engine for cut in cuts.values()), cuts
+    if not engine:
+        monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+        held, cuts = _two_sends(route, isolated_queue)
+        assert held and all(cut is None for cut in cuts.values()), cuts
+
+
+def test_a_yield_keeps_the_work_on_its_route():
+    """``capacity_refusal`` reads a yielded attempt as the install's own queue: no failure of the model, so no
+    fallback (``loop_transport.fallback_chain_allowed``). The code it reads is the one ``loop_llm_call`` stamps from the
+    real classifier, which reads the yield's own ``code`` (review r6)."""
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    stamped = classify_llm_exception(YieldedToOwnerTurn("gave way", cut_error="ReadError")).provider_code
+    assert stamped == YieldedToOwnerTurn.code and mc.capacity_refusal({"_last_llm_provider_code": stamped})
+    assert mc.capacity_refusal({"_last_llm_provider_code": YieldedToOwnerTurn.code})
+    assert mc.capacity_refusal({"_last_llm_provider_code": mc.ModelSlotUnavailable.code})
+    assert not mc.capacity_refusal({"_last_llm_provider_code": "rate_limited"})

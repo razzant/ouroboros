@@ -220,13 +220,16 @@ class SendRefusals:
     def _observe(self, capture: Any, error: Any) -> None:
         from ouroboros.context_view_facts import REFUSED_SENDS_KEY
         from ouroboros.size_refusal import send_counts
+        from ouroboros.transport_custody import YieldedToOwnerTurn
 
         attempt_id = capture.attempt_id
         abandoned = getattr(error, "receiver_abandoned", False)
         with self._lock:
             delivered = self._delivered.pop(attempt_id, None)
-            if delivered and capture.state == "released" and not self._closed and attempt_id not in self._abandoned:
-                self.usage.setdefault(REFUSED_SENDS_KEY, [])[:0] = delivered  # commitment was proven unsent
+            # Proven unsent, or cut for a turn the owner awaits with no answer: the notice goes with the next send.
+            if (delivered and (capture.state == "released" or isinstance(error, YieldedToOwnerTurn))
+                    and not self._closed and attempt_id not in self._abandoned):
+                self.usage.setdefault(REFUSED_SENDS_KEY, [])[:0] = delivered
             if abandoned:
                 self._abandoned.add(attempt_id)
                 late = self._refused.pop(attempt_id, None)
