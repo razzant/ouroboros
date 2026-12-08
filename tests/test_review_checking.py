@@ -153,23 +153,16 @@ def test_terminal_evidence_keeps_patch_named_files_and_ignored_listing_then_rele
     assert b"new_test.py" in patch and b"f.txt" not in patch  # the subject itself is not the reviewer's delta
     assert rc.capture_seat_evidence(data, "task", "op-1")["status"] == "retained"  # replayed, not recomputed
 
-    # Non-cache ignored file keeps seat across capture_seat_evidence (including RECEIPTED retry & release=False)
-    # and review_checking_prune, then releases cleanly once removed from disk.
-    from ouroboros import review_checking_prune as rcp
+    # A non-cache ignored output is listed, not retained: a capture without release keeps the copy,
+    # the receipted replay releases it.
     area2 = pathlib.Path(rc.prepare_seat_area(data, "task", "op-2", source))
     (area2 / "build").mkdir()
-    (area2 / "build" / "out.bin").write_bytes(b"secret")
+    (area2 / "build" / "out.bin").write_bytes(b"built")
     with rc._seat_locked(rc.seat_dir(data, "task", "op-2")):
         ev2_norel = rc._capture_locked(data, "task", "op-2", release=False)
-    assert ev2_norel["status"] == "retained" and area2.exists()
+    assert ev2_norel["status"] == "retained" and area2.exists() and ev2_norel["ignored_not_retained"] == ["build/"]
     ev2_rec = rc.capture_seat_evidence(data, "task", "op-2")
-    assert ev2_rec["status"] == "retained" and area2.exists()
-    shutil.rmtree(area2 / "build")
-    with rc._seat_locked(rc.seat_dir(data, "task", "op-2")):
-        ev2_rel = rc._capture_locked(data, "task", "op-2", release=False)
-    assert area2.exists() and ev2_rel["status"] == "retained"
-    pruned = rcp.prune_review_checkouts(data, lambda: set(), retention_days=0)
-    assert not area2.exists() and pruned["released"] >= 1
+    assert ev2_rec["status"] == "retained" and not area2.exists()
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="an unlistable folder needs POSIX modes, not root")
@@ -561,86 +554,53 @@ def test_git_checking_delta_obeys_same_settings_floor(author, tmp_path, monkeypa
     assert b"byproduct.pyc" not in patch
 
 
-def test_secret_gap_gitlink_directory_completeness_and_kept_summary_clearing(author, tmp_path, monkeypatch):
-    import os
-    from ouroboros import config, review_checking as rc, review_checking_prune as rcp, workspace_residual_seat as wrs
+def test_receipted_seat_releases_at_run_end_with_ignored_outputs_unless_kept(author, tmp_path, monkeypatch):
+    from ouroboros import owner_keep
 
-    assert wrs.verify_seat_ignored_before_release.__name__ == "verify_seat_ignored_before_release"
-    settings = {"MCP_SERVERS": [{"headers": {"Authorization": "Bearer sample-secret-gap-tok"}}]}
-    monkeypatch.setattr(config, "load_settings", lambda **kw: settings)
     data = tmp_path / "data"
-    copied = json.dumps(settings, indent=2).encode("utf-8")
-
-    # 1. Secret gap in git + .review-evidence/ verifies for release; symlink holding secret gap refuses.
+    (author / ".gitignore").write_text(".review-drive/\nbuild/\n.cache/\ndist/\n.coverage\n.DS_Store\n")
+    _git(author, "add", ".gitignore")
     source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
-    area = pathlib.Path(rc.prepare_seat_area(data, "task-gap", "op-gap", source))
-    (area / "secret.json").write_bytes(copied)
-    ev_dir = area / rc.EVIDENCE_DIRNAME
-    ev_dir.mkdir()
-    (ev_dir / "note.txt").write_text("public note\n", encoding="utf-8")
-    (ev_dir / "secret_ev.json").write_bytes(copied)
-    receipt = rc.capture_seat_evidence(data, "task-gap", "op-gap", hold=True)
-    assert receipt["status"] == "partial"
-    home = rc.seat_dir(data, "task-gap", "op-gap")
-    assert wrs.verify_seat_ignored_before_release(data, "task-gap", area, home, [], receipt=receipt) is True
+    area = pathlib.Path(rc.prepare_seat_area(data, "task-out", "op-out", source))
+    (area / "dist").mkdir()
+    (area / "dist" / "pkg.whl").write_bytes(b"built wheel")
+    (area / ".coverage").write_bytes(b"coverage data")
+    (area / ".DS_Store").write_bytes(b"finder")
+    receipt = rc.capture_seat_evidence(data, "task-out", "op-out")
+    assert receipt["status"] in rc._RECEIPTED and "kept_reason" not in receipt
+    assert not area.exists()  # released at run end, its ignored outputs disclosed by the receipt
 
-    # Tampering .review-evidence to miss expected file fails verification.
-    (ev_dir / "note.txt").unlink()
-    assert wrs.verify_seat_ignored_before_release(data, "task-gap", area, home, [], receipt=receipt) is False
-    (ev_dir / "note.txt").write_text("public note\n", encoding="utf-8")
-    if hasattr(os, "symlink"):
-        (ev_dir / "secret_ev.json").unlink()
-        (ev_dir / "secret_ev.json").symlink_to("/etc/passwd")
-        assert wrs.verify_seat_ignored_before_release(data, "task-gap", area, home, [], receipt=receipt) is False
-        (ev_dir / "secret_ev.json").unlink()
-        (ev_dir / "secret_ev.json").write_bytes(copied)
+    kept = pathlib.Path(rc.prepare_seat_area(data, "task-kept", "op-kept", source))
+    (kept / ".coverage").write_bytes(b"coverage data")
+    monkeypatch.setattr(owner_keep, "is_kept", lambda root, task_id: task_id == "task-kept")
+    assert rc.capture_seat_evidence(data, "task-kept", "op-kept")["status"] in rc._RECEIPTED
+    assert (kept / ".coverage").is_file()  # the owner's Keep holds the captured copy
 
-    # 2. Dirty seed_tree seat with 0 commits produces no false staged.patch; genuine staged change is captured.
-    monkeypatch.setattr(config, "load_settings", lambda **kw: {})
-    (author / "seeded.txt").write_text("seeded staged line\n", encoding="utf-8")
-    _git(author, "add", "seeded.txt")
-    src_dirty = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
-    area_dirty = pathlib.Path(rc.prepare_seat_area(data, "task-dirty", "op-dirty", src_dirty))
-    probe_clean = wrs.safe_seat_release_probe(area_dirty, seed_tree=str(src_dirty["tree"]), parent=str(src_dirty["parent"]), is_git_tree=True)
-    assert probe_clean["staged_paths"] == [] and probe_clean["staged_bytes"] == b""
-    (area_dirty / "seeded.txt").write_text("changed after freeze\n", encoding="utf-8")
-    _git(area_dirty, "add", "seeded.txt")
-    (area_dirty / "seeded.txt").write_text("worktree edit after staging\n", encoding="utf-8")
-    probe_staged = wrs.safe_seat_release_probe(area_dirty, seed_tree=str(src_dirty["tree"]), parent=str(src_dirty["parent"]), is_git_tree=True)
-    assert "seeded.txt" in probe_staged["staged_paths"] and probe_staged["staged_bytes"]
 
-    # 3. Post-receipt submodule gitlink population fails release verification.
-    sub_repo = tmp_path / "sub_repo"
-    sub_repo.mkdir()
-    _git(sub_repo, "init")
-    _git(sub_repo, "config", "user.email", "t@example.com")
-    _git(sub_repo, "config", "user.name", "T")
-    (sub_repo / "s.txt").write_text("s\n", encoding="utf-8")
-    _git(sub_repo, "add", "s.txt")
-    _git(sub_repo, "commit", "-q", "-m", "sub")
-    _git(author, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_repo), "submod")
-    _git(author, "commit", "-q", "-m", "add-sub")
-    src_sub = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
-    area_sub = pathlib.Path(rc.prepare_seat_area(data, "task-sub", "op-sub", src_sub))
-    rec_sub = rc.capture_seat_evidence(data, "task-sub", "op-sub", hold=True)
-    (area_sub / "submod").mkdir(parents=True, exist_ok=True)
-    (area_sub / "submod" / "post_receipt.txt").write_text("dirty\n", encoding="utf-8")
-    assert wrs.verify_seat_ignored_before_release(data, "task-sub", area_sub, rc.seat_dir(data, "task-sub", "op-sub"), [], receipt=rec_sub) is False
+def test_review_starts_while_task_custody_lock_is_briefly_held(author, tmp_path):
+    import threading
 
-    # 4. Post-receipt deletion in directory seat fails verification; kept_reason clears on release & seat_capture_owed updates.
-    dir_subj = tmp_path / "dir_subject"
-    dir_subj.mkdir()
-    (dir_subj / "keep.txt").write_text("important\n", encoding="utf-8")
-    src_dir = {"kind": "directory", "root": str(dir_subj), "view": str(rc._retained_view(dir_subj, data))}
-    area_dir = pathlib.Path(rc.prepare_seat_area(data, "task-dir", "op-dir", src_dir))
-    rec_dir = rc.capture_seat_evidence(data, "task-dir", "op-dir", hold=True)
-    assert wrs.verify_seat_ignored_before_release(data, "task-dir", area_dir, rc.seat_dir(data, "task-dir", "op-dir"), [], receipt=rec_dir) is True
-    (area_dir / "keep.txt").unlink()
-    assert wrs.verify_seat_ignored_before_release(data, "task-dir", area_dir, rc.seat_dir(data, "task-dir", "op-dir"), [], receipt=rec_dir) is False
-    (area_dir / "keep.txt").write_text("important\n", encoding="utf-8")
-    held = rc._persist_kept_summary(data, rec_dir, area_dir, "capture_unproven")
-    row = type("Row", (), {"execution_root": str(area_dir)})()
-    assert rcp.seat_capture_owed(data, row) is True
-    rel_out = rc._release_unless_kept(data, "task-dir", area_dir, held)
-    assert "kept_reason" not in rel_out
-    assert rcp.seat_capture_owed(data, row) is False
+    from ouroboros.task_custody import task_custody_lock
+
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task-busy", "op-busy", source))
+    assert rc.capture_seat_evidence(data, "task-busy", "op-busy", hold=True)["status"] in rc._RECEIPTED
+    (area / "left-by-run.txt").write_text("old run\n", encoding="utf-8")
+    held, done = threading.Event(), threading.Event()
+
+    def hold_lock():
+        with task_custody_lock(data, "task-busy", timeout_sec=5) as locked:
+            assert locked
+            held.set()
+            done.wait(30)
+
+    worker = threading.Thread(target=hold_lock)
+    worker.start()
+    try:
+        assert held.wait(30)
+        again = pathlib.Path(rc.prepare_seat_area(data, "task-busy", "op-busy", source))
+    finally:
+        done.set()
+        worker.join(30)
+    assert again == area and area.is_dir() and not (area / "left-by-run.txt").exists()  # rebuilt from its frozen source
