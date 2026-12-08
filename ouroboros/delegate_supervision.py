@@ -1472,7 +1472,7 @@ def run_wait(ctx: Any, run_id: str | list[str], *, since_seq: Optional[int] = No
     return delegate_result({
         "reason": "sleep_armed", "sleep_id": outcome["sleep_id"], "mode": outcome["mode"], "slept": False,
         "runs": run_ids, **({"wake_at": chosen["wake_at"]} if chosen["wake_at"] else {}),
-        **{key: outcome[key] for key in ("kept_process", "membership_gaps") if outcome.get(key)},
+        **{key: outcome[key] for key in ("kept_process", "membership_gaps", "gives_up") if outcome.get(key)},
         "note": ("The sleep begins after this tool batch completes. A selected run's terminal, a question from a "
                  "run you own, a direct child's attention or terminal, addressed mail, owner input, a cancel or "
                  "your deadline" + (" or your checkpoint" if delay is not None else "") + " wakes you; this "
