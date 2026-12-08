@@ -447,10 +447,11 @@ def _hand_off_stores(root: pathlib.Path) -> str:
 
 
 def next_engine_pin(repo_dir: Any, target_sha: str):
-    """The engine pin the next generation selects, read from the target as a bound candidate."""
+    """The engine pin the next generation selects, read from the target as a bound candidate (none without a target:
+    an empty revision would read the index); a live dialog reads it through ``update_impact._pin_at``, same parser."""
     from ouroboros.claudexor_runtime import _PIN_FILENAME, load_runtime_pin
 
-    raw = target_file_bytes(repo_dir, target_sha, "ouroboros/" + _PIN_FILENAME)
+    raw = target_file_bytes(repo_dir, target_sha, "ouroboros/" + _PIN_FILENAME) if target_sha else None
     return None if raw is None else load_runtime_pin(data=raw)
 
 
