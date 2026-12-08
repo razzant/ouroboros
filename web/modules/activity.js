@@ -157,7 +157,7 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const look = truth || ownCensusView(a).view;
     const mark = late || outcome ? '' : stateMark(look);
     const tail = tailOnly ? ` data-tail-work="${esc(work.work_id)}"` : '';
-    // A work the server marks with an accepted unbound start (#3428): its Stop confirmation says the request.
+    // A work the server marks with an accepted unbound start (#3428): its Stop confirmation says Stop cannot reach it.
     const unbound = work?.unbound_start ? ' data-unbound-start="1"' : '';
     const nameId = `activity-name-${nameSeq += 1}`;
     const control = (presence && a.cancelable === false) || !offers || (expired && !granted) ? ''

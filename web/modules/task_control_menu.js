@@ -154,10 +154,10 @@ const STOP_CONFIRMS = Object.freeze({
 });
 
 // A Stop of a work that also holds an accepted start whose outcome is unknown (#3428; the work projection's
-// `unbound_start` on the Activity trigger): the Stop cannot reach a start no engine run answers; once the sweep finds
-// that subagent running, its run is listed with its own Stop — the confirmation says that truth.
+// `unbound_start` on the Activity trigger): the Stop cannot reach a start no engine run answers. A subagent the sweep
+// later finds running is cancelled with its cancelled starter, else holds again what accepted it or is listed with Stop.
 const UNBOUND_STOP_BODY = 'Stop is requested at once. It cannot reach a subagent whose start was never confirmed: '
-    + 'if that subagent is found running later, it appears here with its own Stop.';
+    + 'if that subagent is found running later and still needs stopping, use Stop on its work in Activity.';
 
 function stopConfirm(action, anchor) {
     return action === ACTION_STOP_NOW && anchor?.dataset?.unboundStart === '1'

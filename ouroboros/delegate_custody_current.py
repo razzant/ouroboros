@@ -398,7 +398,8 @@ def cascade_open_runs(root, target):
 
 def cascade_work_open(root, target):
     """One snapshot of the tree's open bound runs, for both Stop admission and its physical postcondition.
-    An accepted start no run answers is a fact on its task, not Stop custody."""
+    An accepted start no run answers is a fact on its task, not Stop custody: no engine run exists to cancel and
+    only a later lookup can answer it, so a Stop that counted it could never settle."""
     if not target:
         return False
     with store.open_store(root, write=False) as txn:
