@@ -1002,13 +1002,17 @@ def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, mon
 @pytest.mark.parametrize("extra, gated", [
     ({"_presence_turn": True}, False),  # its door and its carrier asked before the RUNNING write: no second gate
     ({"_presence_turn": True, "_working_recovery": {"source_ref": "saved"}}, True),  # a moved turn's saved work
+    ({"_presence_turn": True, "budget_resumed_at": "2026-12-08T03:00:00+00:00"}, True),  # the owner's budget Resume
+    ({"_presence_turn": True, "metadata": {"execution_transport": {"kind": "live_conversation"}}}, True),  # a call
     ({"_presence_turn": True, "_attempt": 2}, True),  # another attempt of a place turn
     ({}, True),  # an ordinary direct turn, as before
-], ids=["fresh_place_turn", "resumed_place_turn", "second_attempt", "owner_turn"])
+], ids=["fresh_place_turn", "resumed_place_turn", "budget_resumed_place_turn", "fresh_call_turn", "second_attempt",
+        "owner_turn"])
 def test_at_the_reached_global_limit_only_a_fresh_place_turn_skips_the_strict_gate(lane, monkeypatch, extra, gated):
     """A fresh place turn asked the total budget at its door and again before its RUNNING write
-    (``place_intake.allowance_attention``), so its preparation does not ask again: its first reservation is the
-    fence, which refuses a paid send at a spent limit. Every other paid direct turn still meets the strict gate."""
+    (``place_intake.budget_asked_at_door``), so its preparation does not ask again: its first reservation is the
+    fence, which refuses a paid send at a spent limit. A call (asked no such question there), a turn the owner resumed
+    after a budget pause and every other paid direct turn still meet the strict gate."""
     import os
 
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted

@@ -270,6 +270,10 @@ def test_a_doors_read_of_the_global_limit_is_the_reservations(data_root, monkeyp
     assert global_limit_reached(data_root) is True
     with pytest.raises(ua.BudgetExceeded):
         ua.reserve_attempt(paid)
+    monkeypatch.setenv("TOTAL_BUDGET", "1.0000000005")  # within the predicate's allowance of $1 known: reached for both
+    assert global_limit_reached(data_root) is True
+    with pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(paid)
     monkeypatch.setenv("TOTAL_BUDGET", "0")  # a non-positive budget is the owner's "no global limit"
     assert global_limit_reached(data_root) is False
     monkeypatch.setenv("TOTAL_BUDGET", "1")

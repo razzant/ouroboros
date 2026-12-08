@@ -930,21 +930,25 @@ def current_usage_projection(
 
 def global_limit_reached(drive_root: pathlib.Path | str | None = None) -> bool:
     """Whether KNOWN spend on this root's ledger has reached the live GLOBAL limit (none set: never), the fact a
-    door weighs ``usage_accounting.paid_admission`` against before it opens new work. It is read as the reservation
-    reads it (``resolve_total_budget_usd`` over this projection) in any process, never from a supervisor global.
-    The display read may only admit: no room, or no answer within its wait, is decided on the exact read. An
-    unreadable ledger raises: unknown is neither room nor a spent budget, and the caller says so."""
+    door weighs ``usage_accounting.paid_admission`` against before it opens new work. It is the reservation's own
+    predicate (``exceeds_limit`` under ``resolve_total_budget_usd``) in any process, never a supervisor global.
+    The display read may only admit: a reached limit, or no answer within its wait, is decided on the exact read.
+    An unreadable ledger raises: unknown is neither room nor a spent budget, and the caller says so."""
+    from ouroboros import usage_accounting as ua, usage_store
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
 
-    limit = resolve_total_budget_usd()
-    if limit is None:
+    configured = resolve_total_budget_usd()
+    if configured is None:
         return False
+    root, limit = ua._drive_root(drive_root), max(0.0, configured)
     try:
-        if current_usage_projection(drive_root, global_limit_usd=limit, allow_stale=True)["remaining_known_usd"] > 0:
-            return False
+        with usage_store.read(root, allow_stale=True) as txn:
+            if not txn.exceeds_limit(limit):
+                return False
     except UsageLockUnavailable:
         pass  # no answer within the display wait: the exact read below decides
-    return current_usage_projection(drive_root, global_limit_usd=limit)["remaining_known_usd"] <= 0
+    with usage_store.read(root) as txn:
+        return txn.exceeds_limit(limit)
 
 
 def _task_money_snapshot_in_txn(txn: Any, fields: Dict[str, Any], root_id: str) -> Dict[str, Any]:

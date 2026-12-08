@@ -219,6 +219,19 @@ def allowance_attention(root: Path, task: Mapping | None = None) -> tuple[str, d
     return "focus", allowance
 
 
+def budget_asked_at_door(task: Mapping) -> bool:
+    """A fresh place turn whose door and carrier asked the total budget for its built focus before its RUNNING write
+    (``allowance_attention``), so its first reservation is its fence and the direct lane's prestart money gate need not
+    ask again. A call asks no total-budget question there (its realtime route checks its own money), and a turn the
+    owner resumed after a budget pause, or any other continuation, retry or reissue (``owner_wait.fresh_input``), met
+    neither question: each keeps that gate."""
+    from ouroboros.owner_wait import fresh_input
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    return bool(task.get("_presence_turn") and fresh_input(task) and not task.get("budget_resumed_at")
+                and metadata.get("execution_transport") is None)
+
+
 def settle_heard(root: Path, task: dict, event, reason: str = "heard", *, captured_task_id: str | None = None,
                  recipient: str = ""):
     """Finalize on the accepted room row; heard-only arrivals create no task document."""
