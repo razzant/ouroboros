@@ -1,6 +1,6 @@
 // Continue episodes (task_episodes.js; owner QB = A): the host's admitted successor is the next episode of the SAME
-// card. The chain is the host's explicit fact only; every episode is one meta line; the successor's card takes the
-// predecessor's place and first name; the predecessor folds away.
+// chain card. The chain is the host's explicit fact only; every episode is one meta line; the chain card stands
+// at the continued task's own place (the feed's bottom) and takes the work's name; earlier cards stay in place.
 import assert from 'node:assert/strict';
 import test, { after, before } from 'node:test';
 import { episodeHead, admittedSuccessor, createTaskEpisodes, episodeSpan, namedFacts, noteEpisodeFacts, renderEpisodes } from '../modules/task_episodes.js';
@@ -229,7 +229,7 @@ function card(id, ts, name) {
         root: { dataset: { ts: String(ts) }, hidden: false }, titleEl: { textContent: name }, episodesEl: lines() };
 }
 
-test('the successor\'s card takes the work\'s first place and name; the predecessor folds away; either arrival order', () => {
+test('the successor keeps its own place and takes the work\'s name; the predecessor stays; either arrival order', () => {
     for (const successorFirst of [false, true]) {
         const records = new Map();
         const moves = [];
@@ -243,11 +243,11 @@ test('the successor\'s card takes the work\'s first place and name; the predeces
         episodes.note(first, { continued_by: { state: 'admitted', successor_task_id: 't-2' }, status: 'failed',
             system_type: 'task_summary', ts: '2026-10-10T18:15:00Z' });
         if (!successorFirst) add(next);
-        assert.equal(first.root.hidden, true, 'the predecessor folds away');
+        assert.equal(first.root.hidden, false, 'the predecessor keeps its place');
         assert.equal(first.root.dataset.episodeOf, 't-2');
         assert.equal(next.titleEl.textContent, 'Audit the projects', 'the work keeps its first name');
         assert.equal(next.episodeName, 'Audit the projects');
-        assert.deepEqual(moves.at(-1), ['t-2', 1000], 'the card stands where the work began');
+        assert.deepEqual(moves, [], 'no card is reanchored to the work\'s first start');
         assert.equal(next.episodesEl.hidden, false);
         assert.match(next.episodesEl.innerHTML, /Episode 1.*Episode 2/s);
         assert.match(next.episodesEl.innerHTML, /chat-live-episode-name">Continue: Audit the projects/,
@@ -370,11 +370,11 @@ test('a successor with no card here is handed on once admitted; a bound claim ha
     records.set('t-2', next);
     episodes.note(first, { status: 'failed', continued_by: { ...bound, state: 'admitted' } });
     assert.equal(handed.length, 1);
-    assert.equal(first.root.hidden, true, 'the predecessor folds into the successor\'s card');
+    assert.equal(first.root.hidden, false, 'the predecessor keeps its place');
     assert.equal(next.titleEl.textContent, 'Audit the projects');
 });
 
-test('a bound claim never folds a card, even when the claimed successor\'s card is here; its admission does', () => {
+test('a bound claim and its admission both leave the predecessor\'s card in place', () => {
     const records = new Map();
     const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
     const first = card('t-1', 1000, 'Audit the projects');
@@ -387,65 +387,8 @@ test('a bound claim never folds a card, even when the claimed successor\'s card 
     assert.equal(next.titleEl.textContent, 'Continue: Audit the projects', 'and the claimed successor takes nothing');
     assert.equal(next.episodesEl.hidden, true);
     episodes.note(first, { status: 'failed', continued_by: { ...claim, state: 'admitted' } });
-    assert.equal(first.root.hidden, true, 'admitted: the predecessor folds into the successor\'s card');
+    assert.equal(first.root.hidden, false, 'admitted: the predecessor keeps its place');
     assert.equal(next.titleEl.textContent, 'Audit the projects');
-});
-
-test('an unknown episode code is inside its disclosure, never in the summary, and updates without replacing content', () => {
-    const { prior } = installDom();
-    try {
-        const first = card('t-1', 1000, 'Audit the projects');
-        const next = card('t-2', 5000, 'Continue: Audit the projects');
-        first.timelineEl = document.createElement('div');
-        next.episodeHistoryEl = document.createElement('div');
-        const records = new Map([[first.groupId, first], [next.groupId, next]]);
-        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
-        episodes.note(first, { status: 'failed', system_type: 'task_summary', reason_code: 'example_new_reason',
-            started_at: '2026-10-10T17:00:00Z', ts: '2026-10-12T19:45:00Z', terminal_time: { source: 'unknown', occurred_at: null },
-            continued_by: { state: 'admitted', successor_task_id: next.groupId } });
-        const disclosure = first.episodeDisclosure;
-        assert.match(disclosure.firstElementChild.textContent, /End time not recorded/);
-        assert.doesNotMatch(disclosure.firstElementChild.textContent, /since |Oct 12/);
-        assert.match(disclosure.firstElementChild.textContent, /The recorded reason has no description yet/);
-        assert.doesNotMatch(disclosure.firstElementChild.textContent, /example_new_reason/);
-        const codes = disclosure.querySelector('.chat-episode-codes');
-        assert.equal(codes.textContent, 'Recorded reason: example_new_reason');
-        assert.equal(codes.parentNode, disclosure);
-        assert.equal(codes.hidden, false);
-        assert.equal(first.timelineEl.parentNode, disclosure);
-        episodes.note(first, { status: 'failed', system_type: 'task_summary', reason_code: 'provider_failure' });
-        assert.equal(first.episodeDisclosure, disclosure);
-        assert.equal(disclosure.querySelector('.chat-episode-codes'), codes);
-        assert.equal(codes.hidden, true);
-        assert.equal(codes.textContent, '');
-        assert.equal(first.timelineEl.parentNode, disclosure);
-    } finally { restoreDom(prior); }
-});
-
-
-test('an earlier episode paints its facts again when its heading or disclosed content moved, never on a quiet sync', () => {
-    const { prior } = installDom();
-    try {
-        const first = card('t-1', 1000, 'Audit the projects');
-        const next = card('t-2', 5000, 'Continue: Audit the projects');
-        first.detailsEl = document.createElement('div');
-        next.episodeHistoryEl = document.createElement('div');
-        const records = new Map([[first.groupId, first], [next.groupId, next]]);
-        const painted = [];
-        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null,
-            meta: (record) => painted.push({ id: record.groupId, words: record.episodeHeadingWords,
-                disclosed: record.detailsEl.parentNode === record.episodeDisclosure }) });
-        episodes.note(first, { wake_summary: 'Checked three of five.',
-            continued_by: { state: 'admitted', successor_task_id: next.groupId } });
-        assert.deepEqual(painted, [{ id: 't-1', words: ['Audit the projects', 'Checked three of five.'], disclosed: true }],
-            'its Details moved in, then its facts were painted with the heading\'s words known');
-        episodes.sync(next);
-        episodes.note(first, { wake_summary: 'Checked three of five.' });
-        assert.equal(painted.length, 1, 'the same heading and the same content paint nothing');
-        episodes.note(first, { wake_summary: 'Checked all five.' });
-        assert.equal(painted.length, 2, 'a heading that says something else paints again');
-        assert.deepEqual(painted[1].words, ['Audit the projects', 'Checked all five.']);
-    } finally { restoreDom(prior); }
 });
 
 test('Details leave out only the closing sentence the heading above them says in exactly those words', () => {
@@ -474,44 +417,6 @@ test('Details leave out only the closing sentence the heading above them says in
         }
         assert.ok(painted(undefined, { wakeSummary: cut, wakeLine: 'Another sentence.', causeHeld: true }).includes(`>${cut}<`),
             'a line of another sentence is not its longer form');
-    } finally { restoreDom(prior); }
-});
-
-test('the original Reviews reading door follows its host, never the old work controls', () => {
-    const { prior } = installDom();
-    try {
-        const first = card('t-1', 1000, 'Audit');
-        const next = card('t-2', 5000, 'Continue: Audit');
-        const third = card('t-3', 9000, 'Continue: publish');
-        first.timelineEl = document.createElement('div');
-        first.reviewSummaryEl = document.createElement('button');
-        first.reviewsHostEl = document.createElement('div');
-        first.footEl = document.createElement('div');
-        const oldStop = document.createElement('button');
-        oldStop.dataset.cancelRun = 't-1';
-        first.footEl.append(first.reviewSummaryEl, oldStop);
-        next.episodeHistoryEl = document.createElement('div');
-        third.episodeHistoryEl = document.createElement('div');
-        const records = new Map([first, next, third].map(record => [record.groupId, record]));
-        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
-        episodes.note(first, { status: 'failed', continued_by: { state: 'admitted', successor_task_id: next.groupId } });
-        const disclosure = first.episodeDisclosure;
-        const door = first.reviewSummaryEl;
-        const host = first.reviewsHostEl;
-        assert.deepEqual([...disclosure.children].slice(-3), [first.timelineEl, door, host]);
-        assert.equal(oldStop.parentNode, first.footEl, 'old work control remains in its hidden physical shell');
-        episodes.sync(next);
-        assert.deepEqual([...disclosure.children].slice(-3), [first.timelineEl, door, host], 'sync never reorders or copies them');
-        const late = document.createElement('p');
-        host.appendChild(late);
-        episodes.note(next, { status: 'failed', continued_by: { state: 'admitted', successor_task_id: third.groupId } });
-        assert.equal(first.episodeDisclosure, disclosure);
-        assert.equal(disclosure.parentNode, third.episodeHistoryEl);
-        assert.equal(first.reviewSummaryEl, door);
-        assert.equal(door.parentNode, disclosure);
-        assert.equal(first.reviewsHostEl, host);
-        assert.equal(late.parentNode, host, 'the original controller still owns late content');
-        assert.equal(oldStop.parentNode, first.footEl);
     } finally { restoreDom(prior); }
 });
 

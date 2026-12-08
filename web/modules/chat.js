@@ -505,9 +505,8 @@ export function createChatInstance({
             missing: observeMissingManagedTask, summary: appendTaskSummaryToLiveCard,
             collapse: (record) => (explicitCardExpansion.delete(record.groupId), record.root.dataset.expanded === '1'
                 && setLiveCardExpanded(record, false)) } });
-    const episodes = createTaskEpisodes({ records: liveCardRecords, reanchor: reanchorTaskCard, renamed: (record) => (portals.relabel(record), syncCardHeadline(record)),
-        activity: (record) => currentActivity(record), follow: portals.follow,
-        expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
+    const episodes = createTaskEpisodes({ records: liveCardRecords, renamed: (record) => (portals.relabel(record), syncCardHeadline(record)),
+        activity: (record) => currentActivity(record), follow: portals.follow });
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
         readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow });
 

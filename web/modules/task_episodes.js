@@ -1,6 +1,9 @@
 /**
- * Continue episodes of one work (owner QB = A, FINAL_DESIGN D10): a Continue is the next episode of
- * the SAME card. The current episode owns the status chip; every episode is one meta line under the
+ * Continue episodes of one work (owner QB = A, FINAL_DESIGN D10; placement revised by the owner, 2026-12):
+ * a Continue is the next episode of the same work; its card stands at the continued task's own place
+ * (the feed's bottom) and earlier episodes keep their cards in place — nothing moves, so new activity of
+ * a continued task reads at the bottom like any other new row.
+ * The current episode owns the status chip; every episode is one meta line under the
  * title — with its own name, time, past outcome and closing sentence —
  * never a column of chips.
  *
@@ -277,18 +280,17 @@ export function renderEpisodes(el, episodes = [], portal = false) {
 }
 
 /**
- * The episode chains of one chat instance. `records` is its card registry; `reanchor(record, ts)` moves a
- * card to where its work began (earliest wins); `activity(record)` is the census row its controls read.
- * The host's admitted successor carries the SAME work, so its card takes the predecessor's place and
- * name, and every episode is one meta line on it. Earlier content is disclosed using its original nodes;
- * the hidden physical shell/record stays to take late rows. A successor with no card here runs where
+ * The episode chains of one chat instance. `records` is its card registry; `activity(record)` is the
+ * census row its controls read. The host's admitted successor carries the SAME work and its name, and
+ * every episode is one meta line on the chain's card. The chain's card stands where the continued work
+ * actually is — its own first row, at the bottom of the feed — and earlier episodes keep their own cards
+ * in place: nothing moves, nothing folds away, so new activity of a continued task reads at the bottom
+ * like any other new row (owner, 2026-12). A successor with no card here runs where
  * this chat sees none of its frames (a Main
  * portal's room): `follow(successorId, predecessor)` may mint its card from the facts it holds.
  * `renamed(record)` hears each name this module sets: the card's one headline owner paints the line under it, and a portal's Project reference names itself again.
- * `meta(record)` paints an earlier episode's facts again once its heading or disclosed content moved: the heading's own words
- * (`episodeHeadingWords`) are not said a second time in the Details beneath it.
  */
-export function createTaskEpisodes({ records, reanchor, activity, follow = () => false, expand = () => {}, renamed = () => {}, meta = () => {} }) {
+export function createTaskEpisodes({ records, activity, follow = () => false, renamed = () => {} }) {
     const predecessors = new Map();  // successor task id -> predecessor task id
 
     function chainOf(taskId) {
@@ -301,53 +303,9 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
         return chain;
     }
 
-    // Rehome the ORIGINAL content nodes, not snapshots of their DOM or lifecycle. Their physical
-    // record/controller still receives late files, reviews and history. Old controls stay in its
-    // hidden shell; only the current card offers work controls. The original Reviews door
-    // is a reading control and follows its original host/controller into the disclosure.
-    function disclose(record, chain) {
-        const host = record.episodeHistoryEl;
-        if (!host) return;
-        for (const [index, previous] of chain.entries()) {
-            let disclosure = previous.episodeDisclosure;
-            if (!disclosure) {
-                disclosure = document.createElement('details');
-                disclosure.className = 'chat-episode-history';
-                disclosure.dataset.episodeTask = previous.groupId;
-                const summary = document.createElement('summary');
-                const codes = document.createElement('p');
-                codes.className = 'chat-episode-codes';
-                disclosure.append(summary, codes);
-                const onToggle = () => { if (disclosure.open) expand(previous); };
-                disclosure.addEventListener('toggle', onToggle);
-                previous.episodeDisclosure = disclosure;
-                previous.episodeDisclosureDispose = () => disclosure.removeEventListener('toggle', onToggle);
-            }
-            const facts = previous.episode || {};
-            const name = episodeHead(facts, isPortal(record));
-            const label = [fmt('Episode {n}', { n: index + 1 }), name,
-                episodeTime(facts, true, ''), facts.phase && taskPresentation(facts.phase).headline,
-                facts.cause, episodeLine(facts, name)].filter(Boolean).join(' · ');
-            let changed = disclosure.firstElementChild.textContent !== label;
-            if (changed) disclosure.firstElementChild.textContent = label;
-            previous.episodeHeadingWords = [name, facts.summary, facts.line].filter(Boolean);  // the authored words this heading carries
-            const codes = disclosure.querySelector('.chat-episode-codes');
-            codes.textContent = reasonCodesNote(facts.codes);
-            codes.hidden = !codes.textContent;
-            for (const content of [previous.detailsEl, previous.timelineEl, previous.reviewSummaryEl,
-                previous.reviewsHostEl, previous.subagentsEl]) {
-                if (content && content.parentNode !== disclosure) { disclosure.appendChild(content); changed = true; }
-            }
-            const position = host.children[index] || null;
-            if (position !== disclosure) host.insertBefore(disclosure, position);
-            if (changed) meta(previous);
-        }
-        host.hidden = false;
-    }
-
     function sync(record) {
         if (!record || record.isSubagent || !record.root) return false;
-        // Its own first row, remembered before the card moves to where the work began.
+        // Its own first row: the chain's card stands there, never moves to an earlier episode's start.
         if (record.ownStartedAt === undefined && record.root.dataset.ts) record.ownStartedAt = Number(record.root.dataset.ts);
         record.episode ||= {};
         // Its own name only: once in a chain, suggestedName carries the work's borrowed one.
@@ -395,13 +353,10 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
             renamed(record);  // an unnamed successor's latest line stood in for its title; its owner restores the line
             changed = true;
         }
-        for (const predecessor of chain) {
-            if (!predecessor.root.hidden) { predecessor.root.hidden = true; changed = true; }
-            predecessor.root.dataset.episodeOf = record.groupId;
-        }
-        disclose(record, chain);
-        const startedAt = Number(chain[0].root.dataset.ts);
-        if (Number.isFinite(startedAt)) changed = reanchor(record, startedAt) || changed;
+        // Earlier episodes keep their own cards in place: no card is hidden, no content is moved, and
+        // the chain's card is never reanchored to the work's first start — the continued task's new
+        // activity reads at its own position (the bottom of the feed), like any other new row.
+        for (const predecessor of chain) predecessor.root.dataset.episodeOf = record.groupId;
         const current = { ...(record.episode || {}) };
         if (record.finished) current.finished = true;
         if (!current.started) {
