@@ -274,9 +274,9 @@ def test_no_proxy_transport_trusts_the_owner_ca_only_when_configured(monkeypatch
 
 
 def test_a_broken_bundle_stops_no_built_in_model_and_still_stops_an_own_server(monkeypatch):
-    """Review r6 (М2): the built-in server is plain ``http`` on loopback with redirects off, so its client takes no extra
-    trust: with an unreadable ``OUROBOROS_EXTRA_CA_BUNDLE`` it is built and its request is answered. The person's own
-    server keeps the bundle (it can be ``https``), so its client still raises the bundle's error, as before."""
+    """Review r6 (М2): the built-in server is plain ``http`` on loopback, so its client takes no extra trust: with an
+    unreadable ``OUROBOROS_EXTRA_CA_BUNDLE`` it is built and its request is answered. The person's own server keeps the
+    bundle (it can be ``https``), so its client still raises the bundle's error, as before."""
     import json as _json
 
     from ouroboros.llm import LLMClient
