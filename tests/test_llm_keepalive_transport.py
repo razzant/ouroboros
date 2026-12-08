@@ -337,15 +337,17 @@ def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch, asy
     assert calls == [first, redirected, first, first, redirected]
 
 
-def test_local_sdk_stops_at_first_ordinary_redirect_for_one_send(monkeypatch):
+def test_the_local_sdk_never_follows_a_redirect_and_records_its_connections(monkeypatch):
+    """The built-in server's client is one per port, redirect-free for every send, a strict one or not (a received
+    redirect never authorizes a second model POST), and its connections are recorded where they open, so a send that
+    must give the model to a turn the owner awaits can be cut (``net_transport.local_http_client``). An SDK that
+    cannot build that client sends nothing."""
     from contextlib import ExitStack
 
     from openai import APIStatusError, OpenAI
 
     from ouroboros import local_model
-    from ouroboros.transport_custody import (
-        ProviderNotDispatched, single_physical_send, single_physical_send_active,
-    )
+    from ouroboros.transport_custody import ProviderNotDispatched, single_physical_send
 
     _clear_proxy_env(monkeypatch)
     for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"):
@@ -355,25 +357,24 @@ def test_local_sdk_stops_at_first_ordinary_redirect_for_one_send(monkeypatch):
     port = 8345
     monkeypatch.setattr(local_model, "local_dispatch_port", lambda: port)
     calls = []
-    first, redirected = ("POST", "/v1/chat/completions"), ("POST", "/v1/fixture")
+    first = ("POST", "/v1/chat/completions")
 
     def receive(_transport, request):
-        call = (request.method, request.url.path)
-        calls.append(call)
-        if call == first:
-            return httpx.Response(307, headers={"Location": redirected[1]})
-        assert call == redirected
-        return httpx.Response(200, json={"id": "fixture", "object": "chat.completion", "choices": []})
+        calls.append((request.method, request.url.path))
+        return httpx.Response(307, headers={"Location": "/v1/fixture"})
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", receive)
 
     def submit(sdk):
-        return sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hi"}])
+        with pytest.raises(APIStatusError) as caught:
+            sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hi"}])
+        assert caught.value.status_code == 307
 
     with ExitStack() as clients:
         def build_sdk(**kwargs):
             assert kwargs["max_retries"] == 0
-            assert ("http_client" in kwargs) is single_physical_send_active()
+            backend = kwargs["http_client"]._transport._pool._network_backend
+            assert isinstance(backend, net_transport._RecordingBackend)
             sdk = OpenAI(**kwargs)
             clients.callback(sdk.close)
             return sdk
@@ -381,28 +382,22 @@ def test_local_sdk_stops_at_first_ordinary_redirect_for_one_send(monkeypatch):
         monkeypatch.setattr("openai.OpenAI", build_sdk)
         get = LLMClient(api_key="fixture-key")._get_local_client
         ordinary = get()
-        assert submit(ordinary).id == "fixture"
+        submit(ordinary)
         with single_physical_send(lambda _reservation: None):
-            strict = get()
-            assert strict is not ordinary and get() is strict
-            with pytest.raises(APIStatusError) as caught:
-                submit(strict)
-            assert caught.value.status_code == 307
-
-        assert get() is ordinary and submit(get()).id == "fixture"
-        for port in (8346, 8345):
-            current = get()
-            assert current is not ordinary and current.base_url.port == port
-            with single_physical_send(lambda _reservation: None):
-                current = get()
-                assert current is not strict and current.base_url.port == port
+            assert get() is ordinary
+            submit(get())
+        port = 8346
+        moved = get()
+        assert moved is not ordinary and moved.base_url.port == 8346
+        port = 8345
+        assert get() is ordinary
 
         with monkeypatch.context() as unavailable:
-            unavailable.setattr(net_transport, "keepalive_http_client", lambda **_kwargs: None)
-            with single_physical_send(lambda _reservation: None), pytest.raises(ProviderNotDispatched):
+            unavailable.setattr(net_transport, "local_http_client", lambda *_args, **_kwargs: None)
+            with pytest.raises(ProviderNotDispatched):
                 LLMClient(api_key="fixture-key")._get_local_client()
 
-    assert calls == [first, redirected, first, first, redirected]
+    assert calls == [first, first]
 
 
 def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):

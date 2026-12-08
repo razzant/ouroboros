@@ -135,8 +135,8 @@ def _empirical_route_stats(
     for row in rows:
         state = str(row.get("state") or "")
         settle_reason = str(row.get("settle_reason") or "").strip().lower()
-        if state == "released":
-            continue  # pre-dispatch release: never reached an upstream
+        if state == "released" or settle_reason == "yielded_to_owner_turn":
+            continue  # pre-dispatch release, or a send cut for a turn the owner awaits (sent again): no outcome
         if state in ("reserved", "dispatched"):
             open_calls += 1
             continue  # still in flight: neither settled nor unresolved

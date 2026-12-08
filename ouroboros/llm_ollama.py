@@ -41,15 +41,20 @@ from ouroboros.local_role_order import (
 from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum, private_host, server_root
 
 
-def _client_options(target, no_proxy, timeout):
+def _client_options(target, no_proxy, timeout, *, async_client=False):
+    """A client of the connection's own server. Its requests open their own connections, recorded where they open, so
+    a send can be cut (``net_transport.cuttable_transport``; ``model_concurrency``): at a loopback address always,
+    elsewhere unless a proxy the client would honor is configured (its mounts need the default transport)."""
     from ouroboros.credential_refusal import require_key
-    from ouroboros.net_transport import verify_kwargs
+    from ouroboros.net_transport import cuttable_transport, env_proxies_configured, verify_kwargs
+    from ouroboros.transport_custody import is_loopback_base_url
     require_key(target)
     headers = dict(target.get("default_headers") or {})
     if str(target.get("api_key") or "").strip():
         headers["Authorization"] = "Bearer " + target["api_key"]
-    return dict(headers=headers, trust_env=not no_proxy, follow_redirects=False,
-                timeout=llm_transport_timeout_sec(timeout), **verify_kwargs())
+    direct = no_proxy or is_loopback_base_url(target.get("base_url")) or not env_proxies_configured()
+    return dict(headers=headers, trust_env=not no_proxy, follow_redirects=False, timeout=llm_transport_timeout_sec(timeout),
+                **({"transport": cuttable_transport(async_client, trust_env=not no_proxy)} if direct else verify_kwargs()))
 
 
 _rejected = OrderedDict()  # identity -> monotonic expiry of a "not Ollama" verdict
@@ -539,7 +544,7 @@ async def is_ollama_async(target, no_proxy=False, *, before_send=False):
     known = await presend_off_loop(_gate, target, before_send=before_send, no_proxy=no_proxy)
     if known is not None:
         return known
-    async with httpx.AsyncClient(**_client_options(target, no_proxy, 2.0)) as client:
+    async with httpx.AsyncClient(**_client_options(target, no_proxy, 2.0, async_client=True)) as client:
         found = await _drive_async((_admit if before_send else _discover)(target), _metadata_reader(client, target))
     return await presend_off_loop(_discovery_result, target, found)
 
@@ -970,7 +975,7 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
     from ouroboros.deadline_utils import physical_dispatch_timeout
     from ouroboros.llm_attempt import _candidate_before_dispatch, _execute_candidate_async
     from ouroboros._usage_wait import aclose_after_model_send, presend_off_loop
-    client = httpx.AsyncClient(**_client_options(target, no_proxy, timeout))
+    client = httpx.AsyncClient(**_client_options(target, no_proxy, timeout, async_client=True))
     try:
         requested, leave = window, tools_optional and bool(tools) and tool_choice == "auto"  # all it can withhold
         window, previous_load = await _drive_async(_load_window(target, window, leave=leave),

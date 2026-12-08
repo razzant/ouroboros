@@ -412,12 +412,18 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
 
     Dedicated OpenRouter binds credentials and identity to its endpoint; OpenCode Go
     cannot omit its conversation header. Only other routes keep the old unlabelled
-    SDK fallback if a redirect-free transport cannot be built."""
-    from ouroboros.net_transport import keepalive_http_client
+    SDK fallback if a redirect-free transport cannot be built. A route to the person's own
+    model (``local_server_route``) takes a client whose sends can be cut (``net_transport.local_http_client``):
+    at a loopback address always, elsewhere unless a proxy is configured, whose mounts only the SDK default keeps."""
+    from ouroboros.llm_openai_compatible import local_server_route
+    from ouroboros.net_transport import env_proxies_configured, keepalive_http_client, local_http_client
+    from ouroboros.transport_custody import is_loopback_base_url
 
     single_send = single_physical_send_active()
     refuses = single_send or target.get("follow_redirects") is False
-    http_client = keepalive_http_client(async_client=async_client, follow_redirects=not refuses)
+    local = local_server_route(target) and (is_loopback_base_url(target.get("base_url")) or not env_proxies_configured())
+    http_client = (local_http_client if local else keepalive_http_client)(async_client=async_client,
+                                                                          follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
         if single_send:
@@ -921,29 +927,21 @@ class _ProviderRoutingMixin:
         from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
 
         port = local_dispatch_port()
-        single_send = single_physical_send_active()
-        cached = self._local_clients.get(single_send)
-        if cached is not None and cached[0] == port:
-            return cached[1]
+        cached = self._local_clients.get(port)
+        if cached is not None:
+            return cached
 
         from openai import OpenAI
+        from ouroboros.net_transport import local_http_client
 
-        kwargs: Dict[str, Any] = {
-            "base_url": f"http://127.0.0.1:{port}/v1",
-            "api_key": LOCAL_WIRE_API_KEY,
-            "max_retries": 0,
-        }
-        if single_send:
-            from ouroboros.net_transport import keepalive_http_client
-
-            # A received redirect does not authorize a second model POST.
-            http_client = keepalive_http_client(follow_redirects=False)
-            if http_client is None:
-                raise ProviderNotDispatched(
-                    "the OpenAI SDK cannot build a redirect-free local client for this single send")
-            kwargs["http_client"] = http_client
-        client = OpenAI(**kwargs)
-        self._local_clients[single_send] = (port, client)
+        # Its sends can be cut (a background call gives the model to a turn the owner awaits), and a received redirect
+        # never authorizes a second model POST.
+        http_client = local_http_client(follow_redirects=False)
+        if http_client is None:
+            raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client")
+        client = OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key=LOCAL_WIRE_API_KEY, max_retries=0,
+                        http_client=http_client)
+        self._local_clients[port] = client
         return client
 
     def _get_async_remote_client(self, target: Dict[str, Any]):
