@@ -2,11 +2,14 @@
 
 Each element keeps an existing rung and source identity. Stages order those
 elements; the clean-start guard walks only ordinary forms, event counts first.
+In my human's Max a fresh walk starts at my rest: the told sources whose telling stands
+in view, with my marks' stances (``rest_forms``).
 """
 from collections import defaultdict, deque
 from itertools import groupby
 
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
+from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line
 from ouroboros.memory_form_facts import form_counts as form_counts, holding_room as holding_room
 
@@ -42,11 +45,16 @@ def _catalogue(snapshot):
                 standing={r["id"] for r in room.get("under_parts", ()) if r.get("standing")})
 
 
-def stage_of(snapshot, step, ident):
+def _catalogued(snapshot):
     cached = snapshot.__dict__.get("_form_catalogue")
     if cached is None:
         cached = _catalogue(snapshot)
         object.__setattr__(snapshot, "_form_catalogue", cached)
+    return cached
+
+
+def stage_of(snapshot, step, ident):
+    cached = _catalogued(snapshot)
     if ident.startswith("bare:") and step in ("F2", "F6w", "F7p"):
         return "owner" if step == "F2" and cached["own"].get(ident[5:], {}).get("owner_quoted") else "physical_rows"
     if step == "F1":
@@ -100,6 +108,97 @@ def ordinary_pairs(snapshot, elements=None, stages_of=ORDINARY_STAGES):
     if elements is not None:
         object.__setattr__(snapshot, key, (elements, pairs))
     return pairs
+
+
+# My human's Max rests at my tellings (owner, 8 Dec 2026: "C over B", 1A). A source stands at its rest only where my own
+# telling of it stands in view beside its address (BIBLE P1 "Infinite horizon", "Record and view"): my replies in my other
+# conversations behind their finished work's own gist (``remote_told``, the words my human's 3A, keeping #2887, counts as
+# told) and a finished task's host lines behind that gist (``task_facts`` of a task with one). Every other ordinary form
+# stays out, whole while it fits and cut by the window in ``STAGES`` order: host facts alone (event and unread counts, a
+# task's status with no gist of mine), my tellings by their first sentences (1A: ``story_ordinary``; a conversation's
+# line, which shows its notes by their leads) and this room's replies and progress (BIBLE P1: what I said in a
+# conversation and have not told stays whole). What a page, a part or an account tells is no form at all: sealed rows,
+# folded members and told records already stand at their telling in every view.
+REST_STAGES = frozenset({"remote_told", "task_facts"})
+STANCES = ("whole", "lead")  # my chosen form of one record or told source (``memory_mark`` ``stands``)
+
+
+def _stance_forms(snapshot, listed):
+    """``(lead, whole)``: the forms my marks' stances name in this capture (``memory_view_marks.mark_entry``). ``lead``:
+    a lead-marked page's or part's first sentence (F5l) or a note's (F8), my telling (``chronicle_store``'s mark rule);
+    ``whole``: the rest forms of a told reply (its address) or of a task (its line, its told replies). One record or
+    told source each, never a room or a class (a class stance would lower a mode while the chip still shows it); where
+    my acting marks on one target disagree, whole wins."""
+    chosen = {}
+    for mark in snapshot.marks:
+        stance = mark.get("stands") or {}
+        target = next(((key, stance[key]) for key in ("node", "address", "task") if stance.get(key)), None)
+        if stance.get("form") in STANCES and target:
+            chosen[target] = "whole" if "whole" in (chosen.get(target), stance["form"]) else "lead"
+    lead, whole = set(), set()
+    if not chosen:
+        return lead, whole
+    catalogue = _catalogued(snapshot)
+    for step, ident, *_ in listed:
+        if step in ("F5l", "F8"):
+            lead.update([(step, ident)] if chosen.get(("node", ident)) == "lead" else ())
+        elif step == "F1" or step == "F6w" and ident in catalogue["words"]:
+            source = catalogue["tasks"][ident] if step == "F1" else catalogue["words"][ident]
+            task = source.get("task") if step == "F1" else source.get("work_id") or source.get("task_id")
+            address = ident if step == "F1" else source["address"]
+            whole.update([(step, ident)] if "whole" in (chosen.get(("task", task)), chosen.get(("address", address))) else ())
+    return lead, whole
+
+
+def rest_forms(snapshot, owner_mode, listed=None):
+    """``(rest, raised)``: my rest in my human's Max -- the ``REST_STAGES`` forms whose source my telling holds in view
+    and my stances' first sentences, the level a fresh integrating fit starts its walk from (``rest_start``) -- and the
+    rest forms my stances raise whole instead. Both empty in any other owner mode (Low and Nano replay no stance), for a
+    delegated helper, which carries the slice its role names (BIBLE P1), and before the chronicle is active."""
+    if owner_mode != "max" or snapshot.spec.role in DELEGATED_FOCUS_ROLES or not snapshot.active:
+        return frozenset(), frozenset()
+    listed = list_elements(snapshot) if listed is None else listed
+    cached = snapshot.__dict__.get("_rest_forms")
+    if cached and cached[0] is listed:
+        return cached[1]
+    stages, tasks = snapshot.__dict__.get("_form_stages", {}), _catalogued(snapshot)["tasks"]
+    told = {(step, ident) for step, ident, *_ in listed
+            if stages[step, ident] in REST_STAGES and (step != "F1" or tasks[ident].get("gist"))}
+    lead, whole = _stance_forms(snapshot, listed)
+    forms = frozenset((told | lead) - whole), frozenset(told & whole)
+    object.__setattr__(snapshot, "_rest_forms", (listed, forms))
+    return forms
+
+
+def rest_start(snapshot, owner_mode, table, price, allowances):
+    """The level a fresh fit in my human's Max starts its walk from (``rest_forms``), None where nothing rests. Where the
+    walk's own bound (``allowances``: the start's room, the window) cannot hold the forms my stances raise, they yield
+    first, one by one in stage order, back to their rest: the window's cut, never named as my rest (``set_aside``)."""
+    rest, raised = rest_forms(snapshot, owner_mode, table.listed)
+    if not (rest or raised):
+        return None
+    bounds = [bound for bound in (allowances.get(key) for key in ("margin", "budget", "physical")) if bound is not None]
+    order, held = {stage: n for n, stage in enumerate(STAGES)}, set(rest)
+    for pair in sorted(raised, key=lambda pair: (order[table.stages[pair]], table.positions[pair[0]][pair[1]])):
+        if not bounds or price(table.level(held)) <= min(bounds):
+            break
+        held.add(pair)
+    return table.level(held)
+
+
+def set_aside(snapshot, level, table, **bins):
+    """``(own, forms)``: the forms of ``level`` outside every named bin of pairs (``sent``: a child's parent sent them;
+    ``rest``: my rest holds them) as a level of their own, and the floor note's reduced forms -- each bin's forms merged
+    into one entry per label, then ``form_counts`` of ``own``. A level holding none of them is its own."""
+    held = {(step, ident) for step, ids in level.addressed for ident in ids}
+    taken = {name: held & pairs for name, pairs in bins.items() if held & pairs}
+    if not taken:
+        return level, form_counts(snapshot, level)
+    own, forms = table.level(held.difference(*taken.values())), {}
+    for name, pairs in taken.items():
+        counted = form_counts(snapshot, table.level(pairs))
+        forms[name] = {label: fact for kind in ("retold", "host", "emergency") for label, fact in counted[kind].items()}
+    return own, {**forms, **form_counts(snapshot, own)}
 
 
 def supersedes(step, ident):

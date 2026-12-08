@@ -5,7 +5,8 @@ late reviews whatever the scope); ``_marks_text`` and ``_late_reviews_text`` dra
 ``## Late review feedback (host)`` in the view's block C (``memory_view._room_parts``); ``mark_entry`` names a mark
 the same way where a running focus meets a later change (``mark_anchors``) and a result ask names its readings
 (``review_evidence_sections.marks_in_force``, which keeps a late review's entry and advisory framing apart). A late
-review's full source travels as the reader this actor can resolve (``source_reader``). Nothing here writes a mark.
+review's full source travels as the reader this actor can resolve (``source_reader``). A mark's stance rides its entry
+(``stance``), which the rest of my human's Max reads (``memory_forms.rest_forms``). Nothing here writes a mark.
 """
 from __future__ import annotations
 
@@ -75,9 +76,20 @@ def mark_in_view(mark: Mapping[str, Any], spec: ViewSpec, *, running: bool = Fal
     return (spec.marks == "all" and not running) or mark.get("scope") == "global" or str(mark.get("room_id")) == spec.room_id
 
 
+def stance(mark: Mapping[str, Any]) -> Dict[str, Any]:
+    """A mark's stance (``stands``: my chosen form, whole or lead) with the target it names, as a capture keeps it for
+    the rest of my human's Max (``memory_forms.rest_forms``): a record by its node, a chat row by its address, a task
+    by its id; empty for a mark without one."""
+    target = _mapping(mark.get("target_ref"))
+    on = ({"node": target.get("id")} if target.get("kind") == "chronicle" else {"task": target.get("task_id")}
+          if target.get("kind") == "task" else {"address": chat_chain.address_text(dict(target))}
+          if target.get("kind") == "chat_row" else {})
+    return {"form": mark["stands"], **on} if mark.get("stands") and on else {}
+
+
 def mark_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, Any]:
     """A mark as every view names it: its words, who marked it and when, its target, its quote while visibility
-    is full, and the action it is tied to."""
+    is full, the action it is tied to and its stance (``stance``)."""
     author = _mapping(mark.get("author"))
     by = _mapping(author.get("focus")).get("role") or (
         "the old dialogue writer" if author.get("kind") == "legacy_helper" else author.get("kind") or "not recorded")
@@ -85,7 +97,8 @@ def mark_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, 
             "room": label(mark.get("room_id")), "text": str(mark.get("text") or ""), "by": str(by),
             "date": _minute(mark.get("ts")).split(" ")[0], "target": _mark_target(mark.get("target_ref")),
             "quote": str(mark.get("quote") or "") if mark.get("visibility", "full") == "full" else "",
-            "anchor": describe_anchor(mark["anchor"]) if isinstance(mark.get("anchor"), dict) else ""}
+            "anchor": describe_anchor(mark["anchor"]) if isinstance(mark.get("anchor"), dict) else "",
+            **({"stands": chosen} if (chosen := stance(mark)) else {})}
 
 
 def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None) -> List[Dict[str, Any]]:
@@ -132,10 +145,12 @@ def _late_reviews_text(marks: List[Dict[str, Any]], role: str, part=_rendered) -
 def _marks_text(marks: List[Dict[str, Any]], part=_rendered) -> str:
     lines = part(["## Marks I keep in view", "Each mark ends with its id; I release marks with memory_mark(release_ids=['<id>', …], reason=…).", ""])
     for mark in marks:
+        stands = (mark.get("stands") or {}).get("form")
         entry = [f"- [{mark['scope']}; {mark['room']}] " + _indented(mark["text"]).lstrip()
                      + f" — marked by {mark['by']} on {mark['date']}; target {mark['target']}; "
                      + (f"also shown after a task's first call matching {mark['anchor']}; " if mark.get("anchor") else "")
-                     + f"id {mark['id']}"]
+                     + (f"my stance in my human's Max: {'whole' if stands == 'whole' else 'its first sentence'}; "
+                        if stands else "") + f"id {mark['id']}"]
         if mark.get("quote"):
             entry.append(f"{INDENT}quote: " + _indented(mark["quote"]).lstrip())
         lines += part(entry, "mark", [mark])

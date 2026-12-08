@@ -65,8 +65,8 @@ from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource, SPEAKERS
 from ouroboros.chronicle_lead import LEAD_RULE
 from ouroboros.chronicle_store import (DELEGATED_FOCUS_ROLES, STORY_KINDS, ChronicleStore, PublishResult, capture,
                                        source_time_span, verify_quotes)
-from ouroboros.dialogue_provenance import (memory_row_header, quote_parts, quote_words, recorded_finality, render_row_text,
-                                          row_author, stamp_summary, wordless_reaction)
+from ouroboros.dialogue_provenance import (memory_row_header, owner_speech, quote_parts, quote_words, recorded_finality,
+                                          render_row_text, row_author, stamp_summary, wordless_reaction)
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
@@ -719,7 +719,7 @@ def _record_header(record: Dict[str, Any], period: Optional[memory_inventory.Per
              memory_inventory.record_byline(record)]
     if record.get("kind") == "mark":
         parts += [f"scope {record.get('scope')}", f"target {_target_label(record.get('target_ref'))}",
-                  f"visibility {record.get('visibility')}"]
+                  f"visibility {record.get('visibility')}" + (f"; stands {record['stands']}" if record.get("stands") else "")]
         if isinstance(record.get("anchor"), dict):
             parts.append(f"also shown after a task's first call matching {describe_anchor(record['anchor'])}")
     # The stamp as counts (``stamp_summary``, the view's form): the header repeats on every page, so it lists no task.
@@ -1254,6 +1254,8 @@ def _mark_target(ctx: Any, root: Path, store: ChronicleStore, a: Dict[str, Any])
             return None, None, str(found.get("status") or "row_missing")
         if quote and not any(quote in part for part in quote_parts(row, root)):
             return None, None, "quote_mismatch"
+        if a["stands"] and owner_speech(row, row_author(row, owner_accounts=row_lineage(root).get("owner_accounts"))):
+            return None, None, "owner_words"  # my human's words keep their own form: never a stance's target
         return found["address"], None, ""
     if a["task_id"]:
         if quote and quote not in _task_final_text(root, str(a["task_id"])):
@@ -1292,16 +1294,18 @@ def _release_marks(ctx: Any, store: ChronicleStore, author: Dict[str, Any], ids:
 def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "", task_id: str = "",
                  source_ref: Any = None, quote: Optional[str] = None, room_id: Any = None, scope: str = "room",
                  mark_id: str = "", visibility: str = "", release_ids: Any = None, reason: str = "",
-                 anchor: Any = None) -> str:
+                 anchor: Any = None, stands: str = "") -> str:
     from ouroboros.tools.recent_tasks import RetainedFocusForbidden  # D15->D05 is lazy-only
 
     try:
         root = _root(ctx)
         store, author = _activated(root), focus_signature(ctx)
         if release_ids is not None:
-            if any((mark_id, visibility, node_id, address, task_id, source_ref, text, quote, anchor)):
+            if any((mark_id, visibility, node_id, address, task_id, source_ref, text, quote, anchor, stands)):
                 return _arg_error(ctx, "release_ids takes only one reason, without a mark target or view change")
             return _release_marks(ctx, store, author, release_ids, str(reason or ""))
+        if mark_id and stands:
+            return _arg_error(ctx, "a stance stands on a new mark; release the old mark to change it")
         if mark_id:
             result = store.set_mark_view(str(mark_id), str(visibility or ""), author, str(reason or ""))
         else:
@@ -1311,15 +1315,16 @@ def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "",
                 return _arg_error(ctx, "quote is an exact non-empty substring of the target")
             if anchor is not None and (problem := anchor_problem(anchor)):
                 return _arg_error(ctx, problem)
-            target, room, refusal = _mark_target(ctx, root, store, {
-                "node_id": node_id, "address": address, "task_id": task_id, "source_ref": source_ref, "quote": quote})
+            target, room, refusal = _mark_target(ctx, root, store, {"node_id": node_id, "address": address,
+                "task_id": task_id, "source_ref": source_ref, "quote": quote, "stands": stands})
             if refusal:
-                return _refused(ctx, refusal, "the target does not resolve" if refusal != "quote_mismatch"
-                                else "the quote is not an exact substring of the target")
+                return _refused(ctx, refusal, {"quote_mismatch": "the quote is not an exact substring of the target",
+                                               "owner_words": "my human's own words take no stance"}.get(
+                                                   refusal, "the target does not resolve"))
             if room_id is not None and str(room_id).strip() != "":
                 room = str(room_id).strip()
             result = store.mark(target, str(text or ""), author, room_id=room or _room(ctx, root, None),
-                                scope=str(scope or "room"), quote=quote, anchor=anchor)
+                                scope=str(scope or "room"), quote=quote, anchor=anchor, stands=stands or None)
     except _NotActivated as exc:
         return _not_activated(ctx, exc)
     except RetainedFocusForbidden as exc:
@@ -1334,7 +1339,7 @@ def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "",
     mark = str(record.get("target_id") or record.get("id") or "")
     return _reply(ctx, {"ok": True, "reason": result.reason, "operation": record.get("kind"), "mark_id": mark,
                         "room_id": record.get("room_id"), "scope": record.get("scope"),
-                        "visibility": record.get("visibility"), "sequence": record.get("sequence"),
+                        "visibility": record.get("visibility"), "sequence": record.get("sequence"), "stands": record.get("stands"),
                         "resident_marks": _resident_marks(ctx)},
                   meta={"memory_mark_id": mark, "memory_mark_operation": str(record.get("kind") or "")})
 
@@ -1411,6 +1416,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "scope": {"type": "string", "enum": ["room", "global"]},
         "mark_id": {"type": "string", "description": "Change an active mark's visible detail with visibility and reason."},
         "visibility": {"type": "string", "enum": ["full", "meaning"]},
+        "stands": {"type": "string", "enum": ["whole", "lead"], "description": "Optional: my chosen form of this target in my human's Max, until I release the mark. lead (a page, part or note carrying the lead mark): it rests at its first sentence; whole (a record, a chat row or a task): a told reply or task stands whole beside its telling, yielding first when the window needs room. Never on my human's words; Low and Nano keep their own forms."},
         "release_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True,
                         "description": "Release these active marks with one reason; returns released ids and each refusal. Their history stays."},
         "reason": string,

@@ -13,7 +13,8 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import memory_floor as floor, memory_view as mv
 
-_HELD = ("each telling in place of what it tells at the form their mode and window allow; originals remain readable by "
+_HELD = ("each telling in place of what it tells: whole where my human's Max holds my memory at rest (unless a stance of "
+         "mine sets it a shorter form), else at the form their mode and window allow; originals remain readable by "
          "address; this task's own view was captured before this write; memory_read(story=true) shows my story as it "
          "stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
 CLOSE = "Later integrating starts hold my story with this write's effect, " + _HELD

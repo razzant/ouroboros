@@ -162,3 +162,56 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     assert "Keep the old cookie name" in by_address  # the row itself, read by its own address after the release
     assert json.loads(_memory_mark(ctx, address=rows["cm-1"], text="For every work", scope="global"))["ok"]
     assert carried("work0003") == [("marked", ts, "Keep the old cookie name")]  # a global mark: every work
+
+
+def test_a_stance_rides_a_new_mark_never_my_humans_words_and_ends_with_its_release(tmp_path):
+    """``stands`` is one optional field of the mark record (no schema change): lead on a page, part or note, whole on a
+    record, a chat row or a task; refused on my human's own words, on a retained source, with a view change or a
+    release. The Marks block names it as mine, memory_read lists it, the capture carries it to the rest of my human's
+    Max (``memory_forms.rest_forms``), and a release ends it like any mark."""
+    from ouroboros import chat_chain, dialogue_store as ds, memory_forms, memory_view as mv
+    from ouroboros.tool_call_log import invocation_scope
+
+    ts = "2026-11-10T09:30:00+00:00"
+    ds.append(tmp_path, "chat", {"ts": ts, "direction": "in", "chat_id": 1, "text": "Keep the old cookie name",
+                                 "client_message_id": "cm-1", "task_id": ""})
+    ds.append(tmp_path, "chat", {"ts": ts, "direction": "out", "chat_id": 1, "text": "I will rename the cookie",
+                                 "client_message_id": "out-1", "task_id": "root0001"})
+    rows = {row.get("client_message_id"): chat_chain.format_address(address)
+            for address, row, _pos in chat_chain.iter_rows(tmp_path)}
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
+    with invocation_scope({"chronicle_lead_rule": 1}):  # written with the lead instruction delivered: lead-marked
+        note = json.loads(_chronicle_write(ctx, kind="note", text="Where the cookie stands. Its second sentence."))["node_id"]
+    unmarked = json.loads(_chronicle_write(ctx, kind="note", text="Written before the lead rule. Second."))["node_id"]
+    account = json.loads(_chronicle_write(ctx, kind="account", text="What the cookie work taught.", sources=[note]))
+    lead = json.loads(_memory_mark(ctx, node_id=note, text="Its first sentence is enough", stands="lead"))
+    whole = json.loads(_memory_mark(ctx, address=rows["out-1"], text="My promise, whole", stands="whole"))
+    assert lead["ok"] and lead["stands"] == "lead" and whole["ok"] and whole["stands"] == "whole"
+    assert json.loads(_memory_mark(ctx, task_id="root0001", text="This work, whole", stands="whole"))["ok"]
+    owner = json.loads(_memory_mark(ctx, address=rows["cm-1"], text="Their words", stands="whole"))
+    assert not owner["ok"] and owner["reason"] == "owner_words"
+    assert json.loads(_memory_mark(ctx, address=rows["cm-1"], text="Their words, marked"))["ok"]  # a plain mark stays
+    for refused in ({"node_id": account["node_id"], "stands": "lead"}, {"node_id": unmarked, "stands": "lead"},
+                    {"address": rows["out-1"], "stands": "lead"},
+                    {"task_id": "root0001", "stands": "lead"}, {"node_id": note, "stands": "half"},
+                    {"source_ref": {"kind": "artifact", "path": "notes.txt"}, "stands": "whole"}):
+        result = json.loads(_memory_mark(ctx, text="not this", **refused))
+        assert not result["ok"] and result["reason"] == "invalid", refused
+    assert "TOOL_ARG_ERROR" in _memory_mark(ctx, mark_id=lead["mark_id"], visibility="meaning", reason="r", stands="whole")
+    assert "TOOL_ARG_ERROR" in _memory_mark(ctx, release_ids=[lead["mark_id"]], reason="r", stands="lead")
+    task = {"id": "root0001", "chat_id": 1}
+
+    def captured():
+        return mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
+    snap = captured()
+    stances = {entry["id"]: entry.get("stands") for entry in snap.marks}
+    assert stances[lead["mark_id"]] == {"form": "lead", "node": note}
+    assert stances[whole["mark_id"]] == {"form": "whole", "address": rows["out-1"]}
+    block = mv.render_room(snap).split("## Marks I keep in view", 1)[1]
+    assert "my stance in my human's Max: its first sentence; " in block and "my stance in my human's Max: whole; " in block
+    listed = _memory_read(ctx, room_id="1")
+    assert "; stands lead;" in listed and "; stands whole;" in listed
+    assert ("F8", note) in memory_forms.rest_forms(snap, "max")[0]  # my choice: the note rests at its first sentence
+    assert memory_forms.rest_forms(snap, "low") == (frozenset(), frozenset())
+    assert json.loads(_memory_mark(ctx, release_ids=[lead["mark_id"]], reason="whole again"))["ok"]
+    assert ("F8", note) not in memory_forms.rest_forms(captured(), "max")[0]

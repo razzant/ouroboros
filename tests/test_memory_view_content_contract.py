@@ -218,7 +218,7 @@ def test_first_request_content_contract(world, case, role, full, story):
     for words in (
         "Please remember the amber notebook.", "I have the amber notebook in view.",
         "I will check every silver compass bearing.",
-        "Keep the violet orchard open until I return.", "The violet orchard will stay open.",
+        "Keep the violet orchard open until I return.",
         "BETA MARK: leave the orchard gate unlocked.",
         "The brass atlas connects all of my rooms.",
         "Compare compass bearings before drawing a route.",
@@ -235,6 +235,9 @@ def test_first_request_content_contract(world, case, role, full, story):
         "NOTE BODY: the east bearing is engraved underneath.",
         "PERSON BODY: Mira keeps a blue field journal.",
         "Yesterday I asked about the copper bridge.", "Yesterday I checked the copper bridge.",
+        # My reply in another conversation whose finished work has its gist: in my human's Max it rests behind that
+        # gist, which stands above with its task reader (memory_forms.rest_forms); a helper carries no conversations.
+        "The violet orchard will stay open.",
     ):
         assert words not in text, (case, words)
 
@@ -245,6 +248,7 @@ def test_first_request_content_contract(world, case, role, full, story):
     beta_rows = _read(ctx, "memory_read", room_id=str(world.beta["chat_id"]), rows=True)
     assert "PRIVATE CHILD REPORT: soil samples are attached." in beta_rows
     assert "Keep the violet orchard open until I return." in beta_rows
+    assert "The violet orchard will stay open." in beta_rows  # one read away
     if full:
         other = section(text, "## Other conversations")
         assert "Keep the violet orchard open until I return." in other
@@ -298,12 +302,13 @@ def test_physical_window_replaces_words_with_resolvable_addresses(world, reply_t
     assert cap["context_fit"]["preferred_mode"] == "max"
     assert cap["context_fit"]["window_tokens"] == 65_537
     assert "### Physical floor" in text
-    assert "### Physical floor" not in whole
+    assert "### Physical floor" not in whole and "### Memory at rest" in whole  # a roomy Max start rests, uncut
     assert "The brass atlas connects all of my rooms." in text
     assert "GLOBAL MARK: keep the original measurements." in text
     assert "Mira prefers exact quotations with their dates." in text
     for row in rows:
-        assert row["text"] in whole
+        # A reply of a work with its gist (earlier-beta) rests behind that gist in my human's Max, even with room.
+        assert (row["text"] in whole) is (row["direction"] == "in" or reply_task == "untold-beta")
         assert row["text"] not in text
         if row["direction"] == "in" or reply_task == "untold-beta":
             assert format_address(row_address(row)) in text

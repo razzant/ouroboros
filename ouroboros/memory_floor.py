@@ -6,8 +6,8 @@ with remote ordinary forms, then this room's task facts and intermediate replies
 remote untold words, this room's final replies, remote last-gist counts and story/notes;
 physical forms follow, with owner words last. The clean-start guard excludes emergencies
 when ordinary forms fit the same complete frame with the work room.
-After the start, automatic fitting narrows selected forms only for a physical deficit.
-This room's uncovered owner words may spend the work room.
+After the start, automatic fitting narrows selected forms only for a physical deficit; in my human's Max a
+start walks from my rest (``memory_forms.rest_forms``). This room's uncovered owner words may spend the work room.
 """
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
-                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
-from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
+                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, rest_forms, rest_start, set_aside)
+from ouroboros.memory_form_facts import floor_head, forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
@@ -295,7 +295,8 @@ def with_max_room(facts: Mapping[str, Any], fact: Optional[Mapping[str, Any]], m
     the measured view (calibrated tokens); the choices above were made without it."""
     if not fact:
         return dict(facts)
-    steps = dict((facts.get("floor") or {}).get("steps") or {})
+    floor = facts.get("floor") or {}  # in my human's Max the steps my walk took below my rest, never my rest itself
+    steps = dict(floor.get("own_steps", floor.get("steps")) or {})
     cause = "held" if mode == "max" else "route" if fact["floor_need"] > fact["window"] else "crowded"
     if mode == "max" and required_book:
         fact = {**fact, **{key: fact[key] + required_book for key in ("floor_need", "zero_need", "need", "telling_need")
@@ -790,16 +791,13 @@ def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
     return snapshot.__dict__["_inherited"][2] if inherited_pairs(snapshot) else mv.FULL_VIEW
 
 
-def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[mv.FloorLevel, Dict[str, Any]]:
-    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which a child's floor
-    fact keeps as ``note_forms``: the forms a child's parent sent (``inherited_pairs``) in one bin of their own
-    (``sent``), never among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
-    held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
-    if not held & parent:
-        return level, form_counts(snapshot, level)
-    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(held & parent))
-    return own, {"sent": {label: fact for kind in ("retold", "host", "emergency") for label, fact in sent[kind].items()},
-                 **form_counts(snapshot, own)}
+def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel,
+                owner_mode: Optional[str] = None) -> Tuple[mv.FloorLevel, Dict[str, Any]]:
+    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them (``set_aside``), which a
+    child's floor fact keeps as ``note_forms``: a child's parent's forms (``inherited_pairs``, bin ``sent``) and, in my
+    human's Max, my rest (``rest_forms``, bin ``rest``) apart, never among the ``form_counts`` of the walk's own cuts."""
+    table = _elements(snapshot)
+    return set_aside(snapshot, level, table, sent=inherited_pairs(snapshot), rest=rest_forms(snapshot, owner_mode, table.listed)[0])
 
 
 def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
@@ -995,21 +993,23 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     or not (``### Memory check``). The receipt is priced with every candidate and preserves a held view's frame.
     ``preference``: the steps the window and the mode budget took before a first send's preference asked for more
     (``render_view_for_mode``'s ``start_saving``), None when no such ask took a step; the window is named only for its own.
-    A child that started at its parent's level of my story names that level (``PARENT_LEVEL``) and its forms apart: the
-    bins, the window and the sources holding the room count only what its own walk took, as ``untold_forms`` does.
+    A child that started at its parent's level of my story names that level (``PARENT_LEVEL``) and its forms apart, as my
+    human's Max names my rest at rest by the selected mode, never a cut (``floor_head``): the bins, the window and the
+    sources holding the room count only what the walk itself took, as ``untold_forms`` does.
     """
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
-    own, forms = floor_forms(snapshot, level) if snapshot else (level, {})  # my walk's cuts, never my parent's level
+    own, forms = floor_forms(snapshot, level, budget_mode) if snapshot else (level, {})  # my walk's cuts: not my parent's, not my rest
     holding = snapshot and (telling_emergency(snapshot, own) or lowered_from and crowded_by_memory(max_room))
     path = memory_read_path(names) if mode == "nano" else ""
     if not asked and not lowered_from and not holding:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""
-    lines, name = ["### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
+    resting = "rest" in forms and not own.addressed and not lowered_from  # nothing physical: my memory at rest
+    lines, name = ["### Memory at rest" if resting else "### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
     if asked:
-        took = dict(own.steps) if preference is None else {  # a preference counts my parent's forms too: not the window's
-            step: count - sum(kind == step for kind, _ident in inherited_pairs(snapshot)) for step, count in preference.items()}
+        took = dict(own.steps) if preference is None else {  # a preference counts my parent's and my rest's forms too
+            step: count - counts.get(step, 0) + dict(own.steps).get(step, 0) for step, count in preference.items()}
         bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([f"the window ({window_tokens} tokens)"]
                   if window_tokens is not None and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
@@ -1017,7 +1017,7 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
             if preference is not None else [])
         subject = " and ".join(bounds)
         shown = forms_text(forms) if forms else addressed_text(counts)
-        lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
+        lines.append(f"{floor_head(name, subject, rest='rest' in forms, cut=bool(own.addressed))}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
             lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
     if holding:
@@ -1045,7 +1045,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     from ouroboros.memory_view_work import folded_work_rows
     addressed |= folded_work_rows(room, gone)[0]
     rows += [(item["pos"], item["address"]) for item in room.get("lane1") or () if item["address"] in addressed]
-    status, noted = snapshot.legacy_blocks or {}, floor_forms(snapshot, level)[1]
+    status, (own, noted) = snapshot.legacy_blocks or {}, floor_forms(snapshot, level, lowered_from or mode)
     return {"role": snapshot.spec.role, "room_id": snapshot.spec.room_id,
             "floor": {"steps": dict(level.steps), "runs": _elements(snapshot).runs(level), "forms_version": FORMS_VERSION,
                       "element_order": _elements(snapshot).order, "window_tokens": window_tokens, "mode": mode,
@@ -1054,6 +1054,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
                       "forms": form_counts(snapshot, level), "holding": holding_room(snapshot, level),
                       **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
+                      **({"own_steps": dict(own.steps)} if "rest" in noted else {}),  # my walk's cuts below my rest
                       "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
                       "pointer_records": [ident for step, ids in level.addressed if step in ("F4", "F5l", "F5") for ident in ids]},
@@ -1079,8 +1080,9 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     none. The reply reserve is the mode's (Nano keeps its own headroom). ``tool_names`` are
     the schemas this mode's request sends, which the floor note reads (``memory_read_path``).
     ``kept`` narrows a view already shown: from its level, against the window minus the reply
-    reserve alone -- no working margin, no target -- so nothing it addressed comes back. A start
-    walks from the whole view, a child's from its parent's level of my story (``inherited_level``).
+    reserve alone -- no working margin, no target -- so nothing it addressed comes back. A start walks
+    from the whole view; in my human's Max from my rest (``memory_forms.rest_start``), which ``restore``
+    never lifts; a child's from its parent's level of my story (``inherited_level``).
     What ``kept.by_budget`` counts the owner's mode target took (only it carries one), so the note
     and the fact name that budget in whatever mode the view is narrowed, hop after hop.
     ``shortest``: where this walk ends when only uncovered owner rows are left to address, with its
@@ -1159,7 +1161,8 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
         return measure_text(mv.story_chars(snapshot, level), mv.room_chars(snapshot, level, floor_note=receipt(level)))
     select = (lambda level: choose_level(snapshot, level)) if choose_level is not None else (lambda level: level)
     priced = (lambda level: measure(select(level))) if choose_level is not None else measure  # every cut with my forms
-    walk = dict(kept=select(kept or inherited_level(snapshot)), measure=priced,
+    rest = None if kept is not None else rest_start(snapshot, owner_mode, _elements(snapshot), priced, allowances)
+    walk = dict(kept=select(kept or rest or inherited_level(snapshot)), measure=priced,
                 floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None)
     if telling_only:  # TELLING_STAGES also prices openings and conversation forms that omit untold words.
         level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=priced, floor=ORDINARY_STAGES, saving=math.inf)

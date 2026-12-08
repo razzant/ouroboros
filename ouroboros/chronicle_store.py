@@ -824,11 +824,13 @@ class ChronicleStore:
 
     def mark(self, target_ref: Dict[str, Any], text: str, author: Dict[str, Any], *, room_id: Any,
              scope: str = "room", quote: Optional[str] = None, record_id: Optional[str] = None,
-             anchor: Optional[Dict[str, Any]] = None) -> PublishResult:
+             anchor: Optional[Dict[str, Any]] = None, stands: Optional[str] = None) -> PublishResult:
         record = {"kind": "mark", "room_id": str(room_id), "target_ref": target_ref, "text": text,
                   "author": author, "scope": scope, "quote": quote, "visibility": "full"}
         if anchor is not None:
             record["anchor"] = anchor  # the action whose first result in a task carries the mark's words (``mark_anchors.anchored_note``)
+        if stands is not None:
+            record["stands"] = stands  # my chosen form of its target in my human's Max (``memory_forms.rest_forms``)
         if record_id:
             record["id"] = str(record_id)
         return self.publish([record])
@@ -1099,10 +1101,18 @@ class ChronicleStore:
         target = record.get("target_ref")
         if not isinstance(target, dict) or not target:
             return _refuse("invalid", "target_ref names a chronicle record, chat row, task or retained source")
+        stands = record.get("stands")
+        kinds = {"whole": ("chronicle", "chat_row", "task"), "lead": ("chronicle",)}.get(stands, ())
+        if stands is not None and target.get("kind") not in kinds:
+            return _refuse("invalid", "stands is whole (a record, a chat row or a task) or lead (a lead-marked page, part or note)")
         if target.get("kind") == "chronicle":
             found = self._get(db, target.get("id", ""))
             if found is None:
                 return _refuse("target_missing", conflict_ids=(str(target.get("id", "")),))
+            if stands == "lead" and (found.get("kind") not in ("page", "part", "note")
+                                     or "lead_rule" not in _mapping(found.get("metadata"))):
+                return _refuse("invalid", "lead rests a lead-marked page, part or note at its first sentence (an unmarked "
+                               "record's opening stands for it only as an emergency form)")
             quote = record.get("quote")
             texts = (found.get("text", ""), self._interpret(db, found)["current_text"])
             if quote and not any(quote in str(text) for text in texts):

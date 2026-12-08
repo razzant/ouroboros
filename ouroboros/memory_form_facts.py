@@ -392,20 +392,30 @@ def form_counts(snapshot, level):
 
 
 # The floor note's words for its bins of reduced forms (``memory_floor.floor_forms``): first the forms a child's parent
-# sent, then ``form_counts``' kinds.
-FORM_BINS = {"sent": "sent by my parent", "retold": "my telling", "host": "host facts",
-             "emergency": "emergency without my telling", "window": "Window emergency over unread words"}
+# sent, then those my rest holds in my human's Max (``memory_forms.rest_forms``), then ``form_counts``' kinds.
+FORM_BINS = {"sent": "sent by my parent", "rest": "at rest by the selected mode", "retold": "my telling",
+             "host": "host facts", "emergency": "emergency without my telling", "window": "Window emergency over unread words"}
 
 
 def form_fact(fact):
     return f"{fact['lines']} lines/{fact['sources']} sources"
 
 
-def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
+def forms_text(forms, kinds=("sent", "rest", "retold", "host", "emergency")):
     """Reduced forms as the floor note counts them (``memory_floor.floor_forms``) in its words: each kind's bin, then its
-    labels' lines and sources, or none; the bin of the forms a child's parent sent only where it sent some."""
+    labels' lines and sources, or none; the bins of the forms a child's parent sent and of my rest only where they hold some."""
     return "; ".join(FORM_BINS[kind] + ": " + (", ".join(f"{label}: {form_fact(fact)}" for label, fact in forms.get(
-        kind, {}).items()) or "none") for kind in kinds if kind != "sent" or forms.get(kind))
+        kind, {}).items()) or "none") for kind in kinds if kind not in ("sent", "rest") or forms.get(kind))
+
+
+def floor_head(name, subject, *, rest=False, cut=True):
+    """The floor note's first words: in my human's Max, my memory at rest by the selected mode (``rest``: BIBLE P1, my
+    tellings whole and a told source at its telling), never called a cut; then the cuts ``subject`` names (the window, a
+    mode budget, my parent's level) below that rest, where the walk took any (``cut``)."""
+    cuts = f"cuts{' for ' + subject if subject else ''}"
+    if not rest:
+        return f"{name} {cuts}"
+    return f"{name} holds my memory at rest by the selected mode" + (f" and {cuts} below that rest" if cut else "")
 
 
 def _conversation_sources(snapshot):

@@ -64,10 +64,13 @@ def test_no_note_measurement_without_a_physical_bound():
 
 
 def test_complete_measurements_do_not_grow_with_finished_works(monkeypatch):
-    """The same crowded frame at 50/300 works: probe bounds, never each work's replies."""
+    """The same crowded frame at 50/300 works: probe bounds, never each work's replies. In my human's Max a finished
+    task's line rests at its gist from the start (``memory_forms.rest_forms``), and the room that frees can go back to
+    other conversations, each of which ``restore`` prices once when it returns one after a missed batch: those prices
+    follow the conversations returned whole, never the works."""
     from ouroboros import memory_view_work as work
 
-    counts = {}
+    counts, returned = {}, {}
     original = mf.fit_memory_view
     def counted(snapshot, allowances, **kwargs):
         measure = kwargs['measure']
@@ -96,8 +99,9 @@ def test_complete_measurements_do_not_grow_with_finished_works(monkeypatch):
             known_window=True, output_reserve=65536, ratio=1,
             non_memory_tokens=1_000_000 - 65536 - int(full * .4) - 120_000)
         assert dict(shown.level.steps).get('F2'), 'the crowded view actually folds finished works'
-    print('WORK_MEASUREMENTS', counts)
-    assert counts[300] <= counts[50] + 8, counts
+        returned[n] = len(groups) - dict(shown.level.steps).get('F6g', 0) - dict(shown.level.steps).get('F6a', 0)
+    print('WORK_MEASUREMENTS', counts, 'CONVERSATIONS_WHOLE', returned)
+    assert counts[300] <= counts[50] + 8 + max(0, returned[300] - returned[50]), (counts, returned)
 
 
 @pytest.mark.parametrize("overheard", [False, True])
