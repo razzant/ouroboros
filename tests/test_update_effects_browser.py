@@ -121,7 +121,8 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                 assert not any(path == "/api/git/rollback" for path, _body in calls)
                 dialog.locator("[data-confirm-ok]").click()
                 page.wait_for_function("document.querySelector('#btn-update-primary').disabled")
-                assert [json.loads(body) for path, body in calls if path == "/api/git/rollback"] == [{"target": base}]
+                assert [json.loads(body) for path, body in calls if path == "/api/git/rollback"] == [
+                    {"target": base, "label": "the version before this update"}], "the commit, named as it was shown"
                 assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
                 assert not errors.unexpected(), errors
             finally:

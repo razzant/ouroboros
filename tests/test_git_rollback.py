@@ -1,6 +1,7 @@
 """Tests for ouroboros/tools/git_rollback.py: the preview, and the confirmed call as a
 ``rollback_request`` the supervisor answers through the UI Rollback door (P4-S)."""
 
+import pathlib
 import queue
 import subprocess
 
@@ -92,6 +93,35 @@ def test_preview_and_confirm_say_the_engine_and_bind_the_commit_the_preview_name
     assert asked == [commit, commit]
     monkeypatch.setattr(update_impact, "engine_impact", lambda repo_dir, sha: {"lines": []})
     assert "Claudexor on this computer" not in _rollback_to_target(ctx, target="v1", confirm=False)
+
+
+def test_a_retag_between_preview_and_confirm_cannot_change_what_runs(ctx):
+    """Item 28 (Astra C5): the preview names the full commit and the confirmation to send, ``target=<that commit>``,
+    so a tag moved after the person or the mind read the warning executes nothing else; the request is named by what
+    was asked. A direct confirmed call stays authorized and runs what its target names then."""
+    from ouroboros.tools.git_rollback import _rollback_to_target
+
+    repo = ctx.repo_dir
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    git("tag", "-a", "v1", "-m", "release v1")
+    previewed = git("rev-parse", "HEAD")
+    preview = _rollback_to_target(ctx, target="v1", confirm=False)
+    assert f"({previewed})" in preview
+    assert f'call again with target="{previewed}" and confirm=true' in preview
+    (pathlib.Path(repo) / "f.txt").write_text("moved", encoding="utf-8")
+    git("commit", "-qam", "later")
+    git("tag", "-f", "-a", "v1", "-m", "release v1, moved")
+    moved = git("rev-parse", "v1^{commit}")
+    assert moved != previewed
+    ctx.event_queue, ctx.task_id = queue.Queue(), "task-1"
+    assert "requested" in _rollback_to_target(ctx, target=previewed, confirm=True)
+    event = ctx.event_queue.get_nowait()
+    assert event["target_sha"] == previewed and event["target"] == previewed, "what the preview named, as named"
+    _rollback_to_target(ctx, target="v1", confirm=True)  # a direct confirmed call: what v1 names now
+    assert ctx.event_queue.get_nowait()["target_sha"] == moved
 
 
 def test_rollback_confirm_failure(ctx):

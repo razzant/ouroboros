@@ -1317,7 +1317,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             const resp = await apiFetch('/api/git/rollback', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target }),
+                body: JSON.stringify({ target, label }),  // the commit shown in Details, named by what was chosen
             });
             const data = await resp.json();
             if (data.status === 'ok') {

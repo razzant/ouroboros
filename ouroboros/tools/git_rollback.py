@@ -1,12 +1,14 @@
 """The agent's rollback: a ``rollback_request`` the supervisor answers through the UI door (P4-S).
 
 The tool never resets the checkout inside a worker. A confirmed call emits one
-``rollback_request`` event bound to the commit the preview named (a tag is peeled to it); the supervisor runs the
+``rollback_request`` event bound to the commit its target resolves to (a tag is peeled to it); the supervisor runs the
 Rollback button's own procedure on that commit (``gateway.control.rollback_through_door``: lock, stop every writer,
-the authority switch intent or the restore, restart), so the other tasks are interrupted at once and the facts
-the store holds are exported before an older tree runs. The tool answers «requested». The preview and that answer
-say what Restore's dialog says: the effect on this computer's own engine and on connected computers; the owner chose
-warning, never refusal (07.12.2026), so ``confirm=true`` proceeds as it always did.
+the authority switch intent or the restore, restart), named by the target asked for, so the other tasks are
+interrupted at once and the facts the store holds are exported before an older tree runs. The tool answers
+«requested». The preview names the full commit and asks for the confirmation with ``target=<that commit>``, so a ref
+that moves between the two calls cannot change what is executed; a direct confirmed call stays authorized. The
+preview and the answer say what Restore's dialog says: the effect on this computer's own engine and on connected
+computers; the owner chose warning, never refusal (07.12.2026).
 """
 
 from __future__ import annotations
@@ -70,14 +72,14 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
         except Exception:
             msg, head_sha = "(unknown)", "(unknown)"
         return (
-            f"Will reset current branch to {target} ({resolved[:8]}):\n"
+            f"Will reset current branch to {target} ({resolved}):\n"
             f"  Target commit: {msg}\n"
             f"  Current HEAD:  {head_sha[:8]}\n\n"
             + (f"Claudexor on this computer after this change:\n{engine}\n" if engine else "")
             + (f"Connected computers after this change:\n{remote}\n" if remote else "")
             + "A rescue snapshot of any uncommitted changes will be created first; every running task is "
             "interrupted and the server restarts.\n"
-            "Call again with confirm=true to proceed."
+            f'To proceed with exactly this commit, call again with target="{resolved}" and confirm=true.'
         )
     queue = getattr(ctx, "event_queue", None)
     if queue is None:
