@@ -337,7 +337,7 @@ test('a single offered action is the trigger itself: it names the action and a s
     assert.deepEqual(done, [ACTION_STOP_NOW], 'nothing runs before an item is chosen');
 });
 
-test('the Stop confirmation of an accepted unbound start says the request, never an immediate end (#3428)', async (t) => {
+test('the Stop confirmation of a work holding an accepted unbound start says Stop cannot reach it (#3428)', async (t) => {
     const { closeTaskControlMenu, openTaskControlMenu } = await import('../modules/task_control_menu.js');
     const { installDomDouble } = await import('./dom_double.js');
     const env = installDomDouble();
@@ -359,8 +359,8 @@ test('the Stop confirmation of an accepted unbound start says the request, never
     assert.equal(asked[0].body, 'It stops at once, with the subagents it started.', 'a bound run keeps its words');
 
     // The same trigger on a work the server marks with an accepted unbound start (activity.js renders the fact):
-    // no engine run answers it yet, so the confirmation says the recorded request, not an immediate end
-    // (tests/test_settled_tree_run_stop.py: HTTP 202 pending, zero engine cancels while the start is unbound).
+    // no engine run answers it yet, so the confirmation says the Stop cannot reach it and where a Stop still needed
+    // later is pressed (tests/test_settled_tree_run_stop.py: such a start admits no Stop until the sweep binds it).
     anchor.dataset.unboundStart = '1';
     open();
     await settle();
@@ -368,8 +368,9 @@ test('the Stop confirmation of an accepted unbound start says the request, never
     assert.equal(asked[1].title, 'Stop this work now?');
     assert.equal(asked[1].danger, true);
     assert.equal(asked[1].confirmLabel, TASK_CONTROL_LABELS[ACTION_STOP_NOW]);
-    assert.equal(asked[1].body, 'Stop is requested at once. A subagent whose start was never confirmed may keep '
-        + 'working until it is identified and its stop is confirmed.');
+    assert.equal(asked[1].body, 'Stop is requested at once. It cannot reach a subagent whose start was never '
+        + 'confirmed: if that subagent is found running later and still needs stopping, use Stop on its work in '
+        + 'Activity.');
 });
 
 test('the dropdown replaced the old cancel confirm dialogs (dismiss = continue)', () => {

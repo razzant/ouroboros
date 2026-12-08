@@ -468,9 +468,10 @@ def test_next_fresh_fit_retires_the_old_room_fact_before_memory(host_world):
     _, _, evidence = session_candidate(host, host_world.provider['session'], LiveOptions())
     assert not evidence['recovery']  # a fresh prefix replaces the passive snapshot before pressure passes
     import re
-    from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import read_retained_source_bytes
+
     path = json.loads(re.search(r"read_file\(root='artifact_store', path=(.+)\)", host.messages[-1]['content'])[1])
-    assert old in json.loads((task_artifact_dir_path(host.ctx.drive_root, host.ctx.task_id) / path).read_text())
+    assert old in json.loads(read_retained_source_bytes(host.ctx.drive_root, host.ctx.task_id, path).decode("utf-8"))
     assert old not in host.messages
     assert sum(row.get('_host_context_kind') == 'ouroboros_context_facts' for row in host.messages) == 1
 

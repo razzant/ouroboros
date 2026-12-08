@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import local_model, local_role_order, send_clock as sc, usage_accounting as ua
+from ouroboros import local_model, local_request_pages, local_role_order, send_clock as sc, usage_accounting as ua
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
 from ouroboros.llm import LLMClient
@@ -325,14 +325,21 @@ def test_a_round_on_the_alternating_copy_extends_the_last_request(tmp_path, monk
 def test_the_qwen35_template_is_sent_the_ordinary_copy_once_on_every_local_lane(tmp_path, monkeypatch, install_http,
                                                                                data_root):  # noqa: F811
     """An accepting template takes the ordinary copy: no refusal, no second request, no alternating fact, and each
-    request ends with its clock line as a user turn of its own after the task's, as before this change."""
+    request ends with its clock line: a paged first round's at the end of the turn's message after the separator
+    (``local_request_pages``), every other request's as a user turn of its own after the task's."""
     starts = _turns(tmp_path, monkeypatch)
     for lane, (sends, answers, *counts) in _lanes(monkeypatch, install_http, data_root, TEMPLATE, 400, starts).items():
         assert [answer[2] for answer in answers] == [200] * len(sends), lane
         assert not local_role_order._records and (lane != "built-in" or None not in counts[0]), lane
         for (_turn, _rows, note, usage), (body, _shown, _status) in zip(sends, answers, strict=True):
             assert ALTERNATING_TURNS_KEY not in (usage.get("wire_layout") or {}), lane
-            assert body["messages"][-1] == {"role": "user", "content": note}, lane
+            last, fact = body["messages"][-1], (usage.get("wire_layout") or {}).get("notice") or {}
+            if fact.get("joined_tail"):
+                text = last["content"] if isinstance(last["content"], str) else "".join(
+                    part.get("text", "") for part in last["content"])
+                assert last["role"] == "user" and text.endswith(TURN_SEPARATOR + note), lane
+            else:
+                assert last == {"role": "user", "content": note}, lane
             assert TURN_BRIDGE not in body["messages"], lane
 
 
@@ -392,8 +399,9 @@ def test_only_a_refusal_before_generation_of_the_refused_shape_earns_one_more_se
     posts = _strict_v1(install_http, monkeypatch, (lambda n: answer) if answer else refusals[case],
                        base_url="https://compat.invalid/v1" if case == "public address" else V1)
     with pytest.raises(openai.APIStatusError) as refused:
-        if case == "no such shape":
-            with sc.MainSendClock(None).bound():
+        if case == "no such shape":  # no clock and no pages (``local_request_pages``): the one notice is one user turn
+            with sc.MainSendClock(None).bound(), monkeypatch.context() as one:
+                one.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
                 LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS,
                                  reasoning_effort="high", max_tokens=64, no_proxy=True)
         else:
@@ -434,6 +442,8 @@ def test_the_built_in_model_sends_the_alternating_copy_only_on_its_own_count(tmp
     too, or the refused copy has no turn order the alternating copy changes (no clock line), the ordinary copy is
     sent as before, its own refusal goes out, and the route learns nothing."""
     rows = _first_request(tmp_path, monkeypatch)
+    if case == "no such shape":  # no clock and no pages (``local_request_pages``): the one notice is one user turn
+        monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     client, answers, counts = _built_in(data_root, monkeypatch, """{{ raise_exception('refused') }}""")
     with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), (
             sc.main_send_scope(POLICY, []) if case == "both copies refused" else sc.MainSendClock(None).bound()):
@@ -2167,7 +2177,8 @@ def test_a_rebuilt_route_keeps_a_dated_fact_until_its_ordinary_request_is_taken(
     assert local_role_order.route_notes(route) == notes
     assert local_role_order.route_notes({**route, "model": "openai-compatible::another"}) == []
     posts = _strict_v1(install_http, monkeypatch, lambda n: None)  # the person served a template that takes it
-    with sc.MainSendClock(None).bound():
+    with sc.MainSendClock(None).bound(), monkeypatch.context() as one:  # no clock, no pages: one user turn
+        one.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
         LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
                          max_tokens=64, no_proxy=True)
     assert len(posts) == 1 and local_role_order.route_notes(route) == notes  # one user turn: no proof either way

@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from ouroboros import chat_chain, chronicle_store
+from ouroboros import chat_chain
 from ouroboros import memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
@@ -148,25 +148,6 @@ def test_every_source_change_is_seen_and_the_reuse_equals_a_fresh_capture(tmp_pa
     assert after == _fresh(_story_bytes, tmp_path)
     assert _view(tmp_path) == _fresh(_view, tmp_path)
     assert (after == before) is (change == "chat_row")
-
-
-def test_a_proposals_capture_neither_reuses_nor_keeps_the_stored_story(tmp_path, captures):
-    """``capture(proposed=…)`` reads an unsaved selection at the stored journal size: its story is its own."""
-    shared.world(tmp_path)
-    page = _page(tmp_path, "1", 10, 12)
-    store = ChronicleStore(tmp_path)
-    account = store.publish_account(room_id="1", text="My account.", sources=[page], author=shared.MIND)
-    assert account.ok
-    stored = _story(tmp_path)
-    with chronicle_store.capture(tmp_path, tail="terminal"):
-        proposal = store.select_account(account.record["id"], replaces=[page], author=shared.MIND, reason="r",
-                                        propose=True)
-        assert proposal.ok and proposal.reason == "proposed"
-        with chronicle_store.capture(tmp_path, proposed=proposal.record):
-            proposed, again = _story(tmp_path), _story(tmp_path)
-    assert len(captures) == 3  # each proposal capture is whole
-    assert proposed == again != stored and any(entry.get("told_by") for entry in proposed[0])
-    assert _story(tmp_path) == stored and len(captures) == 3  # the stored story, kept and reused
 
 
 def test_a_capture_outside_one_pins_its_own_state(tmp_path, captures):

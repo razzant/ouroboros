@@ -17,12 +17,12 @@ NANNY = {"id": "nan9", "chat_id": 1, "delegation_role": "subagent", "root_task_i
          "configured_subagent": {"route": {"kind": "agent_session"}}}
 
 
-def _pages(root, rows):
+def _pages(root, rows, repeat=1):
     store = ChronicleStore(root)
     ids = []
     for first, last, text in ((0, 1, "FIRST PAGE TEXT"), (2, 3, "SECOND PAGE TEXT")):
         covers = page_covers(root, "1", from_addr=_addr(rows[first]), to_addr=_addr(rows[last]))["covers"]
-        result = store.publish_page(room_id="1", text=text, covers=covers, author=shared.MIND)
+        result = store.publish_page(room_id="1", text=" ".join([text] * repeat), covers=covers, author=shared.MIND)
         assert result.ok, result
         ids.append(result.record["id"])
     return store, ids
@@ -65,23 +65,57 @@ def test_a_candidate_part_or_a_rejected_draft_keeps_the_members_text(tmp_path):
     store, ids = _pages(tmp_path, rows)
     candidate = _part(store, ids, author=HELPER, metadata={"candidate": True})
     snapshot, _story, room = _memory(tmp_path)
-    assert all("standing" not in item for item in snapshot.room["under_parts"]) and "FIRST PAGE TEXT" in room
+    nanny, nanny_room = _view(tmp_path, NANNY)
+    for view, text in ((snapshot, room), (nanny, nanny_room)):  # with a story and without: no part stands yet
+        assert all("standing" not in item for item in view.room["under_parts"]) and "SECOND PAGE TEXT" in text
+        assert f"under part {candidate}\n  FIRST PAGE TEXT" in text
     assert store.decide(candidate, False, shared.MIND, "Not this retelling").ok
     draft = _part(store, ids, author=HELPER)  # an acting draft (consciousness off) stands until rejected
-    _snapshot, _story, room = _memory(tmp_path)
-    assert "FIRST PAGE TEXT" not in room and f"under part {draft}" in room
+    for room in (_memory(tmp_path)[2], _view(tmp_path, NANNY)[1]):
+        assert "FIRST PAGE TEXT" not in room and f"under part {draft}" in room
     assert store.decide(draft, False, shared.MIND, "Wrong").ok
     snapshot, story, room = _memory(tmp_path)
     assert "FIRST PAGE TEXT" in story and "SECOND PAGE TEXT" in story and not snapshot.room["under_parts"]
 
 
-def test_a_nanny_keeps_its_rooms_pages_whole_under_the_floor(tmp_path):
+def test_a_nanny_reads_a_standing_parts_members_by_address_beside_the_parts_whole_retelling(tmp_path):
+    """Without a story too, a standing part stands for its members in their room: the part whole, each member one
+    address line, as a story holder's room page prints it, read whole by that reader (owner, 6 Dec 2026, in place
+    of the 27 Oct rule that kept a nanny's folded pages whole). The room's unfolded pages stay whole."""
+    from ouroboros import memory_floor
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
     _rooms, rows = _install(tmp_path)
-    store, ids = _pages(tmp_path, rows)
-    _part(store, ids)
+    store, ids = _pages(tmp_path, rows, repeat=12)
+    part = _part(store, ids)
+    covers = page_covers(tmp_path, "1", from_addr=_addr(rows[4]), to_addr=_addr(rows[5]))["covers"]
+    unfolded = store.publish_page(room_id="1", text=" ".join(["THIRD PAGE TEXT"] * 12), covers=covers,
+                                  author=shared.MIND)
+    assert unfolded.ok, unfolded
     nanny, room = _view(tmp_path, NANNY)
-    assert all("standing" not in item for item in nanny.room["under_parts"])
-    assert "FIRST PAGE TEXT" in room and "THE PART'S RETELLING" in room
+    holder = _memory(tmp_path)[2]
+    assert "THE PART'S RETELLING" in room and "THIRD PAGE TEXT" in room
+    assert "FIRST PAGE TEXT" not in room and "SECOND PAGE TEXT" not in room
+    members = [item for item in nanny.room["under_parts"] if item.get("standing")]
+    assert [item["id"] for item in members] == ids
+    for item in members:
+        line = (f"#### page {item['id']} — {item['period']} — under part {part} — {len(item['text'])} chars — "
+                f"memory_read(node_id='{item['id']}')")
+        assert line in room and line in holder
+    # Under the floor the members offer no saving (already short); the unfolded page keeps its own.
+    offered = [e[1] for e in memory_floor.floor_elements(nanny) if e[0] == "F4"]
+    assert unfolded.record["id"] in offered and not set(ids) & set(offered)
+    # Each page left out reads whole through the reader its line prints, from the nanny's own context.
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=NANNY["id"], current_chat_id=1,
+                      task_metadata={key: NANNY[key] for key in ("delegation_role", "root_task_id",
+                                                                  "configured_subagent")})
+    for ident, words in zip(ids, ("FIRST PAGE TEXT", "SECOND PAGE TEXT")):
+        assert words in _memory_read(ctx, node_id=ident)
+    # A member's correction reaches the nanny once, beside the part, never again with the member.
+    assert store.correct(ids[0], "A CORRECTION AFTER THE PART", shared.MIND).ok
+    room = _view(tmp_path, NANNY)[1]
+    assert room.count("A CORRECTION AFTER THE PART") == 1 and f"correction by me of {ids[0]}" in room
 
 
 def test_a_shown_account_tells_a_parts_members_and_replaced_legacy_and_hiding_it_returns_them(tmp_path):
@@ -103,5 +137,8 @@ def test_a_shown_account_tells_a_parts_members_and_replaced_legacy_and_hiding_it
         else:
             assert "MY ACCOUNT ACROSS ROOMS" not in story and "THE PART'S RETELLING" in story
             assert [item["id"] for item in snapshot.room["under_parts"]] == ids and "Old Main talk." in story
-        # A nanny carries no story, so no account stands in for its room's pages there.
-        assert "FIRST PAGE TEXT" in _view(tmp_path, NANNY)[1]
+        # A nanny carries no story, so no account stands in for its room's records there: shown or not, the part
+        # reads whole and its members by address.
+        nanny_room = _view(tmp_path, NANNY)[1]
+        assert "THE PART'S RETELLING" in nanny_room and "MY ACCOUNT ACROSS ROOMS" not in nanny_room
+        assert "FIRST PAGE TEXT" not in nanny_room and f"memory_read(node_id='{ids[0]}')" in nanny_room

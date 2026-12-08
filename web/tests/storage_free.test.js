@@ -12,15 +12,17 @@ globalThis.document = globalThis.document || {
 };
 
 const GB = 1e9;
-const NOW = new Date('2026-10-17T18:00:00Z');
-const volume = { free_bytes: 148 * GB, total_bytes: 4000 * GB, observed_at: '2026-10-17T15:40:00Z' };
+// Local wall clocks (an ISO text without a zone is local time): the day and clock said are these in every time zone.
+const local = (wall) => new Date(wall).toISOString();
+const NOW = new Date('2026-10-17T18:00:00');
+const volume = { free_bytes: 148 * GB, total_bytes: 4000 * GB, observed_at: local('2026-10-17T15:40:00') };
 const group = (id, overrides = {}) => ({
     id, count: 1629, inside_wait: 1620, in_use: 11, unreadable: 0, bytes: 6.84 * GB, bytes_complete: true,
     items: [{ id: 'direct:cde295b6', name: 'Run the QA wave on branch…', bytes: 1.966 * GB }], ...overrides,
 });
 const entry = (id, overrides = {}) => ({
     id, group: 'work_folders', kind: 'work_folder', name: `Task ${id}`, path: `/data/state/headless_tasks/${id}`, task_id: id, bytes: 1 * GB, bytes_complete: true,
-    eligible_after: '2026-11-03T08:00:00Z', reason: null, outcome: null, ...overrides,
+    eligible_after: local('2026-11-03T08:00:00'), reason: null, outcome: null, ...overrides,
 });
 const rows = () => [entry('a'), entry('b', { kind: 'working_copy', bytes: 2 * GB }), entry('c', { kind: 'environment', bytes: 0.5 * GB, eligible_after: null })];
 const pool = (overrides = {}) => ({ count: 3, bytes: 3.5 * GB, bytes_complete: true, kinds: { work_folder: 1, working_copy: 1, environment: 1 },
@@ -110,7 +112,7 @@ test('Review the carries every row’s real facts, the counts follow the choice,
     assert.match(ready, /Selected[\s\S]*2\.0 GB[\s\S]*1 of 3 items/);
     assert.match(ready, /1 of 3 items/);
     assert.match(ready, />Remove 1 selected item</);
-    assert.match(ready, /Task a[\s\S]*1\.0 GB[\s\S]*Work folder · the app may clear this by itself from 3 Nov at \d\d:\d\d[\s\S]*\/data\/state\/headless_tasks\/a/);
+    assert.match(ready, /Task a[\s\S]*1\.0 GB[\s\S]*Work folder · the app may clear this by itself from 3 Nov at 08:00[\s\S]*\/data\/state\/headless_tasks\/a/);
     assert.match(ready, /Task c[\s\S]*Temporary environment · the app does not clear this by itself/);
     const none = trayHtml(free('ready'), read(rows(), { chosen: [] }));
     assert.match(none, /Selected[\s\S]*Nothing/);
@@ -225,11 +227,11 @@ test('running, done, stopped and failed read in the owner\'s words; the result l
     const done = trayHtml(free('done', { groups: both(), run: run() }), read(), 7, { volume, now: NOW });
     assert.doesNotMatch(done, /data-tone="warn"/, 'a kept item is a fact, not a failure');
     assert.match(done, /Removed 1,584 items\./);
-    assert.match(done, /Their counted size was 8\.2 GB\. Free now: 148 GB, read today at \d\d:\d\d\. 3 are still being deleted\. 11 were kept: their results are not copied yet\. 3 were kept: still in use\. The next count will show the new total\./);
+    assert.match(done, /Their counted size was 8\.2 GB\. Free now: 148 GB, read today at 15:40\. 3 are still being deleted\. 11 were kept: their results are not copied yet\. 3 were kept: still in use\. The next count will show the new total\./);
     assert.doesNotMatch(done, /freed|reclaimed|data-free-preview/, 'no promise of space, no second start before Done');
     assert.match(done, /data-free-done[^>]*>Done</);
     assert.deepEqual(resultSentences(free('done', { run: run({ removed: 1, removed_bytes: 1e9, deleting: 0, kept: [] }) }), volume, NOW).rest.slice(0, 2),
-        ['Their counted size was 1.0 GB.', `Free now: 148 GB, read today at ${new Date(volume.observed_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}.`]);
+        ['Their counted size was 1.0 GB.', 'Free now: 148 GB, read today at 15:40.']);
     const problems = trayHtml(free('done', { run: run({ failed: 2, stuck: 1 }) }), read());
     assert.ok(problems.indexOf('data-tone="warn"') < problems.indexOf('Removed 1,584 items.'), 'what went wrong comes first');
     assert.match(problems, /2 could not be deleted\. 1 could not be deleted yet/);
@@ -294,7 +296,7 @@ test('what the pool leaves out is named by reason, item by item, and the saved g
     const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
     assert.match(html, /Kept ·[\s\S]*2 unique work not verified saved · 1 still in use/);
     const reasons = trayHtml(free('ready', { pool: pool({ excluded: [{ reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 }] }) }), read());
-    assert.match(reasons, /1 files only a patch rule calls disposable · 2 for another reason/, 'a reason this client lacks words for is still counted');
+    assert.match(reasons, /1 a repository or files outside its patch could not be saved first · 2 for another reason/, 'a reason this client lacks words for is still counted');
     assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Worktree · unique work not verified saved/);
     assert.match(html, /data-free-excluded="unreadable_record"[\s\S]*Other item · their task record could not be read[\s\S]*\/data\/state\/headless_tasks\/z\.json/);
     assert.doesNotMatch(html.split('data-free-excluded')[1], /size unknown/, 'an item the pool leaves out is not sized, which says nothing');
@@ -382,7 +384,7 @@ test('every reason the server can send has its own words; none falls through to 
 // retirers send (`storage_free._KEPT_REASONS`, the seat and checkout listers), and the hold classes the five server
 // retirers, the retirement job's closed recovery gate (`source_recovery_pending`) and the compression job's log plane
 // (`closed_set_unrecorded`, `prior_workers_unconfirmed`, `closed_set_changed`) report on a place's remover line.
-const CONTRACT_CAUSES = ['child_result_unadopted', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
+const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
     'inputs_uncustodied', 'unread_mailbox_uncustodied', 'verification_receipts_uncustodied', 'raw_evidence_uncustodied',
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',
@@ -395,7 +397,8 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'child_refs_pending', 'call_i
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
     'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
     'younger_than_retention', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
-    'closed_set_changed'];
+    'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
+    'artifact_registration_unreadable'];
 
 test('every exact cause reads its own words from the one map, the same in the Free tray and on the Storage line', () => {
     const escape = (said) => said.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -13,6 +13,8 @@
      "title": "Screen check", "pitch": "Sees how its own screens look"},
     {"name": "templates", "category": ["writing"], "recommended": true, "default_on": true,
      "title": "Composer buttons", "pitch": "Ready-made buttons in the message box"},
+    {"name": "consilium", "category": ["planning"], "recommended": true, "default_on": true,
+     "title": "Council", "pitch": "Several minds on a hard question"},
     {"name": "device_voice", "category": ["media"], "recommended": true, "default_on": true,
      "title": "Read aloud", "pitch": "Hear replies in your device's voice"},
     {"name": "browser_speech", "category": ["media"],

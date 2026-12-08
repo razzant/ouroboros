@@ -19,6 +19,7 @@ import logging
 import os
 import pathlib
 import re
+import sqlite3
 import stat
 from typing import Any
 
@@ -188,8 +189,9 @@ def worked_copy(folder: str, name: str):
 
 
 def holds_worked_copy(folder: pathlib.Path) -> bool:
-    """Whether one task's folders hold a name ``worked_copy`` knows; the first such name answers. A folder this
-    process cannot read may hold one (True, so it stays owed); never raises: a terminal write asks."""
+    """Whether one task's folders or ``sources.sqlite`` hold a name ``worked_copy`` knows."""
+    from ouroboros import task_source_views as tsv
+
     for name in WORKED_COPY_FOLDERS:
         try:
             with os.scandir(folder / "source_handles" / name) as listing:
@@ -199,25 +201,32 @@ def holds_worked_copy(folder: pathlib.Path) -> bool:
             continue
         except OSError:
             return True
-    return False
+    try:
+        return bool(tsv.container_worked_copies(folder, worked_copy, set()))
+    except (OSError, sqlite3.Error, ValueError):
+        return True
 
 
 def worked_copies_in(folder: pathlib.Path) -> list:
-    """``[(path, kind, lstat)]`` of the regular files ``worked_copy`` names in one task's two folders."""
-    found = []
+    """``[(path, kind, lstat)]`` of the worked copies in loose folders and ``sources.sqlite``."""
+    from ouroboros import task_source_views as tsv
+
+    found, seen = [], set()
     for name in WORKED_COPY_FOLDERS:
         try:
             listing = list(os.scandir(folder / "source_handles" / name))
         except (FileNotFoundError, NotADirectoryError):
-            continue  # any other error (a folder the process may not read) is the caller's
+            continue
         for entry in listing:
             kind = worked_copy(name, entry.name)
             try:
                 info = os.lstat(entry.path) if kind else None
-            except FileNotFoundError:  # gone since the listing: only this name is skipped
+            except FileNotFoundError:
                 continue
             if info is not None and stat.S_ISREG(info.st_mode):
+                seen.add((name, entry.name))
                 found.append((pathlib.Path(entry.path), kind, info))
+    found.extend(tsv.container_worked_copies(folder, worked_copy, seen))
     return found
 
 
@@ -232,9 +241,14 @@ def _plain_directory(entry) -> bool:
 
 
 def _same_file(path: pathlib.Path, info) -> bool:
-    """Whether ``path`` is still the file ``worked_copies_in`` listed: a rewrite or a replacement moves its identity,
-    size or modification time. Its access time is no part of it: a read moves it on Linux (relatime, strictatime),
-    the pass's own read of an owner-wait head included."""
+    """Whether ``path`` (loose or in ``sources.sqlite``) still holds the listed identity."""
+    if getattr(info, "is_container", False):
+        from ouroboros import task_source_store as tss
+
+        current = tss.get_source_info(None, "", info.rel_path, container_path=info.container_path)
+        if current is None:
+            raise FileNotFoundError(str(path))
+        return current["sha256"] == info.sha256 and int(current["size"]) == info.st_size
     now = os.lstat(path)
     return all(getattr(now, key) == getattr(info, key) for key in ("st_mode", "st_ino", "st_dev", "st_size", "st_mtime_ns"))
 
@@ -376,19 +390,32 @@ def _ledger(root: pathlib.Path, task_id: str) -> pathlib.Path:
 
 
 def retired_lines(root: pathlib.Path, task_id: str) -> list:
-    """The task's record lines, oldest first (a torn or unreadable line is skipped; none when there is no file)."""
+    """The task's record lines, oldest first; none when there is no readable file.
+
+    A torn (non-UTF-8) line, a line that is not JSON, and a JSON value that is not an object with a ``name``
+    are skipped with a log line: a malformed line never fails the reader and never counts as a retirement.
+    """
     lines = []
+    ledger = _ledger(pathlib.Path(root), task_id)
     try:
-        text = _ledger(pathlib.Path(root), task_id).read_text(encoding="utf-8")
+        raw_bytes = ledger.read_bytes()
     except (OSError, ValueError):
         return lines
-    for raw in text.splitlines():
+    skipped = 0
+    for raw_b in raw_bytes.splitlines():
+        if not raw_b.strip():
+            continue
         try:
-            line = json.loads(raw)
-        except ValueError:
+            line = json.loads(raw_b.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            skipped += 1
             continue
         if isinstance(line, dict) and line.get("name"):
             lines.append(line)
+        else:
+            skipped += 1
+    if skipped:
+        log.warning("Skipped %d malformed line(s) in %s", skipped, ledger)
     return lines
 
 
@@ -419,6 +446,7 @@ def retired_note_for(path: Any) -> str:
 def _append_line(ledger: pathlib.Path, line: dict) -> None:
     """One durable line: a torn tail left by a crash gets its newline first, the file and its folder entry are synced
     before the caller removes anything (an earlier pass's folder sync may have failed after it made the file)."""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger, "ab+") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell():
@@ -444,13 +472,13 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
     line of a pass that crashed before the removal is not written again: one generation is its name, size and
     modification time (the rolling file reuses its name)."""
     key = (path.name, info.st_size, info.st_mtime_ns)
+    sha, ended = _SHA_TAIL.search(path.name), "finished_at" in when
+    rebuild = (_REBUILD_PACKED if packed else _REBUILD) if ended else (_REBUILD_RUNNING_PACKED if packed else _REBUILD_RUNNING)
     if key in recorded:  # a crashed pass's line: make it and its folder entry durable before the file goes
         with open(_ledger(root, task_id), "ab") as handle:
             os.fsync(handle.fileno())
         fsync_folder(_ledger(root, task_id).parent)
     else:
-        sha, ended = _SHA_TAIL.search(path.name), "finished_at" in when
-        rebuild = (_REBUILD_PACKED if packed else _REBUILD) if ended else (_REBUILD_RUNNING_PACKED if packed else _REBUILD_RUNNING)
         _append_line(_ledger(root, task_id), {
             "name": path.name, "folder": path.parent.name, "kind": kind, "bytes": info.st_size,
             "sha256": sha.group(1) if sha else None,  # the digest the name carries; never re-hashed
@@ -458,7 +486,13 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
             "retired_at": _iso(time.time()), "window_days": days, "call_records": sources,
             **({"packed": packed} if packed else {}), "rebuild": rebuild})
         recorded.add(key)
-    path.unlink()
+    from ouroboros import task_source_store as tss
+
+    if getattr(info, "is_container", False) or (path.parent.name == "context_checkpoints" and tss.has_source_container(path.parents[2])):
+        rel_p = info.rel_path if getattr(info, "is_container", False) else f"source_handles/{path.parent.name}/{path.name}"
+        c_p = getattr(info, "container_path", None)
+        tss.retire_source(root, task_id, rel_p, reason=status, note=rebuild, container_path=c_p)
+    path.unlink(missing_ok=True)
 
 
 def _seed(root: pathlib.Path, body) -> None:
@@ -599,7 +633,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                 continue
             from ouroboros.evidence_packs import packed_handle_packs
 
-            packed = packed_handle_packs(root, task_id, complete=True)  # a loose copy of packed bytes: its line names that generation
+            packed = packed_handle_packs(root, task_id, complete=True, include_container=False)  # .xz archives only
             if packed is None:  # a listing an unreadable sidecar left partial: "not kept" would be unproven
                 hold("packs_unknown", len(found))
                 continue
@@ -625,7 +659,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                                 days=days, sources=sources, recorded=recorded_lines, packed=in_pack)
                     except FileNotFoundError:
                         continue
-                    except OSError:  # a Windows sharing violation, a refused unlink: the next pass tries again
+                    except (OSError, sqlite3.Error, ValueError):  # sharing violation, refused unlink, or container error: retry next pass
                         report["errors"] += 1
                         hold("removal_failed", 1)
                         left += 1
@@ -634,7 +668,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                     report["removed_bytes"] += getattr(info, "st_blocks", 0) * 512 or info.st_size
             if not left:
                 done.append(task_id)
-        except OSError:
+        except (OSError, sqlite3.Error, ValueError):
             report["errors"] += 1
     if done or rewrite:
         with store.open_store(root, write=True) as txn:
@@ -707,7 +741,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
         hold("no_call_records", len(free))
     if not sources:
         return facts()
-    packed = packed_handle_packs(root, task_id, complete=True)
+    packed = packed_handle_packs(root, task_id, complete=True, include_container=False)
     if packed is None:  # a pack listing an unreadable sidecar left partial: "not kept" would be unproven
         hold("packs_unknown", len(free))
         return facts()
@@ -745,7 +779,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
             except FileNotFoundError:
                 names.discard(path.name)
                 continue
-            except OSError:  # a Windows sharing violation, a refused unlink: the next pass tries again
+            except (OSError, sqlite3.Error, ValueError):  # a Windows sharing violation, a refused unlink: the next pass tries again
                 report["errors"] += 1
                 hold("removal_failed", 1)
                 continue
@@ -772,12 +806,18 @@ def _held_by_row(name: str, document: dict) -> bool:
 
 
 def _wait_attempt(path: pathlib.Path, task_id: str):
-    """The attempt an owner-wait file was saved by, read from the head its one writer gives it (``_WAIT_HEAD``), never
-    from its time; ``None`` when that head is not there or names another task."""
+    """The attempt an owner-wait file was saved by, read from its head, or ``None``."""
     try:
-        with open(path, "rb") as handle:
-            head = _WAIT_HEAD.match(handle.read(_HEAD_BYTES))
-    except OSError:
+        if path.is_file():
+            with open(path, "rb") as handle:
+                raw = handle.read(_HEAD_BYTES)
+        else:
+            from ouroboros import task_source_views as tsv
+
+            folder = path.parents[2]
+            raw = tsv.read_source_head(folder, f"source_handles/{path.parent.name}/{path.name}", _HEAD_BYTES)
+        head = _WAIT_HEAD.match(raw)
+    except (OSError, sqlite3.Error, ValueError):
         return None
     return int(head.group(2)) if head and head.group(1).decode("ascii") == task_id else None
 

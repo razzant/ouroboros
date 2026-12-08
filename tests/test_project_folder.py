@@ -920,10 +920,10 @@ def _admitted_in(data, tmp_path, project_id: str):
 
 
 def _waits_beside(row: dict, holder: dict) -> bool:
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, running_project_ids
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders
 
     running = [{"task": holder}]
-    return not candidate_is_leasable(row, running_project_ids(running), holders=lane_holders(running, [row]))
+    return not candidate_is_leasable(row, lane_holders(running, [row]))
 
 
 def test_a_bare_folder_task_derived_into_another_room_after_a_clear_waits_for_the_work_admitted_there(data, tmp_path):

@@ -200,7 +200,7 @@ def reserve_retry_smaller(failed: Any, request: Any) -> bool:
     return 0 < asked <= MAIN_REPLY_RESERVE_TOKENS < sent and grown < sent - asked
 
 
-def retry_smaller(failed: Any, request: Any, *, exact: bool = False) -> bool:
+def retry_smaller(failed: Any, request: Any, *, exact: bool = False, one_notice: bool = False) -> bool:
     """Whether ``request`` is strictly smaller than the refused ``failed`` candidate it retries: in bytes, or, with
     ``exact`` (a start whose work went to its exact source, #4528 r14), in the tokens one serving instance counted for
     both on one route against one window. A route and a window do not prove one instance (Astra r14: a server
@@ -208,11 +208,16 @@ def retry_smaller(failed: Any, request: Any, *, exact: bool = False) -> bool:
     verified instance (``llm_local``'s ``local-instance:<pid>``); bytes decide everywhere else. A pointer to a dense
     input beside memory written in more bytes per token can be the larger in bytes and the smaller in tokens (Astra
     r13: Chinese note summaries, the whole index refused at 232 014 > 223 559 bytes for 63 510 < 72 028 tokens); the
-    send's own admission still binds the retry."""
+    send's own admission still binds the retry. In size recovery's own comparison (``one_notice``) a refused paged
+    copy's one notice is its smaller copy too (``local_request_pages.one_notice_of``): the same view without its
+    frames, whatever its bytes; an exhausted reply's goes by bytes."""
+    from ouroboros.local_request_pages import one_notice_of
+
     was, now = _exact_count(failed), _exact_count(request)
     if exact and None not in (*was, *now) and was[1:] == now[1:]:
         return now[0] < was[0]
-    return int(request.candidate_context_size_bytes) < int(failed.candidate_context_size_bytes)
+    return int(request.candidate_context_size_bytes) < int(failed.candidate_context_size_bytes) or (
+        one_notice and one_notice_of(failed, request))
 
 
 def _exact_count(candidate: Any) -> Tuple[Optional[int], Optional[int], Optional[str], Optional[str]]:

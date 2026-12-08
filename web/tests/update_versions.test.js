@@ -6,8 +6,10 @@ import test from 'node:test';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { RESTORE_ROWS, mountVersionList } from '../modules/update_versions.js';
 
+// A commit's date is a local wall clock (an ISO text without a zone is local time): its row says that day and clock in
+// every time zone.
 const commit = (n) => ({ sha: `${String(n).padStart(2, '0')}${'a'.repeat(38)}`, short_sha: `${String(n).padStart(2, '0')}aaaaaaaa`,
-    date: `2026-11-05T${String(10 + (n % 10)).padStart(2, '0')}:19:00Z`, message: `Change ${n}` });
+    date: new Date(`2026-11-05T${String(10 + (n % 10)).padStart(2, '0')}:19:00`).toISOString(), message: `Change ${n}` });
 const answer = (body, ok = true) => async () => ({ ok, status: ok ? 200 : 500, json: async () => body });
 
 function list(t, read, restored = []) {
@@ -44,8 +46,8 @@ test('each row has one quiet Restore, its date in the app\'s format, and hands i
     const [row] = view.commits.querySelectorAll('.updates-restore-row');
     const button = row.querySelector('button');
     assert.equal(button.className, 'btn btn-ghost btn-sm', 'a quiet small capsule, never the danger tone or btn-xs');
-    assert.doesNotMatch(row.textContent, /2026-11-05|T13:19/, 'no ISO stamp on the row');
-    assert.match(row.querySelector('.updates-restore-date').textContent, /^5 Nov, \d\d:19$/);
+    assert.doesNotMatch(row.textContent, /\d{4}-\d\d-\d\d|T\d\d:\d\d/, 'no ISO stamp on the row');
+    assert.match(row.querySelector('.updates-restore-date').textContent, /^5 Nov, 13:19$/);
     // Git's own commit date (a space and a bare offset) reads the same, in every engine.
     const git = list(t, answer({ commits: [{ ...commit(3), date: '2026-11-05 18:19:55 +0300' }], tags: [] }));
     await git.versions.load();

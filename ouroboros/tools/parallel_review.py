@@ -156,8 +156,10 @@ def _commit_review_retry_key(
     ctx, commit_message, *, goal, scope, review_rebuttal, binding_fingerprint="", counted=False,
 ):
     """Bind one logical review cycle to canonical staged material and intent (an author-named
-    ``since_review`` included, only when given; host observations never). A panel of advisers alone (Cyber
-    Pro) is its own round, apart from the counted one (``counted=True`` names that one)."""
+    ``since_review`` and the author's frames included, only when given; host observations never). A panel of
+    advisers alone (Cyber Pro) is its own round, apart from the counted one (``counted=True`` names that one)."""
+    from ouroboros.review_frames import frames_digest
+
     panel = {} if counted else dict(getattr(ctx, "_commit_review_panel", None) or {})
     advisers = sorted(panel.get("additional") or []) if panel.get("seats") == 0 else []
     material = str(binding_fingerprint or "").strip()
@@ -176,6 +178,7 @@ def _commit_review_retry_key(
         "rebuttal": hashlib.sha256(str(review_rebuttal or "").encode()).hexdigest(),
         "contract": str(getattr(ctx, "_current_review_contract_fingerprint", "") or ""),
         **({"since_review": ctx._review_since} if getattr(ctx, "_review_since", "") else {}),
+        **({"frames": frames} if (frames := frames_digest(getattr(ctx, "_commit_review_frames", None))) else {}),
         **({"advisers": advisers} if advisers else {}),
     }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

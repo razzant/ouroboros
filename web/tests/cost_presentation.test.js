@@ -767,12 +767,24 @@ test('Costs tables say what they group by: provider, a model over every provider
 // Its field is a setting row: what a typed limit sends or refuses, and what a save says, are checked in
 // costs_limits.test.js and settings_rows.test.js.
 
+// A fixed minute in a named zone, worded as the device's locale words it (`21:41 UTC` in English).
+const clockIn = (timeZone, iso) => new Date(iso).toLocaleTimeString([],
+    { hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short', timeZone });
+
 test('room returns by a whole minute after its instant, in a named zone, never early and never from the past', () => {
     const now = Date.UTC(2026, 10, 10, 19, 0);
-    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'UTC' }), '21:41 UTC');
-    assert.equal(roomTimeText('2026-11-10T21:41:00+00:00', { now, timeZone: 'UTC' }), '21:42 UTC', 'after the instant itself');
-    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'Europe/Moscow' }), 'Nov 11, 00:41 GMT+3',
+    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'UTC' }), clockIn('UTC', '2026-11-10T21:41:00Z'));
+    assert.equal(roomTimeText('2026-11-10T21:41:00+00:00', { now, timeZone: 'UTC' }), clockIn('UTC', '2026-11-10T21:42:00Z'), 'after the instant itself');
+    // 00:41 on 11 November in Moscow: `Nov 11, 00:41 GMT+3` in English.
+    const moscowAt = '2026-11-11T00:41:00+03:00';
+    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'Europe/Moscow' }),
+        `${new Date(moscowAt).toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'Europe/Moscow' })}, ${clockIn('Europe/Moscow', moscowAt)}`,
         'another day there carries its date');
+    // 23:59:30 in Moscow returns at 00:00 on 11 November: the day is the rounded minute's, not the instant's.
+    const moscowMidnight = '2026-11-11T00:00:00+03:00';
+    assert.equal(roomTimeText('2026-11-10T20:59:30+00:00', { now, timeZone: 'Europe/Moscow' }),
+        `${new Date(moscowMidnight).toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'Europe/Moscow' })}, ${clockIn('Europe/Moscow', moscowMidnight)}`,
+        'a minute rounded past midnight carries the next day');
     assert.equal(roomTimeText('2026-11-10T18:59:00+00:00', { now, timeZone: 'UTC' }), '', 'a passed instant says nothing');
     assert.equal(roomTimeText('', { now }), '');
     assert.equal(roomTimeText('soon', { now }), '');
@@ -811,7 +823,7 @@ test('a reached limit says what waits and, only when it can, a conditional time 
         allowance_room_after: '2026-11-10T21:40:30+00:00' };
     assert.deepEqual(allowancePresentation(state(reached), { now, timeZone: 'UTC' }).lines, [{ tone: 'warn',
         text: 'Consciousness limit reached: new wake-ups, replies in places and its own tasks wait.',
-        note: 'If its charges stay as they are, there is room again by 21:41 UTC.' }]);
+        note: `If its charges stay as they are, there is room again by ${clockIn('UTC', '2026-11-10T21:41:00Z')}.` }]);
     for (const roomAfter of ['', '2026-11-10T18:00:00+00:00']) {  // withheld by the host, or stale by now
         assert.deepEqual(allowancePresentation(state({ ...reached, allowance_room_after: roomAfter }), { now }).lines, [{ tone: 'warn',
             text: 'Consciousness limit reached: new wake-ups, replies in places and its own tasks wait.',
@@ -836,7 +848,7 @@ test('a wake held at the allowance it started with is said apart from room retur
     const both = allowancePresentation(state({ ...HELD, allowance_status: 'exhausted', allowance_room_after: '2026-11-10T21:40:30+00:00',
         live_wake_hold: { cause: 'allowance_and_cap', ceiling_usd: 50 } }), { now, timeZone: 'UTC' }).lines;
     assert.equal(both.length, 2, 'the window and the wake are two facts');
-    assert.match(both[0].note, /^If its charges stay as they are, there is room again by 21:41 UTC\.$/);
+    assert.equal(both[0].note, `If its charges stay as they are, there is room again by ${clockIn('UTC', '2026-11-10T21:41:00Z')}.`);
     assert.equal(both[1].text, 'The consciousness wake-up is paused at its allowance ($50.00, the per-task cap too).');
     // Other proven causes are said only where they are money; the rest keep their card's word on the Consciousness tab.
     assert.deepEqual(allowancePresentation(state({ ...HELD, live_wake_hold: { cause: 'per_task_cap', ceiling_usd: 10 } }), { now }).lines,

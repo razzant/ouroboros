@@ -8,9 +8,9 @@
  * A press opens the Model sheet (model_sheet.js; never hover): search, the pinned and recent models, all sources, and
  * at its foot the room's processing tier. The sheet lists only the sources that can lead a work, one row per
  * (source, model) (chat_model_routes.js); the catalog suggests and never admits, so any id can still be typed. A row
- * is always that route, and the choice current now changes nothing. A room's sheet starts with Main's row, the one way
- * to follow Main, so the model a following room runs on, pressed, becomes its own; the Main chat's sheet has no such
- * row. A pick saves at once through `POST /api/owner/chat-model`, its tier through `POST /api/owner/chat-processing`;
+ * is always that route, and the choice current now changes nothing. Both Project rooms and the Main chat start with
+ * Main's row, the one way to follow Main, so the model a following scope runs on, pressed, becomes its own. A pick saves
+ * at once through `POST /api/owner/chat-model`, its tier through `POST /api/owner/chat-processing`;
  * Send waits for both. The strip offers what the scope's own route says where it is bound (processing_choice.js): what
  * follows Main runs on Main's account, its pin or Auto, which the settings say (until they do nothing of an account is
  * confirmed: an unread pin is never read as Auto); a room's own model on Auto across its source's accounts.
@@ -98,8 +98,8 @@ export function createModelControl({
     // (`main_chat.processing_withheld`), so its tier reads Default and the strip says why. `keepsChat`: whether the running server keeps the Main chat's own model
     // and tier apart from Main the role, which its state body says by carrying `main_chat` (null until one is read).
     // `computers`: the state body's engines (computers.js `computersOf`, null until read), for the sheet's server note.
-    const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', withheld: false, keepsChat: null, computers: null,
-        saving: null, tierSaving: null, lastOk: true, destroyed: false };
+    const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', tierCopied: false, withheld: false, keepsChat: null,
+        computers: null, saving: null, tierSaving: null, lastOk: true, destroyed: false };
     // The scope each save names: a room by its id, the Main chat by `scope` (a body with neither is an older page's
     // write of Main the role, which the host refuses).
     const scoped = (body) => (projectId ? { ...body, project_id: projectId } : { ...body, scope: 'main_chat' });
@@ -127,8 +127,8 @@ export function createModelControl({
     // The model a saved choice means now: following Main is Main's model, wherever Main went.
     const routeOf = (choice) => (choice.kind === 'main' ? state.main : normalizeRoute(choice));
     const shown = () => routeOf(state.choice);
-    // Whether new work starts on one model by either choice. A room's pin of the model it follows, or its return to
-    // follow it, moves no model; the Main chat's sheet has no such move. Every local route is the one local lane, which
+    // Whether new work starts on one model by either choice. Pinning the model a following scope runs on, or returning
+    // to Follow Main, moves no model (in both Project rooms and the Main chat). Every local route is the one local lane, which
     // runs the configured model whatever id the route keeps (`llm_local`): Main's route may keep another spelling, or a
     // subscription's id, than a room's own. A route's `use_local` is its lane, since a network id may itself end in
     // ` (local)`; only Main's old unheaded spelling of a local Main (`qwen3 (local)`) keeps its label's lane under an
@@ -141,17 +141,18 @@ export function createModelControl({
     // The row for the model new work here runs on now. Following Main on the local lane it is the configured local
     // model by the catalog's id, as a new room's registration names it (`new_room_choice`), never Main's spelling of
     // the lane: a subscription's id with its Local box is a pair no choice or Pin can save. Null until the catalog lists
-    // that model. A room's press on it pins it; the Main chat's is no move at all (`pick`).
+    // that model. Pressing it pins it as the room's or Main chat's own model (`pick`).
     const pickable = (route) => (follows() && lane(state.choice)?.use_local
         ? store.index()?.rows.find((entry) => entry.lane === 'local')?.route || null : route);
-    const sameModel = (one, other) => sameChoice(one, other) || (!isMain && sameRoute(lane(one), lane(other)));
+    const sameModel = (one, other) => sameChoice(one, other) || sameRoute(lane(one), lane(other));
     const tiers = () => store.tiers?.() || null;
     // The tier this room's new work takes: its own, else Main's for what follows Main, else the default one.
     const resolved = () => resolvedTier({ choice: state.tier, follows: follows(), tiers: tiers() });
     // The tier a pick would run on here, for the catalog's price beside it (a catalog price is Standard's). The row
     // current now changes nothing when pressed, so it keeps the tier work here runs on: Main's where that follows.
+    // A copied room tier (`state.tierCopied`) drops on picking another model or Main, so other rows price without it.
     const tierOf = (route, { main = false, current = false } = {}) => (current ? resolved()
-        : state.tier || resolvedTier({ follows: main, tiers: tiers() }));
+        : (!state.tierCopied && state.tier) || resolvedTier({ follows: main, tiers: tiers() }));
     const describe = (route) => (route ? describeRoute(store.index(), route, { tier: resolved() }) : null);
     // A server engine's computer by its saved name: as the state body names it now (a rename reaches it first), else as
     // the window's catalog read named it (the list's words), else by its id; '' for a route on no server engine.
@@ -255,7 +256,7 @@ export function createModelControl({
         const pin = accountOf(state.main);
         return `${pin ? fmt('This model is set in Settings › Models, on its pinned account {account}.', { account: pin }) : tr('model.note.follows', 'This model is set in Settings › Models.')} ${picks}`;
     }
-    // Main's row in a room's sheet: where its model is set, and the pinned account work that follows it runs on.
+    // Main's row in the sheet: where its model is set, and the pinned account work that follows it runs on.
     function mainFacts() {
         const { short: model } = describe(state.main);
         const account = store.mainAccount?.(state.main);
@@ -274,8 +275,8 @@ export function createModelControl({
             : state.withheld ? tr('processing.scope.chat_ultrafast_withheld', 'The saved Ultrafast no longer matches the destination of new work here. New work takes Default until you confirm again.')
             : state.tier === 'ultrafast' && profiled() ? tr('processing.scope.chat_ultrafast_profile', 'for new work here, on its own calls to this model and profile from the first one; no new room copies it, running work keeps its own')
             : state.tier === 'ultrafast' ? tr('processing.scope.chat_ultrafast', 'for new work here, on calls to this model through the confirmed destination; no new room copies it, running work keeps its own')
-            // A new room copies the Main chat's own tier, never one it inherits (`new_room_choice`).
-            : !state.tier ? tr('processing.scope.chat_default', 'for new work here and its new subagents without a tier of their own; a new room starts on Default for its own model, running work keeps its own')
+            // A new room copies the Main chat's visible ordinary tier once (never Ultrafast; `new_room_choice`).
+            : !state.tier && !(follows() && tier && tier !== 'ultrafast') ? tr('processing.scope.chat_default', 'for new work here and its new subagents without a tier of their own; a new room starts on Default for its own model, running work keeps its own')
                 : tr('processing.scope.chat_helpers', 'for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
         return `${state_} · ${scope}`;
     }
@@ -285,8 +286,8 @@ export function createModelControl({
     const ownRemote = () => !follows() && Boolean(shown()) && routeSource(shown()).startsWith('remote:');
     // Whether new work here runs pinned to a named subscription profile (never while its pin is Auto or not read).
     const profiled = () => { const route = shown(); return Boolean(route && subscribed(route) && accountOf(route)); };
-    const tierView = () => ({ choice: state.tier, resolved: resolved(), busy: Boolean(state.tierSaving),
-        scope: scopeWords(), ...tiersOf(shown()) });
+    const tierView = () => ({ choice: state.tier, copied: state.tierCopied, resolved: resolved(),
+        busy: Boolean(state.tierSaving), scope: scopeWords(), ...tiersOf(shown()) });
     // The Main chat's Ultrafast asks first: for the route the sheet shows, with what the tier follows there, what
     // that route says of it and what it is listed at where that is told. The answer is what was asked about, by
     // name: the model, its locality, the subscription profile its new work is pinned to ('' on Auto and where a
@@ -353,6 +354,10 @@ export function createModelControl({
                 const saved = reply?.model_choice;
                 if (reply?.ok !== true || (saved?.kind !== 'main' && !normalizeRoute(saved))) throw new Error('The server did not confirm the model.');
                 state.choice = normalizeChoice(saved);
+                if (Object.hasOwn(reply, 'processing_choice')) {
+                    state.tier = String(reply.processing_choice || '');
+                    state.tierCopied = Boolean(reply.processing_choice_copied);
+                }
                 state.lastOk = true;
                 // Back on the model it was, the room is as it was: the next message is an ordinary one again.
                 const token = String(reply.choice_token || ''), { baseline } = pending;
@@ -377,16 +382,16 @@ export function createModelControl({
         })();
         return state.saving;
     }
-    /** One pick from the sheet: a route, or null in a room (Main's row: follow Main). A row is always that route, Main's
-     *  model now included, so pressed in a room that follows Main it becomes the room's own; the choice current now
-     *  changes nothing (the Main chat, whose sheet has no row to follow Main, keeps following it). Its own model on a
-     *  server engine is the exception: chosen again, the same choice is saved again, so the server asks for this room's
-     *  own answer when it has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
+    /** One pick from the sheet: a route, or null (Main's row: follow Main, available in both Project rooms and the Main
+     *  chat). A row is always that route, Main's model now included, so pressed while following Main it becomes the
+     *  room's or chat's own; pressing the choice current now changes nothing. Its own model on a server engine is the
+     *  exception: chosen again, the same choice is saved again, so the server asks for this room's own answer when it
+     *  has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
     function pick(route) {
         const own = normalizeRoute(route);
-        if (state.saving || state.destroyed || (!own && (isMain || route !== null))) return undefined;
+        if (state.saving || state.destroyed || (!own && route !== null)) return undefined;
         const choice = own ? { kind: 'model', ...own } : { ...MAIN_CHOICE };
-        const again = isMain ? sameRoute(own, pickable(shown())) : sameChoice(choice, state.choice);
+        const again = sameChoice(choice, state.choice);
         if ((again && !(own && ownRemote())) || serverOlder()) return undefined;
         if (!again) haptic('tick');  // another choice, made by a press (haptics.js)
         return saveChoice(choice);
@@ -409,6 +414,7 @@ export function createModelControl({
                 if (state.destroyed) return;
                 if ((reply?.project_id || '') !== projectId || reply?.ok !== true) throw new Error('The server did not confirm the tier.');
                 state.tier = String(reply.processing_choice || '');
+                state.tierCopied = false;
                 state.withheld = false;  // the answer of a save is what stands now
                 haptic('tick');
                 ok = true;
@@ -451,17 +457,17 @@ export function createModelControl({
             stack: isStack, coarse: isCoarse, returnFocus: head,
             list: {
                 store, main: () => state.main, current: () => pickable(shown()), tierOf, lead: leadNote,
-                // Main's row stands in a room's sheet alone; there the model Main runs on is no row current now.
-                mainRow: isMain ? false : 'follow', follows: () => !isMain && follows(), mainFacts,
+                // Main's row stands in both Project rooms and the Main chat so a detached chat can return to Follow Main in one tap.
+                mainRow: 'follow', follows: () => follows(), mainFacts,
                 // The room's model now, then the owner's recent ones: the row it stands on is always in view.
                 recents: () => [pickable(shown()), ...store.recents()].filter(Boolean),
                 onRoute: (route) => { closeSheet({ focus: true }); pick(route); },
                 onPin: setPinned,
                 onSettings: () => { closeSheet(); openSettings(); },
             },
-            // Main's pin decides what a route that follows Main runs on, and a room's Main row says its account
-            // even while the room has its own model: that sheet asks for it whatever the room's choice.
-            tier: { onChoose: chooseTier, view: tierView, mainRoute: () => (!isMain ? state.main : follows() ? shown() : null) },
+            // Main's pin decides what a route that follows Main runs on, and Main's row says its account
+            // even while the room or Main chat has its own model: the sheet asks for it whatever the choice.
+            tier: { onChoose: chooseTier, view: tierView, mainRoute: () => state.main },
             onClose: () => {
                 sheet = null;
                 head.setAttribute('aria-expanded', 'false');
@@ -519,6 +525,7 @@ export function createModelControl({
                 if (room) state.choice = normalizeChoice(room.model_choice);
                 if (room && !state.tierSaving) {
                     state.tier = String(room.processing_choice || '');
+                    state.tierCopied = Boolean(room.processing_choice_copied);
                     state.withheld = !projectId && room.processing_withheld === 'ultrafast';
                 }
             }

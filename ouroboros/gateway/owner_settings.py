@@ -955,6 +955,7 @@ def _owner_update_settings(
                 to_write, authored_keys=authored_keys, unset=unset,
                 allow_context_lowering=allow_context_lowering,
                 allow_safety_lowering=allow_safety_lowering,
+                drive_root=drive_root,
                 judge=lambda prepared: check_main_ultrafast(
                     document, {key: value for key, value in prepared.items() if key not in unset}, if_unchanged))
         except SettingsDocumentUnknown as exc:
