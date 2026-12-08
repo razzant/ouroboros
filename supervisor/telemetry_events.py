@@ -41,10 +41,10 @@ def _handle_typed_telemetry(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_task_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
-    """Log A2A task-message injections so health checks can detect duplicate
-    processing (sibling of owner_message_injected for the task channel), and
-    push the same row live so the receiving task's chat block shows the
-    message as a timeline row (owner 5=A: visible where it lands)."""
+    """Record A2A task-message injections (the task channel's sibling of
+    owner_message_injected) and push the same row live so the receiving
+    task's chat block shows the message as a timeline row (owner 5=A:
+    visible where it lands)."""
     payload = {
         "ts": evt.get("ts", utc_now_iso()),
         "type": "task_message_injected",

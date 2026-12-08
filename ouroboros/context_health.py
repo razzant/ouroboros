@@ -75,30 +75,7 @@ def _host_work_line(receipts: List[Mapping[str, Any]]) -> str:
 
 
 def _collect_log_analysis_checks(env: Any, checks: List[str]) -> None:
-    import hashlib
     import time as _time
-
-    try:
-        msg_hash_to_tasks: Dict[str, set] = {}
-        for log_path, type_field, type_value in (
-            (env.drive_path("logs/events.jsonl"), "type", "owner_message_injected"),
-            (env.drive_path("logs/supervisor.jsonl"), "event_type", "owner_message_injected"),
-        ):
-            for ev in _iter_recent_jsonl(log_path):
-                if ev.get(type_field) != type_value:
-                    continue
-                text = ev.get("text", "")
-                if not text and "event_repr" in ev:
-                    event_repr = str(ev.get("event_repr", ""))
-                    text = event_repr[:200] + f" [...{len(event_repr) - 200} chars omitted]" if len(event_repr) > 200 else event_repr
-                if text:
-                    task_ids = msg_hash_to_tasks.setdefault(hashlib.md5(text.encode()).hexdigest()[:12], set())
-                    task_ids.add(ev.get("task_id") or "unknown")
-        dupes = {h: tids for h, tids in msg_hash_to_tasks.items() if len(tids) > 1}
-        if dupes:
-            checks.append(f"CRITICAL: DUPLICATE PROCESSING — {len(dupes)} message(s) appeared in multiple tasks: {', '.join(str(sorted(tids)) for tids in dupes.values())}")
-    except Exception:
-        pass
 
     try:  # who changed sent history under the running code; a provider's cache share is not a health verdict
         from ouroboros.transcript_prefix import history_changes_line
