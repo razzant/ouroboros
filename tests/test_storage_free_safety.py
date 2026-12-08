@@ -154,6 +154,42 @@ def test_a_copy_whose_capture_failed_stays_whole(copies):
     assert sw._record_at(handle.path, copies[0]) is not None
 
 
+@pytest.mark.parametrize("failure", ["task_result", "patch_manifest"])
+@pytest.mark.parametrize("content", ["clean", "ignored_only", "own_work"])
+def test_a_failed_capture_holds_only_a_copy_with_work_of_its_own(copies, failure, content):
+    """The task's failed capture holds a copy that has non-ignored work: it stays, offered by name for the owner's
+    discard. A clean copy goes with nothing to capture; an ignored-only copy goes with its receipt."""
+    from ouroboros import workspace_residual as proof
+
+    repo = copies[1]
+    (repo / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "ignore scratch")
+    handle = _copy(copies)
+    path = Path(handle.path)
+    if failure == "task_result":
+        seed_result(copies[0], "finished", {**document("finished", "completed"), "artifact_status": "failed"})
+    else:
+        (task_artifacts_dir(copies[0], "finished") / "workspace_patch.json").write_text(json.dumps(
+            {"status": "failed", "workspace_root": handle.path, "errors": [{"type": "exception"}]}), encoding="utf-8")
+    if content == "ignored_only":
+        (path / "scratch.tmp").write_bytes(b"rebuildable")
+    if content == "own_work":
+        (path / "work.txt").write_text("only here\n", encoding="utf-8")
+    row = sw._record_at(handle.path, copies[0])
+    expected = {"clean": "no_unique_work", "ignored_only": "auto_capture_ready", "own_work": "capture_unproven"}[content]
+    assert proof.plain_copy_verdict(row, copies[0])["reason"] == expected
+    if content == "own_work":
+        offer = proof.discard_offer(row, copies[0], lambda _task: False, sw._resolve_root(copies[2]))
+        assert offer["refusal"] == "" and offer["unsaved"] == [("work.txt", len("only here\n"))]
+        assert _prune(copies)["removed"] == 0
+        assert (path / "work.txt").read_text(encoding="utf-8") == "only here\n"
+        return
+    assert _prune(copies)["removed"] == 1 and not path.exists()
+    if content == "ignored_only":
+        assert _released_ignored(copies) == {"scratch.tmp": len(b"rebuildable")}
+
+
 def test_a_copy_whose_capture_never_ran_stays_whole(copies):
     """Under Fork 2A, finished copy whose capture never ran auto-captures non-ignored work into sources.sqlite before release."""
     from ouroboros import task_source_store as tss

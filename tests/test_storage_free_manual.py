@@ -22,7 +22,7 @@ from tests._shared import retire_synthetic_retention
 from tests._store_shared import seed_result
 from tests._workspace_git import git_repository
 from tests.test_storage_free import _fake_sizer, _join, _owner, _preview, _run
-from tests.test_storage_free_safety import _capture, _copy, _git, _prune, copies  # noqa: F401 -- the plain copies fixture
+from tests.test_storage_free_safety import _capture, _copy, _git, _prune, _released_ignored, copies  # noqa: F401 -- the plain copies fixture
 from tests.test_session_service_directories import _synthetic_temp_parent  # noqa: F401 -- keep scratch below the isolated root
 from tests.test_store import document
 
@@ -106,17 +106,45 @@ def test_availability_says_how_each_listed_object_can_go(copies):  # noqa: F811
     assert {Path(row["path"]).name: row["reason"] for row in _page(owner, copies, "excluded")["items"]}["kept"] == "owner_keep"
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is the held special file")
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="a POSIX mode-000 file is unreadable only to a non-root user")
 def test_a_path_a_verified_file_result_holds_is_no_loss(copies):  # noqa: F811
     handle = _copy(copies)
     path = Path(handle.path)
     (path / "blob.bin").write_bytes(bytes(range(256)) * 8)
     _capture(copies, handle)
     (path / "scratch.txt").write_bytes(b"x")
-    os.mkfifo(path / "pipe")  # a special file among the paths to capture holds the copy
-    [row] = _page(_ready(copies), copies)["items"]
+    locked = path / "locked.bin"
+    locked.write_bytes(b"xy")
+    locked.chmod(0)  # a file the capture cannot read among the paths to capture holds the copy
+    try:
+        [row] = _page(_ready(copies), copies)["items"]
+    finally:
+        locked.chmod(0o600)
     assert row["reason"] == "capture_unproven"
-    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["scratch.txt"]
+    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["locked.bin", "scratch.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="a POSIX mode-000 file is unreadable only to a non-root user")
+def test_an_unreadable_regular_file_is_offered_by_name_and_goes_at_the_owners_discard(copies):  # noqa: F811
+    handle = _copy(copies)
+    path = Path(handle.path)
+    locked = path / "unreadable.bin"
+    locked.write_bytes(b"secret")
+    locked.chmod(0)
+    try:
+        assert _prune(copies)["removed"] == 0 and locked.exists()
+        owner = _ready(copies)
+        assert owner.projection(copies[0])["pool"]["count"] == 0
+        [row] = _page(owner, copies)["items"]
+        assert row["path"] == str(path) and row["reason"] == "capture_unproven"
+        assert row["manual"]["not_proven_saved"] == [{"path": "unreadable.bin", "bytes": len(b"secret")}]
+        assert _discard(owner, copies) == {"started": True, "reason": ""}
+        assert not path.exists()
+    finally:
+        if locked.exists():
+            locked.chmod(0o600)
 
 
 def test_only_the_largest_paths_are_named_and_the_count_stays_whole(copies):  # noqa: F811
@@ -401,6 +429,27 @@ def test_a_nested_repository_is_not_offered(copies):  # noqa: F811
     owner = _ready(copies, {"ignored-nested": False})
     assert _page(owner, copies)["total"] == 0 and any(
         row["reason"] == "capture_unproven" and row["path"] == str(under_ignored) for row in _page(owner, copies, "excluded")["items"])
+
+
+def test_a_bare_repository_under_an_ignored_folder_is_held_and_a_lone_head_file_is_released(copies):  # noqa: F811
+    """Git lists a bare repository file by file; its own layout (HEAD beside objects/ and refs/) still holds the copy."""
+    bare_copy = Path(_copy(copies, "bare-nested").path)
+    (bare_copy / ".gitignore").write_text("build/\n", encoding="utf-8")
+    source = git_repository(copies[2].parent / "bare-source", unborn=True)
+    (source / "result.txt").write_text("only in the bare repository\n", encoding="utf-8")
+    subprocess.run(["git", "add", "result.txt"], cwd=source, check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=source, check=True)
+    subprocess.run(["git", "clone", "-q", "--bare", str(source), str(bare_copy / "build" / "up.git")], check=True)
+    head_only = Path(_copy(copies, "head-file").path)
+    (head_only / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (head_only / "build").mkdir()
+    (head_only / "build" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    owner = _ready(copies, {"bare-nested": False, "head-file": False})
+    assert _page(owner, copies)["total"] == 0 and any(
+        row["reason"] == "capture_unproven" and row["path"] == str(bare_copy) for row in _page(owner, copies, "excluded")["items"])
+    assert _prune(copies)["removed"] == 1
+    assert (bare_copy / "build" / "up.git" / "HEAD").is_file() and not head_only.exists()
+    assert _released_ignored(copies, "head-file") == {"build/HEAD": len("ref: refs/heads/main\n")}
 
 
 def test_a_delegated_snapshot_is_never_offered(copies):  # noqa: F811

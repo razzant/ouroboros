@@ -523,9 +523,18 @@ def safe_checkout_work(path: pathlib.Path, git: Optional[Mapping[str, Any]] = No
     if _resolve_host_git_layout(path, git) is None:
         return {"tracked": [], "untracked": [], "ignored": [], "tip": "", "held_gitlinks": []}
     with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, layout):
-        status = _git_run(path, *_SAFE_GIT_FLAGS, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all", env=op_env).stdout
-        inv = _git_run(path, *_SAFE_GIT_FLAGS, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=op_env).stdout
+        listing_env = {**op_env, "LC_ALL": "C", "LANGUAGE": "C",
+                       **{key: "0" for key in os.environ if key.startswith("GIT_TRACE")}}
+        status_run = _git_run(path, *_SAFE_GIT_FLAGS, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all", env=listing_env)
+        inv_run = _git_run(path, *_SAFE_GIT_FLAGS, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=listing_env)
+        status, inv = status_run.stdout, inv_run.stdout
         held_gitlinks = find_changed_gitlinks(path, op_env)
+    # Git exits zero for a directory it cannot open. Its diagnostic locale is pinned, so a partial inventory keeps
+    # the copy while unrelated warnings do not.
+    for listing in (status_run, inv_run):
+        for line in (listing.stderr or b"").decode("utf-8", "replace").splitlines():
+            if line.startswith("warning: could not open directory "):
+                raise ResidualCaptureRefused("capture_unproven", f"the copy could not be fully listed: {line}")
     tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0") if chunk and not chunk.startswith(b"??")]
     for rel in held_gitlinks:
         if rel not in tracked:
