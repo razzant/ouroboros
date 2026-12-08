@@ -1498,9 +1498,16 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     tse.materialize_containers_for_older_body([res_root], rep_loose)
     assert rep_loose["handles"] == 1 and loose_ck.read_bytes() == ck_bytes
 
-    # 7. Schema version mismatch is refused; a WAL container another connection holds reads and writes as it is.
+    # 7. A newer schema version and a foreign application id are refused; a WAL container another connection holds reads and writes as it is.
     bad_ver_db = tss.container_path_for_task(data, "t-bad-schema")
     tss.put_source(data, "t-bad-schema", "workspace_residual/v/a.txt", b"v1", category="workspace_residual", source_id="v")
+    valid_before = bad_ver_db.read_bytes()
+    valid_opens: list = []
+    real_counted = store.counted_connect
+    with monkeypatch.context() as mp:  # a valid container: identity read on the one connection, nothing stamped
+        mp.setattr(store, "counted_connect", lambda *a, **k: (valid_opens.append(a[1]), real_counted(*a, **k))[1])
+        assert tss.get_source_bytes(data, "t-bad-schema", "workspace_residual/v/a.txt") == b"v1"
+    assert len(valid_opens) == 1 and bad_ver_db.read_bytes() == valid_before
     with contextlib.closing(sqlite3.connect(str(bad_ver_db))) as conn:
         conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
         conn.commit()
