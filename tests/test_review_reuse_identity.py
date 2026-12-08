@@ -796,6 +796,33 @@ def test_each_result_delivery_counts_only_while_such_a_seat_sits(result_wave):
     assert (retrieving["reused"], len(w.sends)) == (False, 6), retrieving
 
 
+def test_a_session_seat_moved_to_a_remote_engine_is_a_new_result_review(result_wave):
+    """Astra r2: where a session seat runs is roster identity (on a remote engine its brief carries the remote
+    sentence and it opens only what was staged for it), so the same ask after t2 moves there buys a new wave. The
+    column appears only when some row names an engine: an all-owned panel's contract material is the one it had
+    before the engine was read at all."""
+    from ouroboros import reviewer_slot_config
+    from ouroboros.tools.commit_gate import commit_review_contract_material
+
+    w = result_wave
+    first = run_review_change(w.ctx, **RESULT_ASK)
+    paid, owned = len(w.sends), commit_review_contract_material()
+    assert first["aggregate"] == "PASS" and review_result._REMOTE_COPIES not in w.briefs["t2"], first
+    delivery = reviewer_slot_config.commit_triad_delivery
+    with w.monkeypatch.context() as patch:  # the roster as read before the engine column existed
+        patch.setattr(reviewer_slot_config, "commit_triad_delivery", lambda: {**delivery(), "engines": []})
+        assert commit_review_contract_material() == owned
+    roster = json.loads(shared.golden_pool())
+    roster["items"][1]["route"]["engine"] = "vps"  # t2, the session seat
+    set_review_pool(w.monkeypatch, json.dumps(roster))
+    assert commit_review_contract_material()["rows"] != owned["rows"]
+    _restart(w.ctx)
+    w.briefs.clear()
+    second = run_review_change(w.ctx, **RESULT_ASK)
+    assert (second["aggregate"], second["reused"], len(w.sends)) == ("PASS", False, 2 * paid), second
+    assert review_result._REMOTE_COPIES in w.briefs["t2"]
+
+
 def test_inline_source_reading_guidance_changes_skill_identity(harness):
     """A directive beside a required-source row changes a retrieving skill review, not its saved predecessor."""
     from ouroboros.tools import scope_required_sources
