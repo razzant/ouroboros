@@ -1320,7 +1320,7 @@ def test_context_names_chapter_maps_and_lows_missed_target_at_every_width(direct
             page.wait_for_timeout(450)
             seen["low"] = facts = page.evaluate(WORDS)
             _shot(page, tmp_path, f"context-low-missed-{engine}-{tag}")
-            assert facts["text"] == ("Low’s 250K target was not met at the last start here: without memory it already needed "
+            assert facts["text"] == ("Low’s 250K input target was not met at the last start here: without memory it already needed "
                                      "about 532K; memory keeps its shortest tellings."), facts
             left, top, right, bottom = facts["box"]
             assert left >= 0 and top >= 0 and right <= facts["viewport"][0] and bottom <= facts["viewport"][1] and not facts["docScroll"], facts

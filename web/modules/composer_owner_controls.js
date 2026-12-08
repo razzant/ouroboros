@@ -17,7 +17,7 @@ import { CONTEXT_LABELS, CONTEXT_MODES, UNKNOWN_CONTEXT, contextShown, lowMissed
 const N = OWNER_TIERS.length - 1;
 const HANDLES = ['min', 'rec', 'max'];
 const CONTEXT_MEANINGS = Object.freeze({
-    nano: 'The compact owner window.', low: 'Aims for about 250K tokens.', max: 'The full context window.',
+    nano: 'The compact owner window.', low: 'Aims for about 250K input tokens.', max: 'The full context window.',
 });
 const contextModeOf = (mode) => (['nano', 'low', 'max'].includes(mode) ? mode : 'max');
 const clamp = (value, lo, hi) => Math.min(hi, Math.max(lo, value));

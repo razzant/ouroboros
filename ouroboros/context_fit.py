@@ -1050,7 +1050,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         boundary = record.boundary if record else None
         host_allowances = floor.floor_allowances(window_tokens=window if known_window else None,
             output_reserve_tokens=reserve, non_memory_tokens=0, target_tokens=target if kept is None else None,
-            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary)
+            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary, target_input_only=selected == "low")
         least_level = [None]  # reprice this frame's shortest level after each host step, walk again on a miss
         frame_view = partial(view, selected, sent, window=window, boundary=boundary, kept=None if kept is None else held)
         def shortest(forms, physical):  # what a start sends once its own walk took each form before uncovered owner rows
@@ -1080,7 +1080,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
             slack=max(slack, slack + host_saving - asked) if running else slack,  # a trial's growth buys no host outline
             root=core.section_root, task_id=core.section_task_id, bare=lambda forms: measure(selected, sent, forms),
             allowance=host_allowances["margin" if kept is None or start_work else "physical"],
-            budget_mode=selected if kept is None and target and target < window else None,
+            budget_mode=selected if kept is None and target and (target + reserve if selected == "low" else target) < window else None,
             window_bound=host_allowances["window"], retain=retain,  # the window's own start bound, whatever target frames the start
             optional_walk=frame_view if snapshot else None, map_held=tellings_only,  # a numberless first pass yields no Map
             # The Map: whole while every memory item of this frame stands at a telling or better beside it (BIBLE P1).
@@ -1089,7 +1089,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         fixed = measure(selected, sent, section_views(sections[selected], receipts))
         allowances = floor.floor_allowances(window_tokens=window if known_window else None,
             output_reserve_tokens=reserve, non_memory_tokens=fixed, target_tokens=target if kept is None else None,
-            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary)
+            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary, target_input_only=selected == "low")
         return sent, fixed, reserve, window, boundary, allowances, receipts
 
     sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)

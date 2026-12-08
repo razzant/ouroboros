@@ -122,7 +122,8 @@ def producer_parts(messages, tool_schemas, *, plan=None, active_effort="", densi
     split into witnessed blocks counts as one row of each kind those blocks name.
     """
     from ouroboros.context_compaction import context_units
-    from ouroboros.context_measurement import producer_prompt_chars, reconcile_prompt_parts
+    from ouroboros.context_measurement import _compact_json, producer_prompt_chars, reconcile_prompt_parts
+    from ouroboros.reasoning_artifacts import split_reasoning_parts
 
     first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
     units = context_units(messages, scope="dialogue") if raw_units is None else raw_units
@@ -133,16 +134,9 @@ def producer_parts(messages, tool_schemas, *, plan=None, active_effort="", densi
     weights, body, schemas, total = producer_prompt_chars(
         messages, tool_schemas, provider=provider, reasoning_effort=active_effort, api_surface=surface,
         base_url=getattr(plan, "route_base_url", ""), schema_reference=schema_reference)
-    covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
-    parts = [(_producer_kind(messages, unit.start, first_user), unit.unit_id, range(unit.start, unit.end + 1),
-              sum(sum(weights[i]) for i in range(unit.start, unit.end + 1))) for unit in units]
-    for i, message in enumerate(messages):
-        if i in covered:
-            continue
-        for index, chars in enumerate(weights[i]):
-            kind = (block_label(system_origins if i == 0 else (), index) if message.get("role") == "system"
-                    else _producer_kind(messages, i, first_user))
-            parts.append((kind, kind, (i,), chars))
+    parts = split_reasoning_parts(
+        messages, units, weights, provider=provider, first_user=first_user, system_origins=system_origins,
+        producer_kind=_producer_kind, block_label=block_label, compact_json=_compact_json)
     return reconcile_prompt_parts(parts, body, schemas, total, density)
 
 
@@ -975,6 +969,7 @@ def context_fit_event_fields(usage: Dict[str, Any], reply_usage: Optional[Dict[s
         "context_raw_input_tokens": int(usage.get("_context_raw_input_tokens") or 0),
         "context_reply_allowance_tokens": int(usage.get("_context_reply_allowance_tokens") or 0),
         "context_target_total_tokens": usage.get("_context_target_total_tokens"),
+        "context_target_input_tokens": usage.get("_context_target_input_tokens"),
         "context_capacity_total_tokens": usage.get("_context_capacity_total_tokens"),
         "context_target_deficit_tokens": usage.get("_context_target_deficit_tokens"),
         "context_capacity_deficit_tokens": usage.get("_context_capacity_deficit_tokens"),

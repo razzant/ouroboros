@@ -75,9 +75,12 @@ def test_a_chosen_page_above_the_target_inside_a_known_window_arrives_whole(tmp_
     assert receipt["status"] == "projected" and receipt["capacity_tokens"] == 200_000
     assert receipt["boundary_tokens"] == TARGET and receipt["target_excess_tokens"] > 0
     assert receipt["requested_room_tokens"] > receipt["free_tokens"]
-    # The unasked log keeps the economy: no target room is left after the page, so it shows by address.
+    # 1A: economic target never blinds the fresh unasked log to empty when physical room exists;
+    # the log keeps its single-batch eighth head+tail view with its retained exact source.
     log = _view_json(messages[2]["content"])
-    assert log["shown_ranges"] == [] and trace["tool_calls"][1]["result_source_status"] == "ready"
+    eighth = math.ceil(TARGET / RECLAIM_LOW_WATER_DIVISOR)
+    assert log["shown_ranges"] and log["omitted_ranges"] and receipt["unsolicited_body_tokens"] <= eighth
+    assert trace["tool_calls"][1]["result_source_status"] == "ready"
     assert "[host] slow build" in messages[2]["content"] and "PRODUCER_RESULT_SOURCE_JSON=" in messages[2]["content"]
     assert messages[3]["content"] == "ok"  # anti-growth: a tiny result is never replaced by a longer envelope
     # One complete candidate: owner words and the producer footer were measured with the bodies, and the
@@ -107,8 +110,9 @@ def test_an_unknown_window_keeps_the_chosen_form_and_the_unasked_economy(tmp_pat
     receipt = trace["tool_result_delivery"][0]
     assert receipt["status"] == "capacity_unknown" and receipt["capacity_tokens"] is None  # never a fit or unfit claim
     assert messages[1]["content"] == page  # not pre-cut by the target
-    assert _view_json(messages[2]["content"])["shown_ranges"] == []
     eighth = math.ceil(TARGET / RECLAIM_LOW_WATER_DIVISOR)
+    log_view = _view_json(messages[2]["content"])
+    assert log_view["shown_ranges"] and log_view["omitted_ranges"]  # 1A: capped by eighth, never blinded by T
     assert receipt["unsolicited_allowance_tokens"] <= eighth and receipt["unsolicited_body_tokens"] <= eighth
     # A named head/tail view is honoured exactly, however far past the target.
     text = "H" * 150_000 + "MIDDLE" + "T" * 150_000
@@ -138,8 +142,10 @@ def test_a_plain_chosen_page_stays_whole_beside_a_heavily_escaped_unasked_log(tm
     page, log = PLAIN * 7_200, ESCAPED * 120_000
     messages, receipt, sent = _mixed(tmp_path, page, log, window=window)
     assert messages[0]["content"] == page  # byte-identical
-    assert _view_json(messages[1]["content"])["shown_ranges"] == []  # the page left no target room for the log
-    assert receipt["unsolicited_body_tokens"] == 0 and TARGET < sent <= 65_000
+    log_view = _view_json(messages[1]["content"])
+    eighth = math.ceil(TARGET / RECLAIM_LOW_WATER_DIVISOR)
+    assert log_view["omitted_ranges"] and receipt["unsolicited_body_tokens"] <= eighth
+    assert (window is None or sent <= window) and TARGET < sent
     assert receipt["status"] == ("projected" if window else "capacity_unknown")
 
 
@@ -182,10 +188,10 @@ def test_the_facts_line_names_window_room_and_target_excess_apart(monkeypatch):
             "_context_response_reserve_tokens": 65_536, "_context_target_total_tokens": 250_000,
             "_context_anchor_input_tokens": 290_000, "_context_anchor_round": 2}
     line = _facts(monkeypatch, **base, _context_capacity_total_tokens=500_000)
-    assert "free ~134,464" in line and "over target 115,536" in line and "reply floor" not in line
+    assert "free ~134,464" in line and "over target 50,000" in line and "reply floor" not in line
     assert "round 2 accepted 290,000, +10,000 since" in line
     unknown = _facts(monkeypatch, **base, _context_capacity_total_tokens=None)
-    assert "window unknown" in unknown and "free unknown" in unknown and "over target 115,536" in unknown
+    assert "window unknown" in unknown and "free unknown" in unknown and "over target 50,000" in unknown
     nano = _facts(monkeypatch, **{**base, "_context_prompt_estimate": 60_000, "_context_response_reserve_tokens": 8_192,
                                   "_context_target_total_tokens": 85_000}, _context_capacity_total_tokens=200_000)
     assert "predicted free ~131,808 (reply floor 8,192)" in nano and "target room 16,808 (reply floor 8,192)" in nano
@@ -819,7 +825,7 @@ def test_a_fallback_and_its_return_resend_the_shown_history_byte_for_byte_on_the
     sent = payloads[1]["messages"]
     notice = next(row["content"] for row in sent if str(row["content"]).startswith("[SYSTEM NOTICE]"))
     facts = [row["content"] for row in sent if str(row["content"]).startswith("[CONTEXT_FACTS]")]
-    assert f"window {width[fallback]:,}" in facts[-1] and "target 250,000" in facts[-1]  # the acting route, fresh
+    assert f"window {width[fallback]:,}" in facts[-1] and "250,000" in facts[-1]  # the acting route, fresh
     assert ("### Physical floor" in notice) == bool(built.low_projection.memory_facts["floor"]["steps"])
     rebound = [row for row in _drained(events) if row.get("checkpoint_kind") == "context_fit_route_rebound"]
     assert [(row["window_tokens"], row["view_kept"]) for row in rebound] == [(width[fallback], True), (width[primary], True)]
@@ -1711,8 +1717,10 @@ def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engi
     assert f"lines 1–{_GIANT_LINE_COUNT + 1} of {_GIANT_LINE_COUNT + 1}" in header \
         and "".join(row.split("\t", 1)[1] + "\n" for row in rows) == giant
     # The pre-send measurement saw the target deficit (no window to fit) and concealed nothing for it.
-    facts = [row["content"] for row in refused if str(row["content"]).startswith("[CONTEXT_FACTS]")][-1]
-    assert "window unknown" in facts and "free unknown" in facts and "over target" in facts
+    # Static "window unknown" stays carried from round 1 (5A); round 2 reports live "free unknown" and "over target".
+    facts_rows = [row["content"] for row in refused if str(row["content"]).startswith("[CONTEXT_FACTS]")]
+    assert any("window unknown" in row for row in facts_rows)
+    assert "free unknown" in facts_rows[-1] and "over target" in facts_rows[-1]
     # No fact justified cutting the chosen body; the configured fallback holds it whole.
     assert text == "LAST LINE: keep the old API alive" and len(gateway.creates) == 3
     assert [payload["account"]["profileId"] for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b"]

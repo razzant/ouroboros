@@ -368,19 +368,17 @@ def _prompt_estimator_shapes(messages, tools, *, provider="", reasoning_effort="
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
     from ouroboros.llm_messages import DISPLAY_KEY, HOST_ONLY_MESSAGE_KEYS, STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.reasoning_artifacts import project_wire_reasoning
 
-    # These top-level host receipts remain canonical but are absent from sends (the leading system message's stable
-    # block count included: every send copy pops it, so the density witness never counted it).
-    # Do not strip same-named keys inside native payloads or user/tool arguments.
     hidden = {HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
               TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY}
 
     def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        rows = [{key: value for key, value in message.items() if key not in hidden} for message in rows]
+        cleaned = [project_wire_reasoning({k: v for k, v in m.items() if k not in hidden}, provider=provider) for m in rows]
         return [{**message, "content": [
             {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
             if isinstance(block, dict) else block for block in message["content"]]}
-            if isinstance(message.get("content"), list) else message for message in rows]
+            if isinstance(message.get("content"), list) else message for message in cleaned]
 
     canonical = visible(messages)
     shapes = _request_shapes(canonical, tools, provider, reasoning_effort, api_surface=api_surface,
@@ -708,6 +706,7 @@ class MainFitMeasurement:
     no_memory_tokens: Optional[int] = None
     window_boundary_tokens: Optional[int] = None
     requested_load_window: Optional[int] = None
+    target_input_tokens: Optional[int] = None
     window_record: InitVar[Optional[WindowRecord]] = None  # carried only to the actual admission predicate
 
     reprojection_anchor: InitVar[Optional[InputAnchor]] = None  # only if this round used it to price the input
@@ -869,15 +868,15 @@ def measure_main_fit(
         nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
         raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current,
         cold_estimate=(basis == "cold_estimate"))
-    target_deficit = max(0, total - target) if target is not None else None
+    target_input = (min(OWNER_LOW_TARGET_TOKENS, current.usable) if current.usable is not None else OWNER_LOW_TARGET_TOKENS
+                    ) if profile == "owner_low" else None
+    target_deficit = (max(0, estimated_input - target_input) if target_input is not None
+                      else max(0, total - target) if target is not None else None)
     physical_input = current.input_room(reply if book else 0, under_way=True)
     capacity_deficit = max(0, estimated_input - physical_input) if physical_input is not None else None
-    economic_deficit = None if target_deficit is None else max(0, target_deficit - book)
+    economic_deficit = None if target_deficit is None or profile == "owner_low" else max(0, target_deficit - book)
     ordinary_capacity_deficit = None if capacity is None else max(0, total - book - capacity)
-    deficit = max(
-        [value for value in (economic_deficit, ordinary_capacity_deficit) if value is not None]
-        or [0]
-    )
+    deficit = max([v for v in (economic_deficit, ordinary_capacity_deficit) if v is not None] or [0])
     margin = reclaim_low_water_margin(target, current.boundary) if deficit > 0 else 0
     goal = deficit + margin
     from ouroboros.context_view_facts import window_projection
@@ -886,6 +885,7 @@ def measure_main_fit(
         window=window_projection(current, under_way=True),
         view_kind=plan.view_kind,
         requested_load_window=getattr(plan, "requested_load_window", None),
+        target_input_tokens=target_input,
         route_fp=str(plan.route_fp or ""),
         round_id=str(round_id or ""),
         profile=profile,

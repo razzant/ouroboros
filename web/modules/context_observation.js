@@ -168,7 +168,7 @@ export function causeOf(fact, preferred) {
 export function lowMissedOf(fact) {
     const n = Number(fact?.no_memory_tokens);
     if (fact?.applied !== 'low' || fact?.profile !== 'owner_low' || !fact?.target_missed || !(n > 0)) return '';
-    return fmt('Low’s 250K target was not met at the last start here: without memory it already needed about {n}; '
+    return fmt('Low’s 250K input target was not met at the last start here: without memory it already needed about {n}; '
         + 'memory keeps its shortest tellings.', { n: `${Math.round(n / 1000)}K` });
 }
 

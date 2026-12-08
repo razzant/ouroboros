@@ -53,6 +53,12 @@ SIGNED_PORTABLE = ("anthropic/", "google/gemini-")
 _READABLE_DETAIL_TYPES = frozenset({"reasoning.text", "reasoning.summary"})
 
 
+_NON_ECHO_REASONING_CONTENT_PROVIDERS = frozenset({
+    "openrouter", "openai", "anthropic", "gemini", "zai", "cloudru", "local",
+})
+_REASONING_CONTENT_BLOCK_TYPES = frozenset({"thinking", "reasoning", "redacted_thinking"})
+
+
 def redundant_reasoning_text(message: Dict[str, Any]) -> bool:
     """Only the exact whole text of the ordered OpenRouter details has no independent content."""
     flat, details = message.get("reasoning"), message.get("reasoning_details")
@@ -61,6 +67,77 @@ def redundant_reasoning_text(message: Dict[str, Any]) -> bool:
             and all(isinstance(entry, dict) and entry.get("type") == "reasoning.text"
                     and isinstance(entry.get("text"), str) for entry in details)
             and "".join(entry["text"] for entry in details) == flat)
+
+
+def project_wire_reasoning(message: Any, *, provider: str = "") -> Any:
+    """Project one message to the reasoning fields that actually travel on ``provider``'s wire.
+
+    Shared by the OpenRouter wire builder and the canonical context estimator so canonical ``P``
+    never double-counts reasoning carriers the wire omits:
+    - redundant ``reasoning`` duplicating ``reasoning_details`` is stripped on every route;
+    - ``reasoning_content`` is stripped on OpenRouter and non-echo direct routes, and preserved
+      on direct DeepSeek, MiniMax, generic ``openai-compatible``, or unspecified routes.
+    """
+    if not isinstance(message, dict):
+        return message
+    prov = str(provider or "").strip().lower()
+    drop_rc = prov in _NON_ECHO_REASONING_CONTENT_PROVIDERS and "reasoning_content" in message
+    drop_redundant = redundant_reasoning_text(message)
+    if not (drop_rc or drop_redundant):
+        return message
+    projected = dict(message)
+    if drop_rc:
+        projected.pop("reasoning_content", None)
+    if drop_redundant:
+        projected.pop("reasoning", None)
+    return projected
+
+
+def reasoning_row_chars(row: Any, compact_json) -> int:
+    """Compact JSON characters contributed by reasoning carriers on one already-projected canonical row."""
+    if not isinstance(row, dict) or row.get("role") != "assistant":
+        return 0
+    has_key = any(key in row for key in ("reasoning", "reasoning_details", "reasoning_content"))
+    content = row.get("content")
+    has_block = isinstance(content, list) and any(
+        isinstance(b, dict) and str(b.get("type") or "").strip().lower() in _REASONING_CONTENT_BLOCK_TYPES
+        for b in content
+    )
+    if not (has_key or has_block):
+        return 0
+    stripped = {k: v for k, v in row.items() if k not in ("reasoning", "reasoning_details", "reasoning_content")}
+    if has_block and isinstance(content, list):
+        stripped["content"] = [
+            b for b in content
+            if not (isinstance(b, dict) and str(b.get("type") or "").strip().lower() in _REASONING_CONTENT_BLOCK_TYPES)
+        ]
+    return max(0, len(compact_json(row)) - len(compact_json(stripped)))
+
+
+def split_reasoning_parts(messages, units, weights, *, provider: str, first_user: int, system_origins,
+                          producer_kind, block_label, compact_json):
+    """Build ``(kind, name, rows, chars)`` parts with assistant reasoning split into its own ``reasoning`` kind."""
+    r_chars = [reasoning_row_chars(project_wire_reasoning(m, provider=provider), compact_json) for m in messages]
+    covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
+    parts = []
+    for unit in units:
+        u_rows = range(unit.start, unit.end + 1)
+        u_chars = sum(sum(weights[i]) for i in u_rows)
+        u_r = min(u_chars, sum(r_chars[i] for i in u_rows))
+        parts.append((producer_kind(messages, unit.start, first_user), unit.unit_id, u_rows, u_chars - u_r))
+        if u_r > 0:
+            parts.append(("reasoning", f"reasoning:{unit.unit_id}", tuple(i for i in u_rows if r_chars[i] > 0), u_r))
+    for i, message in enumerate(messages):
+        if i in covered:
+            continue
+        for index, chars in enumerate(weights[i]):
+            kind = (block_label(system_origins if i == 0 else (), index) if message.get("role") == "system"
+                    else producer_kind(messages, i, first_user))
+            take_r = min(chars, r_chars[i]) if index == 0 else 0
+            parts.append((kind, kind, (i,), chars - take_r))
+            if take_r > 0:
+                parts.append(("reasoning", "reasoning", (i,), take_r))
+    return parts
 
 
 def sealed_reasoning_is_portable(model: Any) -> bool:

@@ -520,6 +520,12 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
     exact reader (and a record that would not save room leaves the body in place, ``emergency_address_view``)."""
     rows = compaction._view_source_messages(messages[unit.start:unit.end + 1])
     lines, texts = [f"Unit {unit.unit_id}: tool, {unit.context_size_tokens} tokens estimated"], []
+    prose = compaction._plain_text(rows[0].get("content")) if rows else None
+    if prose and prose.strip():
+        stripped = prose.strip()
+        shown_prose = (stripped if len(stripped) <= _FACT_ARGUMENTS_CHARS
+                       else f"{stripped[:_FACT_ARGUMENTS_CHARS]}... <{len(stripped)} chars>")
+        lines.append(f"  assistant: {shown_prose}")
     results = {str(row.get("tool_call_id") or ""): row for row in rows if str(row.get("role") or "") == "tool"}
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
@@ -539,7 +545,10 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
         result = result_row.get("content")
         result_text = compaction._plain_text(result)
         result_chars = len(result_text) if result_text is not None else len(compaction._canonical_json(result))
-        detail = f"; outcome {compaction._canonical_json(record['facts'])}"
+        raw_facts = record["facts"]
+        clean_facts = {k: v for k, v in raw_facts.items()
+                       if not (k == "runtime_provenance" and (not v or (isinstance(v, Mapping) and not any(v.values()))))}
+        detail = f"; outcome {compaction._canonical_json(clean_facts)}"
         if record["state"] == "unknown":
             detail += f"; outcome binding unknown ({record['reason']})"
         elif record["state"] == "not_started":
@@ -818,48 +827,84 @@ def emergency_address_view(
     if checkpoint_ref is None:
         return messages, compaction._receipt("checkpoint_failed", before_sha=before_sha, selection=selection)
     before_tokens = measure(messages)
-    # Rebuild each cumulative prefix with the real checkpoint address. A complete unit
-    # may overshoot the goal; later units remain raw once the final request has reclaimed it.
-    groups: List[List[_AtomicUnit]] = []
-    replacements: Dict[int, tuple] = {}
+    # Precompute each unit's fact text and marginal raw saving once (O(N), never O(N^2)
+    # full-transcript re-measurements). Contiguous selected units merge into one capsule
+    # and the assembled candidate is verified by ``measure`` once per batch until the goal
+    # is reached (or eligible units run out).
+    goal = int(request.reclaim_goal_tokens)
+    base_delta = 0
+    facts_by_id = {u.unit_id: _unit_facts(messages, u) for u in eligible}
+
+    def _build_candidate(chosen: Sequence[_AtomicUnit]):
+        grouped: List[List[_AtomicUnit]] = []
+        for u in chosen:
+            if grouped and grouped[-1][-1].end + 1 == u.start:
+                grouped[-1].append(u)
+            else:
+                grouped.append([u])
+        proposal: Dict[int, tuple] = {}
+        refs_out: List[Dict[str, Any]] = []
+        for group in grouped:
+            start, end = group[0].start, group[-1].end
+            combined = compaction._unit_from_slice(messages, start, end, trace_refs_by_tool_call_id=trace_refs,
+                                                   measurement_density=density)
+            if combined is None:
+                continue
+            members = [{"unit_id": u.unit_id, "raw_sha256": u.raw_sha256} for u in group]
+            member_refs = [{"checkpoint_ref": checkpoint_ref, **member} for member in members]
+            combined = replace(
+                combined,
+                lineage_hashes=compaction._unique_strings([*combined.lineage_hashes, *(h for u in group for h in u.lineage_hashes)]),
+                source_refs=compaction._unique_refs([*combined.source_refs, *(r for u in group for r in u.source_refs), *member_refs]))
+            record, ref = compaction._capsule_message(
+                combined, "\n".join(facts_by_id[u.unit_id] for u in group),
+                [compaction._part(combined.unit_id, combined.source_text)], checkpoint_ref, request, retention="source_view",
+                label=label + ("; chosen_body_exceeds_usable_input" if any(u.unit_id in oversized for u in group) else ""),
+                address={"checkpoint_ref": dict(checkpoint_ref), "units": members})
+            proposal[start] = (end, [record], [ref])
+            refs_out.extend(member_refs)
+        candidate, c_refs = compaction._materialize_replacements(messages, proposal)
+        return candidate, c_refs, refs_out
+
+    def _unit_est_saving(u: _AtomicUnit, contiguous: bool) -> int:
+        fact_tokens = compaction._context_tokens_for_messages([{"role": "user", "content": facts_by_id[u.unit_id]}], density)
+        overhead = 0 if contiguous else 48  # capsule envelope tokens once per contiguous group
+        return int(u.context_size_tokens) - fact_tokens - overhead
+
+    rebuilt, capsule_refs, reclaimed = messages, [], base_delta
     selected: List[_AtomicUnit] = []
     source_refs: List[Dict[str, Any]] = []
-    # The gate starts at the unchanged view priced as a candidate: a row every candidate adds (its fresh facts) is
-    # paid once by the units together, never refused unit by unit (#4207); the receipt still counts from before_tokens.
-    rebuilt, capsule_refs, reclaimed = messages, [], min(0, before_tokens - measure(list(messages)))
-    for unit in eligible:
-        if groups and groups[-1] and groups[-1][-1].end + 1 == unit.start:
-            groups[-1].append(unit)
-        else:
-            groups.append([unit])
-        group = groups[-1]
-        start, end = group[0].start, group[-1].end
-        combined = compaction._unit_from_slice(messages, start, end, trace_refs_by_tool_call_id=trace_refs,
-                                    measurement_density=density)
-        if combined is None:
-            continue
-        members = [{"unit_id": u.unit_id, "raw_sha256": u.raw_sha256} for u in group]
-        member_refs = [{"checkpoint_ref": checkpoint_ref, **member} for member in members]
-        combined = replace(
-            combined,
-            lineage_hashes=compaction._unique_strings([*combined.lineage_hashes, *(h for u in group for h in u.lineage_hashes)]),
-            source_refs=compaction._unique_refs([*combined.source_refs, *(r for u in group for r in u.source_refs), *member_refs]))
-        record, ref = compaction._capsule_message(
-            combined, "\n".join(_unit_facts(messages, u) for u in group),
-            [compaction._part(combined.unit_id, combined.source_text)], checkpoint_ref, request, retention="source_view",
-            label=label + ("; chosen_body_exceeds_usable_input" if any(u.unit_id in oversized for u in group) else ""),
-            address={"checkpoint_ref": dict(checkpoint_ref), "units": members})
-        proposal = {**replacements, start: (end, [record], [ref])}
-        candidate, refs = compaction._materialize_replacements(messages, proposal)
-        delta = before_tokens - measure(candidate)
-        if delta <= reclaimed:
-            group.pop()  # a non-economic unit stays raw and breaks adjacency
-            continue
-        replacements, rebuilt, capsule_refs, reclaimed = proposal, candidate, refs, delta
-        selected.append(unit)
-        source_refs.append(member_refs[-1])
-        if reclaimed >= request.reclaim_goal_tokens:
+    cursor = 0
+    while cursor < len(eligible) and reclaimed < goal:
+        needed = max(1, goal - max(0, reclaimed))
+        batch: List[_AtomicUnit] = []
+        est_gain = 0
+        while cursor < len(eligible) and (est_gain < needed or not batch):
+            u = eligible[cursor]
+            cursor += 1
+            prev_end = (batch[-1].end if batch else (selected[-1].end if selected else -2))
+            gain = _unit_est_saving(u, contiguous=(prev_end + 1 == u.start))
+            if gain <= 0:
+                continue  # skip non-economic unit without breaking O(N)
+            batch.append(u)
+            est_gain += gain
+        if not batch:
             break
+        trial_selected = [*selected, *batch]
+        candidate, refs, s_refs = _build_candidate(trial_selected)
+        delta = before_tokens - measure(candidate)
+        if delta > reclaimed:
+            selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
+        elif len(batch) > 1:
+            # Rare fallback when a custom measure_candidate prices a unit non-linearly: keep only helpful units.
+            for u in batch:
+                one_selected = [*selected, u]
+                c_one, r_one, sr_one = _build_candidate(one_selected)
+                d_one = before_tokens - measure(c_one)
+                if d_one > reclaimed:
+                    selected, rebuilt, capsule_refs, source_refs, reclaimed = one_selected, c_one, r_one, sr_one, d_one
+                    if reclaimed >= goal:
+                        break
     if reclaimed <= 0:  # no measurable shrink: the receipt names no unit, as none left the view
         return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection,
                                   checkpoint_ref=checkpoint_ref, fit=_dominant_host_section_fit(messages))

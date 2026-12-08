@@ -213,12 +213,12 @@ def degradable_elements(snapshot: mv.MemoryViewSnapshot) -> Tuple[Tuple[str, str
 
 def floor_allowances(*, window_tokens: Optional[int], output_reserve_tokens: Optional[int], non_memory_tokens: int,
                      target_tokens: Optional[int] = None, calibration_ratio: float = 1.0,
-                     work_room_levels: int = 1, boundary_tokens: Optional[int] = None) -> Dict[str, Optional[int]]:
+                     work_room_levels: int = 1, boundary_tokens: Optional[int] = None, target_input_only: bool = False) -> Dict[str, Optional[int]]:
     """One start bound for all unsolicited material; a physical bound for uncovered owner rows."""
     frame = dict(output_reserve_tokens=output_reserve_tokens, non_memory_tokens=non_memory_tokens,
                  calibration_ratio=calibration_ratio, margin_count=work_room_levels, boundary_tokens=boundary_tokens)
     physical = context_budget.request_context_budget(window_tokens=window_tokens, **frame)
-    start = context_budget.request_context_budget(window_tokens=window_tokens, target_tokens=target_tokens, **frame)
+    start = context_budget.request_context_budget(window_tokens=window_tokens, target_tokens=target_tokens, target_input_only=target_input_only, **frame)
     # A target names its cuts only where it is tighter than the window's own start bound, never the window's cut
     window = physical["with_margin_tokens"]  # None: an unknown window, the target alone bounds the start
     budget = start["with_margin_tokens"] if target_tokens and (window is None or start["with_margin_tokens"] < window) else None
@@ -1101,13 +1101,13 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     named = int(stated_window_tokens) if window is not None and stated_window_tokens else window  # as the note names it
     allowances = floor_allowances(window_tokens=window, output_reserve_tokens=reserve, non_memory_tokens=non_memory_tokens,
                                   target_tokens=None if kept is not None else target, calibration_ratio=ratio,
-                                  work_room_levels=snapshot.spec.work_room_levels, boundary_tokens=boundary_tokens)
+                                  work_room_levels=snapshot.spec.work_room_levels, boundary_tokens=boundary_tokens, target_input_only=owner_mode == "low" and mode == "low")
     if kept is not None and not start_work:
         allowances = {**allowances, "margin": allowances["physical"]}
     # Owner 15.11.2026 (3A, 4A): Low's target never takes memory below my shortest telling of the whole horizon and
     # never takes this room, and Max on the telling rung never goes below it either; only the window's own
     # start bound may. A miss of the target is its own fact. Nano's number still governs all memory (owner 11.10, 13.10).
-    binds = kept is None and target is not None and owner_mode == "low" and (window is None or target < window)
+    binds = kept is None and target is not None and owner_mode == "low" and (window is None or target + reserve < window)
     reports_miss = binds or (report_nano_miss and kept is None and mode == owner_mode == "nano"
                              and target is not None and (window is None or target < window))
     floor, keeps = ((TARGET_FLOOR, TARGET_KEEPS) if binds else (TELLING_STAGES, frozenset())  # the one order (4A)
@@ -1118,7 +1118,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     owned = {("F7", ident) for _step, ident, *_ in uncovered}  # level_with of every uncovered row, owner_note given
     def total(level, note):  # the whole request with this view and its receipt, as the target counts it
         return math.ceil((non_memory_tokens + measure_text(mv.story_chars(snapshot, level),
-                                                           mv.room_chars(snapshot, level, floor_note=note))) * ratio) + reserve
+                                                           mv.room_chars(snapshot, level, floor_note=note))) * ratio) + (0 if binds else reserve)
     asked_at = None  # the level a first send's soft ask (``start_saving``) walks on from, so its own cuts are named
     def softly(level):
         return dict(asked_at.steps) if asked_at is not None and level.steps != asked_at.steps else None
@@ -1140,9 +1140,9 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
             budget_mode=owner_mode, max_room=max_room, snapshot=snapshot, preference=preference))
         if reports_miss and (need := total(level, note)) > target:
             telling = " with my memory in its shortest tellings" if binds else ""
-            note += (f"\n{mode.capitalize()}'s target ({target:,} tokens) is not met at this start: this request needs "
+            note += (f"\n{mode.capitalize()}'s target ({target:,} {'input ' if binds else ''}tokens) is not met at this start: this request needs "
                      f"about {need:,}{telling}, "
-                     f"{math.ceil(non_memory_tokens * ratio) + reserve:,} with no memory at all.")
+                     f"{math.ceil(non_memory_tokens * ratio) + (0 if binds else reserve):,} with no memory at all.")
         if room_bound is not None and once(("size", id(snapshot), level), lambda: size(level)) > room_bound:
             shown = set(dict(level.addressed).get("F7", ()))  # every uncovered owner row is an F7 element
             held = [f"F7:{ident}" for _step, ident, *_ in uncovered if ident not in shown]
@@ -1185,7 +1185,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     facts["floor"]["ordinary_unfit"] = bound is not None and priced(ordinary_level(snapshot)) > bound
     facts["floor"]["target_missed"] = reports_miss and total(level, note) > target
     if facts["floor"]["target_missed"]:  # where the mode is chosen it says what the rest of the request took (3A)
-        facts["floor"]["no_memory_tokens"] = math.ceil(non_memory_tokens * ratio) + reserve
+        facts["floor"]["no_memory_tokens"] = math.ceil(non_memory_tokens * ratio) + (0 if binds else reserve)
     return ViewFit(snapshot, level, note, facts)
 
 

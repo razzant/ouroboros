@@ -124,7 +124,7 @@ test('a lowered start names its recorded reason in the Context capsule\'s own wo
 test('where Low is chosen, a room whose last owner-Low start missed the target says what the rest took', () => {
     // Owner 15.11.2026, 3A: the screen says the target cannot be met; memory keeps its shortest tellings.
     const fact = { applied: 'low', profile: 'owner_low', target_missed: true, no_memory_tokens: 532_173 };
-    assert.equal(lowMissedOf(fact), 'Low’s 250K target was not met at the last start here: without memory it '
+    assert.equal(lowMissedOf(fact), 'Low’s 250K input target was not met at the last start here: without memory it '
         + 'already needed about 532K; memory keeps its shortest tellings.');
     assert.equal(lowMissedOf({ ...fact, target_missed: false }), '', 'a met target keeps the mode\'s own meaning');
     assert.equal(lowMissedOf({ ...fact, no_memory_tokens: null }), '', 'an older row names no number');
