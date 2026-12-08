@@ -1034,16 +1034,34 @@ def source_handoff_argv(argv, *, keep_runtime_venv: bool = False) -> list[str]:
     return handoff
 
 
-def automatic_launch_allowed(intent: str, data_dir: pathlib.Path, log: Any) -> bool:
+def automatic_launch_allowed(intent: str, data_dir: pathlib.Path, log: Any, carried=None) -> bool:
+    """An owner's start goes ahead; an automatic one stops at an unreceived Panic input, unless it is
+    ``carried``: the input the owner's own start already took to its first generation (#5015)."""
     if intent == "automatic":
-        from ouroboros.installation_stop import installation_panic
+        from ouroboros.installation_stop import installation_panic, panic_input
 
-        stopped = installation_panic(data_dir)
+        try:
+            stopped = installation_panic(data_dir) and not (carried and panic_input(data_dir) == carried)
+        except (OSError, UnicodeError):
+            stopped = True
         if stopped:
             log.info("Automatic start skipped: Ouroboros was stopped with Panic.")
             print("Ouroboros is stopped. Use Start to resume.", flush=True)
             return False
     return True
+
+
+def carried_panic_input(intent: str, data_dir: pathlib.Path) -> dict:
+    """The Panic input an owner's start takes to its first generation ({} for an automatic start or none):
+    the lifecycle's later starts are automatic and stop at any other (``automatic_launch_allowed``)."""
+    if intent == "automatic":
+        return {}
+    from ouroboros.installation_stop import panic_input
+
+    try:
+        return panic_input(data_dir)
+    except (OSError, UnicodeError):
+        return {}
 
 
 def launch_settings(data_dir: pathlib.Path, document: pathlib.Path, load: Callable[[], dict],

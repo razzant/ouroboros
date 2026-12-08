@@ -103,7 +103,7 @@ class CommandInbound(TypedDict):
 
 
 class PanicAcceptedOutbound(TypedDict):
-    """The emergency owner accepted this connection's request; exit is unproved."""
+    """The emergency owner accepted this connection's request and saved its stop for the next start; exit is unproved."""
 
     type: Literal["panic_accepted"]
 

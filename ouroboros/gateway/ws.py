@@ -643,12 +643,15 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                     bridge = try_get_bridge()
                     if str(payload).strip().lower().startswith("/panic"):
                         from ouroboros.panic_source import source_evidence
-                        from ouroboros.server_control import request_panic
+                        from ouroboros.server_control import panic_input_confirmed, request_panic
                         evidence = source_evidence(websocket, "chat_command" if msg_type == "chat" else "web_ui_ws",
                                                    client_surface=msg.get("client_surface"))
                         if request_panic(bridge, payload, evidence=evidence,
                                          startup_owner_command=getattr(websocket.app.state, "startup_owner_command", None)):
-                            await websocket.send_text(json.dumps({"type": "panic_accepted"}))
+                            # Acknowledged once the stop is saved for the next start; unconfirmed, no frame:
+                            # the page's own wait reports it, and nothing resends (#5015).
+                            if await panic_input_confirmed():
+                                await websocket.send_text(json.dumps({"type": "panic_accepted"}))
                         else:
                             await websocket.send_text(json.dumps({"type": "log", "data": {
                                 "level": "warning", "message": "Panic emergency owner is unavailable."}}))

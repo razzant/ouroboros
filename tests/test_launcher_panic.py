@@ -86,7 +86,9 @@ def test_panic_latches_before_starting_any_post_thread(stopped_world, monkeypatc
     monkeypatch.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: threads.append(kw)))
     bg.request_panic()
     assert bg.shutdown.is_set() and bg.quit.is_set(), "click must stop admission before the persistence thread runs"
-    assert len(threads) == 1 and threads[0]["daemon"] is False
+    # The saved input starts beside the stop (#5015), the source evidence after it; the stop's owner stays non-daemon.
+    assert [kw["name"] for kw in threads] == ["panic-input", "ouroboros-indicator-panic", "panic-source"]
+    assert threads[1]["daemon"] is False
 
 
 def test_early_panic_never_posts_to_the_stale_or_default_port(stopped_world, monkeypatch):
@@ -137,17 +139,16 @@ def test_early_panic_stops_retained_daemon_custody_and_its_work(stopped_world, m
         return [444]
 
     monkeypatch.setattr(custody, "stop_ledgered_processes", stop)
-    # Persistence is fast: a stop cannot rely on disk writes incidentally giving
-    # the asynchronously started daemon settlement time to reach its kill.
+    # The stop's last persistence (its controls; the Panic input is saved at acceptance, #5015) is fast:
+    # a stop cannot rely on disk writes incidentally giving the asynchronously started daemon settlement
+    # time to reach its kill.
     from ouroboros import server_control
-    write_flag = server_control._write_panic_flag
 
     def persist(root):
         written.append(dict(retained))
         settlement.set()
-        write_flag(root)
 
-    monkeypatch.setattr(server_control, "_write_panic_flag", persist)
+    monkeypatch.setattr(server_control, "_persist_panic_controls", persist)
     bg.request_panic()
     assert exited.wait(5)
     assert retained == {"daemon": False, "work": False}, "ordinary launcher teardown deliberately retains these"
@@ -255,7 +256,7 @@ def test_window_close_after_panic_keeps_the_local_owner_until_flag(settings, mon
     assert api.panic_stop() == {"status": "stopping"}
     try:
         assert waiting.wait(2)
-        assert not flag.exists()
+        assert flag.read_text() == "panic", "saved when the bridge accepted Panic, before its owner finishes (#5015)"
         assert bg.closing() is False  # the window stays; the quit's closer yields to the accepted Panic
         closer = next((t for t in threading.enumerate() if t.name == "ouroboros-quit"), None)
         if closer is not None:
@@ -284,8 +285,10 @@ def test_delayed_owner_never_reads_a_successor_binding_or_stops_its_child(stoppe
     monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda proc, **kw: stops.append(proc))
     monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: stops.append(proc))
     monkeypatch.setattr(background.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("no successor HTTP"))
-    with monkeypatch.context() as held:
-        held.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: pending.append(kw)))
+    thread = background.threading.Thread
+    with monkeypatch.context() as held:  # only the stop's owner is delayed; its saved input runs (#5015)
+        held.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: pending.append(kw))
+                     if kw.get("name") == "ouroboros-indicator-panic" else thread(**kw))
         if surface == "tray":
             bg.request_panic()
         else:

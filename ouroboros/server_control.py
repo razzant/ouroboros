@@ -7,6 +7,7 @@ import os
 import json
 import pathlib
 import sys
+import threading
 import time
 from typing import Any
 
@@ -15,6 +16,123 @@ from ouroboros.platform_layer import IS_WINDOWS
 # The successor this generation spawned, published before custody I/O so Panic can stop it.
 _restart_successors: list = []
 _restart_stop_requested = False
+# Panic's installation input, published once per data folder when Panic is accepted (#5015).
+PANIC_INPUT_BOUND_SEC = 2.0  # the hard exit's wait for the name to hold it: the old final write's bound
+PANIC_ACK_BOUND_SEC = 1.5  # an acknowledgement's wait for it to be flushed: inside the clients' own 2-second waits
+PANIC_UNCONFIRMED = "Panic is stopping Ouroboros, but its saved stop was not confirmed. Check Ouroboros on the host computer."
+_PANIC_INPUTS: dict = {}
+_PANIC_INPUTS_LOCK = threading.Lock()
+
+
+class _PanicInput:
+    """``placed`` once the name holds the input (what the next start reads); ``done`` once its write ended, and
+    ``written`` when it was also flushed with its folder (what an acknowledgement waits for)."""
+
+    def __init__(self) -> None:
+        self.placed = threading.Event()
+        self.done = threading.Event()
+        self.settled = threading.Event()  # placed, or done without it: the hard exit's wake-up
+        self.written = False
+        self._waiters: list = []
+
+    def place(self) -> None:
+        self.placed.set()
+        self.settled.set()
+
+    def finish(self, written: bool) -> None:
+        with _PANIC_INPUTS_LOCK:
+            self.written = written
+            self.done.set()
+            waiters, self._waiters = self._waiters, []
+        self.settled.set()
+        for waiter in waiters:
+            with contextlib.suppress(Exception):
+                waiter()
+
+    def notify(self, waiter) -> None:
+        with _PANIC_INPUTS_LOCK:
+            if not self.done.is_set():
+                self._waiters.append(waiter)
+                return
+        with contextlib.suppress(Exception):
+            waiter()
+
+
+def _panic_input_key(data_dir=None) -> str:
+    if data_dir is None:
+        from ouroboros.config import resolve_data_dir
+        data_dir = resolve_data_dir()
+    return os.path.abspath(os.fspath(data_dir))
+
+
+def publish_panic_input(data_dir=None, *, again: bool = False) -> None:
+    """Start writing Panic's installation input once per data folder (default: this process's), on its own
+    thread. No stop, exit or acknowledgement waits here; a thread that cannot start leaves it unconfirmed.
+    ``again``: the hard exit's one more write, in place of a publication that ended without placing it."""
+    if data_dir is None:
+        from ouroboros.config import resolve_data_dir
+        data_dir = resolve_data_dir()
+    data_dir = pathlib.Path(data_dir)
+    key = _panic_input_key(data_dir)
+    with _PANIC_INPUTS_LOCK:
+        prior = _PANIC_INPUTS.get(key)
+        if prior is not None and not (again and prior.done.is_set() and not prior.placed.is_set()):
+            return
+        publication = _PANIC_INPUTS[key] = _PanicInput()
+
+    def run() -> None:
+        try:
+            _write_panic_flag(data_dir)
+        except Exception:
+            publication.finish(False)
+        else:
+            publication.place()  # a write that returned holds the name
+            publication.finish(True)
+
+    try:
+        threading.Thread(target=run, name="panic-input", daemon=True).start()
+    except Exception:
+        publication.finish(False)
+
+
+def panic_input_written(timeout: float, data_dir=None) -> bool:
+    """Whether this process's Panic input for ``data_dir`` was saved and flushed, waiting at most ``timeout``."""
+    try:
+        publication = _PANIC_INPUTS.get(_panic_input_key(data_dir))
+    except Exception:
+        return False
+    return publication is not None and publication.done.wait(max(0.0, timeout)) and publication.written
+
+
+async def panic_input_confirmed(timeout: float | None = None, data_dir=None) -> bool:
+    """``panic_input_written`` on the caller's event loop, without an executor thread, for at most
+    ``PANIC_ACK_BOUND_SEC`` by default. A timeout or a cancelled caller ends only this wait: never the
+    write, never another client's wait."""
+    import asyncio
+
+    timeout = PANIC_ACK_BOUND_SEC if timeout is None else timeout
+    try:
+        publication = _PANIC_INPUTS.get(_panic_input_key(data_dir))
+    except Exception:
+        return False
+    if publication is None:
+        return False
+    if not publication.done.is_set():
+        loop = asyncio.get_running_loop()
+        landed = loop.create_future()
+
+        def wake() -> None:
+            try:
+                loop.call_soon_threadsafe(lambda: landed.done() or landed.set_result(None))
+            except RuntimeError:
+                pass  # this caller's loop has closed: nobody waits on it any more
+
+        publication.notify(wake)
+        try:
+            await asyncio.wait_for(landed, max(0.0, timeout))
+        except asyncio.TimeoutError:
+            return False
+    return publication.written
 
 
 def external_owner_binding(state: dict) -> tuple[bool, Any, tuple[int, int]]:
@@ -141,6 +259,21 @@ class PanicIngress:
         # Claim termination before the callback is scheduled: the restart
         # watcher must leave Panic time to persist its stop even if it runs first.
         _restart_stop_requested = True
+        import threading
+
+        # Do not wait for the supervisor, the chat ingress lock, a fresh state
+        # read, or a shared executor slot. Existing emergency owners do the stop.
+        try:
+            threading.Thread(target=self._stop, name="panic-ingress", daemon=True).start()
+            started = True
+        except Exception:
+            started = False
+        # The saved input and the source evidence start beside the stop, never ahead of it (#5015).
+        try:
+            publish_panic_input()
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Panic input publication unavailable")
         try:
             from ouroboros.config import resolve_data_dir
             from ouroboros.panic_source import record_source
@@ -150,13 +283,7 @@ class PanicIngress:
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Panic source recording unavailable")
-        import threading
-
-        # Do not wait for the supervisor, the chat ingress lock, a fresh state
-        # read, or a shared executor slot. Existing emergency owners do the stop.
-        try:
-            threading.Thread(target=self._stop, name="panic-ingress", daemon=True).start()
-        except Exception:
+        if not started:
             # Acceptance is irrevocable: the restart watcher already yields to us.
             self._stop()
         return True
@@ -467,6 +594,10 @@ def execute_panic_stop(
     global _restart_stop_requested
     _restart_stop_requested = True  # claim termination before any import, stop callback or I/O
     requests, settlements = {}, {}
+    try:  # an ingress already started it; a direct door starts it here, beside the stop (#5015)
+        publish_panic_input(data_dir)
+    except Exception:
+        pass
     try:
         import threading
         import time
@@ -613,7 +744,7 @@ def execute_panic_stop(
         requests["executor"] = {"requested": False, "error": f"{type(exc).__name__}: {exc}"}
     finally:
         try:
-            flag_written = _bounded(lambda: _write_panic_flag(data_dir), 2.0)
+            flag_written = _panic_input_saved(data_dir)
             controls_written = _bounded(lambda: _persist_panic_controls(data_dir), 2.0)
             _bounded(lambda: log.critical("PANIC STOP: requests=%s; settlement=%s; flag persisted=%s; controls=%s; "
                                           "hard exit %d, unresolved custody retained.",
@@ -661,11 +792,33 @@ def _bounded(fn, timeout_sec: float) -> bool:
         return False  # no synchronous disk/lock fallback may hold up the hard exit
 
 
+def _panic_input_saved(data_dir: pathlib.Path) -> bool:
+    """The hard exit's look at Panic's input, at most the old final write's bound counted from here. It waits until
+    the name holds the input (the rename) or its write ends, never for the flush, which conditions an acknowledgement
+    only. An input the early write ended without placing is published once more, as the old final write was, and
+    waited for the same way. Never a condition for the exit; the log's ``flag persisted`` reports this placement."""
+    deadline = time.monotonic() + PANIC_INPUT_BOUND_SEC
+    try:
+        key = _panic_input_key(data_dir)
+        publication = _PANIC_INPUTS.get(key)
+        if publication is not None:
+            publication.settled.wait(PANIC_INPUT_BOUND_SEC)
+            if publication.placed.is_set() or not publication.done.is_set():
+                return publication.placed.is_set()  # placed, or still writing at the bound: no longer, as before
+        if time.monotonic() >= deadline:
+            return False
+        publish_panic_input(data_dir, again=True)
+        publication = _PANIC_INPUTS[key]
+        return publication.settled.wait(max(0.0, deadline - time.monotonic())) and publication.placed.is_set()
+    except Exception:
+        return False
+
+
 def _write_panic_flag(data_dir: pathlib.Path) -> None:
-    panic_flag = data_dir / "state" / "panic_stop.flag"
-    panic_flag.parent.mkdir(parents=True, exist_ok=True)
-    from ouroboros.utils import write_text_atomic
-    write_text_atomic(panic_flag, "panic")
+    from ouroboros.installation_stop import write_panic_input
+
+    publication = _PANIC_INPUTS.get(_panic_input_key(data_dir))
+    write_panic_input(data_dir, placed=None if publication is None else publication.place)
 
 
 def _persist_panic_controls(data_dir: pathlib.Path) -> None:

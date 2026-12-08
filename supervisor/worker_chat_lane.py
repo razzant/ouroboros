@@ -1317,8 +1317,7 @@ def auto_resume_after_restart() -> None:
     """Consume boot doors only after their work stops and controls are durable."""
     try:
         from ouroboros.delegate_recovery import import_legacy_restart, pending_owner_restart, consume_owner_restart
-        from ouroboros.installation_stop import (PANIC_RECEIPT, panic_input, panic_received,
-                                                remove_received_panic)
+        from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
         import_legacy_restart(root)
@@ -1334,7 +1333,12 @@ def auto_resume_after_restart() -> None:
         identity = panic_input(root)
         if identity:
             if panic_received(root, identity):
-                remove_received_panic(root, identity)
+                extinguish_input(root, identity)
+                return
+            from ouroboros.server_control import panic_termination_requested
+
+            if panic_termination_requested():  # this process's own Panic: its stop saves its controls (#5015)
+                log.warning("Panic arrived during this start; the next start receives it.")
                 return
             if publish_queue_snapshot(reason="panic_holds") is not True:  # barrier (LB)
                 log.error("Panic holds are not durable; its input is kept.")
@@ -1354,10 +1358,16 @@ def auto_resume_after_restart() -> None:
                 except Exception:
                     log.error("Panic's owed remote stops are not durable; its input is kept.", exc_info=True)
                     return
+            if held_input(root) != identity:
+                # The receipt names only the input this start's queue restore held work by. One written after
+                # that restore, or met by none that held work (it failed, or work was already pending), waits for
+                # the next start's restore (#5015).
+                log.warning("Panic input was not held by this start's restore; the next start receives it.")
+                return
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
             if remote:
                 _remote_after_panic(root)
-            remove_received_panic(root, identity)
+            extinguish_input(root, identity)
             return
         if restart:
             return

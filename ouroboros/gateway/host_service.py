@@ -526,13 +526,16 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         panic_text = str(payload.get("text") or payload.get("image_caption") or "")
         is_panic = panic_text.strip().lower().startswith("/panic")
         from ouroboros.panic_source import source_evidence
-        from ouroboros.server_control import request_panic
+        from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
         if is_panic and request_panic(
             ctx.bridge_getter(), panic_text, source=f"skill:{skill_name}",
             user_id=int(payload.get("user_id") or 0), chat_id=int(payload.get("chat_id") or 0),
             evidence=source_evidence(request, "telegram" if skill_name == "telegram" else "host_service", skill_name=skill_name),
         ):
-            return JSONResponse({"ok": True, "status": "accepted"}, status_code=202)
+            if await panic_input_confirmed():  # 202 only once the stop is saved for the next start (#5015)
+                return JSONResponse({"ok": True, "status": "accepted"}, status_code=202)
+            # Its stop runs. Never code not_accepted: a skill resends only an attempt the host did not record.
+            return JSONResponse({"ok": False, "error": PANIC_UNCONFIRMED, "code": "panic_unconfirmed"}, status_code=503)
         if is_panic:
             return _json_error("Panic emergency owner unavailable or sender not authorized.", 503)
     except json.JSONDecodeError:

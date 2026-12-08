@@ -369,7 +369,9 @@ def test_early_tray_panic_latches_stop_and_exits_even_when_persistence_fails(set
     monkeypatch.setattr(server_control, "_persist_panic_controls", lambda root: persist("controls", root))
     background.request_panic()
     wait_for(lambda: "exit" in background.events)
-    assert writes == ["flag", "controls"], "each persistence attempt is independent"
+    # Each persistence attempt is independent; an input its early write did not place is written once more at the
+    # exit (#5015).
+    assert writes == (["flag", "flag", "controls"] if failed_writer == "flag" else ["flag", "controls"])
     assert exit_threads == [False], "returning from main must not kill the pending Panic writer"
     assert background.shutdown.is_set() and background.quit.is_set()
     assert not background._open_pending and window.calls == []

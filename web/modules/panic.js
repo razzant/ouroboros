@@ -17,12 +17,12 @@ export async function panicWithoutSocket(surface, socket = null, onAccepted) {
         ? 'Panic was not confirmed. Use Panic in the tray or menu bar.'
         : 'Panic was not confirmed. Check Ouroboros on the host computer.', 'error', { ttl: 0 });
     if (typeof bridge === 'function') {
-        let resolved = false, accepted = false;
-        try { accepted = (await bridge())?.status === 'stopping'; resolved = true; } catch { /* Try the captured live socket once. */ }
-        if (resolved) {
-            if (accepted) onAccepted?.(); else failed();
-            return;
-        }
+        // One attempt: a call that failed may still have stopped and saved Panic before its answer was
+        // lost, so no second transport repeats it.
+        let accepted = false;
+        try { accepted = (await bridge())?.status === 'stopping'; } catch { /* unknown, reported, never resent */ }
+        if (accepted) onAccepted?.(); else failed();
+        return;
     }
     // A WebSocket belongs to one server connection. HTTP can reconnect to a
     // successor; this door must not. No client/server clock comparison is needed.

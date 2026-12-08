@@ -900,6 +900,7 @@ def _isolate_restart_generation(monkeypatch):
     looks' memory and a launcher's Quit."""
     from ouroboros import (
         delegate_recovery,
+        installation_stop,
         launcher_bootstrap,
         launcher_server_reaper,
         peer_ssh,
@@ -910,6 +911,9 @@ def _isolate_restart_generation(monkeypatch):
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    inputs = {}
+    monkeypatch.setattr(server_control, "_PANIC_INPUTS", inputs)  # a Panic input publication is one generation's
+    monkeypatch.setattr(installation_stop, "_HELD", {})  # so is the input its boot restore held work by
     monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
     monkeypatch.setattr(launcher_bootstrap, "source_handoff", launcher_bootstrap._SourceHandoff())
     if (launcher := sys.modules.get("launcher")) is not None:
@@ -926,6 +930,15 @@ def _isolate_restart_generation(monkeypatch):
     monkeypatch.setattr(pool_admission, "_VM", {})  # the last macOS VM sample, the base of the next reading's rates
     monkeypatch.setattr(store_checkpoint, "_LOOKS", {"looks": 0, "max": {}})  # the WAL looks' window: this test's own
     monkeypatch.setattr(store_checkpoint, "_SEEN", {})  # the job row's baselines its looks read, per store path
+    shared = _PYTEST_DATA_DIR / "state" / "panic_stop.flag" if _PYTEST_DATA_DIR is not None else None
+    kept = shared is None or shared.exists()
+    yield
+    # An accepted Panic saves its input at once (#5015): one a stubbed stop's door saved at the
+    # worker-shared root stopped this test's generation, never a later test's.
+    for key, publication in list(inputs.items()):
+        if not kept and os.path.realpath(key) == os.path.realpath(_PYTEST_DATA_DIR):
+            publication.done.wait(5)
+            shared.unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True)

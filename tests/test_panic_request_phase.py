@@ -54,6 +54,9 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
 
     def persist_after_requests(_root):
         expected = {procs[1].pid} if platform.IS_MACOS else {p.pid for p in procs}
+        deadline = time.monotonic() + 2  # written from acceptance, beside the requests: they never wait for it (#5015)
+        while {r["pid"] for r in receipt_calls if r["requested"]} != expected and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert {r["pid"] for r in receipt_calls if r["requested"]} == expected
         if platform.IS_MACOS:
             assert any(r["pid"] == procs[0].pid and not r["requested"] for r in receipt_calls)

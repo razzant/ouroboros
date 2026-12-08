@@ -75,7 +75,7 @@ from ouroboros.launcher_bootstrap import (
     install_deps,
     embedded_python_env, update_external_host,
     exec_source_launcher, find_embedded_python, macos_source_entry, parse_launch_options, shell_runtime_facts,
-    automatic_launch_allowed, launch_settings, apply_launcher_bind,
+    automatic_launch_allowed, carried_panic_input, launch_settings, apply_launcher_bind,
     sync_existing_repo_from_bundle,
 )
 from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
@@ -718,10 +718,31 @@ def _kill_orphaned_children(reason: str = "window_close") -> None:
     kill_runtime_orphans(DATA_DIR, _cleanup_recorded_server_process, reason=reason, log=log)
 
 
+def _panic_exit() -> None:
+    """The launcher's whole Panic exit, from the lifecycle thread. _webview_window.destroy() from here cannot end the
+    main-thread Cocoa webview loop on macOS (a black frozen window): parity with the window-close path instead."""
+    _shutdown_event.set()
+    request_tray_cleanup()  # Panic removes the indicator without waiting for it
+    try:  # the server's census may not have finished before its hard exit: finish it by identity, bounded
+        from ouroboros.process_scope import complete_pending_panic_sweep
+
+        completion = threading.Thread(
+            target=complete_pending_panic_sweep, args=(DATA_DIR,),
+            kwargs={"exclude": {os.getpid(), os.getppid(), 1}, "installation": True}, name="panic-scope-completion", daemon=True)
+        completion.start()
+        completion.join(timeout=3.0)  # later starts retry saved identities only; the exit never waits longer
+    except Exception:
+        log.warning("Pending Panic scope sweep failed; later starts retry saved identities only", exc_info=True)
+    _kill_orphaned_children(reason="panic_stop")
+    stop_tray_before_exit(release_pid_lock, wait=0)
+    os._exit(0)
+
+
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
     """Start/monitor agent; restart on code 42 or bounded crashes."""
     global _external_host_result, _generation_port
     crash_times: list[float] = []
+    carried = None  # the Panic input the first generation took; every later start is automatic (#5015)
     while not _shutdown_event.is_set():
         unresolved = _pre_generation_cleanup()
         if unresolved:
@@ -731,9 +752,14 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
                       "stopped. Retrying in 3s.", unresolved)
             time.sleep(3)
             continue
-        if not automatic_launch_allowed(_launch_intent, DATA_DIR, log):
-            # Panic landed after main()'s check (a long bootstrap, a restart): stay stopped.
-            _shutdown_event.set()
+        first = carried is None
+        if first:
+            carried = carried_panic_input(_launch_intent, DATA_DIR)
+        if not (automatic_launch_allowed(_launch_intent, DATA_DIR, log) if first
+                else automatic_launch_allowed("automatic", DATA_DIR, log, carried)):
+            if not first:  # a generation took Panic and was killed before its exit code 99: exit as for that code
+                _panic_exit()
+            _shutdown_event.set()  # Panic landed after main()'s check (a long bootstrap, a restart): stay stopped
             break
         port_file_cleared = _clear_port_file()
         _agent_exit_before_ready.clear()  # this generation proves itself
@@ -780,26 +806,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
 
         if exit_code == PANIC_EXIT_CODE:
             log.info("Panic stop (exit code %d) — shutting down completely.", PANIC_EXIT_CODE)
-            _shutdown_event.set()
-            request_tray_cleanup()  # Panic removes the indicator without waiting for it
-            # The agent (server child) already exited; tear down any orphans and
-            # force-exit the whole process. _webview_window.destroy() from this
-            # supervisor thread cannot end the main-thread Cocoa webview loop on
-            # macOS (it leaves a black frozen window), so exit with parity to the
-            # window-close path: kill orphans, release the pid lock, os._exit(0).
-            try:  # the server's census may not have finished before its hard exit: finish it by identity, bounded
-                from ouroboros.process_scope import complete_pending_panic_sweep
-
-                completion = threading.Thread(
-                    target=complete_pending_panic_sweep, args=(DATA_DIR,),
-                    kwargs={"exclude": {os.getpid(), os.getppid(), 1}, "installation": True}, name="panic-scope-completion", daemon=True)
-                completion.start()
-                completion.join(timeout=3.0)  # later starts retry saved identities only; the exit never waits longer
-            except Exception:
-                log.warning("Pending Panic scope sweep failed; later starts retry saved identities only", exc_info=True)
-            _kill_orphaned_children(reason="panic_stop")
-            stop_tray_before_exit(release_pid_lock, wait=0)
-            os._exit(0)
+            _panic_exit()  # the agent (server child) already exited: orphans, the pid lock, the whole process
 
         time.sleep(2)
 

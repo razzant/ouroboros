@@ -720,6 +720,13 @@ class Background:
                     kill_process_tree(proc)
         except Exception:
             log.exception("Captured server stop request failed; installation Panic continues.")
+        try:  # the saved input starts now on its own thread; nothing here waits for it (#5015)
+            from ouroboros.config import DATA_DIR
+            from ouroboros.server_control import publish_panic_input
+
+            publish_panic_input(DATA_DIR)
+        except Exception:
+            log.exception("Panic input publication unavailable; installation Panic continues.")
         try:
             from ouroboros.launcher_bootstrap import stop_bootstrap_commands
 
@@ -731,7 +738,11 @@ class Background:
             from ouroboros.config import DATA_DIR
             from ouroboros.server_control import execute_panic_stop
 
+            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
+
+        def evidence() -> None:  # its own sidecar records it, a thread start that never waits (#5015)
             try:
+                from ouroboros.config import DATA_DIR
                 from ouroboros.panic_source import record_source
 
                 record_source(DATA_DIR, ingress=ingress, owner_surface="owner", receiver_is_server=False,
@@ -739,13 +750,15 @@ class Background:
                                     "executable": sys.executable[:2048], "command": str(sys.argv)[:2048]})
             except Exception:
                 log.exception("Launcher Panic source evidence unavailable")
-            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
 
         # A main() returning at the shutdown latch must not lose the stop marker.
         try:
             threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()
         except RuntimeError:
+            evidence()  # once, before a stop that never returns
             stop()  # thread admission failure cannot turn the owner gesture into a no-op
+        else:
+            evidence()
 
 
     def show_window(self) -> None:
@@ -898,9 +911,13 @@ class DesktopApi:
     _shell_facts = {}  # installed seed and loaded source, supplied by launcher.MainApi
 
     def panic_stop(self) -> dict:
-        """Independent desktop emergency door; no server or reconnect dependency."""
+        """Independent desktop emergency door; no server or reconnect dependency. ``stopping`` once the stop is
+        saved for the next start, else ``unconfirmed``: the stop runs either way (#5015)."""
         self._background.request_panic("desktop_bridge")
-        return {"status": "stopping"}
+        from ouroboros.config import DATA_DIR
+        from ouroboros.server_control import PANIC_ACK_BOUND_SEC, panic_input_written
+
+        return {"status": "stopping" if panic_input_written(PANIC_ACK_BOUND_SEC, DATA_DIR) else "unconfirmed"}
 
     def request_attention(self, sound: bool = True, title: str = "", body: str = "", cue_when_visible: bool = True) -> dict:
         return self._background.attention(bool(sound), str(title or ""), str(body or ""), bool(cue_when_visible))

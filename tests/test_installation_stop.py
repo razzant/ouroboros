@@ -1,5 +1,6 @@
 """Installation inputs are received once; tasks keep their own current stops."""
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,8 @@ from tests._budget_pause_exact_helpers import _install_queue
 from tests._source_scan import parse
 
 
-def test_received_panic_survives_failed_unlink_and_a_new_panic_is_new(tmp_path, monkeypatch):
+def test_received_panic_survives_failed_emptying_and_a_new_panic_is_new(tmp_path, monkeypatch):
+    from ouroboros import installation_stop
     from ouroboros.control_actor import owner_door
     from supervisor import worker_chat_lane
     from ouroboros.launcher_bootstrap import automatic_launch_allowed
@@ -31,16 +33,14 @@ def test_received_panic_survives_failed_unlink_and_a_new_panic_is_new(tmp_path, 
     workers.PENDING.clear()
     assert q.restore_pending_from_snapshot() == 1
     assert current_stop(workers.PENDING[0])["release"] == "owner"
-    real_unlink = Path.unlink
+    real_extinguish = installation_stop.extinguish_input
 
-    def failed_unlink(path, *args, **kwargs):
-        if path == flag:
-            raise PermissionError("injected unlink failure")
-        return real_unlink(path, *args, **kwargs)
+    def failed_extinguish(*_args):
+        raise PermissionError("injected emptying failure")
 
-    monkeypatch.setattr(Path, "unlink", failed_unlink)
+    monkeypatch.setattr(installation_stop, "extinguish_input", failed_extinguish)
     worker_chat_lane.auto_resume_after_restart()
-    assert state.load_state()[PANIC_RECEIPT] == first and flag.exists()
+    assert state.load_state()[PANIC_RECEIPT] == first and flag.read_bytes() == b"panic"
     assert not installation_panic(tmp_path)
     assert automatic_launch_allowed("automatic", tmp_path, SimpleNamespace(info=lambda *a: None))
     assert q.resume_budget_paused_task("sleeper")["error"] == "panic_requires_owner_resume"
@@ -54,7 +54,10 @@ def test_received_panic_survives_failed_unlink_and_a_new_panic_is_new(tmp_path, 
     worker_chat_lane.auto_resume_after_restart()
     assert state.load_state()["bg_consciousness_enabled"] is True
     assert current_stop(workers.PENDING[0]).get("release") != "owner"
-    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert flag.read_bytes() == b"panic", "the failed emptying waits for the next start's receipt step"
+    monkeypatch.setattr(installation_stop, "extinguish_input", real_extinguish)
+    worker_chat_lane.auto_resume_after_restart()
+    assert flag.read_bytes() == b"" and not installation_panic(tmp_path)
     flag.unlink()
     flag.write_text("panic", encoding="utf-8")
     assert panic_input(tmp_path) != first and installation_panic(tmp_path)
@@ -63,7 +66,170 @@ def test_received_panic_survives_failed_unlink_and_a_new_panic_is_new(tmp_path, 
     assert q.restore_pending_from_snapshot() == 1
     assert current_stop(workers.PENDING[0])["release"] == "owner"
     worker_chat_lane.auto_resume_after_restart()
-    assert not flag.exists() and state.load_state()["bg_consciousness_enabled"] is False
+    assert flag.read_bytes() == b"" and state.load_state()["bg_consciousness_enabled"] is False
+
+
+@pytest.mark.parametrize("newer", [
+    "before_open",
+    pytest.param("after_open", marks=pytest.mark.skipif(
+        os.name == "nt", reason="a POSIX interleave: Windows refuses to replace a file open without delete sharing")),
+    "sharing",
+])
+def test_emptying_never_touches_a_newer_input(tmp_path, monkeypatch, newer):
+    """Another process's Panic may replace the name around boot's emptying; no lock and no second look (#5015).
+    ``sharing`` is the Windows shape on every platform: the other writer, on its own thread, is refused while the
+    emptying's descriptor is open (a sharing violation), and its bounded retry lands once that descriptor closed."""
+    import threading
+    from ouroboros import installation_stop, utils
+    from ouroboros.utils import write_bytes_atomic
+
+    installation_stop.write_panic_input(tmp_path)
+    flag = tmp_path / "state/panic_stop.flag"
+    received = panic_input(tmp_path)
+    held, refused = threading.Event(), threading.Event()  # the emptying's descriptor is open; the writer was refused
+
+    class _SharingOs:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        @staticmethod
+        def replace(src, dst):
+            if held.is_set():
+                refused.set()
+                raise PermissionError(13, "fixture: sharing violation", str(dst))
+            os.replace(src, dst)
+
+    writer = threading.Thread(target=write_bytes_atomic, args=(flag, b"panic"), name="other-panic", daemon=True)
+
+    def racing_open(path, flags):
+        if newer == "before_open":
+            write_bytes_atomic(flag, b"panic")
+        fd = os.open(path, flags)
+        if newer == "after_open":
+            write_bytes_atomic(flag, b"panic")
+        if newer == "sharing":
+            held.set()
+            writer.start()
+            assert refused.wait(5)
+        return fd
+
+    def closing(fd):
+        os.close(fd)
+        held.clear()
+
+    with monkeypatch.context() as m:
+        m.setattr(installation_stop, "os", SimpleNamespace(
+            lstat=os.lstat, open=racing_open, fstat=os.fstat, ftruncate=os.ftruncate, close=closing, O_RDWR=os.O_RDWR))
+        m.setattr(utils, "os", _SharingOs())
+        installation_stop.extinguish_input(tmp_path, received)
+        if newer == "sharing":
+            writer.join(5)
+            assert not writer.is_alive()
+    assert flag.read_bytes() == b"panic"
+    assert panic_input(tmp_path) not in ({}, received) and installation_panic(tmp_path)
+
+
+def test_emptying_never_writes_through_a_link(tmp_path):
+    """A link at the input's name is never followed: its target is not this input's, as the old removal never touched
+    it. Its receipt stays logical only: receipt-aware readers see it received, raw readers (the Android shell's
+    fallback, older launchers, a rolled-back body) still read Panic there (#5015)."""
+    from ouroboros import installation_stop
+
+    target = tmp_path / "foreign.txt"
+    target.write_text("panic", encoding="utf-8")
+    flag = tmp_path / "state/panic_stop.flag"
+    flag.parent.mkdir(parents=True)
+    try:
+        flag.symlink_to(target)
+    except OSError:
+        pytest.skip("this account cannot create a symbolic link")
+    received = panic_input(tmp_path)
+    assert received and installation_panic(tmp_path)
+    installation_stop.extinguish_input(tmp_path, received)
+    assert target.read_text(encoding="utf-8") == "panic" and flag.is_symlink()
+
+
+@pytest.mark.parametrize("met", ["after_restore", "already_pending", "failed_restore", "own_panic"])
+def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch, met):
+    """Receipt pairs with the one boot look that held work by the input; any other waits for the next start."""
+    from ouroboros import server_control
+    from ouroboros.installation_stop import write_panic_input
+    from supervisor import queue_snapshot, worker_chat_lane
+    from tests.test_model_sleep import _cold_park
+    from tests.test_state_authority import _prior
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
+    assert q.persist_queue_snapshot(reason="before_panic")
+    flag = tmp_path / "state/panic_stop.flag"
+    late = met in {"after_restore", "own_panic"}
+    if not late:
+        write_panic_input(tmp_path)
+    if met != "already_pending":
+        workers.PENDING.clear()
+    assert bool(workers.PENDING) is (met == "already_pending")  # a restore that finds work pending restores none
+    monkeypatch.setattr(q, "QUEUE_PUBLICATION", None)  # the next start: the saved queue is the previous process's
+    with monkeypatch.context() as m:
+        if met == "failed_restore":
+            m.setattr(queue_snapshot, "_retain_snapshot_pending", lambda *a, **kw: 1 / 0)
+        q.restore_pending_from_snapshot()
+    if late:  # written once the restore looked: by another process, or by this one's own Panic
+        write_panic_input(tmp_path)
+    identity = panic_input(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(server_control, "_restart_stop_requested", met == "own_panic")
+        worker_chat_lane.auto_resume_after_restart()
+    after = state.load_state()
+    assert PANIC_RECEIPT not in after and flag.read_bytes() == b"panic" and installation_panic(tmp_path)
+    # Any unreceived input still turns the controls Off; an own Panic's stop saves them, a failed
+    # restore's kept queue stops the holds barrier first.
+    assert after["bg_consciousness_enabled"] is (met in {"own_panic", "failed_restore"})
+    assert q.persist_queue_snapshot(reason="next_start") is not False
+    workers.PENDING.clear()
+    assert q.restore_pending_from_snapshot() == 1
+    assert current_stop(workers.PENDING[0])["release"] == "owner"
+    worker_chat_lane.auto_resume_after_restart()
+    assert state.load_state()[PANIC_RECEIPT] == identity and flag.read_bytes() == b""
+    assert not installation_panic(tmp_path) and state.load_state()["bg_consciousness_enabled"] is False
+
+
+def test_the_name_holds_panic_before_its_flush(tmp_path, monkeypatch):
+    """What the next start reads is in place before the slow flush an acknowledgement waits for (#5015)."""
+    import os
+    import threading
+    from ouroboros import installation_stop
+
+    entered, release, placed, errors = threading.Event(), threading.Event(), threading.Event(), []
+
+    class _Os:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        @staticmethod
+        def fsync(fd):
+            entered.set()
+            assert release.wait(5)
+            os.fsync(fd)
+
+    def write():
+        try:
+            installation_stop.write_panic_input(tmp_path, placed=placed.set)
+        except Exception as exc:  # reported below
+            errors.append(exc)
+
+    with monkeypatch.context() as m:
+        m.setattr(installation_stop, "os", _Os())
+        writer = threading.Thread(target=write, name="fixture-panic-writer")
+        writer.start()
+        try:
+            assert entered.wait(5) and placed.is_set()
+            assert installation_panic(tmp_path) and (tmp_path / "state/panic_stop.flag").read_bytes() == b"panic"
+        finally:
+            release.set()
+            writer.join(5)
+    assert not errors and not writer.is_alive()
 
 
 @pytest.mark.parametrize("ack", [False, True])

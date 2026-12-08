@@ -240,6 +240,45 @@ def test_an_automatic_launcher_does_not_spawn_a_generation_after_panic(launcher_
     assert (data / "state" / "panic_stop.flag").read_text(encoding="utf-8") == "panic"
 
 
+def test_a_retry_after_a_generation_killed_with_panic_takes_the_whole_panic_exit(launcher_root, monkeypatch):
+    """An owner's start took no Panic; its generation then saved one and was killed before its exit code 99 (#5015).
+    The automatic retry stops at that input with the launcher's whole Panic exit, as for that code: never a bare
+    break that leaves the window's loop running with no server."""
+    from ouroboros.installation_stop import write_panic_input
+
+    launcher, data = launcher_root
+    calls, starts = [], []
+
+    class Killed:  # the generation: Panic's input saved, then killed before its own exit code 99
+        pid, returncode = 4242, None
+
+        def wait(self, timeout=None):
+            write_panic_input(data)
+            self.returncode = -9
+            return self.returncode
+
+    monkeypatch.setattr(launcher, "_shutdown_event", threading.Event())
+    monkeypatch.setattr(launcher, "_agent_exit_before_ready", threading.Event())
+    monkeypatch.setattr(launcher, "_launch_intent", "owner")
+    monkeypatch.setattr(launcher, "_pre_generation_cleanup", lambda: [])
+    monkeypatch.setattr(launcher, "_clear_port_file", lambda: True)
+    monkeypatch.setattr(launcher, "update_external_host", lambda *a: None)
+    monkeypatch.setattr(launcher, "start_agent", lambda port: starts.append(port) or Killed())
+    monkeypatch.setattr(launcher, "_await_generation_endpoint", lambda *a, **kw: None)
+    monkeypatch.setattr(launcher, "_retire_agent", lambda *a: None)
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: calls.append("scope"))
+    monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: calls.append("tray"))
+    monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda **kw: calls.append(("orphans", kw["reason"])))
+    monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: calls.append(("lock", kw)))
+    monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    with pytest.raises(SystemExit) as exited:
+        launcher.agent_lifecycle_loop(1)
+    assert exited.value.code == 0 and starts == [1]
+    assert calls == ["tray", "scope", ("orphans", "panic_stop"), ("lock", {"wait": 0})]
+    assert launcher._shutdown_event.is_set() and (data / "state/panic_stop.flag").read_bytes() == b"panic"
+
+
 def _historical_parser():
     show = subprocess.run(["git", "show", "v7.6.0:ouroboros/launcher_bootstrap.py"], cwd=str(REPO),
                           capture_output=True, text=True)

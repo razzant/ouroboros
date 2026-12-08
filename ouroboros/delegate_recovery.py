@@ -163,14 +163,17 @@ def prepare_owner_restart(root: Any, *, legacy: bool = False) -> dict:
 
 def import_legacy_restart(root: Any) -> None:
     """Translate old flags once at boot, never from a work decision."""
+    from ouroboros.installation_stop import _identity, extinguish_input
+
     row = active_restart_transaction(root)
     state = pathlib.Path(root) / "state"
     old_flag = state / _LEGACY_RESTART_FLAG
     compat = state / "panic_stop.flag"
     try:
-        old_byte = compat.read_text(encoding="utf-8").strip() == _LEGACY_RESTART_BYTE
+        with compat.open("r", encoding="utf-8") as stream:
+            old_byte = _identity(os.fstat(stream.fileno())) if stream.read().strip() == _LEGACY_RESTART_BYTE else {}
     except FileNotFoundError:
-        old_byte = False
+        old_byte = {}
     if old_flag.exists() or old_byte:
         if row.get("door") != "owner_restart" or row.get("door_applied_at"):
             # Preserve an unconsumed transaction and its ACK. A legacy flag has
@@ -178,17 +181,21 @@ def import_legacy_restart(root: Any) -> None:
             if not row or row.get("returns_restored_at") or row.get("door_applied_at"):
                 row = prepare_owner_restart(root, legacy=True)
         old_flag.unlink(missing_ok=True)
-        if old_byte:
-            compat.unlink(missing_ok=True)
+        if old_byte:  # that very file: a Panic written since is another file at the name (#5015)
+            extinguish_input(root, old_byte)
 
 
-def boot_door(root) -> str:
-    """Translate unconsumed installation inputs at snapshot restoration only."""
-    from ouroboros.installation_stop import installation_panic
+def boot_door(root, seen: Optional[list] = None) -> str:
+    """Translate unconsumed installation inputs at snapshot restoration only. ``seen`` receives the Panic input this
+    one look decided on (``installation_stop.door_input``)."""
+    from ouroboros.installation_stop import door_input
 
     import_legacy_restart(root)
 
-    if installation_panic(root):
+    held = door_input(root)
+    if seen is not None:
+        seen.append(held)
+    if held != {}:
         return "panic"
     return "owner_restart" if pending_owner_restart(root) else ""
 

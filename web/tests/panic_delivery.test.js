@@ -69,12 +69,20 @@ test('legacy queued Panic is discarded at reconnect while ordinary chat survives
     } finally { delete globalThis.WebSocket; }
 });
 
-test('failed desktop bridge falls through only to the captured live socket', async (t) => {
-    globalThis.pywebview = { api: { panic_stop: async () => { throw Error('bridge unavailable'); } } };
+test('a failed or unconfirmed desktop bridge is reported once and never resent on the socket', async (t) => {
+    const env = installDomDouble();
+    t.after(env.restore);
     t.after(() => delete globalThis.pywebview);
-    const socket = liveSocket();
-    await panicWithoutSocket({}, socket);
-    assert.equal(socket.sent.length, 1);
+    for (const panic_stop of [async () => { throw Error('bridge unavailable'); }, () => { throw Error('sync'); },
+                              async () => ({ status: 'unconfirmed' })]) {
+        globalThis.pywebview = { api: { panic_stop } };
+        const socket = liveSocket();
+        let accepted = 0;
+        await panicWithoutSocket({}, socket, () => { accepted++; });
+        assert.equal(accepted, 0);
+        assert.equal(socket.sent.length, 0);
+    }
+    assert.equal(env.doc.body.querySelectorAll('.toast').length, 3);
 });
 
 test('acceptance, close and send failure dispose the captured socket listeners and timer', async (t) => {

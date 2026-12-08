@@ -1625,8 +1625,10 @@ def test_an_owner_restart_never_replaces_a_panic_flag_still_owed_its_controls(ro
     assert flag.read_text() == "panic" and active_restart_transaction(root)["door"] == "owner_restart"
     monkeypatch.setattr(worker_chat_lane, "_pool", lambda: SimpleNamespace(DRIVE_ROOT=root, load_state=state.load_state))
     state.save_state(_prior())
+    from ouroboros.installation_stop import hold_input, panic_input
+    hold_input(root, panic_input(root))  # what this boot's queue restore held its work by
     worker_chat_lane.auto_resume_after_restart()  # the owner-restart boot still settles the Panic debt
-    assert not flag.exists()
+    assert flag.read_bytes() == b""
     assert state.control_value(state.load_state(), "bg_consciousness_enabled") == (True, False)
 
 
@@ -1640,13 +1642,15 @@ def test_boot_consumes_the_panic_flag_only_after_its_controls_are_durable(root, 
     state.STATE_LAST_GOOD_PATH.unlink()
     flag = root / "state" / "panic_stop.flag"
     _write(flag, b"panic")
+    from ouroboros.installation_stop import hold_input, panic_input
+    hold_input(root, panic_input(root))  # what this boot's queue restore held its work by
     worker_chat_lane.auto_resume_after_restart()  # initialized state unavailable: controls not durable
-    assert flag.exists()
+    assert flag.read_bytes() == b"panic"
     # The retained queue is now prior history: repair known state, never mint defaults.
     state.STATE_PATH.write_bytes(primary)
     state.STATE_LAST_GOOD_PATH.write_bytes(backup)
     worker_chat_lane.auto_resume_after_restart()
-    assert not flag.exists()
+    assert flag.read_bytes() == b""
     live = state.load_state()
     for key, value in (("evolution_mode_enabled", False), ("bg_consciousness_enabled", False),
                        ("evolution_owner_stopped", True)):
