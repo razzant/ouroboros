@@ -412,18 +412,13 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
 
     Dedicated OpenRouter binds credentials and identity to its endpoint; OpenCode Go
     cannot omit its conversation header. Only other routes keep the old unlabelled
-    SDK fallback if a redirect-free transport cannot be built. A route to the person's own
-    model (``local_server_route``) takes a client whose sends can be cut (``net_transport.local_http_client``):
-    at a loopback address always, elsewhere unless a proxy is configured, whose mounts only the SDK default keeps."""
-    from ouroboros.llm_openai_compatible import local_server_route
-    from ouroboros.net_transport import env_proxies_configured, keepalive_http_client, local_http_client
-    from ouroboros.transport_custody import is_loopback_base_url
+    SDK fallback if a redirect-free transport cannot be built. A route to the person's own model takes a client whose
+    sends can be cut (``net_transport.sdk_http_client``)."""
+    from ouroboros.net_transport import sdk_http_client
 
     single_send = single_physical_send_active()
     refuses = single_send or target.get("follow_redirects") is False
-    local = local_server_route(target) and (is_loopback_base_url(target.get("base_url")) or not env_proxies_configured())
-    http_client = (local_http_client if local else keepalive_http_client)(async_client=async_client,
-                                                                          follow_redirects=not refuses)
+    http_client = sdk_http_client(target, async_client=async_client, follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
         if single_send:

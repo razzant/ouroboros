@@ -419,6 +419,20 @@ def local_http_client(async_client: bool = False, *, follow_redirects: bool = Tr
         return None
 
 
+def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, follow_redirects: bool = True):
+    """The http client of ``target``'s openai SDK client: for a route to the person's own model
+    (``llm_openai_compatible.local_server_route``) one whose sends can be cut (``local_http_client``), at a loopback
+    address always, elsewhere unless a proxy is configured (its mounts only the SDK default keeps); for any other
+    route ``keepalive_http_client``. None: the SDK's default client serves."""
+    from ouroboros.llm_openai_compatible import local_server_route
+    from ouroboros.transport_custody import is_loopback_base_url
+
+    local = local_server_route(target) and (is_loopback_base_url(target.get("base_url"))
+                                            or not env_proxies_configured())
+    build = local_http_client if local else keepalive_http_client
+    return build(async_client=async_client, follow_redirects=follow_redirects)
+
+
 def env_proxies_configured() -> bool:
     """True when any proxy httpx would honor is configured.
 
