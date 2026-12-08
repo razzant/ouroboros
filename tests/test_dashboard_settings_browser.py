@@ -1063,6 +1063,68 @@ def test_the_chosen_row_pressed_again_withdraws_the_row_a_door_named_while_its_p
         and saves == [], "nothing is saved"
 
 
+@pytest.mark.parametrize("meanwhile", [False, True], ids=["the-return-alone", "another-page-chosen-meanwhile"])
+def test_back_from_settings_costs_returns_to_the_control_that_opened_settings_when_its_page_has_arrived(ui, meanwhile):
+    """Dashboard › Costs with a skill's frame running: "Accounts and keys" opens Settings from the keyboard, and Settings'
+    own Costs row takes the page there. Escape on "Back to Dashboard › Costs" shows the Dashboard at once while the body
+    waits for its frame to stop, the button that opened Settings still under hidden Settings. The return rides with the
+    body's move: the same button has the focus when the page has arrived. A navigation made meanwhile ends it: when the
+    frame has stopped, and when the page is shown again later, nothing takes the focus from where the person put it."""
+    page, _ = _open(ui, width=1087, height=600)
+    page.route("**/api/widgets", lambda route: route.fulfill(content_type="application/json", body=json.dumps(SLOW_STOP)))
+    page.route("**/api/extensions/slowstop/module/widget.js*", lambda route: route.fulfill(
+        content_type="application/javascript", body=SLOW_STOP_SOURCE + "document.documentElement.dataset.stopReady = '1';"))
+    page.route("**/api/ui/preferences", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"widget_start_mode": {}})) if route.request.method == "GET" else route.fallback())
+
+    def running(place):
+        """Costs stands under `place` with a frame that runs and whose own stop is in place."""
+        page.wait_for_function(f"(place) => {{ const at = ({FRAME})(); return at.place === place && at.running; }}", arg=f"page-{place}")
+        page.frame_locator("#page-costs iframe").locator('html[data-stop-ready="1"]').wait_for(state="attached")
+
+    _nav(page, "dashboard", 1087)
+    page.click('[data-dashboard-tab="costs"]')
+    running("dashboard")
+    _serve(page, "accounts")
+    opener = page.locator('#page-costs [data-costs-account="accounts"]')
+    opener.focus()
+    page.evaluate("() => { window.__opener = document.activeElement; }")
+    opener.press("Enter")
+    page.locator('#page-settings [data-settings-page="accounts"]').first.wait_for(state="visible")
+    page.locator(f'{HOME} [data-settings-open="costs"]').click()
+    running("settings")
+    assert page.locator("#page-settings > .app-page-header [data-shell-back]").get_attribute("aria-label") == "Back to Dashboard › Costs"
+    page.evaluate(REMEMBER)
+    # Escape, and what stands the moment the Dashboard is shown again: its page still under Settings, on its way.
+    left = page.evaluate("""async (meanwhile) => {
+        const shown = new Promise((done) => window.addEventListener('ouro:page-shown', done, { once: true }));
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await shown;
+        if (meanwhile) { window.__later = document.querySelector('[data-dashboard-tab="storage"]'); window.__later.focus(); window.__later.click(); }
+        return [document.querySelector('.page.active').id, document.querySelector('#page-costs').closest('.page').id,
+            window.__opener.isConnected, document.activeElement === window.__opener]; }""", meanwhile)
+    assert left == ["page-dashboard", "page-settings", True, False], "the Dashboard is on screen before its page: the opener is still under Settings"
+    focus = lambda: page.evaluate("""() => [document.activeElement === window.__opener, document.activeElement === window.__later,
+        document.querySelector('#page-costs').closest('.page').id]""")
+    if not meanwhile:
+        running("dashboard")
+        page.evaluate(SETTLED)
+        assert focus() == [True, False, "page-dashboard"], "the page has arrived: the button that opened Settings has the focus again"
+        assert page.evaluate("() => window.__opener.dataset.returnFocus") == "keyboard", "a keyboard's return shows its ring"
+        return
+    # Storage was chosen before the body arrived: the move ended, and the return with it.
+    page.wait_for_selector("#dashboard-panel-storage.active")
+    page.wait_for_function("() => !window.__frame.isConnected")
+    page.evaluate(SETTLED)
+    assert focus() == [False, True, "page-settings"], "the frame has stopped: the later choice keeps the focus, and the body was not moved"
+    # Costs chosen again later: it arrives as any choice of its row shows it, and no old return takes the focus.
+    page.evaluate("() => { const row = document.querySelector('[data-dashboard-tab=\"costs\"]'); row.focus(); row.click(); }")
+    running("dashboard")
+    page.evaluate(SETTLED)
+    assert page.evaluate("() => [document.activeElement === window.__opener, document.activeElement?.dataset.dashboardTab]") == [False, "costs"], \
+        "a return never comes late"
+
+
 @pytest.mark.parametrize("width,height", [(390, 844), (844, 390), (820, 1180), (1180, 820)])
 def test_on_a_phone_and_a_tablet_either_way_up_settings_shows_the_page_as_one_level_with_back_where_the_list_gives_way(ui, width, height):
     page, _ = _open(ui, width=width, height=height, touch=True)

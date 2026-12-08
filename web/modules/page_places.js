@@ -194,7 +194,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
                 if (box.scrollTop < fade) { box.scrollTop = 0; remember(box); }
             }
         };
-        return ({ keyboard = false } = {}) => {
+        const back = ({ keyboard = false } = {}) => {
             for (const [box, top, left] of saved) {
                 if (!box.isConnected) continue;
                 box.scrollTop = top;
@@ -233,6 +233,10 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
             anchor.focus?.({ preventScroll: true });
             settle();
         };
+        // A page two lists show that is still on its way into this place (live_pages.js) holds what the return goes
+        // back to: its reading and the control that opened the jump. The return rides with that move: it is made when
+        // the page has arrived, and a navigation that ends the move, or a later word to that page, ends it too.
+        return (input) => { if (!landLivePages(root, () => back(input))) back(input); };
     };
     return restore;
 }
