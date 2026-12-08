@@ -446,104 +446,133 @@ def test_frames_the_receipt_could_not_send_wait_for_the_body_which_sends_them_on
     assert _said(messages).count(f"[Host fact: my human's row {address} for session run run-live: delivered]") == 1
 
 
-def test_a_direct_reply_reaches_the_work_s_members_once_as_context_and_wakes_none(tmp_path):
-    """My human's Reply addressed to a root has one recipient, the root, which answers it; the ingress carries it to
-    no member (``server_owner_routing``). The root's own drain catch-up gives each live member one passive copy at
-    the root's address (``context_only``): a sleeping helper stays asleep, and a second pass adds nothing."""
+def test_the_roots_drain_carries_its_direct_reply_to_its_members_once_as_any_row_and_wakes_them(tmp_path):
+    """My human's Reply addressed to a root has one recipient, the root, which answers it. The root's own drain
+    catch-up (here with no carriage at receipt before it) gives each live member one copy as any row that reached
+    the work (``carry``, ``reached this work``, no answer owed): a sleeping helper wakes, and a second pass adds
+    nothing. Beside it, a row the source room answered while the root could not (``handled_by_source_room``) goes down
+    as passive context: one ``carry-context`` copy that wakes no one and owes nothing."""
     from ouroboros.loop_messages import owner_authority_kinds
     from ouroboros.loop_round_limits import _drain_incoming_messages
     from ouroboros.model_sleep import wake_reason
-    from ouroboros.owner_mailbox import OwnerMailboxPeek, _mailbox_path
-    from ouroboros.owner_relay import carry_to_members, owner_quote, write_relay
+    from ouroboros.owner_mailbox import _mailbox_path, passive_mail
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, carry_to_members, owner_quote, write_relay
 
-    row = {"chat_id": 1, "direction": "in", "ts": "2026-11-23T10:00:00+00:00", "text": "Only for the root",
-           "client_message_id": "m-1"}
-    dialogue_store.append(tmp_path, "chat", row)
-    address = format_address(row_address(row))
+    said = {}
+    for name, ts, text in (("reply", "2026-11-23T10:00:00+00:00", "Only for the root"),
+                           ("answered", "2026-11-23T09:00:00+00:00", "Said while it was paused")):
+        row = {"chat_id": 1, "direction": "in", "ts": ts, "text": text, "client_message_id": f"m-{name}"}
+        dialogue_store.append(tmp_path, "chat", row)
+        said[name] = (row, format_address(row_address(row)))
+    (reply, address), (answered, handled) = said["reply"], said["answered"]
     write_task_result(tmp_path, "t-root", "running", delegation_role="root", root_task_id="t-root")
     write_task_result(tmp_path, "t-nanny", "running", delegation_role="subagent", parent_task_id="t-root",
                       root_task_id="t-root")
     root = _ctx(tmp_path, "t-root")
     root.task_metadata, root._owner_directives, root.task_attempt = {"root_task_id": "t-root"}, [], 1
     write_relay(tmp_path, "t-root", relay_id=f"work-reply:{address}", note="", chat_id=1, teller_task_id="",
-                quotes=[owner_quote(tmp_path, row, address=address)], canonical_root=tmp_path, work_reply=True)
+                quotes=[owner_quote(tmp_path, reply, address=address)], canonical_root=tmp_path, work_reply=True)
+    write_relay(tmp_path, "t-root", relay_id=f"handled:work-reply:{handled}", note="", chat_id=1, teller_task_id="",
+                quotes=[owner_quote(tmp_path, answered, address=handled)], canonical_root=tmp_path,
+                host_carried={"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True})
+    assert not wake_reason(_nanny(tmp_path), {"any_mail": True})  # asleep: nothing for it yet
     _drain_incoming_messages([], queue.Queue(), tmp_path, "t-root", None, set(), owner_ctx=root)
     for _ in range(2):
         carry_to_members(root, delivered=True)
         assert root._carriage_memo["failed"] is False
     mail = _mail(tmp_path, "t-nanny")
-    assert list(mail) == [f"relay:carry-context:{address}:t-nanny"]
-    entry = mail[f"relay:carry-context:{address}:t-nanny"]
+    assert set(mail) == {f"relay:carry:{address}:t-nanny", f"relay:carry-context:{handled}:t-nanny"}
+    assert _mailbox_path(tmp_path, "t-nanny").read_text(encoding="utf-8").count("\n") == 2, "each row once"
+    entry, context = mail[f"relay:carry:{address}:t-nanny"], mail[f"relay:carry-context:{handled}:t-nanny"]
     carried = entry["host_carried"]
-    assert (carried["went_to"], carried["context_only"]) == ("t-root", True) and "handled_by_source_room" not in carried
-    assert _mailbox_path(tmp_path, "t-nanny").read_text(encoding="utf-8").count("\n") == 1
-    assert owner_authority_kinds([entry]) == []
-    assert not OwnerMailboxPeek(waking_only=True).pending(tmp_path, "t-nanny", set(), 1)
-    assert not wake_reason(_nanny(tmp_path), {"any_mail": True})
+    assert carried["went_to"] == "" and not {"context_only", "handled_by_source_room", "work_reply"} & set(carried)
+    assert entry["source_task_id"] == "t-root" and not entry.get("work_reply")
+    assert context["host_carried"] == {"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True}
+    assert owner_authority_kinds([entry]) == ["relay_entry"] and owner_authority_kinds([context]) == []
+    assert not passive_mail(entry) and passive_mail(context), "the Reply is the work's input; the room's answer is not"
+    assert wake_reason(_nanny(tmp_path), {"any_mail": True}) == "control:relay_entry"
 
 
 def _held_with_a_reply(tmp_path):
-    """The root of ``_tree`` holding the ordinary row (owed to its own session) and, as ``inject_relay`` holds it,
-    my human's direct Reply to it (passive context for its tree). Returns ``(root, ordinary address, reply address,
-    the Reply's quote)``."""
+    """The root of ``_tree`` holding the ordinary row, my human's direct Reply to it as ``inject_relay`` holds it (a
+    row that reached the work, owed only by the root), and a row its source room answered while it could not
+    (passive context for its tree). Returns ``(root, ordinary address, reply address, answered address)``."""
     from ouroboros.loop_round_limits import _drain_incoming_messages
-    from ouroboros.owner_relay import owner_quote, retain_owner_message, write_relay
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_quote, retain_owner_message, write_relay
 
     row, address = _tree(tmp_path)
     reply = {"chat_id": 1, "direction": "in", "ts": "2026-11-23T10:00:00+00:00", "text": "Only for the root",
              "client_message_id": "m-2"}
-    dialogue_store.append(tmp_path, "chat", reply)
-    reply_address = format_address(row_address(reply))
+    answered = {"chat_id": 1, "direction": "in", "ts": "2026-11-23T09:00:00+00:00", "text": "Said while it was paused",
+                "client_message_id": "m-3"}
+    for said in (reply, answered):
+        dialogue_store.append(tmp_path, "chat", said)
+    reply_address, handled = (format_address(row_address(said)) for said in (reply, answered))
     root = _ctx(tmp_path, "t-root")
     root.task_metadata, root._owner_directives, root.task_attempt = {"root_task_id": "t-root"}, [], 1
     retain_owner_message(root, row)
-    quote = owner_quote(tmp_path, reply, address=reply_address)
     write_relay(tmp_path, "t-root", relay_id=f"work-reply:{reply_address}", note="", chat_id=1, teller_task_id="",
-                quotes=[quote], canonical_root=tmp_path, work_reply=True)
+                quotes=[owner_quote(tmp_path, reply, address=reply_address)], canonical_root=tmp_path, work_reply=True)
+    write_relay(tmp_path, "t-root", relay_id=f"handled:work-reply:{handled}", note="", chat_id=1, teller_task_id="",
+                quotes=[owner_quote(tmp_path, answered, address=handled)], canonical_root=tmp_path,
+                host_carried={"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True})
     _drain_incoming_messages([], queue.Queue(), tmp_path, "t-root", None, set(), owner_ctx=root)
-    return root, address, reply_address, quote
+    return root, address, reply_address, handled
 
 
-def test_the_round_top_frames_an_ordinary_row_into_the_roots_session_and_leaves_a_direct_reply_as_context(tmp_path, monkeypatch):
-    """The catch-up agrees with the receipt (``carry_at_receipt``: a passive row takes no frame): the root's round top
-    sends the ordinary row it owes its own session, a lost one replaying its recorded bytes, and nothing for the Reply
-    it holds as passive context, whose words its session reads with its next continuation."""
+def test_the_round_top_frames_a_direct_reply_into_the_roots_session_as_any_row_and_never_a_room_answered_row(
+        tmp_path, monkeypatch):
+    """The catch-up agrees with the receipt: the root's round top sends its own session the ordinary row and my human's
+    Reply to it alike, a lost frame replaying its recorded bytes, and nothing for the row its source room answered,
+    whose words its session reads with its next continuation."""
     from ouroboros import delegate_interactions as interactions, owner_relay
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
-    root, address, reply_address, quote = _held_with_a_reply(tmp_path)
-    assert owner_relay.held_owner_messages(root)[reply_address]["carried"] == {"went_to": "", "work_reply": True}
+    root, address, reply_address, handled = _held_with_a_reply(tmp_path)
+    held = owner_relay.held_owner_messages(root)
+    assert held[reply_address]["carried"] == {"went_to": "", "work_reply": True}
+    assert held[handled]["carried"]["handled_by_source_room"] is True
     lost = _install(monkeypatch, _Stub(error=ClaudexorUnavailable("daemon_unreachable", "reset", status_code=503)))
     first = interactions.place_rows_into_runs(root)
     sent = _posts(lost)
-    assert [(run, addr) for run, _key, addr, _text in sent] == [("run-root", address)], "the ordinary row alone, to the root's session"
-    assert any(f"{address} for session run run-root: delivery_unknown" in line for line in first)
-    assert not any(reply_address in line for line in first)
+    assert sorted((run, addr) for run, _key, addr, _text in sent) == sorted(
+        [("run-root", address), ("run-root", reply_address)]), "both rows that reached the work, to its own session"
+    for owed in (address, reply_address):
+        assert any(f"{owed} for session run run-root: delivery_unknown" in line for line in first)
+    assert not any(handled in line for line in first)
     delivered = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
-    assert interactions.place_rows_into_runs(root) == [f"[Host fact: my human's row {address} for session run run-root: delivered]"]
-    assert _posts(delivered) == sent, "the frame already owed goes again as it was recorded: its id and bytes"
-    assert interactions.place_rows_into_runs(root) == [] and len(delivered.posts) == 1, "ended: nothing again"
-    assert owner_relay.carry_at_receipt(tmp_path, "t-root", [quote], went_to="t-root", tree="t-root",
-                                        passive={"context_only": True}) is None and len(delivered.posts) == 1
-    assert reply_address not in {addr for _run, _key, addr, _text in _posts(delivered)}
+    assert sorted(interactions.place_rows_into_runs(root)) == sorted(
+        f"[Host fact: my human's row {owed} for session run run-root: delivered]" for owed in (address, reply_address))
+    assert sorted(_posts(delivered)) == sorted(sent), "each frame already owed goes again as it was recorded"
+    assert interactions.place_rows_into_runs(root) == [] and len(delivered.posts) == 2, "ended: nothing again"
+    assert handled not in {addr for _run, _key, addr, _text in _posts(delivered)}
 
 
-def test_an_open_session_reads_a_direct_reply_with_its_next_continuation_never_as_a_live_frame(tmp_path, monkeypatch):
-    """The whole scope of a passive row's delivery to a session: its starter (the nanny) holds the copy as context, no
-    live frame goes to its session, and the continuation it starts carries the words, stamped as the row went to the
-    root; the ordinary row beside it is framed as before."""
+def test_an_open_session_takes_a_direct_reply_live_and_a_room_answered_row_only_with_its_continuation(
+        tmp_path, monkeypatch):
+    """A helper's session hears my human's Reply to its work as it hears any row that reached the work: its starter
+    (the nanny) holds the copy as addressed to its work and frames it into its live session, ``unsupported`` where the
+    route takes no live input; the continuation it starts carries the words as well. The row the source room answered
+    is the whole scope of a passive row's delivery to a session: held as context, no live frame, its words in the
+    next continuation only."""
+    from ouroboros import delegate_message_store as frames
     from ouroboros.delegate_continuation import continuation_words
 
-    root, address, reply_address, _quote = _held_with_a_reply(tmp_path)
+    root, address, reply_address, handled = _held_with_a_reply(tmp_path)
     stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""},
                                        harnesses=[_row(), _row("deaf-route", live_input="none")]))
     nanny, messages = _nanny(tmp_path), [{"role": "user", "content": "your assignment"}]
-    _round_top(nanny, messages)  # its drain holds the passive copy; its round top frames what is ordinary
-    assert "carried to this work by the host (went to t-root)" in _said(messages) and "Only for the root" in _said(messages)
-    assert {addr for _run, _key, addr, _text in _posts(stub)} == {address}, "the ordinary row alone is a frame"
-    assert reply_address not in {addr for _run, _key, addr, _text in _posts(stub)}
+    controls = _round_top(nanny, messages)  # its drain holds what the root's drain carried; its round top frames
+    assert sorted(controls["owner_carried_addressed"]) == sorted([address, reply_address])
+    said = _said(messages)
+    assert "carried to this work by the host (reached this work)" in said and "Only for the root" in said
+    assert "the source room handles the answer; context only" in said and "Said while it was paused" in said
+    assert sorted(addr for run, _key, addr, _text in _posts(stub) if run == "run-live") == sorted([address, reply_address])
+    assert handled not in {addr for _run, _key, addr, _text in _posts(stub)}, "the room's answered row is no frame"
+    assert {(f["frame"]["owner_words"]["address"], f["outcome"]) for f in frames.placed_words(nanny, "run-deaf")} == {
+        (address, "unsupported"), (reply_address, "unsupported")}
     tail = continuation_words(nanny)
-    assert "Only for the root" in tail and "went to t-root" in tail and "chat 1 / m-2" in tail
+    assert "Only for the root" in tail and "chat 1 / m-2" in tail and "Said while it was paused" in tail
     assert "Only for the root" in continuation_words(root), "the root's own session reads it as well"
 
 
