@@ -44,7 +44,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 from supervisor.state import append_jsonl
 from ouroboros.host_notice import STEPS, fields, with_notice
 from ouroboros.consciousness_authority import wake_cause
-from ouroboros.task_carrier import EXECUTOR_INLINE_CALL
+from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, admitted_opening
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -900,21 +900,39 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             from ouroboros.subagents import effort_result_fields
             from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
 
+            from ouroboros.owner_continue import TECHNICAL_CANCEL_SOURCES
+            from supervisor.queue_timeouts import REASON_ABSOLUTE_CEILING, REASON_DEADLINE
+            from supervisor.task_reaper import _stop_detail
+
+            # The selected control's origin as the probe read it, never read again here: an immediate Stop's intent
+            # (``cancel_intents.immediate_stop``) or a teardown's control (``owner_stop.host_stop_source``). A
+            # Restart's or shutdown's is the host's, never my human's (``task_finalization.ended_by``).
+            cancel = getattr(exc, "control_origin", None) if stopped else None
+            cancel = dict(cancel) if isinstance(cancel, dict) and cancel.get("source") else {}
+            technical = cancel.get("source") in TECHNICAL_CANCEL_SOURCES
             owner_stopped = stopped
             own_stop = exhausted and is_own_clock_wake(metadata)
             stopped = owner_stopped or own_stop
             notice = {} if owner_stopped else _budget_spent_notice()
-            text = "⏹ The owner stopped this chat turn before it started; no work was done." if owner_stopped else notice["text"]
-            axes = infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
+            # A selected finalization's typed cause (``model_wait``): the host's ceiling or deadline is never my human's.
+            typed = getattr(exc, "control_cause", "") if control == "finalize_requested" else ""
+            typed = typed if typed in (REASON_ABSOLUTE_CEILING, REASON_DEADLINE) else ""
+            text = (_stop_detail(typed == REASON_ABSOLUTE_CEILING, typed == REASON_DEADLINE) if typed else
+                    "⏹ A restart or shutdown stopped this chat turn before it started; no work was done." if technical
+                    else "⏹ The owner stopped this chat turn before it started; no work was done." if owner_stopped
+                    else notice["text"])
+            axes = infra_failed_axes(typed or control, lifecycle="cancelled" if stopped else "failed",
                                      review_trigger="before_task_start")
             if own_stop:
                 axes = {**axes, "execution": {**axes["execution"], "status": "cancelled"}}
             write_task_result(
                 agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
-                _field_projector=lambda current, incoming: (None if current.get("status") in _TRULY_TERMINAL_STATUSES
-                                                            else incoming),
+                _field_projector=lambda now, new: (
+                    None if now.get("status") in _TRULY_TERMINAL_STATUSES
+                    else admitted_opening(task, now, new) if exhausted or typed or technical else new),
                 _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
                 outcome_axes=axes, **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
+                **({"cancel_origin": cancel} if cancel else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task))
         else:
