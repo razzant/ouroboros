@@ -178,6 +178,33 @@ def test_a_subscription_main_is_not_budget_blocked_at_the_reached_limit(monkeypa
     assert queue_module.get_evolution_status_snapshot()["status"] == "idle_ready"
 
 
+@pytest.mark.parametrize("readable, status", [(True, "budget_blocked"), (False, "accounting_unavailable")])
+def test_a_reached_limit_whose_money_read_fails_is_unavailable_not_blocked(tmp_path, monkeypatch, readable, status):
+    """F3 (#5062): on a paid Main at the reached limit the status shows a budget block from money it read; when its
+    read of the ledger fails it shows unavailable accounting, never a confirmed block."""
+    from ouroboros import usage_store
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from supervisor import queue as queue_module
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # a direct API route no catalog prices: it pays
+    monkeypatch.setattr(queue_module, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(queue_module, "PENDING", [])
+    monkeypatch.setattr(queue_module, "RUNNING", {})
+    monkeypatch.setattr(queue_module, "load_state", lambda: {
+        "evolution_mode_enabled": True, "owner_chat_id": 7, "evolution_cycle": 6})
+    monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    fresh_tariff_reads(monkeypatch)
+    if not readable:
+        def held(_root, *, allow_stale=False):
+            raise UsageLockUnavailable("display wait elapsed", reason="contention")
+        monkeypatch.setattr(usage_store, "read", held)
+    snapshot = queue_module.get_evolution_status_snapshot()
+    assert (snapshot["status"], snapshot["cost_accounting_status"]) == (
+        status, "available" if readable else "unavailable")
+
+
 @pytest.mark.parametrize("case,settled,status,shown,admitted", [
     ("positive_subcent", 4.997, "idle_ready", 0.0, True),
     ("overspent", 5.25, "budget_blocked", 0.0, False),  # the store reports no room, never a negative one
