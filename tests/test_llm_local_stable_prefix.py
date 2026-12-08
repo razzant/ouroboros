@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import local_request_pages
 from ouroboros.llm import LLMClient
 from ouroboros.llm_messages import (
     BLOCK_ROLE_KEY, HOST_CONTEXT_NOTICE_LOCAL, LOCAL_NOTICE_END, STABLE_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY,
@@ -349,6 +350,9 @@ def test_a_strict_template_takes_every_lanes_first_turn_second_turn_and_tool_rou
     after each; the start up to the first user turn's notice opening stays the same, a round extends its turn, and
     each lane's tool result shows as its text. The previous layout, its notice a user turn of its own before the
     task, is refused."""
+    # A strict template refuses a paged copy (its first send is repaired: ``test_llm_local_role_order``); the copy a
+    # route known strict sends is the one notice's, as here.
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     jinja2, render = _template(STRICT)
     turns = _turns(tmp_path, monkeypatch)
     opening = "[INST]" + NOTICE
@@ -373,6 +377,9 @@ def test_a_template_that_prints_one_system_part_reads_every_lanes_whole_system_m
     Devstral 2507's and Gemma 3's do (18 of 110 templates surveyed, 01.12.2026): the person's own server on /v1 was
     shown 257 of Main's ~7,000 system characters, silently. Every local lane sends that message as one string, and
     the template prints it whole in both turns: its blocks a blank line apart, one newline on native Ollama."""
+    # A strict template refuses a paged copy (its first send is repaired: ``test_llm_local_role_order``); the copy a
+    # route known strict sends is the one notice's, as here.
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     _jinja2, render = _template(STRICT)
     turns = _turns(tmp_path, monkeypatch)
     for lane, pairs in _send(monkeypatch, install_http, data_root, turns).items():
@@ -390,6 +397,9 @@ def test_a_strict_template_shows_a_v1_tool_result_as_its_text(tmp_path, monkeypa
     around the result's text (#4691). A local server reads no cache hints, so its tool results stay strings, as
     native Ollama and the built-in model send them; the user turn keeps its sealed parts. Qwen 3.5's template renders
     a tool result's parts and its string alike: the accepting template reads the same bytes as before."""
+    # A strict template refuses a paged copy (its first send is repaired: ``test_llm_local_role_order``); the copy a
+    # route known strict sends is the one notice's, as here.
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     _jinja2, render = _template(STRICT)
     _jinja2, qwen = _template(TEMPLATE)
     [(wire, _usage)] = _send(monkeypatch, install_http, data_root, _rounds(_turns(tmp_path, monkeypatch))[:1])[

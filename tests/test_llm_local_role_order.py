@@ -325,14 +325,21 @@ def test_a_round_on_the_alternating_copy_extends_the_last_request(tmp_path, monk
 def test_the_qwen35_template_is_sent_the_ordinary_copy_once_on_every_local_lane(tmp_path, monkeypatch, install_http,
                                                                                data_root):  # noqa: F811
     """An accepting template takes the ordinary copy: no refusal, no second request, no alternating fact, and each
-    request ends with its clock line as a user turn of its own after the task's, as before this change."""
+    request ends with its clock line: a paged first round's at the end of the turn's message after the separator
+    (``local_request_pages``), every other request's as a user turn of its own after the task's."""
     starts = _turns(tmp_path, monkeypatch)
     for lane, (sends, answers, *counts) in _lanes(monkeypatch, install_http, data_root, TEMPLATE, 400, starts).items():
         assert [answer[2] for answer in answers] == [200] * len(sends), lane
         assert not local_role_order._records and (lane != "built-in" or None not in counts[0]), lane
         for (_turn, _rows, note, usage), (body, _shown, _status) in zip(sends, answers, strict=True):
             assert ALTERNATING_TURNS_KEY not in (usage.get("wire_layout") or {}), lane
-            assert body["messages"][-1] == {"role": "user", "content": note}, lane
+            last, fact = body["messages"][-1], (usage.get("wire_layout") or {}).get("notice") or {}
+            if fact.get("joined_tail"):
+                text = last["content"] if isinstance(last["content"], str) else "".join(
+                    part.get("text", "") for part in last["content"])
+                assert last["role"] == "user" and text.endswith(TURN_SEPARATOR + note), lane
+            else:
+                assert last == {"role": "user", "content": note}, lane
             assert TURN_BRIDGE not in body["messages"], lane
 
 
@@ -435,6 +442,8 @@ def test_the_built_in_model_sends_the_alternating_copy_only_on_its_own_count(tmp
     too, or the refused copy has no turn order the alternating copy changes (no clock line), the ordinary copy is
     sent as before, its own refusal goes out, and the route learns nothing."""
     rows = _first_request(tmp_path, monkeypatch)
+    if case == "no such shape":  # no clock and no pages (``local_request_pages``): the one notice is one user turn
+        monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     client, answers, counts = _built_in(data_root, monkeypatch, """{{ raise_exception('refused') }}""")
     with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), (
             sc.main_send_scope(POLICY, []) if case == "both copies refused" else sc.MainSendClock(None).bound()):
