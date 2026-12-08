@@ -471,11 +471,12 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             _legacy_catalog(page)
             _load(page, server["url"])
 
-            # --- (e) The Main chat: its sheet is a room's without Main's row (a pick is tests/test_new_work_browser.py's);
-            #         its tier is its own, posts at once with no dialog, and never writes Main the role's.
+            # --- (e) The Main chat: its sheet includes Main's follow row so a detached chat can return to Main in
+            #         one tap; its tier is its own, posts at once with no dialog, and never writes Main the role's.
             _open_sheet(page, MAIN_CAPSULE)
             sheet = page.evaluate(_SHEET)
-            assert not [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"], ("no row follows Main", sheet)
+            main_rows = [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"]
+            assert len(main_rows) == 1 and main_rows[0]["selected"] is True, ("Main row follows Settings > Models", sheet)
             _close_sheet(page)
             role_tier = _state(page)["processing_tiers"]["main"]
 

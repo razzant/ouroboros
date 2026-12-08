@@ -57,11 +57,14 @@ LIGHT_LOCAL_NOTICE_KEY = "light_local_box_notified"
 MODEL_CAP_NOTICE_KEY = "model_cap_notified"
 SUBAGENT_CAP_NOTICE_KEY = "subagent_cap_notified"
 SUBSCRIPTION_ROLES_NOTICE_KEY = "subscription_roles_notified"
+PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY = "processing_preference_retired_notified"
 BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY)
 JUDGED_BY_FACTS_NOTICE_KEYS = (OPTIONAL_BOUNDS_NOTICE_KEY, REVIEW_ENFORCEMENT_NOTICE_KEY, MODEL_CAP_NOTICE_KEY,
-                               SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY)
+                               SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY,
+                               PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY)
 _CALL_CEILING_KEY = "OUROBOROS_PER_CALL_TIMEOUT_CEILING_SEC"
 _REVIEW_ENFORCEMENT_KEY = "OUROBOROS_REVIEW_ENFORCEMENT"
+_PROCESSING_PREFERENCE_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
 # The old dialogue writer's retelling; its cursor file alone holds no retelling to tell about.
 _LEGACY_MEMORY_FILES = ("dialogue_blocks.json", "dialogue_summary.md")
 _NOT_PIECES = frozenset({"gap", "cursor_gap"})
@@ -169,6 +172,82 @@ def review_enforcement_notice(document: Optional[Mapping[str, Any]], environ: Ma
             "review before changing its own code and reads the answer first; when it disagrees, it goes ahead and says "
             "why. Each time it goes ahead over a serious finding or without an answer, the work card, the restart "
             "message and the Update window name it.")
+
+
+def processing_preference_retired_notice(
+    document: Optional[Mapping[str, Any]],
+    settings: Mapping[str, Any],
+    environ: Mapping[str, str],
+) -> str:
+    """One-time owner notice that global ``OUROBOROS_PROCESSING_PREFERENCE`` is retired.
+
+    Silent unless the raw settings document or launch environment carries a valid non-empty tier.
+    """
+    from ouroboros.model_slots import (
+        MODEL_PROCESSING_PREFERENCES_KEY, ROLE_FOLLOWS, _role_breaks_follow,
+        model_role_option, normalize_model_role_options, normalize_processing_preference,
+    )
+
+    tier_words = {"standard": "Standard", "fast": "Fast", "economy": "Flex"}
+    role_names = {"main": "Main", "light": "Light", "vision": "Vision",
+                  "consciousness": "Consciousness", "safety": "Safety", "websearch": "Web search"}
+    saved_raw = document.get(_PROCESSING_PREFERENCE_KEY) if isinstance(document, Mapping) else None
+    saved = ""
+    if saved_raw is not None:
+        try:
+            saved = normalize_processing_preference(saved_raw)
+        except ValueError:
+            saved = ""
+    if saved:
+        label = tier_words.get(saved, saved)
+        raw_prefs: Dict[str, Any] = {}
+        try:
+            raw_prefs = normalize_model_role_options(
+                MODEL_PROCESSING_PREFERENCES_KEY,
+                (document or {}).get(MODEL_PROCESSING_PREFERENCES_KEY),
+            )[0]
+        except ValueError:
+            raw_prefs = {}
+        kept: List[str] = []
+        followers: List[str] = []
+        if not raw_prefs.get("main"):
+            kept.append("Main")
+        for role in (*ROLE_FOLLOWS, "websearch"):
+            if _role_breaks_follow(role, settings=dict(document or {})):
+                if not raw_prefs.get(role):
+                    kept.append(role_names[role])
+            elif role in ROLE_FOLLOWS and not raw_prefs.get(role):
+                followers.append(role_names[role])
+        if (str((document or {}).get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip()
+                and not str((document or {}).get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()):
+            kept.append("Main Chat")
+        try:
+            main_tier = str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=dict(settings)) or "")
+        except ValueError:
+            main_tier = ""
+        main_label = tier_words.get(main_tier, "Ultrafast" if main_tier == "ultrafast" else "Route default")
+        clauses = []
+        if kept:
+            clauses.append(f"{', '.join(kept)} kept {label}")
+        if followers:
+            clauses.append(f"{', '.join(followers)} now follow Main ({main_label})")
+        detail = "; ".join(clauses) if clauses else f"Main's tier ({main_label}) now drives roles that follow Main"
+        return (f"⚙️ Global Processing ({label}) is retired. {detail}. "
+                "Existing concrete Project rooms kept their prior tier, while Fallback models and Subagents without "
+                "their own tier keep their caller's or route default. Adjust per-role tiers in Settings → Models.")
+    env_raw = environ.get(_PROCESSING_PREFERENCE_KEY)
+    env_val = ""
+    if env_raw is not None:
+        try:
+            env_val = normalize_processing_preference(env_raw)
+        except ValueError:
+            env_val = ""
+    if not env_val:
+        return ""
+    label = tier_words.get(env_val, env_val)
+    return (f"⚙️ Environment variable {_PROCESSING_PREFERENCE_KEY}={env_val} ({label}) is retired. "
+            "Roles following Main now inherit Main's tier first; the environment variable remains active only as a "
+            "fallback for independent routes until you configure OUROBOROS_MODEL_PROCESSING_PREFERENCES.")
 
 
 def light_local_notice(settings: Mapping[str, Any]) -> str:
@@ -369,6 +448,11 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             # Display-only backup values never authorize delivery. The Light rule is judged at the first start of
             # this version: an upgraded install with no owner to tell yet (a first state is born with it marked) ran
             # no work under the old rule, so it is marked now and a box it has or gets is never told as news.
+            if not state.get(PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY):
+                headless_text = processing_preference_retired_notice(_raw_settings_document(), settings or {}, os.environ)
+                if headless_text:
+                    log.info("%s", headless_text)
+
             def judged(st: dict) -> None:  # the subscription roles' rule too: judged at the same first start
                 for marker in (LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY):
                     st.setdefault(marker, utc_now_iso())
@@ -390,6 +474,10 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             text = review_enforcement_notice(_raw_settings_document(), os.environ)
             if text:
                 owed.append((REVIEW_ENFORCEMENT_NOTICE_KEY, text, "review_enforcement_notice"))
+        if not state.get(PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY):
+            text = processing_preference_retired_notice(_raw_settings_document(), settings or {}, os.environ)
+            if text:
+                owed.append((PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY, text, "processing_preference_retired_notice"))
         if not state.get(MODEL_CAP_NOTICE_KEY):
             text = model_cap_notice(_raw_settings_document(), settings or {})
             if text:

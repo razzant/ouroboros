@@ -31,7 +31,7 @@ def document(label, *, safety="full", enforcement="blocking"):
         "OPENROUTER_API_KEY": f"test-router-{label}",
         "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": f"account-{label}", "light": ""}),
         "OUROBOROS_MODEL_CONTEXT_WINDOWS": json.dumps({"main": 200000 if label == "old" else 400000}),
-        "OUROBOROS_PROCESSING_PREFERENCE": "fast" if label == "old" else "economy",
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "fast" if label == "old" else "economy"}),
         "OUROBOROS_EFFORT_TASK": "high" if label == "old" else "low",
         "OUROBOROS_SUBAGENTS": json.dumps({"enabled": True, "items": [row]}),
         "OUROBOROS_SAFETY_MODE": safety,
@@ -51,7 +51,9 @@ def document(label, *, safety="full", enforcement="blocking"):
 def observe():
     from ouroboros.context_fit import _context_route
     from ouroboros.llm import LLMClient
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, model_role_option
+    from ouroboros.model_slots import (
+        MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, model_role_option,
+    )
     from ouroboros.reviewer_slot_config import review_pool_rows
     from ouroboros.review_cycles import review_max_cycles
     from ouroboros.usage_accounting import current_usage_scope
@@ -68,7 +70,7 @@ def observe():
         "window": model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "main"),
         "effort": config.resolve_effort("task"),
         "critic": (row.target_id, row.effort),
-        "processing": row.processing_preference,
+        "processing": model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main"),
         "fit_model": route["model"], "fit_key": settings["OPENAI_API_KEY"],
         "context": config.get_context_mode(), "owner_context": config.get_owner_context_mode(),
         "return_reasoning": config.runtime_setting("OUROBOROS_RETURN_REASONING", "missing"),

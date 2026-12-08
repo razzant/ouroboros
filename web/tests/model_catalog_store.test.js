@@ -267,7 +267,7 @@ test('the tiers come with the state body or a settings document; whether a role\
     store.adoptTiers('fast');
     assert.deepEqual([store.tiers(), heard], [{ main: 'standard', default: 'fast' }, 5], 'anything but an object is no tiers');
     store.adoptSettings({ OUROBOROS_PROCESSING_PREFERENCE: 'economy', OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' });
-    assert.deepEqual(store.tiers(), { main: 'fast', default: 'economy' }, 'a settings document says the same in its own keys');
+    assert.deepEqual(store.tiers(), { main: 'fast', default: '' }, 'a settings document carries Main tier and ignores retired global');
     store.adoptSettings({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'standard' } });
     assert.deepEqual(store.tiers(), { main: 'standard', default: '' });
     store.adoptSettings({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{not json' });
@@ -959,15 +959,15 @@ test('a settings read out when Settings applies a newer document never stands ov
         const reading = store.readConnections();
         await flush();
         assert.equal(reads, 1, 'the store\'s own first read is out');
-        store.adoptSettings({ OUROBOROS_PROMPT_CACHE_TTL: '1h', OUROBOROS_PROCESSING_PREFERENCE: 'economy',
+        store.adoptSettings({ OUROBOROS_PROMPT_CACHE_TTL: '1h',
             OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}', _meta: { connections: [connection('new', true)] } });
         if (late === 'answers') {
-            settle.resolve({ OUROBOROS_PROMPT_CACHE_TTL: '5m', OUROBOROS_PROCESSING_PREFERENCE: 'standard',
+            settle.resolve({ OUROBOROS_PROMPT_CACHE_TTL: '5m', OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"standard"}',
                 _meta: { connections: [connection('old', false)] } });
         } else settle.reject(new Error('offline'));
         await reading;
         await store.read();
-        assert.deepEqual(store.tiers(), { main: 'fast', default: 'economy' }, `${late}: the applied document's tiers stay`);
+        assert.deepEqual(store.tiers(), { main: 'fast', default: '' }, `${late}: the applied document's tiers stay`);
         assert.deepEqual(store.index().connections.map((entry) => [entry.id, entry.enabled]), [['openai@new', true]], late);
         assert.equal(saidBy(store), 'Cache write: $5 per 1M tokens.', `${late}: the applied cache tier keeps its figure said`);
         await store.readConnections();
@@ -980,7 +980,7 @@ test('with no newer document the store\'s own settings read is the one adopted',
     const store = createModelCatalogStore({ readSettings: () => new Promise((resolve) => { settle = resolve; }) });
     const reading = store.readConnections();
     await flush();
-    settle({ OUROBOROS_PROCESSING_PREFERENCE: 'standard', OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' });
+    settle({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' });
     await reading;
-    assert.deepEqual(store.tiers(), { main: 'fast', default: 'standard' });
+    assert.deepEqual(store.tiers(), { main: 'fast', default: '' });
 });

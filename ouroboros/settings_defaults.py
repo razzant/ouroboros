@@ -121,7 +121,6 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # Role-owned choices; empty account and zero window mean Auto, not healthy/known.
     "OUROBOROS_MODEL_ACCOUNTS": "{}",
     "OUROBOROS_MODEL_CONTEXT_WINDOWS": "{}",
-    "OUROBOROS_PROCESSING_PREFERENCE": "",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES": "{}",
     # The Main chat's own model and tier for new work there, which a new room starts on once (composer_cognition).
     # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
@@ -454,6 +453,9 @@ RETIRED_SETTING_KEYS: tuple[str, ...] = (
     # pool-capacity WP5: delegate_wait is a sleep on runs (the body observes them); no window holds a slot.
     "OUROBOROS_DELEGATE_WAIT_SEC", "OUROBOROS_DELEGATE_WAIT_MAX_SEC",
     "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC",  # owner 13 Nov: a send waits in the install's own queue with no clock of its own
+    # Retired global processing tier (owner 8 Dec 2026): Main's tier is the root for following roles; valid values
+    # migrate on read into OUROBOROS_MODEL_PROCESSING_PREFERENCES (model_slots.migrate_retired_processing_preference).
+    "OUROBOROS_PROCESSING_PREFERENCE",
 )
 
 
@@ -519,6 +521,7 @@ RETIRED_SETTING_SUCCESSORS: dict[str, tuple[str, ...]] = {
     # Evolution tasks and consciousness wakes start at the top of the owner's effort range.
     **{key: ("OUROBOROS_EFFORT_MAX",) for key in EFFORT_RANGE_RETIRED_SETTING_KEYS},
     "OUROBOROS_PER_CALL_TIMEOUT_CEILING_SEC": ("OUROBOROS_TOOL_TIMEOUT_SEC", "OUROBOROS_TASK_IDLE_TIMEOUT_SEC"),
+    "OUROBOROS_PROCESSING_PREFERENCE": ("OUROBOROS_MODEL_PROCESSING_PREFERENCES",),
 }
 
 

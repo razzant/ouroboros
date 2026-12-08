@@ -41,10 +41,11 @@ export function processingIntentLabel(value, inherited = '', { helper = false } 
 }
 
 /** `choices`: the tiers to offer as `{ value, label }` (a role's own route decides them, processing_choice.js `tierChoices`). */
-export function processingSelectHtml(attrs, selected, { global = false, helper = false,
+export function processingSelectHtml(attrs, selected, { global = false, helper = false, inheritedLabel = '',
     choices = PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })) } = {}) {
+    const emptyLabel = inheritedLabel || (global ? 'Keep route defaults' : helper ? 'The work\'s tier, else route default' : 'Route default');
     return selectHtml(attrs, [{ options: [
-        { value: '', label: global ? 'Keep route defaults' : helper ? 'The work\'s tier, else the global setting' : 'Use global setting' },
+        { value: '', label: emptyLabel },
         ...choices,
     ] }], selected || '');
 }
@@ -54,7 +55,7 @@ export function processingDetailsHtml(attrs, selected, inherited = '', { helper 
     return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited, { helper }))}</span></span></summary>
         <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper })}</label>
         <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.${helper
-            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the global setting.' : ''}</div></details>`;
+            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the route default.' : ''}</div></details>`;
 }
 
 /** Display only an existing execution receipt, keeping requested and observed separate. */

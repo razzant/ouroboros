@@ -19,7 +19,7 @@
 // no tier, tells nothing: never that a model has only its ordinary service.
 import { apiClient, apiFetch } from './api_client.js';
 import {
-    apiConnections, connectionParts, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY, tierPriced,
+    apiConnections, connectionParts, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, tierPriced,
 } from './route_editor_primitives.js';
 import { MODEL_CATALOG_TIMEOUT_MS, catalogReadFailed, invalidateModelCatalogReads, mergeModelCatalog } from './settings_catalog.js';
 import { buildModelIndex, normalizeRoute, routeKey, routeSource, sameRoute } from './chat_model_routes.js';
@@ -348,7 +348,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             }
         }
         state.revisions = revisions;
-        adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: String(settings?.[PROCESSING_PREFERENCE_KEY] || '') });
+        adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: '' });
         state.mainAccount = mainOption(settings, MODEL_ACCOUNTS_KEY);
         state.mainAccountRoute = Object.hasOwn(settings, 'USE_LOCAL_MAIN') ? mainRoute(settings) : null;
         state.connectionsFailed = false;

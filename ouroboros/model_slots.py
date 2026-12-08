@@ -12,17 +12,19 @@ from __future__ import annotations
 import dataclasses
 import copy
 import json
+import logging
 from typing import Mapping
 
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_integrity import runtime_setting
 
 
+log = logging.getLogger(__name__)
 MODEL_ACCOUNTS_KEY = "OUROBOROS_MODEL_ACCOUNTS"
 MODEL_CONTEXT_WINDOWS_KEY = "OUROBOROS_MODEL_CONTEXT_WINDOWS"
 PROCESSING_PREFERENCE_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
 MODEL_PROCESSING_PREFERENCES_KEY = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
-PROCESSING_PREFERENCES = ("standard", "fast", "economy")  # global default and independently configured rows
+PROCESSING_PREFERENCES = ("standard", "fast", "economy")  # independently configured rows and legacy env fallback
 # Main's role option and the tiers carried by rooms, work and calls also accept Ultrafast.
 CALL_TIERS = (*PROCESSING_PREFERENCES, "ultrafast")
 MODEL_ROLE_SETTINGS = {
@@ -35,6 +37,16 @@ MODEL_ROLE_SETTINGS = {
     "websearch": "OUROBOROS_WEBSEARCH_MODEL",
     "fallback": "OUROBOROS_MODEL_FALLBACKS",
 }
+# Empty single-model roles and the role whose route they follow when blank
+# (``route_choice.model_role_slot_override``). ``main``, ``fallback``, ``websearch``,
+# ``lead``, ``subagent:*`` and ``reviewer:*`` do not follow another role here.
+ROLE_FOLLOWS: dict[str, str] = {
+    "light": "main",
+    "vision": "main",
+    "consciousness": "main",
+    "safety": "light",
+}
+_ENV_RETIRED_PROCESSING_WARNED = False
 
 
 def normalize_processing_preference(value: object) -> str:
@@ -113,16 +125,12 @@ def normalize_model_role_options(key: str, raw: object) -> tuple[dict, str]:
 
 
 def processing_tiers(settings: dict) -> dict:
-    """The composer's Main and global choices. Each reads as empty if absent or unreadable."""
+    """The composer's Main tier and retired-global placeholder (``default`` stays ``""`` for wire compatibility)."""
     try:
         main = model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=settings)
     except ValueError:
         main = ""
-    try:
-        default = normalize_processing_preference(settings.get(PROCESSING_PREFERENCE_KEY))
-    except ValueError:
-        default = ""
-    return {"main": main, "default": default}
+    return {"main": main, "default": ""}
 
 
 def model_role_option(key: str, role: str, *, settings: dict | None = None, model: str | None = None,
@@ -181,24 +189,50 @@ def _configured_engine(role: str, settings: dict | None) -> str:
     return claudexor_engine(model, use_local=local)
 
 
+def _role_breaks_follow(role: str, *, settings: dict | None = None) -> bool:
+    """Whether ``role`` stops following ``ROLE_FOLLOWS[role]`` because it names an explicit model
+    or switches to the local lane under a cloud Main (matching ``route_choice.model_role_slot_override``)."""
+    from ouroboros.route_choice import box_checked
+
+    setting = MODEL_ROLE_SETTINGS.get(role)
+    if not setting:
+        return True
+    model = settings.get(setting, "") if settings is not None else runtime_setting(setting, "")
+    if str(model or "").strip():
+        return True
+    box = f"USE_LOCAL_{role.upper()}"
+    if box not in SETTINGS_DEFAULTS:
+        return False
+    typed = settings is None
+    raw_box = settings.get(box, "") if settings is not None else runtime_setting(box, "")
+    if not box_checked(raw_box, typed=typed):
+        return False
+    raw_main_local = settings.get("USE_LOCAL_MAIN", "") if settings is not None else runtime_setting("USE_LOCAL_MAIN", "")
+    return not box_checked(raw_main_local, typed=typed)
+
+
+def _follow_chain(role: str, *, settings: dict | None = None) -> tuple[str, ...]:
+    """Ordered roles consulted for an empty single-model role, stopping at the first explicit model or local-lane break."""
+    chain = [role]
+    seen = {role}
+    cur = role
+    while cur in ROLE_FOLLOWS:
+        if _role_breaks_follow(cur, settings=settings):
+            break
+        nxt = ROLE_FOLLOWS[cur]
+        if nxt in seen:
+            break
+        seen.add(nxt)
+        chain.append(nxt)
+        cur = nxt
+    return tuple(chain)
+
+
 def _authored_role_option(key: str, role: str, *, settings: dict | None = None) -> str | int:
     """The role's authored option as saved (``model_role_option`` without a route)."""
     default = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
     raw = (settings or {}).get(key, "") if settings is not None else runtime_setting(key, "")
     options, _canonical = normalize_model_role_options(key, raw)
-    if role == "safety":
-        # An empty Supervisor slot inherits the route's authored options as
-        # well as its model. An explicit Supervisor model ends that chain.
-        for candidate in ("safety", "light", "main"):
-            if options.get(candidate):
-                return options[candidate]
-            setting = MODEL_ROLE_SETTINGS[candidate]
-            # A blank slot inherits, as ``following_route`` reads it: the live view leaves a blank one absent, which
-            # must not read as the shipped model (an inherited Light would then hide the Main it follows).
-            model = settings.get(setting, "") if settings is not None else runtime_setting(setting, "")
-            if str(model or "").strip():
-                break
-        return default
     family, separator, position = role.partition(":")
     if family == "fallback" and separator:
         try:
@@ -207,12 +241,89 @@ def _authored_role_option(key: str, role: str, *, settings: dict | None = None) 
             raise ValueError("Fallback model role requires its ordered index") from None
         rows = options.get("fallback", [])
         return rows[index] if 0 <= index < len(rows) else default
-    return options.get(role, default) if role != "fallback" else default
+    if role == "fallback":
+        return default
+    # Empty single-model roles follow ROLE_FOLLOWS for ordinary processing tier and manual context window;
+    # subscription account pins stay role-owned (Auto) except Safety, which keeps its extended inheritance.
+    if role in ROLE_FOLLOWS and (key != MODEL_ACCOUNTS_KEY or role == "safety"):
+        for candidate in _follow_chain(role, settings=settings):
+            val = options.get(candidate)
+            if not val:
+                continue
+            if (key == MODEL_PROCESSING_PREFERENCES_KEY
+                    and candidate != role and role != "safety" and val == "ultrafast"):
+                continue
+            return val
+        return default
+    return options.get(role, default)
+
+
+def migrate_retired_processing_preference(loaded: dict) -> bool:
+    """Consume a valid or empty retired ``OUROBOROS_PROCESSING_PREFERENCE`` on read.
+
+    Transfers a non-empty legacy tier onto Main (when blank), onto single-model roles that have an
+    explicit model or local-lane break (when blank), and onto a concrete Main Chat (when blank),
+    leaving Fallbacks and Subagents untouched so they keep caller/route defaults. An unreadable
+    value stays in ``loaded`` so the retired-key purge drops and reports it with its successor.
+    """
+    if PROCESSING_PREFERENCE_KEY not in loaded:
+        return False
+    raw_legacy = loaded.get(PROCESSING_PREFERENCE_KEY)
+    try:
+        legacy = normalize_processing_preference(raw_legacy)
+    except ValueError:
+        return False
+    loaded.pop(PROCESSING_PREFERENCE_KEY, None)
+    if not legacy:
+        return True
+    try:
+        prefs, _ = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, loaded.get(MODEL_PROCESSING_PREFERENCES_KEY),
+        )
+    except ValueError:
+        prefs = None
+    if prefs is not None:
+        changed = False
+        if not prefs.get("main"):
+            prefs["main"] = legacy
+            changed = True
+        for role in (*ROLE_FOLLOWS, "websearch"):
+            if _role_breaks_follow(role, settings=loaded) and not prefs.get(role):
+                prefs[role] = legacy
+                changed = True
+        if changed:
+            loaded[MODEL_PROCESSING_PREFERENCES_KEY] = normalize_model_role_options(
+                MODEL_PROCESSING_PREFERENCES_KEY, prefs,
+            )[1]
+    if (str(loaded.get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip()
+            and not str(loaded.get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()):
+        loaded["OUROBOROS_MAIN_CHAT_PROCESSING"] = legacy
+    return True
+
+
+def _legacy_env_processing_preference() -> str:
+    """Stateless Docker/headless fallback for the retired ``OUROBOROS_PROCESSING_PREFERENCE`` env var."""
+    global _ENV_RETIRED_PROCESSING_WARNED
+    raw = runtime_setting(PROCESSING_PREFERENCE_KEY, "")
+    if not str(raw or "").strip():
+        return ""
+    try:
+        value = normalize_processing_preference(raw)
+    except ValueError:
+        return ""
+    if value and not _ENV_RETIRED_PROCESSING_WARNED:
+        _ENV_RETIRED_PROCESSING_WARNED = True
+        log.warning(
+            "OUROBOROS_PROCESSING_PREFERENCE is retired; using its environment value %r as a fallback "
+            "below role inheritance. Configure per-role tiers in OUROBOROS_MODEL_PROCESSING_PREFERENCES.",
+            value,
+        )
+    return value
 
 
 def resolve_processing_preference(role: str = "", *, override: str | None = None,
-                                 settings: dict | None = None) -> str:
-    """Resolve a captured call once: explicit call, authored role, then global.
+                                 settings: dict | None = None, strict_retired: bool = True) -> str:
+    """Resolve a captured call once: explicit call, authored/inherited role, then retired-env fallback.
 
     A call's explicit empty value preserves its captured legacy behavior. Authored
     empty role/actor values instead inherit before that call is captured. Native
@@ -223,8 +334,15 @@ def resolve_processing_preference(role: str = "", *, override: str | None = None
     role_value = model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, role, settings=settings)
     if role_value:
         return str(role_value)  # already validated for its role, including a role that follows Main
-    global_value = (settings or {}).get(PROCESSING_PREFERENCE_KEY, "") if settings is not None else runtime_setting(PROCESSING_PREFERENCE_KEY, "")
-    return normalize_processing_preference(global_value)
+    if settings is not None:
+        raw = settings.get(PROCESSING_PREFERENCE_KEY, "")
+        try:
+            return normalize_processing_preference(raw)
+        except ValueError:
+            if strict_retired:
+                raise
+            return ""
+    return _legacy_env_processing_preference()
 
 
 def acting_model_role(ctx: object, *, model_role: str = "") -> str:

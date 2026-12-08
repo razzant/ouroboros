@@ -164,6 +164,13 @@ _ADDED_OWNERS = {
     "normalize_call_tier": model_slots,
     "processing_tiers": model_slots,
     "MODEL_ROLE_SETTINGS": model_slots,
+    "ROLE_FOLLOWS": model_slots,
+    "log": model_slots,
+    "_ENV_RETIRED_PROCESSING_WARNED": model_slots,
+    "_role_breaks_follow": model_slots,
+    "_follow_chain": model_slots,
+    "migrate_retired_processing_preference": model_slots,
+    "_legacy_env_processing_preference": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
     # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).

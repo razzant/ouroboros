@@ -1099,12 +1099,14 @@ test('the role page hides redundant Standard processing without hiding a reset o
         assert.equal(page.editor.entry().processing, '');
         assert.equal(page.field().hidden, true);
     }
-    page.editor.load({ ...settings, OUROBOROS_PROCESSING_PREFERENCE: 'fast' }, contract);
-    assert.equal(page.field().hidden, false, 'inherited Fast remains visible and overridable');
-    assert.match(page.host.querySelector('[data-processing-summary]').textContent, /Fast/);
-    assert.ok(page.options().some(([tier]) => tier === 'standard'));
-    await page.tier('standard');
-    assert.equal(page.editor.entry().processing, 'standard');
+    // An empty following role inheriting Main's Fast keeps the field visible and overridable.
+    const lightPage = await rolePage(t, 'light', { ...settings, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'fast' } });
+    lightPage.editor.adoptCatalog({ items: [{ id: 'example', value: settings.OUROBOROS_MODEL, processing_transport: ['standard'] }] });
+    assert.equal(lightPage.field().hidden, false, 'inherited Fast remains visible and overridable');
+    assert.match(lightPage.host.querySelector('[data-processing-summary]').textContent, /Fast/);
+    assert.ok(lightPage.options().some(([tier]) => tier === 'standard'));
+    await lightPage.tier('standard');
+    assert.equal(lightPage.editor.entry().processing, 'standard');
 });
 
 test('a Standard-only endpoint list does not erase the OpenRouter workspace override', async (t) => {
@@ -1115,13 +1117,17 @@ test('a Standard-only endpoint list does not erase the OpenRouter workspace over
     assert.equal(page.field().hidden, false);
     assert.match(page.note(), /OpenRouter may apply a workspace default/);
     assert.deepEqual(page.options().map(([tier]) => tier), ['', 'standard']);
-    page.editor.load({ ...settings, OUROBOROS_PROCESSING_PREFERENCE: 'standard' }, contract);
-    assert.equal(page.field().hidden, true, 'inheriting explicit Standard already requests the same mode');
+    // An empty follower inheriting Main's explicit Standard already requests Standard, so redundant Standard hides.
+    const lightPage = await rolePage(t, 'light', { ...settings, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'standard' } },
+        { detail: () => ({ state: 'ok', complete: true, modes: new Set(['standard']), endpoints: [] }) });
+    lightPage.editor.adoptCatalog({ items: [{ id: settings.OUROBOROS_MODEL, value: settings.OUROBOROS_MODEL, provider_id: 'openrouter',
+        processing_transport: ['standard', 'fast', 'economy', 'ultrafast'] }] });
+    assert.equal(lightPage.field().hidden, true, 'inheriting explicit Standard already requests the same mode');
 });
 
 test('a role\'s page offers the tiers its own route lists for its own account; another account of the same model is another word', async (t) => {
     const page = await rolePage(t, 'main', MAIN_ON_CODEX);
-    assert.deepEqual(page.options(), [['', 'Use global setting'], ['standard', 'Standard'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast · not confirmed']],
+    assert.deepEqual(page.options(), [['', 'Route default'], ['standard', 'Standard'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast · not confirmed']],
         'pinned to the account that does not list Ultrafast: never confirmed on the other account\'s word (its transport carries it, so Main may try it); Flex is beyond the transport');
     assert.equal(page.note(), '', 'the ordinary service needs no note');
     assert.deepEqual(page.seen.endpoints, ['claudexor::codex=gpt-6-astra'], 'the page\'s own model is asked for once, however often it repaints');

@@ -840,8 +840,10 @@ def normalize_settings_raw(raw: dict) -> dict:
     if _passes != 1 and "OUROBOROS_REVIEW_MAX_CYCLES" not in loaded:
         loaded["OUROBOROS_REVIEW_MAX_CYCLES"] = str(max(0, _passes) + 1)
     loaded.pop("OUROBOROS_REVIEW_ENFORCEMENT", None)  # value-aware notice: upgrade_notices.review_enforcement_notice
+    from ouroboros.model_slots import migrate_retired_processing_preference
     from ouroboros.review_pool_migration import apply_at_read_seam
     _retained = apply_at_read_seam(loaded)  # the lanes become reviewer rows BEFORE the purge
+    migrate_retired_processing_preference(loaded)  # valid legacy global tier migrates BEFORE the purge
     dropped = tuple(key for key in RETIRED_SETTING_KEYS if key in loaded and key not in _retained)
     for _retired in dropped:
         loaded.pop(_retired, None)

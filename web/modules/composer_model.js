@@ -144,7 +144,7 @@ export function createModelControl({
     // that model. A room's press on it pins it; the Main chat's is no move at all (`pick`).
     const pickable = (route) => (follows() && lane(state.choice)?.use_local
         ? store.index()?.rows.find((entry) => entry.lane === 'local')?.route || null : route);
-    const sameModel = (one, other) => sameChoice(one, other) || (!isMain && sameRoute(lane(one), lane(other)));
+    const sameModel = (one, other) => sameChoice(one, other) || sameRoute(lane(one), lane(other));
     const tiers = () => store.tiers?.() || null;
     // The tier this room's new work takes: its own, else Main's for what follows Main, else the default one.
     const resolved = () => resolvedTier({ choice: state.tier, follows: follows(), tiers: tiers() });
@@ -274,8 +274,8 @@ export function createModelControl({
             : state.withheld ? tr('processing.scope.chat_ultrafast_withheld', 'The saved Ultrafast no longer matches the destination of new work here. New work takes Default until you confirm again.')
             : state.tier === 'ultrafast' && profiled() ? tr('processing.scope.chat_ultrafast_profile', 'for new work here, on its own calls to this model and profile from the first one; no new room copies it, running work keeps its own')
             : state.tier === 'ultrafast' ? tr('processing.scope.chat_ultrafast', 'for new work here, on calls to this model through the confirmed destination; no new room copies it, running work keeps its own')
-            // A new room copies the Main chat's own tier, never one it inherits (`new_room_choice`).
-            : !state.tier ? tr('processing.scope.chat_default', 'for new work here and its new subagents without a tier of their own; a new room starts on Default for its own model, running work keeps its own')
+            // A new room copies the Main chat's visible ordinary tier once (never Ultrafast; `new_room_choice`).
+            : !state.tier && !(follows() && tier && tier !== 'ultrafast') ? tr('processing.scope.chat_default', 'for new work here and its new subagents without a tier of their own; a new room starts on Default for its own model, running work keeps its own')
                 : tr('processing.scope.chat_helpers', 'for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
         return `${state_} · ${scope}`;
     }
@@ -377,16 +377,16 @@ export function createModelControl({
         })();
         return state.saving;
     }
-    /** One pick from the sheet: a route, or null in a room (Main's row: follow Main). A row is always that route, Main's
-     *  model now included, so pressed in a room that follows Main it becomes the room's own; the choice current now
-     *  changes nothing (the Main chat, whose sheet has no row to follow Main, keeps following it). Its own model on a
-     *  server engine is the exception: chosen again, the same choice is saved again, so the server asks for this room's
-     *  own answer when it has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
+    /** One pick from the sheet: a route, or null (Main's row: follow Main, available in both Project rooms and the Main
+     *  chat). A row is always that route, Main's model now included, so pressed while following Main it becomes the
+     *  room's or chat's own; pressing the choice current now changes nothing. Its own model on a server engine is the
+     *  exception: chosen again, the same choice is saved again, so the server asks for this room's own answer when it
+     *  has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
     function pick(route) {
         const own = normalizeRoute(route);
-        if (state.saving || state.destroyed || (!own && (isMain || route !== null))) return undefined;
+        if (state.saving || state.destroyed || (!own && route !== null)) return undefined;
         const choice = own ? { kind: 'model', ...own } : { ...MAIN_CHOICE };
-        const again = isMain ? sameRoute(own, pickable(shown())) : sameChoice(choice, state.choice);
+        const again = sameChoice(choice, state.choice);
         if ((again && !(own && ownRemote())) || serverOlder()) return undefined;
         if (!again) haptic('tick');  // another choice, made by a press (haptics.js)
         return saveChoice(choice);
@@ -451,17 +451,17 @@ export function createModelControl({
             stack: isStack, coarse: isCoarse, returnFocus: head,
             list: {
                 store, main: () => state.main, current: () => pickable(shown()), tierOf, lead: leadNote,
-                // Main's row stands in a room's sheet alone; there the model Main runs on is no row current now.
-                mainRow: isMain ? false : 'follow', follows: () => !isMain && follows(), mainFacts,
+                // Main's row stands in both Project rooms and the Main chat so a detached chat can return to Follow Main in one tap.
+                mainRow: 'follow', follows: () => follows(), mainFacts,
                 // The room's model now, then the owner's recent ones: the row it stands on is always in view.
                 recents: () => [pickable(shown()), ...store.recents()].filter(Boolean),
                 onRoute: (route) => { closeSheet({ focus: true }); pick(route); },
                 onPin: setPinned,
                 onSettings: () => { closeSheet(); openSettings(); },
             },
-            // Main's pin decides what a route that follows Main runs on, and a room's Main row says its account
-            // even while the room has its own model: that sheet asks for it whatever the room's choice.
-            tier: { onChoose: chooseTier, view: tierView, mainRoute: () => (!isMain ? state.main : follows() ? shown() : null) },
+            // Main's pin decides what a route that follows Main runs on, and Main's row says its account
+            // even while the room or Main chat has its own model: the sheet asks for it whatever the choice.
+            tier: { onChoose: chooseTier, view: tierView, mainRoute: () => state.main },
             onClose: () => {
                 sheet = null;
                 head.setAttribute('aria-expanded', 'false');

@@ -805,7 +805,8 @@ def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ:
     setting carried back unchanged or masked (``_keep_raw_fixed``). Every write validates the global processing tier."""
     from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, normalize_processing_preference
 
-    normalize_processing_preference(proposed.get(PROCESSING_PREFERENCE_KEY))
+    if PROCESSING_PREFERENCE_KEY in proposed:
+        normalize_processing_preference(proposed.get(PROCESSING_PREFERENCE_KEY))
     policy = current()
     if policy is None:
         return proposed

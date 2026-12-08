@@ -13,7 +13,7 @@ import { setResult } from './ui_primitives.js';
 import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
 import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
     profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, API_CHOICE_PREFIX,
-    DEFAULT_API_PROVIDER, PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
+    DEFAULT_API_PROVIDER, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
     processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick,
     modelPriceWords, withoutPrice, tierPriced, KEY_PROBLEM_WORDS, PRICE_UNKNOWN, routeKeyProblem, keyProblemLine,
     apiProviderLabel, isSubscriptionSource, remoteCatalogItems, remoteProfileOptions } from './route_editor_primitives.js';
@@ -30,7 +30,7 @@ import { modelChooserHtml, bindModelChoosers, updateModelChooser } from './model
 import { SHELL_ICONS } from './page_icons.js';
 import { MAP_KEYS, MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
     localFallbackValue, modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, moveRoleOptions,
-    roleBody, safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
+    roleBody, roleSummaryWords, safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
 
 export { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelContextNote, modelRoleMap, roleBody, routeWords, safetyChain, usesLocalSuffix };
 export { resolveModelRoleAssignments } from './model_role_values.js';
@@ -121,7 +121,6 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
     let disposeTiers = null;
     let validationAttempted = false;
-    let processingPreference = '', processingTouched = false;
     let sources = null;
     let connectionLists = {};
 
@@ -180,7 +179,6 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (Object.keys(windows).length) result[MODEL_CONTEXT_KEY] = windows;
         // Wait pickers use showContext:false and author model/account only.
         if (showContext && Object.keys(processing).length) result[MODEL_PROCESSING_PREFERENCES_KEY] = processing;
-        if (showContext && (processingTouched || PROCESSING_PREFERENCE_KEY in settings)) result[PROCESSING_PREFERENCE_KEY] = processingPreference;
         return result;
     }
 
@@ -198,29 +196,28 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         }
         return errors;
     }
-    function validateAll() { return [
-        ...(processingPreference && !PROCESSING_CHOICES.includes(processingPreference) ? ['Choose Standard, Fast, Flex or route defaults for Processing.'] : []),
-        ...rows.flatMap((row) => rowErrors(row).map(({ message }) => message)),
-    ]; }
+    function validateAll() { return rows.flatMap((row) => rowErrors(row).map(({ message }) => message)); }
     const inheritedRow = (row) => modelRoleTarget(row, rows);
     const inheritName = (row) => {
         const target = slots.find((slot) => slot.slot === inheritTargetOf(row.slot));
         return String(target?.label || 'Main').replace(/ Model$/, '');
     };
-    // An empty role says the route it uses now, as the runtime resolves it: the model, an account and a tier it takes.
+    // An empty role says the route it uses now, as the runtime resolves it: the model, account (Safety), tier and window it takes.
     const emptyUsesText = (row) => {
         const used = inheritedRow(row);
         const name = used?.model ? String(used.model).slice(String(used.model).lastIndexOf('/') + 1) : '';
         const account = row.slot.slot === 'safety' && hasAccount(row) ? heldOption(row, 'account') : '';
         const tier = heldOption(row, 'processing_preference');
-        const facts = [heldLocal(row) ? 'local' : '', account && `account ${account}`, tierNamed(tier) ? tierWord(tier) : ''].filter(Boolean);
+        const win = !row.context ? windowWords(Number(heldOption(row, 'context') || 0)) : '';
+        const facts = [heldLocal(row) ? 'local' : '', account && `account ${account}`,
+            tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`].filter(Boolean);
         const head = inheritTargetOf(row.slot) === 'main' ? 'Empty uses Main' : `Empty uses the ${inheritName(row)} model`;
         return name ? `${head}: ${[name, ...facts].join(' · ')}` : head;
     };
     const modelPlaceholder = (row) => ['main', 'fallback'].includes(row.slot.slot) ? 'Choose a model' : emptyUsesText(row);
     function effectiveSource(row) { return row.source === 'inherit' ? inheritedRow(row)?.source || 'openrouter' : row.source; }
     const following = (edited) => followerOptions(rows, effectiveSource, edited, (entry) => host()?.querySelector(`[data-model-role="${entry.id}"] [data-model-role-context]`), () => getDoc()?.activeElement);
-    const heldOption = (row, field) => modelRoleOption(row, rows, field);
+    const heldOption = (row, field) => modelRoleOption(row, rows, field, localSlot);
     const heldLocal = (row) => modelRoleLocal(row, rows, localSlot, inheritedRow(row));
     const hasAccount = row => !heldLocal(row) && isSubscriptionSource(effectiveSource(row));
     const savedAccount = row => heldLocal(row) || hasAccount(row) ? row.account : '';  // a local toggle keeps a dormant choice
@@ -298,8 +295,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
     // A fallback with no tier of its own keeps its caller's (model_slots.task_processing_preference): Main's or a lead's.
     const mainTier = () => (rows.find((entry) => entry.slot.slot === 'main')?.processing_preference
-        ?? modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]).main) || processingPreference;
-    const tieredProcessing = (row) => tierPriced(row.processing_preference || processingPreference)
+        ?? modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]).main) || '';
+    const tieredProcessing = (row) => tierPriced(row.processing_preference || heldOption(row, 'processing_preference'))
         || (row.slot.slot === 'fallback' && !row.processing_preference && tierPriced(mainTier()));
     // What a row's route says of each tier where it is bound (processing_choice.js `routeTiers`); null for a local
     // role or one without a model. A key's row is told by the general catalog. A subscription row's accounts are told
@@ -391,10 +388,14 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             ? `${hostId}-${row.id}` : row.slot.inputId;
     }
 
+    const inheritedProcessingLabel = (row) => (row.slot.slot === 'fallback' ? 'The work\'s tier'
+        : row.source === 'inherit' ? `Follow ${inheritName(row)}` : 'Route default');
+
     function detailsHtml(row) {
         if (!showContext) return '';
-        return `<details class="model-role-details ui-disclosure"><summary><span>${only ? 'More: processing, context window, max output' : 'Context &amp; processing'} · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, processingPreference))}</span></span></summary>
-            <label class="ui-field" data-processing-field>Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing" aria-describedby="${escapeHtml(inputIdFor(row))}-processing-note"`, row.processing_preference, { choices: tierOptions(row) })}</label>
+        const effectiveTier = row.processing_preference || heldOption(row, 'processing_preference') || (row.slot.slot === 'fallback' ? mainTier() : '');
+        return `<details class="model-role-details ui-disclosure"><summary><span>${only ? 'More: processing, context window, max output' : 'Context &amp; processing'} · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, effectiveTier))}</span></span></summary>
+            <label class="ui-field" data-processing-field>Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing" aria-describedby="${escapeHtml(inputIdFor(row))}-processing-note"`, row.processing_preference, { inheritedLabel: inheritedProcessingLabel(row), choices: tierOptions(row) })}</label>
             <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.</div>
             <div class="ui-field-help" id="${escapeHtml(inputIdFor(row))}-processing-note" data-processing-capability></div>
             <div class="model-role-context">
@@ -466,14 +467,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const slot = offeredSlots.find((entry) => entry.slot === only.slot);
             const row = slot && !slot.managed ? soleRow() : null;
             element.innerHTML = slot?.managed ? fixedGroupHtml(slot) : row ? rowHtml(row, only.index || 0, 1) : '';
-        } else element.innerHTML = (showContext ? `<section class="model-role-group"><label class="ui-field">Processing
-            ${processingSelectHtml('data-global-processing aria-label="Global processing"', processingPreference, { global: true })}</label>
-            <p class="model-role-copy">Applies to new tasks. Fast permits accelerated paid service within existing limits. Flex may fall back to the ordinary rate. Model and reasoning effort stay the same.</p>
-            <details class="model-role-details ui-disclosure"><summary>Details</summary><div class="ui-field-help">Keep route defaults preserves existing native choices. Explicit native service choices take precedence; the requested mode is not proof of the mode served.</div></details></section>` : '') + offeredSlots.map(slot => slot.managed ? fixedGroupHtml(slot)
+        } else element.innerHTML = offeredSlots.map(slot => slot.managed ? fixedGroupHtml(slot)
             : `<section class="model-role-group" data-model-role-group="${escapeHtml(slot.slot)}">${groupBodyHtml(slot)}</section>`).join('');
-        element.querySelector('[data-global-processing]')?.addEventListener('change', (event) => {
-            processingPreference = event.target.value; processingTouched = true; changed(); updateCatalogViews();
-        });
         if (only) bindRoleControls(element);
         else for (const slot of slots) bindGroup(element.querySelector(`[data-model-role-group="${slot.slot}"]`), slot);
         updateCatalogViews();
@@ -492,7 +487,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (!node) continue;
             const binding = responseBinding(row), hold = holdOf(binding);
             const responseIdentity = routeOf(row, binding, hold);
-            const windowIdentity = JSON.stringify([responseIdentity, row.context]);
+            const effectiveContext = Number(heldOption(row, 'context') || 0);
+            const windowIdentity = JSON.stringify([responseIdentity, effectiveContext]);
             if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
                 row.bindingRevision = (row.bindingRevision || 0) + 1;
                 if (row.ultrafastFor !== tierIdentity(row)) row.ultrafastFor = null;
@@ -552,20 +548,20 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             local ? [] : catalogPrograms(catalogs.get(catalogKey(row)), {source: sourceId(row), profile: row.account, sources: descriptors()}));
             if (showContext) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
             routeNoteInto(node.querySelector('[data-model-route-note]'), row.windowPreview);  // what its server showed of its template
-            const heldTier = heldOption(row, 'processing_preference');  // a Safety Supervisor's from the role it uses
-            const effectiveTier = row.processing_preference || heldTier || (row.slot.slot === 'fallback' ? mainTier() : processingPreference);
+            const heldTier = heldOption(row, 'processing_preference');  // inherited along ROLE_FOLLOWS (Safety, Light, Vision, Consciousness)
+            const effectiveTier = row.processing_preference || heldTier || (row.slot.slot === 'fallback' ? mainTier() : '');
             if (showContext) {
                 const tiers = rowTiers(row);
                 const select = node.querySelector('[data-model-role-processing]');
                 const field = node.querySelector('[data-processing-field]');
-                const inherited = row.slot.slot === 'fallback' ? [effectiveTier, processingPreference] : [effectiveTier];
+                const inherited = [effectiveTier];
                 const focused = select === getDoc()?.activeElement;
                 const hidden = Boolean(only && redundantStandard(row.processing_preference, inherited, tiers || undefined));
                 if (hidden && focused) field.closest('details')?.querySelector('summary')?.focus();
                 field.hidden = hidden;
                 node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, effectiveTier);
                 // A role's page offers what its route says; the whole list of roles keeps each role's tiers as they are.
-                const options = optionsOf(processingSelectHtml('', row.processing_preference, { choices: tierOptions(row, only ? tiers : null) }));
+                const options = optionsOf(processingSelectHtml('', row.processing_preference, { inheritedLabel: inheritedProcessingLabel(row), choices: tierOptions(row, only ? tiers : null) }));
                 if (drawnTiers.get(select) !== options) { drawnTiers.set(select, options); select.innerHTML = options; }
                 // The tier the role runs on, its own or the one it inherits, as its route says it (and its price by key).
                 const note = node.querySelector('[data-processing-capability]');
@@ -589,9 +585,12 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const price = only && catalogPrice && !effectiveTier && effectiveSource(row).split('@')[0] === 'openrouter'
                 ? fmt('Catalog rate · {price}', { price: catalogPrice }) : catalogPrice;
             const unlisted = rowCatalog?.read_state === 'ok' && !rowCatalog.items.length;
+            const inheritFacts = !row.model && row.source === 'inherit' && !local && !remoteNote(row) && !keyNote(row) && !note
+                ? [tierNamed(heldTier) ? tierWord(heldTier) : '', !row.context && effectiveContext ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
+            const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
             const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows) ? 'Choose a model or remove this fallback.'
                 : local ? 'Uses the local runtime.'
-                : remoteNote(row) || keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : `Uses ${inheritName(row)}.`)
+                : remoteNote(row) || keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : inheritLine)
                     : sourceId(row) ? (unlisted ? 'No models were listed for this source. Your selection is kept.'
                         : 'Uses your subscription. No API key required.') : price || PRICE_UNKNOWN);
             // The model's window beside how it is paid, in the model list's words (DESIGN "Onboarding density"): the
@@ -607,7 +606,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 : `${translateString(plain)} ${sized}.`;
             status.textContent = (translateString(sourceIssue.trim()) + ' ' + modelFacts).trim();
             // A price or a window is composed through the translation seam: the overlay leaves such a line alone.
-            if (price || sized) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
+            if (price || sized || inheritFacts.length) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
             const errors = validationAttempted ? rowErrors(row) : [];
             const message = node.querySelector('[data-model-role-error]');
             Object.assign(message, { textContent: errors.map((error) => error.message).join(' '), hidden: !errors.length });
@@ -684,7 +683,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             field.setAttribute('aria-invalid', 'true'); return;
         }
         if (!model || model.endsWith('::')) { note.textContent = 'Choose a model to check its max output tokens.'; return; }
-        const identity = routeOf(row, binding, hold), visit = row.bindingRevision, window = row.context;
+        const identity = routeOf(row, binding, hold), visit = row.bindingRevision, window = heldOption(row, 'context');
         const draft = field.value;
         const edit = row.responseEdit;
         const shownBefore = responseSaved.get(field);
@@ -702,7 +701,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const holding = write && Boolean(expectedFp);
         if (holding) responseWriting.add(expectedFp);
         const current = () => !destroyed && sequence === row.responseSequence && node.isConnected
-            && identity === routeOf(row) && visit === row.bindingRevision && window === row.context;
+            && identity === routeOf(row) && visit === row.bindingRevision && window === heldOption(row, 'context');
         let saved = false, again = false;
         try {
             const data = await apiClient.responseLimitPreview({ ...binding, role: row.slot.slot, window: Number(window || 0) });
@@ -905,7 +904,6 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             validationAttempted = false;
             settings = { ...value }; offeredSlots = contract.modelSlots || offeredSlots;
             slots = offeredSlots.filter((slot) => !slot.managed);
-            processingPreference = String(settings[PROCESSING_PREFERENCE_KEY] || ''); processingTouched = false;
             providerProfiles = contract.providerProfiles || providerProfiles;
             // A connection read anew under another revision: the transport limits held for it are not this one's.
             const revisionsBefore = loaded ? JSON.stringify(settingsRevisions) : null;
@@ -1230,23 +1228,9 @@ function mountModels(container, { path, ctx }) {
         const choice = !mainLocal && Array.isArray(settings._meta?.main_connection_choice) ? settings._meta.main_connection_choice : [];
         const labels = choice.length > 1 ? choice.map((id) => apiConnections(settings, profiles).find((entry) => entry.id === id)?.label || id) : [];
         const main = route('main');
-        // An empty Safety Supervisor names what it checks with now: Light's model, else Main's, with the account and
-        // tier the runtime takes for it along the same chain (Safety → Light → Main).
-        const safetyWords = () => {
-            const valueOf = (slot) => String(settings[slots[slot]?.settingKey] ?? '').trim();
-            if (valueOf('safety')) return route('safety');
-            const chain = ['safety', 'light', 'main'];
-            const at = chain.findIndex((slot) => slot === 'main' || valueOf(slot));
-            const entries = chain.map((slot) => ({ slot, set: Boolean(valueOf(slot)) }));
-            const option = (key) => String(safetyChain(entries, (entry) => modelRoleMap(settings[key])[entry.slot]) || '');
-            // Light's route, its box included; an empty Light's box over a cloud Main puts Main's model on the local model.
-            const targetValue = valueOf(chain[at]);
-            const onLocal = local('light') || (at !== 1 && mainLocal);
-            const words = routeWords(targetValue, { local: onLocal, modelSources: heldSources(), engines });
-            const [account, tier] = [option(MODEL_ACCOUNTS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY)];
-            return { follows: true, name: [words.name, account && !onLocal && isSubscriptionSource(parseModelSource(targetValue).source)
-                ? `account ${account}` : '', tierNamed(tier) ? tierWord(tier) : '', at === 1 ? 'as Light' : 'as Main, via Light'].filter(Boolean).join(' · ') };
-        };
+        const pageRows = modelRoleRows(settings, Object.values(slots));
+        const roleSummary = (slot) => roleSummaryWords(slot, { settings, slots, pageRows, local, mainLocal, route,
+            routeWords, tierNamed, tierWord, windowWords, sources: heldSources(), engines });
         const mainNote = labels.length ? `Choose the key it uses: ${labels.slice(0, -1).join(', ')} or ${labels.at(-1)}.`
             : keyWords(mainValue, local('main'));
         mainPainted = { value: mainValue, account: accounts.main || '', local: local('main'), note: mainNote };
@@ -1274,7 +1258,7 @@ function mountModels(container, { path, ctx }) {
         if (fallbackHtml !== drawnFallbacks) container.querySelector('[data-models-fallbacks]').innerHTML = drawnFallbacks = fallbackHtml;
         paintCatalogMeta();
         for (const slot of ROLE_ORDER) {
-            const words = slot === 'safety' ? safetyWords() : route(slot, 'Main');
+            const words = roleSummary(slot);
             say(`models:${slot}`, words.name, words.follows);
             warn(`models:${slot}`, keyWords(settings[slots[slot]?.settingKey], local(slot)));
         }
