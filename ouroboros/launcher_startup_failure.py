@@ -9,12 +9,13 @@ stops a server: it words the facts the launcher hands over, after a bounded wait
 Only what this start's own pipe carried is shown. ``agent_stdout.log`` is shared by every start, capped and rotated,
 so its end can be an earlier start's (and a fresh install has no such file before its first start); the copy
 (``process_logging.copy_capped_output``) keeps the last bytes it read from this start's pipe instead
-(``StartOutput.tail``), exact by construction and kept even when a full disk refused them. That tail is read in the
-child's own stream encoding and passes the diagnostic copy's mask, ``redaction.redact_call_projection`` (configured
-Settings values, private-key blocks, secret shapes; it cannot judge prose fit to publish), before its last lines are
-cut, and is escaped where the page shows it; when reading or masking fails no excerpt is shown, and the exit code and
-paths stay. "Copy details" copies that same text in the page itself: the details field selected and the engine's copy
-command, as the interface's own copy does in the desktop shell; a refusal leaves the field selected and says so.
+(``StartOutput.tail``), exact by construction and kept even when a full disk refused them. That tail is decoded whole
+in the child's own stream encoding and masked whole by the diagnostic copy's mask, ``redaction.redact_call_projection``
+(configured Settings values, private-key blocks, secret shapes; it cannot judge prose fit to publish), before any line
+of it is cut, and is escaped where the page shows it; when reading or masking fails no excerpt is shown, and the exit
+code and paths stay. "Copy details" copies that same text in the page itself: the details field selected and the
+engine's copy command, as the interface's own copy does in the desktop shell; a refusal leaves the field selected and
+says so.
 """
 
 from __future__ import annotations
@@ -95,26 +96,24 @@ class StartOutput:
     tail: bytearray
 
     def last_lines(self) -> str:
-        """The masked end of this start's output; "" when it wrote nothing, or reading or masking failed. The whole
-        kept tail is masked before its last lines are cut, so a value or key block that cut would split is masked
-        whole."""
+        """The masked end of this start's output; "" when it wrote nothing, or reading or masking failed. The kept
+        tail is decoded whole, in the child's own encoding, and masked whole before any line of it is cut: the line
+        the byte cap cut is dropped only then, so a key block whose opening line it holds keeps the framing its mask
+        reads, and a wide encoding's two-byte line break is never split."""
         try:
             from ouroboros.process_logging import OUTPUT_TAIL_BYTES
 
             self.copier.join(timeout=COPY_SETTLE_SEC)
             data = bytes(self.tail)
-            if len(data) >= OUTPUT_TAIL_BYTES:  # the kept tail was cut: its first line is a part of one
-                _part, cut, rest = data.partition(b"\n")
-                if cut and rest.strip():  # ...unless that line is all it holds (one line longer than the tail)
-                    data = rest
             text = data.decode(_child_stream_encoding(os.environ), errors="replace")
             if not text.strip():
                 return ""
             from ouroboros.redaction import redact_call_projection
 
-            masked = str(redact_call_projection(text).value)
-            lines = masked.rstrip().splitlines()[-EXCERPT_LINES:]
-            return "\n".join(line.rstrip() for line in lines).strip("\n")
+            lines = str(redact_call_projection(text).value).rstrip().splitlines()
+            if len(data) >= OUTPUT_TAIL_BYTES and len(lines) > 1:  # the kept tail was cut: its first line is a part
+                lines = lines[1:]  # of one, unless that line is all it holds (one line longer than the tail)
+            return "\n".join(line.rstrip() for line in lines[-EXCERPT_LINES:]).strip("\n")
         except Exception:
             log.warning("The Startup Failed window shows no output: it could not be read or masked", exc_info=True)
             return ""

@@ -5,6 +5,7 @@ shared ``agent_stdout.log`` that may already hold an earlier start's lines. No w
 """
 from __future__ import annotations
 
+import base64
 import html
 import io
 import subprocess
@@ -136,6 +137,22 @@ def test_one_line_longer_than_the_kept_tail_shows_its_end(tmp_path, ending):
     assert "one-line dump" not in shown, "only the kept tail: the line's start was never kept"
 
 
+def test_a_key_block_whose_opening_line_the_cap_cut_is_masked_whole(tmp_path):
+    """The byte cap cut the first kept line, and that line ends with the opening delimiter of a private-key-shaped
+    block kept whole after it: the mask reads the whole tail before that line is dropped, so the block's body is
+    masked, and the readable error after it stays."""
+    body = base64.b64encode(b"Inert fixture prose, not key material. " * 3).decode("ascii")  # no key: plain prose
+    block = f"-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"
+    data = ("padding " * 1900 + block + "diagnostic context\n" * 20 + "FileNotFoundError: config\n").encode()
+    kept = data[-OUTPUT_TAIL_BYTES:]
+    assert block.encode() in kept and b"-----BEGIN PRIVATE KEY-----" in kept.partition(b"\n")[0]
+    failure = StartupFailure.of(_start(tmp_path, data), True, "1.2.3", tmp_path)
+    assert body not in failure.details and body not in failure.page
+    lines = failure.output.splitlines()
+    assert lines[:2] == ["[REDACTED_PRIVATE_KEY]", "-----END PRIVATE KEY-----"], "the cut line alone was dropped"
+    assert lines[-1] == "FileNotFoundError: config"
+
+
 def test_the_output_is_masked_and_the_page_escapes_it(tmp_path):
     start = _start(tmp_path, f"token {SECRET}\n</textarea><script>alert(1)</script>\n".encode())
     failure = StartupFailure.of(start, True, "1.2.3", tmp_path)
@@ -221,6 +238,17 @@ def test_a_localized_traceback_reads_in_the_childs_own_stream_encoding(tmp_path,
     assert lines[0] == "Traceback (most recent call last):" and lines[-1] == f"FileNotFoundError: {message}"
     native = StartupFailure.of(_start(tmp_path / "native", b"native: \x98 end\n"), True, "", tmp_path)
     assert native.output == "native: \ufffd end"  # 0x98 has no character in cp1251
+
+
+def test_a_wide_encoded_final_error_at_the_cap_reads_as_written(tmp_path, monkeypatch):
+    """A child writing UTF-16LE (``PYTHONIOENCODING``) past the byte cap: its line break is two bytes, so the tail is
+    decoded whole before its cut first line is dropped, and every line shown, the final error too, reads as written."""
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-16-le")
+    final = "FileNotFoundError: Нет файла настроек"
+    data = ("earlier context\n" * 800 + final + "\n").encode("utf-16-le")
+    assert len(data) > OUTPUT_TAIL_BYTES
+    lines = StartupFailure.of(_start(tmp_path, data), True, "", tmp_path).output.splitlines()
+    assert lines == ["earlier context"] * (failure_page.EXCERPT_LINES - 1) + [final]
 
 
 def test_a_pipe_a_survivor_still_holds_is_awaited_only_briefly(tmp_path):
