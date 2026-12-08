@@ -384,6 +384,11 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
     if sent and _matches_answer({**cancel, "chat_id": cancel["delivered_chat_id"]}, answer_id, chat, attempt,
                                 exact) is True:
         return {"state": "delivered"}  # the sender stamped this episode at this destination
+    # Words a fork lent this page (``TaskReads.answer_pin``) are that fork's answer, not the canonical one: a debt for
+    # other words in this room and attempt may be either revision's, so it stays the task's own. A debt that names
+    # another room or attempt is a known different subject there too.
+    pin = reads.answer_pin(tid, attempt) if reads is not None and isinstance(text, str) else None
+    lent = pin is not None and pin[0] != str(reads.root)
     unbound = False
     different_ids = set()
     for state in ("owed", "exhausted", "delivered"):
@@ -408,7 +413,8 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
                     return {"state": state, "delivery_id": receipt["delivery_id"], "chat_id": chat,
                             "preserved_path": _answer_copy(root, tid, receipt, exhausted, receipt.get("text"))}
                 return {"state": state}
-            unbound |= match is None and state == "exhausted"
+            unbound |= state == "exhausted" and (match is None or (
+                lent and _matches_answer(receipt, None, chat, attempt, exact) is None))
             if match is False and receipt.get("delivery_id"):
                 different_ids.add(receipt["delivery_id"])
 

@@ -830,10 +830,11 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
 def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row: dict,
                                   retry_key: str, usage_ctx: Any = None, root_task_id: str = "",
                                   review_contract: str = "", attempt: Any = None) -> dict:
-    """Collect a frozen consumer row using its recorded assignment, never current slots. A seat whose operation has
-    nothing durable yet (``_nothing_durable``) keeps the state its row records: not yet reached is no loss. A reserved
-    seat that stamped no controller of its own is read under its ``attempt``'s owner (``attempt_owner_controller``):
-    a reader in another process never takes an owner still working for dead."""
+    """Collect a frozen consumer row using its recorded assignment, never current slots. A seat its own ``attempt``
+    verifiably reserved and has not reached yet (``_unreached_reservation``) keeps the state its row records: no loss.
+    A reserved seat that stamped no controller of its own is read under its ``attempt``'s owner
+    (``attempt_owner_controller``): a reader in another process never takes an owner still working for dead.
+    So is a saved answer whose prompt its writer still holds (``review_seat_outcome.answer_awaits_its_prompt``)."""
     from ouroboros.review_records import ReviewSlot
 
     try:
@@ -843,16 +844,17 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
             request, slot = recorded_review_assignment(root, **address)
         except FileNotFoundError:
             from ouroboros.review_custody import _frozen_actor
+            from ouroboros.review_seat_outcome import answer_awaits_its_prompt
             from ouroboros.review_wave import pending_without_prompt
 
             pending = pending_without_prompt(root, **address, nudge=usage_ctx is not None)
             if pending is not None:
                 return asdict(pending)
-            nothing = _nothing_durable(root, task_id, row)  # read before the prompt again: the prompt is written first
+            unreached = _unreached_reservation(root, task_id, row, retry_key, attempt)  # before the prompt's second read
             try:
                 request, slot = recorded_review_assignment(root, **address)  # the writer may have just published
             except FileNotFoundError:
-                if not nothing:
+                if not unreached and not answer_awaits_its_prompt(root, address, attempt):
                     raise
                 held = asdict(_frozen_actor(row, ReviewSlot(slot_id=str(row.get("slot_id") or row.get("slot") or ""),
                                                             model=str(row.get("model") or row.get("model_id") or ""))))
@@ -875,17 +877,18 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
     return asdict(actor)
 
 
-def _nothing_durable(root: Any, task_id: str, row: dict) -> bool:
-    """Whether this tokenless seat's operation has left nothing durable: no producer outcome (``_response``/``_error``)
-    and no delegated start, its row still unreached (``in_flight``/``pending_dispatch``, a read at its reservation) or a
-    proven zero-send (``not_dispatched``). Its prompt precedes both, so its absence is no loss: the row's own state stands
-    until its owner's proven death closes it (``review_owner_custody``). Anything there, even unreadable, keeps the gap."""
+def _unreached_reservation(root: Any, task_id: str, row: dict, retry_key: str, attempt: Any) -> bool:
+    """Whether a tokenless seat without its prompt is no loss: a proven zero-send (``not_dispatched``), or an unreached
+    seat (``in_flight``/``pending_dispatch``) whose reservation ``attempt`` proves (``review_owner_custody.reservation_stands``).
+    A producer outcome (``_response``/``_error``), even unreadable, proves a send: never this reading
+    (its held prompt is ``review_seat_outcome.answer_awaits_its_prompt``)."""
     from ouroboros.observability import read_call_payload
     from ouroboros.review_dispatch import recorded_invocation_tokens
+    from ouroboros.review_owner_custody import reservation_stands
 
-    operation = str(row.get("operation_id") or "")
-    if (not operation or recorded_invocation_tokens(row)
-            or str(row.get("operation_state") or "") not in {"in_flight", "pending_dispatch", "not_dispatched"}):
+    operation, state = str(row.get("operation_id") or ""), str(row.get("operation_state") or "")
+    if not operation or recorded_invocation_tokens(row) or not (state == "not_dispatched" or (
+            state in {"in_flight", "pending_dispatch"} and reservation_stands(attempt, operation, retry_key))):
         return False
     for suffix in ("response", "error"):
         try:
