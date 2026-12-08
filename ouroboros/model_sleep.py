@@ -609,7 +609,8 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
                 log.debug("Sleep readiness source unreadable for %s", ctx.task_id, exc_info=True)
             return None
 
-    entries, named = read_source(_wait_entries, ctx, mailbox_read) or (), named_tasks(chosen)
+    asked = {} if mailbox_read is None else {"read_status": mailbox_read}  # only a reader that tells unknown apart
+    entries, named = read_source(_wait_entries, ctx, **asked) or (), named_tasks(chosen)
     # A later control/owner input outranks an earlier ordinary message.
     owner_kinds = {KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_CARD_INPUT}
     for entry in sorted(entries, key=lambda row: 2 if row.get("kind") == KIND_TASK_MESSAGE
