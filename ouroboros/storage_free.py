@@ -4,7 +4,7 @@ A pure *preview* lists what the app's own retirers would remove now, in two grou
 folders of finished tasks (direct and helper drives whose row is terminal, whose task the
 supervisor's liveness probe proves not live and that no Continue's selection still borrows,
 ``source_loan_probe``), and G2, working copies of finished work (plain
-worktrees with the same proof and their unique work proven saved (``copy_capture_proof``), delegated snapshots by the custody GC's own proof
+worktrees with the same proof and their unique work proven saved (``workspace_residual``), delegated snapshots by the custody GC's own proof
 (``subagent_worktrees.snapshot_released``: task proven over, custody closed and readable), own-body
 candidates whose owner is terminal with no live lineage process). The preview changes nothing:
 no file under the data root (the task rows are read through the read-only fact reader, never the
@@ -36,7 +36,7 @@ lock and the owner's keep (``owner_keep``); the dashboard still exposes saved gr
 marked to keep (a ``producer_retained`` custody-trash handoff, sized by the scratch it holds) and the heavy files of
 a finished task the mind proposed (``stored_payloads``, ``payload_release``), each named with what it would lose
 (``view=manual``) and sent with ``accept_loss``; nothing else reaches them
-(``copy_capture_proof.discard_offer``, ``copy_capture_proof.discard_unsaved_copy``).
+(``workspace_residual.discard_offer``, ``workspace_residual.discard_unsaved_copy``).
 
 Five more groups hold what no background retirer removes, so only the owner's press frees them
 (the client starts those holding saved work unchecked): G3, reviewer seat homes of tasks proven
@@ -95,14 +95,14 @@ _KEPT_REASONS = {
                         "inputs_uncustodied", "unread_mailbox_uncustodied", "verification_receipts_uncustodied",
                         "raw_evidence_uncustodied", "service_logs_uncustodied", "artifact_source_missing",
                         "canonical_changed", "drive_occupant_changed", "canonical_not_settled", "post_work_open",
-                        "artifacts_not_terminal", "child_drive_mismatch"),
+                        "artifacts_not_terminal", "child_drive_mismatch", "adoption_deferred", "child_container_changed"),
     "in_use": ("task_live", "liveness_unknown", "owner_processes_live", "owner_not_terminal", "task_not_terminal", "parent_not_terminal",
                "not_proven_over", "custody_held", "owner_paused", "review_custody_active", "seat_checking", "operation_live", "review_environment_held", "copy_source_in_use",
                "task_not_proven_over", "tree_live", "tree_unsettled", "review_open", "custody_open", "continuable"),  # a work's closure
     "busy": ("custody_busy", "mailbox_busy", "store_busy", "busy", "record_busy", "release_pending", "copy_records_changed"),
     "unreadable_record": ("task_result_unreadable", "unread_mailbox_unreadable", "record_unreadable", "review_state_unreadable", "marker_unreadable",
                           "tree_unreadable", "tree_unresolved", "census_unknown", "custody_unreadable", "continuation_unverified",
-                          "proposal_unreadable", "released_source_unproven", "copy_records_unreadable"),
+                          "proposal_unreadable", "released_source_unproven", "copy_records_unreadable", "child_artifact_store_unreadable", "child_artifact_store_unsafe", "artifact_registration_unreadable"),
     "capture_unproven": ("capture_unproven", "capture_incomplete"),
     "retained_evidence": ("retained_process_environment", "undeclared_environment", "producer_retained", "release_unexplained"),
     "changed": ("changed", "nothing_unsaved", "nested_repository", "commits_unprotected", "payload_changed", "payload_missing",
@@ -759,7 +759,7 @@ class FreeSpace:
 
     def _candidates(self, root: pathlib.Path) -> List[Dict[str, Any]]:
         from ouroboros import body_candidate, owner_keep
-        from ouroboros.copy_capture_proof import discard_offer, plain_copy_verdict
+        from ouroboros.workspace_residual import discard_offer, is_nested_repository_entry, plain_copy_verdict
         from ouroboros.copy_environments import environment_verdict, scratch_owner
         from ouroboros.headless import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, drive_candidates
         from ouroboros.private_copy_read import _copy_owner, read_records
@@ -838,16 +838,16 @@ class FreeSpace:
                     root, task_id) and not body_candidate._capture_owed(row, root, owed)
                 reason = ""
                 if over and kind == "body_candidate":
-                    # The retirer's own order (``retention_verdict``), its scratch witness left unwritten.
                     reason = ("retained_evidence" if body_candidate._retained_scratch(row, classify=True, record_witness=False)
-                              else "unproven_excluded_inputs" if body_candidate.unique_work(row).get("excluded") else "")
+                              else "unproven_excluded_inputs" if any(is_nested_repository_entry(path, rel) for rel in
+                                                                     body_candidate.unique_work(row).get("ignored") or ()) else "")
                 elif over:
                     over = live(task_id) is False
                     reason = plain_copy_verdict(row, root)["reason"] if over else ""
                     reason = reason if reason == "capture_unproven" else ""
                 reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now
                 _sorted_into(root, group, "in_use" if not over or reason else "offer", item, reason)
-                if reason in ("capture_unproven", "unproven_excluded_inputs"):
+                if reason == "capture_unproven":
                     offer = discard_offer(row, root, live, _resolve_root())  # held for the plan's life: the largest paths only
                     item.manual = None if offer["refusal"] else {**offer, "unsaved": offer["unsaved"][:UNSAVED_LISTED],
                                                                  "unsaved_count": len(offer["unsaved"])}
@@ -1248,7 +1248,7 @@ class FreeSpace:
     def _free_manual(self, root: pathlib.Path, candidates: List[_Candidate], run: Dict[str, Any]) -> None:
         """The owner's exact discards, one retirer call per copy: a copy that stays says the retirer's reason."""
         from ouroboros import payload_release
-        from ouroboros.copy_capture_proof import discard_unsaved_copy
+        from ouroboros.workspace_residual import discard_unsaved_copy
         from ouroboros.subagent_worktrees import SubagentWorktreeRegistryCorrupt, WorktreeOpsLockBusy
 
         live = self._probe()
@@ -1304,7 +1304,7 @@ class FreeSpace:
         stamps, the retirer named a reason (``named``), else its proof read fresh: in use, its work unproven.
         ``other``, a failed removal, only when every proof still holds."""
         from ouroboros import delegate_custody
-        from ouroboros.copy_capture_proof import CAPTURE_UNPROVEN, plain_copy_verdict
+        from ouroboros.workspace_residual import CAPTURE_UNPROVEN, plain_copy_verdict
         from ouroboros.owner_keep import OWNER_KEEP, is_kept
         from ouroboros.private_copy_read import checkout_registration
         from ouroboros.subagent_worktrees import _record_at, _task_proven_over, snapshot_released, SubagentWorktreeRegistryCorrupt

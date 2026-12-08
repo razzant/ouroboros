@@ -95,6 +95,15 @@ def _instance(monkeypatch, measure, *, window=2_000_000):
         serving_context_evidence=lambda **_kw: evidence, measure_prepared_input=measure))
 
 
+def _one_notice(monkeypatch):
+    """Every copy in the one notice (``local_request_pages``): a test counting each request the instance counts, one
+    per route's ask, where a cold estimate would let a paged copy through to its exact count and its one notice be
+    counted after it (``test_local_request_pages``)."""
+    from ouroboros import local_request_pages
+
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
+
+
 def _exact(tokens, window=2_000_000):
     from ouroboros.local_model_server import input_fingerprint
 
@@ -1185,7 +1194,6 @@ def _own_wake(completed=0, binding="bound"):
     from unittest.mock import patch
 
     from ouroboros import chat_chain
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.consciousness_wake import WakeObservation, bind_wake_observation, wake_task_metadata
 
     def shape(env, task):
@@ -1203,9 +1211,10 @@ def _own_wake(completed=0, binding="bound"):
         with unstored if binding == "unbound" else nullcontext():
             bind_wake_observation(env.drive_root, task, observation, render)
         if binding == "missing":
+            from tests._source_store_helpers import delete_retained_source
+
             source = task["metadata"]["wake_observation"]["source"]
-            stored = task_artifact_dir_path(env.drive_root, task["id"]) / source["path"]
-            stored.rename(stored.with_name(stored.name + ".aside"))
+            delete_retained_source(env.drive_root, task["id"], source)
 
     return shape
 
@@ -2085,6 +2094,7 @@ def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, mon
     for name, value in configured.items():
         monkeypatch.setenv(name, value)
     fallback_cooldown.reset_for_tests()
+    _one_notice(monkeypatch)
     env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
     text, said = _later_words(2_000)
@@ -2099,14 +2109,19 @@ def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, mon
     assert all(line in _one_pointer_went(env, core, task, sent, said, ctx) for line in lines)  # memory kept
 
 
-def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(routes, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pages", [False, True], ids=["one-notice", "paged"])
+def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(routes, monkeypatch, tmp_path, pages):
     """Astra pr1q-r2 (her probe ``late-check.py``): my human writes again before the first send, and the round's route
     is switched to another local model; the plan that reaches the send holds no count of its own (the rebind to
     another route drops it, r36b). That route refuses the request for its size, the round's caller walks to the task's
     own local route, which refuses too, and a pointer that asked for the count left the turn in ``context_overflow``
     with nothing sent, where the development branch delivered its pointer (64 208 in, 15 792 for the reply). The
     unread start's right to the last pointer is kept apart from any density: both routes asked with the whole task
-    first, then one send carries the pointer, my human's words whole."""
+    first, then one send carries the pointer, my human's words whole. ``pages``: the built-in model's default, its
+    paged copy counted and, short of the window or of the reply's whole ceiling, its one notice counted after it
+    (``local_request_pages``); the same one send goes."""
+    if not pages:
+        _one_notice(monkeypatch)
     env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
     text, said = _later_words(2_000)
@@ -2118,7 +2133,8 @@ def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(rout
     assert ctx.context_fit_plan.provider == "local" and ctx.context_fit_plan.cold_sample is None  # dropped at the switch
     assert order[0] == ("pointer", {}, False) and order[-1] == ("pointer", {"last": True}, True)
     assert order.count(("pointer", {}, False)) == 2 and order.count(order[-1]) == 1  # each route's own door, then once
-    assert len(counts) >= 4 and min(counts[1:-1]) > usable >= counts[-1]  # both refused the whole task
+    assert len([count for count in counts[1:-1] if count > usable]) >= 2 and counts[-1] <= usable  # both refused it
+    assert pages or min(counts[1:-1]) > usable  # one count per ask in the one notice
     assert passes.count("task_input_by_source") == 1 and sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192
     assert all(line in _one_pointer_went(env, core, task, sent, said, ctx) for line in lines)
 

@@ -180,7 +180,7 @@ def test_real_http_packed_source_preserves_placement_index_authority(tmp_path):
     data = tmp_path / "data"
     raw = b'{"complete":"packed checkpoint"}'
     ref = artifacts.store_actor_source_bytes(data, TASK, category="context_checkpoints", source_id="checkpoint",
-                                             data=raw, extension="json")
+                                             data=raw, extension="json", loose=True)
     write_task_result(data, TASK, "completed", completion_observations={"source_ref": ref})
     loose = artifacts.task_artifact_dir_path(data, TASK) / ref["path"]
     pack, sidecar = evidence_packs.write_pack(data, TASK, 1, [{"sha256": ref["sha256"], "size": len(raw),

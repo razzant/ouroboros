@@ -78,7 +78,7 @@ def matches_include(name: str, pattern: str) -> bool:
     return fnmatch.fnmatch(name, pattern)
 
 
-def search_skip_reason(path: pathlib.Path) -> str:
+def search_skip_reason(path: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> str:
     """Typed reason a path is not searchable, or ``""`` (D3, capinv-447).
 
     Closed vocabulary (file-transport facts, not semantics): ``excluded_name``,
@@ -97,6 +97,8 @@ def search_skip_reason(path: pathlib.Path) -> str:
     for glob_pat in SEARCH_SKIP_GLOBS:
         if fnmatch.fnmatch(name, glob_pat):
             return "excluded_name"
+    if virtual:
+        return "oversized" if size is not None and size > MAX_FILE_SIZE_BYTES else ""
     from ouroboros import work_domain
 
     if work_domain.is_work(path):  # a work file's own metadata through the confined descent, never followed
@@ -244,6 +246,7 @@ class RgSearchResult(NamedTuple):
     file_capped: bool
     deadline_hit: bool = False
     files_selected: int | None = None
+    python_regex_files: int = 0  # container/packed sources a regex search read with Python ``re``, not ripgrep
 
 
 def _rg_binary() -> str:
@@ -432,13 +435,15 @@ def format_search_result(
     dropped_note = format_dropped_files_note(dropped)
     selection_note = (f" {result.files_selected} file(s) selected by the include mask and resource filters."
                       if result.files_selected is not None else "")
+    engine = ("ripgrep" if not (regex and result.python_regex_files) else
+              f"ripgrep; {result.python_regex_files} container/packed source(s) searched with Python regex")
     rendered = [f"{root_name}:{m.path.relative_to(root_path).as_posix()}:{m.line}: {m.text}" for m in matches]
     if not rendered:
         # Surface the file-scan cap, the deadline, AND the filter receipt here: a
         # capped/timed-out/filtered huge-root search with zero matches must never
         # look like a clean "no matches" (the misleading case).
-        return f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_path} (ripgrep).{selection_note}{cap_note}{deadline_note}{dropped_note}"
-    header = f"Found {len(rendered)} match{'es' if len(rendered) != 1 else ''} in {display_path} (ripgrep)"
+        return f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_path} ({engine}).{selection_note}{cap_note}{deadline_note}{dropped_note}"
+    header = f"Found {len(rendered)} match{'es' if len(rendered) != 1 else ''} in {display_path} ({engine})"
     header += selection_note
     if truncated:
         header += f" — truncated at {max_results} results"

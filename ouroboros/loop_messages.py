@@ -28,6 +28,7 @@ from ouroboros.utils import sanitize_tool_result_for_log
 
 
 log = logging.getLogger("ouroboros.loop")
+_BINDING = (HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY)  # a host row's type and its text's binding
 
 # Closed set of typed source-acknowledgement refusals (never model prose).
 ACK_OWNER_INPUT_UNREAD = "owner_input_unread"
@@ -100,10 +101,11 @@ def _extract_plain_text_from_content(content: Any) -> str:
 
 
 def _append_or_merge_user_message(
-    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "",
+    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "", bound: str = "",
 ) -> None:
-    """Append a user message, merging only when its tail is known unsent (``kind``: typed, never merged)."""
-    _append_or_merge_user_content(messages, text, slot=slot, kind=kind)
+    """Append a user message, merging only when its tail is known unsent (``kind``: typed, never merged; ``bound``:
+    host state that merges as untyped text does and otherwise stands as its typed row, bound to its text)."""
+    _append_or_merge_user_content(messages, text, slot=slot, kind=kind, bound=bound)
 
 
 def transcript_growth_signature(messages: List[Dict[str, Any]]) -> Tuple[int, int]:
@@ -122,6 +124,7 @@ def _evict_stale_image_blocks(messages, *, incoming=0, owner_mode="max"):
 
 def _append_or_merge_user_content(
     messages: List[Dict[str, Any]], content: Any, *, slot: Any = None, kind: str = "", stamp: Any = None,
+    bound: str = "",
 ) -> None:
     """Append user content without flattening multipart blocks.
 
@@ -130,8 +133,15 @@ def _append_or_merge_user_content(
     proves the tail absent; an unknown or sent tail stays intact. ``kind`` types
     the row at delivery (``context_budget.OWNER_WORDS_KIND``): a typed row is its
     own row, and nothing merges into a typed tail, so provenance never has to be
-    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin.
+    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: a host row whose
+    merge is decided as for untyped content; a row of its own is typed and bound to its text (``bound_host_row``),
+    and later text merges into it as into an untyped tail, which it then is again.
     """
+    from ouroboros.context_budget import QUOTE_HANDLES_KIND
+
+    tail = messages[-1] if messages else {}
+    plain = set(tail) <= {"role", "content"} or (  # the one bound kind that merges (``loop_round_limits``)
+        tail.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND and set(tail) <= {"role", "content", *_BINDING})
     from ouroboros.transcript_prefix import sanction_rewrite, unsent_in_previous_send
 
     if isinstance(content, list) and any(
@@ -139,11 +149,10 @@ def _append_or_merge_user_content(
         owner_mode = getattr(getattr(stamp or slot, "context_fit_plan", None), "preferred_mode", "max")
         if _evict_stale_image_blocks([*messages, {"content": content}], owner_mode=owner_mode) and (stamp or slot) is not None:
             sanction_rewrite(stamp or slot, "image_eviction")
-    if kind or not (messages and messages[-1].get("role") == "user"
-                    and unsent_in_previous_send(slot, messages[-1])
-                    and set(messages[-1]) <= {"role", "content"}):
+    if kind or not (messages and tail.get("role") == "user" and unsent_in_previous_send(slot, tail) and plain):
         # Typed words, unknown or sent content and any typed tail stay intact (slot-less producers too).
-        messages.append({"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
+        messages.append(bound_host_row(bound, content) if bound and isinstance(content, str) else
+                        {"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
         return
     prior = messages[-1].get("content")
     if isinstance(prior, list):
@@ -157,7 +166,7 @@ def _append_or_merge_user_content(
     from ouroboros.context_assembly_trace import move_contributions
 
     prior_row = messages[-1]
-    messages[-1] = {**prior_row, "content": merged}
+    messages[-1] = {**{key: value for key, value in prior_row.items() if key not in _BINDING}, "content": merged}
     move_contributions(slot, prior_row, messages[-1])
 
 

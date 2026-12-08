@@ -415,12 +415,11 @@ def test_session_usage_carries_harness_observed_coverage(tmp_path, repo, fake_ro
     assert usage["native_read_coverage"]["status"] == "complete"
     assert "native_incomplete" not in usage
     # The parsed reads stay retrievable in the operation's own source store.
-    from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import read_retained_source_bytes
 
     handle = usage["native_history_source"]
     assert handle["root"] == "artifact_store"
-    stored = json.loads((task_artifact_dir_path(tmp_path, "t-agent")
-                         / handle["path"]).read_text(encoding="utf-8"))
+    stored = json.loads(read_retained_source_bytes(tmp_path, "t-agent", handle).decode("utf-8"))
     assert stored["read_provenance"] == "harness_observed"
     assert {row["opened_path"] for row in stored["read_receipts"]} == {
         "ouroboros/safety.py", "prompts/SAFETY.md"}
