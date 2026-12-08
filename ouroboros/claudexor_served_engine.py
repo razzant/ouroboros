@@ -64,16 +64,16 @@ def _schema_one(raw: Any, fields: frozenset) -> bool:
 
 
 def _valid(raw: Any) -> Optional[Dict[str, Any]]:
-    """The record when every schema-1 field is typed (ASCII ``x.y.z``, 40 lowercase hex, an integer protocol major, a
-    time), else None: a partial or foreign file is no record."""
+    """The record when every schema-1 field is typed (the integer tag 1, ASCII ``x.y.z``, 40 lowercase hex, an integer
+    protocol major, an observation time), else None: a partial, damaged or foreign file is no record."""
     from ouroboros.claudexor_runtime import _GIT_SHA, _SEMVER
 
-    if not isinstance(raw, dict) or set(raw) != _FIELDS or raw["schema_version"] != 1:
+    if not _schema_one(raw, _FIELDS):
         return None
-    version, build = raw["version"], raw["build_sha"]
+    version, build, at = raw["version"], raw["build_sha"], raw["recorded_at"]
     typed = (isinstance(version, str) and version.isascii() and _SEMVER.fullmatch(version)
              and isinstance(build, str) and _GIT_SHA.fullmatch(build)
-             and type(raw["protocol_major"]) is int and isinstance(raw["recorded_at"], str))
+             and type(raw["protocol_major"]) is int and isinstance(at, str) and at.strip())
     return dict(raw) if typed else None
 
 

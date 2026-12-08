@@ -114,7 +114,8 @@ def test_recovery_attach_only_a_foreign_home_or_untyped_fields_record_nothing(ho
 
 def test_the_record_moves_only_forward(home):
     """Absent or malformed, a newer release, or the same release under another build writes; an older release or the
-    recorded build itself never regresses or rewrites it."""
+    recorded build itself never regresses or rewrites it. A damaged schema-1 record (a JSON ``true`` tag, an empty
+    observation time) is no record (Astra N1)."""
     path = home / served.SERVED_ENGINE_FILE
     path.write_text("{not json", encoding="utf-8")
     assert served.read_served_engine() is None, "a corrupt file is no record"
@@ -131,6 +132,9 @@ def test_the_record_moves_only_forward(home):
     before = path.stat().st_mtime_ns, path.read_bytes()
     assert observe("6.6.4", "d" * 40) == ("6.6.4", "d" * 40)
     assert (path.stat().st_mtime_ns, path.read_bytes()) == before, "the recorded build itself writes nothing"
+    for damage in ({"schema_version": True}, {"recorded_at": ""}, {"recorded_at": "  "}):
+        path.write_text(json.dumps({**_record(home), **damage}), encoding="utf-8")
+        assert served.read_served_engine() is None, damage
 
 
 def test_a_record_that_cannot_be_read_under_the_lock_keeps_its_bytes(home, monkeypatch):
