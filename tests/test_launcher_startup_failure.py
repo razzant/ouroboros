@@ -197,8 +197,9 @@ def test_a_failing_mask_shows_no_output_and_keeps_the_exit_code_and_paths(tmp_pa
 def test_settings_the_mask_could_not_read_withhold_the_output_and_an_empty_read_shows_it(tmp_path, monkeypatch):
     """The mask hides the values saved in Settings, so it must have read them. A readable document holding none shows
     the ordinary error, and so does an install with no document at all. A read that fails (the settings-integrity
-    refusal of a pinned document that changed, or a present document that cannot be read as one object) leaves the
-    mask its conventional rules alone, so no excerpt is shown, and the exit code and both log paths stay."""
+    refusal of a pinned document that changed, a present document that cannot be read as one object, or an inventory
+    collector that fails) leaves the mask its conventional rules alone, so no excerpt is shown, and the exit code and
+    both log paths stay."""
     from ouroboros import config
 
     settings = tmp_path / "settings.json"
@@ -222,6 +223,15 @@ def test_settings_the_mask_could_not_read_withhold_the_output_and_an_empty_read_
         "OSError: port 8765 in use")
     settings.mkdir()  # a present document that cannot be opened as a file: an I/O failure, unpinned
     assert StartupFailure.of(_start(tmp_path / "unreadable", output), True, "1.2.3", tmp_path).output == ""
+    settings.rmdir()
+    settings.write_text("{}", encoding="utf-8")  # readable again, but the inventory's collector fails
+    from ouroboros.gateway import secret_rows
+
+    def broken(_connections):
+        raise ImportError("fixture: the connection-row helper of another install")
+
+    monkeypatch.setattr(secret_rows, "typed_connection_secret_fields", broken)
+    assert StartupFailure.of(_start(tmp_path / "collector", output), True, "1.2.3", tmp_path).output == ""
 
 
 @pytest.mark.parametrize(("returncode", "exited", "said"), [
