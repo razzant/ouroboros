@@ -400,7 +400,7 @@ def test_a_displaced_tool_keeps_its_authors_whole_description(tmp_path):
     purposes = route_tool_omission_purposes(left_out, more)
 
     def notice_after(*shown):
-        view = [{"role": "user", "content": text} for text in shown]
+        view = [row if isinstance(row, dict) else {"role": "user", "content": row} for row in shown]
         return route_tool_limit_notice(OPENAI_MAIN, 128, len(more), left_out, selectors=META_TOOL_NAMES, schemas=more,
                                        in_view=omission_rows_in_view(left_out, purposes, view))
 
@@ -408,7 +408,11 @@ def test_a_displaced_tool_keeps_its_authors_whole_description(tmp_path):
     assert "\n- cold_builtin_probe_2: Second probe. It is new.\n" in again and "Never use it to delete" not in again
     [named] = [line for line in again.splitlines() if line.startswith("Still left out, as described above: ")]
     assert "cold_builtin_probe" in named.removeprefix("Still left out, as described above: ").rstrip(".").split(", ")
-    for view in ((), ("A capsule the mind wrote.",), (notice[:notice.index("Never use it")],)):
+    assert notice_after({"role": "tool", "content": [{"type": "text", "text": notice}]}) == again
+    cut = notice.index("Never use it")
+    for view in ((), ("A capsule the mind wrote.",), (notice[:cut],), (notice[:cut], notice[cut:]),
+                 ({"role": "system", "content": notice},),  # projected anew per request: its map may not go out
+                 ({"role": "assistant", "content": [{"type": "thinking", "text": notice}]},)):  # never sent back
         assert "\n    Never use it to delete cards.\n" in notice_after(*view), view
 
 

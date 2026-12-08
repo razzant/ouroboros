@@ -488,22 +488,25 @@ def omitted_purpose_rows(names: Sequence[str], purposes: Mapping[str, str]) -> l
     return rows
 
 
-def _message_text(message: Any) -> str:
-    content = message.get("content") if isinstance(message, Mapping) else None
+def _dialogue_texts(message: Any) -> list[str]:
+    """The text a message carries in the dialogue a model reads back. The system row is projected anew for each
+    request (its map may not be the one that goes out) and private reasoning blocks are never sent: neither counts."""
+    if not isinstance(message, Mapping) or message.get("role") == "system":
+        return []
+    content = message.get("content")
     if isinstance(content, list):
-        return "\n".join(str(part.get("text") or "") for part in content if isinstance(part, Mapping))
-    return content if isinstance(content, str) else ""
+        return [str(part.get("text") or "") for part in content
+                if isinstance(part, Mapping) and part.get("type", "text") in ("text", "input_text", "output_text")]
+    return [content] if isinstance(content, str) else []
 
 
 def omission_rows_in_view(left_out: Sequence[str], purposes: Mapping[str, str], messages: Sequence[Any]) -> set[str]:
-    """The displaced tools whose row, as a notice renders it now, already stands whole in this work's messages (an
-    earlier notice or loader receipt, or a map row of the same form): a description is not delivered again while
-    one copy is in view. A row the work folded away, or was shown only in part, is not in view."""
+    """The displaced tools whose row, as a notice renders it now, already stands whole inside one dialogue text of this
+    work (an earlier notice or loader receipt): a description is not delivered again while one copy is in view. A row
+    the work folded away, was shown only in part, or that only the system message held, is described again."""
     rows = {name: row for name, row in zip(left_out, omitted_purpose_rows(left_out, purposes)) if purposes.get(name)}
-    if not rows or not messages:
-        return set()
-    view = "\n" + "\n".join(_message_text(message) for message in messages) + "\n"
-    return {name for name, row in rows.items() if f"\n{row}\n" in view}
+    texts = [f"\n{text}\n" for message in messages or () for text in _dialogue_texts(message)] if rows else []
+    return {name for name, row in rows.items() if any(f"\n{row}\n" in text for text in texts)}
 
 
 def route_tool_omission_details(left_out: Sequence[str], *, selectors: Iterable[str],
