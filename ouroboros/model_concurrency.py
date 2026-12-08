@@ -103,8 +103,9 @@ def capacity_refusal(usage: object) -> bool:
 @contextlib.contextmanager
 def owner_action_calls():
     """Rank the calls made in this context as a turn the owner awaits: an action the owner took and waits for the
-    answer of outside a turn (the Settings Test of the built-in model, ``local_model_probe``). It queues with the
-    owner's turns in arrival order, a background holder gives it the slot, and it is never cut for another."""
+    answer of outside a turn (the Settings Test, of the built-in model ``local_model_probe`` and of a provider or the
+    owner's own server ``llm_probe.probe_provider_readiness``). It queues with the owner's turns in arrival order, a
+    background holder gives it the slot, and it is never cut for another."""
     token = _AWAITED.set(True)
     try:
         yield

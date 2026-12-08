@@ -257,6 +257,76 @@ class _LocalOllama(OllamaHTTP):
         return super().__call__(request)
 
 
+@pytest.mark.parametrize("server", ["native Ollama", "llama.cpp"])
+def test_the_settings_test_of_an_own_server_is_the_owners_own_action_and_a_background_holder_gives_way(
+        install_http, monkeypatch, tmp_path, server):
+    """Review r6 (В1): the owner pressed Test on their own server (``llm_probe.probe_provider_readiness``: native
+    Ollama, or ``_send_probe`` on a compatible server that stated itself a local engine) while a background call holds
+    the engine's one slot. The Test is their own action, as the built-in model's is (``model_concurrency.
+    owner_action_calls``): its slot is ranked as theirs, the background holder is cut and lets go, and the Test answers
+    without waiting for it. No cut is armed for the Test itself."""
+    from ouroboros import config, llm_attempt, llm_ollama_guard, llm_routing
+    from ouroboros.llm import LLMClient
+    from ouroboros.utils import atomic_write_json
+    from tests._ollama import LlamaCppHTTP
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # a local engine: one request at a time
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    atomic_write_json(tmp_path / "settings.json", {})
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    mc.reset_for_tests()
+    ordinals, watches = [], []
+    watch = mc._YieldWatch
+    monkeypatch.setattr(mc, "_YieldWatch", lambda waiter, cut: watches.append(waiter.awaited) or watch(waiter, cut))
+    fake = _LocalOllama() if server == "native Ollama" else LlamaCppHTTP()
+
+    def answer(request):
+        if request.method == "POST" and request.url.path in ("/api/chat", "/v1/chat/completions"):
+            ordinals.extend(int(path.name.split("-")[0])
+                            for path in (tmp_path / "state" / "model_concurrency").glob("*/*.slot"))
+        return fake(request)
+
+    install_http(answer)
+    model = "openai-compatible::mock-model"
+    settings = {"OUROBOROS_MODEL": model, "OPENAI_COMPATIBLE_BASE_URL": TARGET["base_url"],
+                "OPENAI_COMPATIBLE_API_KEY": "test-only"}
+    route = llm_routing.resolve_target(model, settings=settings)
+    if server == "native Ollama":
+        route = {**route, "ollama_record": {"protocol": "ollama", "local_model": True}}
+    else:
+        llm_ollama_guard.note_check(route, "llama.cpp")  # what an earlier send's own check identified there
+    assert mc.stated_local_engine(route)
+
+    class Cut:  # ``net_transport.SendCut`` as the queue sees it
+        def __init__(self):
+            self.done = threading.Event()
+
+        def cut(self):
+            self.done.set()
+
+    cut, holding = Cut(), threading.Event()
+
+    def background():  # a background generation on the server the Test reaches, its send cuttable
+        with mc.model_call_slot(model, False, route=route, cut=cut):
+            holding.set()
+            cut.done.wait(10)  # it ends once its connection is shut
+
+    holder = threading.Thread(target=background, name="background")
+    holder.start()
+    try:
+        assert holding.wait(30)
+        result = LLMClient().probe_provider_readiness(model, settings=settings, timeout=5.0)
+    finally:
+        holder.join(30)
+    assert result["ok"] is True, result
+    assert cut.done.is_set(), "the background generation did not give way to the Test"
+    assert ordinals and all(ordinal < mc._BACKGROUND for ordinal in ordinals)  # the Test's slot: the owner's own
+    assert watches == [False], "only the background holder's send can be cut"
+    mc.reset_for_tests()
+
+
 @pytest.mark.parametrize("case", ["its own load", "a load made while it waited unsent", "a load it does not fit",
                                   "another manifest"])
 def test_after_a_wait_a_cold_request_goes_only_under_the_load_its_own_attempt_made(install_http, monkeypatch, case):
