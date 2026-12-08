@@ -6,7 +6,9 @@ does not assess becomes facts (digest, media type, size, caption), a connector e
 and second copies of its text, and a thread or history becomes one who/when/what line per message. A place event's
 frame is replaced by its typed records only when they re-render it byte for byte (``focus_frame_sources``), the
 producer's attachment manifest and image captions included. Owner words, rules and notes are never shortened; the
-per-place work lines (``work_here``, the previous turn) stay whole. Every row names who wrote it (``with_author``).
+per-place work lines (``work_here``, the previous turn) stay whole. Every row names who wrote it (``with_author``),
+and a later row whose words repeat an earlier row's byte for byte names where they stand instead, wherever that is
+shorter (``same_words_once``, ``GIVEN_ONCE``); every row stays, with all its other facts.
 A bundle still over its byte bound is the same capture rendered smaller; what still does not fit is
 held by ``fit_check_prompt`` with its cause and sizes named, and ``provider_size_refusal``,
 ``unparsed_hold`` and ``second_check_failure`` name the causes of a size refusal, an
@@ -415,14 +417,15 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
 def check_prompt(render, capture, *, compact=False, sources=None) -> str:
     """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments[, render
     for arguments])``: indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with
-    ``sources`` in place of the bundle's own where given (``fold_repeated_words``). The arguments stay inside the
-    per-call nonce envelope (``safety_gates.wrap_untrusted_call``) in every form."""
+    ``sources`` in place of the bundle's own where given (``fold_repeated_words``), repeated words given once
+    (``same_words_once``). The arguments stay inside the per-call nonce envelope (``safety_gates.wrap_untrusted_call``)
+    in every form."""
     from ouroboros.safety_gates import wrap_untrusted_call
 
     mode, bundle, tool_name, arguments, args_json = capture[:5]
     render_args = _argument_render(render, capture)
-    if sources is not None:
-        bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    sources = same_words_once(render, bundle["occasion"]["sources"] if sources is None else sources, compact=compact)
+    bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
     rendered = (render_args(arguments, compact=True) if compact
                 else args_json if args_json is not None else render_args(arguments))
     return (f"Runtime mode: {mode}\nHost evidence (provenance is not consent):\n" + render(bundle, compact=compact)
@@ -439,6 +442,39 @@ def _compact_bytes(render, value) -> int:
     return len(render(value, compact=True).encode("utf-8"))
 
 
+# ``GIVEN_ONCE`` on a source row is a host fact, never words in a speaker's slot: it maps each field the host took out
+# of that row to the path in this prompt where the same bytes stand (``{"content": "occasion.sources[0].content"}``).
+# Equal bytes are a fact about two fields, never a claim that their rows are one message; each row keeps its own facts.
+GIVEN_ONCE = "host_given_once_at"
+
+
+def same_words_once(render, sources: list, *, compact: bool = False) -> list:
+    """The sources as the Supervisor reads them: a row whose ``content`` is byte for byte an earlier listed row's
+    carries ``GIVEN_ONCE`` where ``content`` stood, naming the first row holding those words (``{"content":
+    "occasion.sources[<k>].content"}``), wherever the row then renders shorter in this form; a short answer is simply
+    repeated. Every row keeps its place and every other fact, the first row holding the words keeps them, and a row
+    never names a later one; whether two rows are one message stays ``owner_words.source_refs``'s to decide. Rows are
+    copied only where they change."""
+    out, first = list(sources), {}
+    for index, row in enumerate(sources):
+        if not isinstance(row, Mapping) or row.get("content") is None:
+            continue
+        at = first.setdefault(json.dumps(row["content"], ensure_ascii=False, default=repr), index)
+        if at == index:  # the first row holding these words
+            continue
+        given = {"content": f"occasion.sources[{at}].content"}
+        candidate = {(GIVEN_ONCE if key == "content" else key): (given if key == "content" else value)
+                     for key, value in row.items()}
+        if _row_bytes(render, candidate, compact) < _row_bytes(render, row, compact):
+            out[index] = candidate
+    return out
+
+
+def _row_bytes(render, row, compact) -> int:
+    """A source row's bytes as the bundle renders it: the same nesting, so the same indentation."""
+    return len(render({"occasion": {"sources": [row]}}, compact=compact).encode("utf-8"))
+
+
 def fold_repeated_words(render, bundle: Mapping[str, Any]) -> tuple[list, int]:
     """The bundle's sources with one message given once, and how many fields were folded. A confirmed place row
     (``loop_messages``: ``msg_id`` ``chat <room> / <event id>``, the provider identity, the reply target) and the
@@ -446,8 +482,8 @@ def fold_repeated_words(render, bundle: Mapping[str, Any]) -> tuple[list, int]:
     where the producers' own facts prove one message is the event's copy taken out: its exact ``msg_id`` from this
     focus, ``own_sends.message_identity`` equal (conversation included), the same bytes, and for the quote the exact
     ``reply_target`` the row recorded (a named reply id and author, its address and reader whole). The event then
-    names each taken field in ``host_given_once_at`` (a host fact, never words in a speaker's slot) by its path in
-    this prompt; the row, both roles and every other relation fact stay whole. Anything unproven keeps both copies.
+    names each taken field in ``GIVEN_ONCE``, beside its ``host_frame``, by its path in this prompt; the row, both
+    roles and every other relation fact stay whole. Anything unproven keeps both copies.
     Rows are copied only where they change."""
     from ouroboros.own_sends import message_identity
     from ouroboros.presence_message_facts import event_reader, reply_target, reply_word_field
@@ -496,10 +532,10 @@ def fold_repeated_words(render, bundle: Mapping[str, Any]) -> tuple[list, int]:
                         continue
                     changed[key] = candidate_event if key == "event" else value
                     if key == "host_frame":
-                        changed["host_given_once_at"] = refs
+                        changed[GIVEN_ONCE] = refs
                 if (size := _compact_bytes(render, changed)) < best_bytes:
                     out[at], best_bytes = changed, size
-    return out, sum(len(row["host_given_once_at"]) for original, row in zip(sources, out) if row is not original)
+    return out, sum(len(row[GIVEN_ONCE]) for original, row in zip(sources, out) if row is not original)
 
 
 # The one repair retry's instruction, sent before the first prompt: its bytes count toward the same bound.
@@ -676,8 +712,9 @@ def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), ve
     total = size(prompt)
     if total <= budget:
         return prompt, None
-    sources, count = capture[1]["occasion"]["sources"], 0
-    folded, folded_count = fold_repeated_words(render, capture[1])
+    occasion = capture[1]["occasion"]  # the fold reads the rows as shown, so each path it writes holds its words
+    sources, count = same_words_once(render, occasion["sources"], compact=True), 0
+    folded, folded_count = fold_repeated_words(render, {**capture[1], "occasion": {**occasion, "sources": sources}})
     if folded_count:
         folded_prompt = framed(check_prompt(render, capture, compact=True, sources=folded), compact=True)
         folded_total = size(folded_prompt)
