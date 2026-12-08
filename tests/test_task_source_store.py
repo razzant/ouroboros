@@ -380,6 +380,23 @@ def test_unreadable_container_is_not_packable_and_a_readable_one_is(tmp_path):
     assert not isinstance(unread.value, sqlite3.Error)
 
 
+def test_a_container_search_reads_every_row_on_one_connection(tmp_path, monkeypatch):
+    from ouroboros import store, task_source_views as tsv
+
+    data, tid = tmp_path / "data", "task-one-search"
+    for index in range(6):
+        body = (f'{{"turn":{index},"text":"' + "w," * 500 + ("needle-six" if index == 5 else "") + '"}').encode("utf-8")
+        tss.put_source(data, tid, f"source_handles/context_checkpoints/c{index}.json", body,
+                       category="context_checkpoints", source_id=f"c{index}")
+    opens: list = []
+    real_connect = store.counted_connect
+    monkeypatch.setattr(store, "counted_connect", lambda *a, **k: (opens.append(a[1]), real_connect(*a, **k))[1])
+    matches, truncated, capped, deadline_hit, searched = tsv.search_container_sources(data, "needle-six", regex=False)
+    assert [m.path.name for m in matches] == ["c5.json"] and searched == 6
+    assert (truncated, capped, deadline_hit) == (False, False, False)
+    assert len(opens) == 1
+
+
 def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monkeypatch):
     from ouroboros import code_search_rg
 
@@ -598,7 +615,7 @@ def test_packed_copy_answers_every_reader_while_the_container_is_contended(tmp_p
     vpath = art_dir / ref["path"]
 
     with monkeypatch.context() as mp:  # only the payload read is contended: search still finds the packed copy
-        mp.setattr(tss, "get_source_bytes", lambda *_a, **_k: (_ for _ in ()).throw(tss.ContainerLockBusy("busy")))
+        mp.setattr(tss, "_read_snapshot_chunks", lambda *_a, **_k: (_ for _ in ()).throw(tss.ContainerLockBusy("busy")))
         matches, *_rest = tsv.search_virtual_sources(art_dir, "XZ_ANSWERS", regex=False)
         assert [m.path for m in matches] == [vpath]
 
@@ -1901,13 +1918,13 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
         ex_conn.close()
 
     oversized_dropped: dict = {}
-    real_list_sources = tss.list_sources
+    real_list_rows = tss._list_rows
     with monkeypatch.context() as mp:
-        def _small_reported(drive_root, task_id, **kwargs):
-            rows = real_list_sources(drive_root, task_id, **kwargs)
-            return [{**r, "size": 5} if task_id == "t-ex-big" else r for r in rows]
+        def _small_reported(conn, db_path, **kwargs):
+            rows = real_list_rows(conn, db_path, **kwargs)
+            return [{**r, "size": 5} if "t-ex-big" in Path(db_path).parts else r for r in rows]
 
-        mp.setattr(tss, "list_sources", _small_reported)
+        mp.setattr(tss, "_list_rows", _small_reported)
         big_matches, _t3, _c3, _dl3, _f3 = tsv.search_container_sources(excl_root, "ZZZZ", regex=False, dropped=oversized_dropped)
         assert big_matches == [] and oversized_dropped.get("oversized", 0) >= 1
 

@@ -575,13 +575,21 @@ def _scan_virtual_bytes(virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pat
     return False
 
 
+def _busy_at_deadline(exc: BaseException, deadline: Optional[float]) -> bool:
+    """A container held by a writer when the search's own deadline is about to pass: the search ends there."""
+    from ouroboros import store
+
+    busy = isinstance(exc, tss.ContainerLockBusy) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc))
+    return busy and deadline is not None and time.monotonic() + 0.005 >= deadline
+
+
 def search_container_sources(
     search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
     path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
     skip_existing: bool = False, seen_handles: Optional[set] = None,
 ) -> Tuple[List[Any], bool, bool, bool, int]:
-    """Streamingly search admitted ``sources.sqlite`` containers without disk extraction."""
-    from ouroboros import store
+    """Streamingly search admitted ``sources.sqlite`` containers without disk extraction: one read connection per
+    container, one short transaction per row (a writer of that container waits at most one row)."""
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, RgMatch, matches_include
 
     try:
@@ -602,76 +610,72 @@ def search_container_sources(
         try:
             retired = retired_keys(task_dir.parents[2], task_dir.name)
             rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
-            rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
+            with tss._ro_conn(None, task_dir.name, db_path, timeout_sec=rem) as (conn, _db, _rel):
+                rows = [] if conn is None else tss._list_rows(conn, db_path)
+                for row in rows:
+                    if row_retired(retired, row["path"], row["sha256"]):
+                        continue
+                    if deadline is not None and time.monotonic() > deadline:
+                        deadline_hit = True
+                        break
+                    if files_searched >= MAX_SEARCH_FILES_SCANNED:
+                        file_capped = True
+                        break
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
+                    rel = row["path"]
+                    virtual_path = task_dir / rel
+                    if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
+                        continue
+                    if (skip_existing and virtual_path.exists()) or (
+                        not matches_include(virtual_path.name, include)
+                        or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
+                    ):
+                        if seen_handles is not None:  # an intentional skip: the pack copy is skipped too
+                            seen_handles.add(str(virtual_path))
+                        continue
+                    if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
+                        if seen_handles is not None:
+                            seen_handles.add(str(virtual_path))
+                        if dropped is not None:
+                            dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                        continue
+                    try:
+                        conn.execute("BEGIN")
+                        snap = tss._read_snapshot_chunks(conn, rel, include_retired=False)
+                        raw = None if snap is None else tss._snapshot_bytes(snap, rel, max_bytes=MAX_FILE_SIZE_BYTES)
+                    except tss.SourceSizeExceeded:
+                        if seen_handles is not None:
+                            seen_handles.add(str(virtual_path))
+                        if dropped is not None:
+                            dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                        continue
+                    except (OSError, sqlite3.Error, ValueError) as exc:
+                        if _busy_at_deadline(exc, deadline):
+                            deadline_hit = True
+                            break
+                        if dropped is not None:
+                            dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+                        continue
+                    finally:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                    if raw is None:
+                        continue
+                    if seen_handles is not None:  # read: the pack copy of this path is not searched again
+                        seen_handles.add(str(virtual_path))
+                    files_searched += 1
+                    if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
+                        truncated = True
+                        break
         except (OSError, sqlite3.Error, ValueError) as exc:
-            if (
-                (isinstance(exc, tss.ContainerLockBusy)
-                 or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
-                and deadline is not None and time.monotonic() + 0.005 >= deadline
-            ):
+            if _busy_at_deadline(exc, deadline):
                 deadline_hit = True
                 break
             if dropped is not None:
                 dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
             continue
-        for row in rows:
-            if row_retired(retired, row["path"], row["sha256"]):
-                continue
-            if deadline is not None and time.monotonic() > deadline:
-                deadline_hit = True
-                break
-            if files_searched >= MAX_SEARCH_FILES_SCANNED:
-                file_capped = True
-                break
-            if len(matches) >= max_results:
-                truncated = True
-                break
-            rel = row["path"]
-            virtual_path = task_dir / rel
-            if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
-                continue
-            if (skip_existing and virtual_path.exists()) or (
-                not matches_include(virtual_path.name, include)
-                or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
-            ):
-                if seen_handles is not None:  # an intentional skip: the pack copy is skipped too
-                    seen_handles.add(str(virtual_path))
-                continue
-            if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
-                if seen_handles is not None:
-                    seen_handles.add(str(virtual_path))
-                if dropped is not None:
-                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
-                continue
-            try:
-                rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
-                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES,
-                                           lock_timeout_sec=rem)
-            except tss.SourceSizeExceeded:
-                if seen_handles is not None:
-                    seen_handles.add(str(virtual_path))
-                if dropped is not None:
-                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
-                continue
-            except (OSError, sqlite3.Error, ValueError) as exc:
-                if (
-                    (isinstance(exc, tss.ContainerLockBusy)
-                     or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
-                    and deadline is not None and time.monotonic() + 0.005 >= deadline
-                ):
-                    deadline_hit = True
-                    break
-                if dropped is not None:
-                    dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
-                continue
-            if raw is None:
-                continue
-            if seen_handles is not None:  # read: the pack copy of this path is not searched again
-                seen_handles.add(str(virtual_path))
-            files_searched += 1
-            if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
-                truncated = True
-                break
         if truncated or file_capped or deadline_hit:
             break
     return matches, truncated, file_capped, deadline_hit, files_searched

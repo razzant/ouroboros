@@ -621,10 +621,16 @@ def list_sources(
     with _ro_conn(drive_root, task_id, container_path, timeout_sec=lock_timeout_sec) as (conn, db_path, _):
         if conn is None:
             return []
-        wheres = ([] if include_retired else ["retired_at IS NULL"]) + (["category = ?"] if category is not None else [])
-        params: List[Any] = [str(category)] if category is not None else []
-        where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
-        return [_row_to_info(r, db_path) for r in conn.execute(f"SELECT * FROM source {where_sql} ORDER BY rel_path", params).fetchall()]
+        return _list_rows(conn, db_path, category=category, include_retired=include_retired)
+
+
+def _list_rows(
+    conn: sqlite3.Connection, db_path: pathlib.Path, *, category: Optional[str] = None, include_retired: bool = False,
+) -> List[Dict[str, Any]]:
+    wheres = ([] if include_retired else ["retired_at IS NULL"]) + (["category = ?"] if category is not None else [])
+    params: List[Any] = [str(category)] if category is not None else []
+    where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
+    return [_row_to_info(r, db_path) for r in conn.execute(f"SELECT * FROM source {where_sql} ORDER BY rel_path", params).fetchall()]
 
 
 def _iter_snapshot_chunks(
