@@ -932,8 +932,8 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import local_http_client
 
         # Its sends can be cut (a background call gives the model to a turn the owner awaits), and a received redirect
-        # never authorizes a second model POST.
-        http_client = local_http_client(follow_redirects=False)
+        # never authorizes a second model POST. Plain http on loopback: the owner's extra CA bundle has nothing to do.
+        http_client = local_http_client(follow_redirects=False, extra_ca=False)
         if http_client is None:
             raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client")
         client = OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key=LOCAL_WIRE_API_KEY, max_retries=0,

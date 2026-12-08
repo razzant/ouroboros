@@ -223,6 +223,7 @@ def remote_httpx_transport(
     *,
     trust_env: bool = True,
     limits: Optional[Any] = None,
+    extra_ca: bool = True,
 ):
     """Build the shared keepalive (Async)HTTPTransport.
 
@@ -231,6 +232,8 @@ def remote_httpx_transport(
     uses an explicit transport as-is, so ``Client(trust_env=False)`` alone
     never reaches ``create_ssl_context`` — the no-proxy clients pass
     ``trust_env=False`` to keep SSL_CERT_FILE/SSL_CERT_DIR env isolation.
+    ``extra_ca=False``: no owner's bundle (``verify_kwargs``) for a client that speaks plain http only (the built-in
+    server on loopback), so an unreadable bundle cannot stop it; its default verification stays as it is.
     """
     import httpx
 
@@ -240,7 +243,8 @@ def remote_httpx_transport(
         "socket_options": tcp_keepalive_socket_options(),
         "trust_env": trust_env,
     }
-    kwargs.update(verify_kwargs())
+    if extra_ca:
+        kwargs.update(verify_kwargs())
     if limits is not None:
         kwargs["limits"] = limits
     transport_cls = httpx.AsyncHTTPTransport if async_client else httpx.HTTPTransport
@@ -383,7 +387,7 @@ class _RecordingAsyncBackend(_RecordingBackend):
         return _record_stream(await self._inner.connect_tcp(*args, **kwargs), _RecordedAsyncStream)
 
 
-def cuttable_transport(async_client: bool = False, *, trust_env: bool = True):
+def cuttable_transport(async_client: bool = False, *, trust_env: bool = True, extra_ca: bool = True):
     """The (Async)HTTPTransport of a client that talks to a model on this computer: every request on a fresh
     connection (a pooled one would carry no record; a loopback handshake costs nothing beside a model call), each
     connection's socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``) and again where TLS
@@ -393,7 +397,7 @@ def cuttable_transport(async_client: bool = False, *, trust_env: bool = True):
     import httpx
 
     transport = remote_httpx_transport(async_client, trust_env=trust_env,
-                                       limits=httpx.Limits(max_keepalive_connections=0))
+                                       limits=httpx.Limits(max_keepalive_connections=0), extra_ca=extra_ca)
     pool = getattr(transport, "_pool", None)
     inner = getattr(pool, "_network_backend", None)
     if inner is not None:
@@ -401,19 +405,21 @@ def cuttable_transport(async_client: bool = False, *, trust_env: bool = True):
     return transport
 
 
-def local_http_client(async_client: bool = False, *, follow_redirects: bool = True, trust_env: bool = True):
+def local_http_client(async_client: bool = False, *, follow_redirects: bool = True, trust_env: bool = True,
+                      extra_ca: bool = True):
     """The openai SDK's Default(Async)HttpxClient on a ``cuttable_transport``, for a route to the person's own model
     (the built-in server, ``llm_openai_compatible.local_server_route``); None for an SDK without that class, whose
     default client then serves uncut. ``follow_redirects=False`` is held by the client itself (openai<2 has no
     per-request redirect option); ``trust_env`` reaches the transport's TLS context, as ``keepalive_http_client``'s
-    does. With an explicit transport httpx mounts no environment proxy."""
+    does, and ``extra_ca`` whether the owner's bundle joins it (``remote_httpx_transport``). With an explicit transport
+    httpx mounts no environment proxy."""
     import openai
 
     cls = getattr(openai, "DefaultAsyncHttpxClient" if async_client else "DefaultHttpxClient", None)
     if cls is None:
         return None
     try:
-        return cls(transport=cuttable_transport(async_client, trust_env=trust_env),
+        return cls(transport=cuttable_transport(async_client, trust_env=trust_env, extra_ca=extra_ca),
                    **({} if follow_redirects else {"follow_redirects": False}))
     except TypeError:  # an SDK generation whose Default client rejects a transport: its default construction
         return None

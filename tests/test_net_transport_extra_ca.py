@@ -273,6 +273,51 @@ def test_no_proxy_transport_trusts_the_owner_ca_only_when_configured(monkeypatch
         assert client.get(url).text == "trusted"
 
 
+def test_a_broken_bundle_stops_no_built_in_model_and_still_stops_an_own_server(monkeypatch):
+    """Review r6 (М2): the built-in server is plain ``http`` on loopback with redirects off, so its client takes no extra
+    trust: with an unreadable ``OUROBOROS_EXTRA_CA_BUNDLE`` it is built and its request is answered. The person's own
+    server keeps the bundle (it can be ``https``), so its client still raises the bundle's error, as before."""
+    import json as _json
+
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import _remote_http_client
+
+    class Chat(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802 - stdlib callback name
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            body = _json.dumps({"id": "c1", "object": "chat.completion", "created": 1, "model": "local-model",
+                                "choices": [{"index": 0, "finish_reason": "stop",
+                                             "message": {"role": "assistant", "content": "answer"}}],
+                                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Chat)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("LOCAL_MODEL_PORT", str(server.server_address[1]))
+    monkeypatch.setenv("OUROBOROS_EXTRA_CA_BUNDLE", "/nonexistent/broken-ca.pem")
+    try:
+        reply = LLMClient()._get_local_client().chat.completions.create(
+            model="local-model", messages=[{"role": "user", "content": "hi"}], max_tokens=1)
+        assert reply.choices[0].message.content == "answer"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    with pytest.raises(net_transport.ExtraCaBundleError):
+        _remote_http_client({"provider": "openai-compatible", "base_url": "https://192.168.1.50:8443/v1",
+                             "api_key": "k"})
+
+
 def test_provider_test_names_the_trust_bundle_failure():
     """Provider Test must show the owner's trust-bundle error, not a generic request failure."""
     from ouroboros.llm_probe import controlled_probe_error
