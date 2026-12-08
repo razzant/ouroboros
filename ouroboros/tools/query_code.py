@@ -320,6 +320,7 @@ def _query_code_read(
             path=path or ".",
             bucket=bucket,
             skill_name=skill_name,
+            allow_virtual=False,
         )
     except Exception as exc:
         if str(exc).startswith("profile=") and " cannot " in str(exc):

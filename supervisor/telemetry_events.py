@@ -41,10 +41,10 @@ def _handle_typed_telemetry(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_task_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
-    """Log A2A task-message injections so health checks can detect duplicate
-    processing (sibling of owner_message_injected for the task channel), and
-    push the same row live so the receiving task's chat block shows the
-    message as a timeline row (owner 5=A: visible where it lands)."""
+    """Record A2A task-message injections (the task channel's sibling of
+    owner_message_injected) and push the same row live so the receiving
+    task's chat block shows the message as a timeline row (owner 5=A:
+    visible where it lands)."""
     payload = {
         "ts": evt.get("ts", utc_now_iso()),
         "type": "task_message_injected",
@@ -103,8 +103,8 @@ TELEMETRY_EVENT_HANDLERS = {
     "review_wave_budget_partial_unknown": _handle_typed_telemetry,
     "plan_task_deadline_skip": _handle_typed_telemetry,
     "task_message_injected": _handle_task_message_injected,
-    # #Q-2b: the owner's quiz answer landed in a worker round — same
-    # duplicate-detection telemetry as its task-message sibling.
+    # #Q-2b: the owner's quiz answer landed in a worker round — a typed
+    # telemetry row in events.jsonl, as its task-message sibling writes one.
     "quiz_answer_injected": _handle_typed_telemetry,
     "presence_result": _handle_presence_result,
 }

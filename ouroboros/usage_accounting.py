@@ -24,13 +24,14 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_args
 
 from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
-from ouroboros.pricing import estimate_cost_optional
+from ouroboros.pricing import estimate_cost_optional, openrouter_has_conditional_media
 from ouroboros._usage_response import (
     _normalized_input_token_usage, _reported_token_count, chat_usage_fields, observed_processing_mode, usage_from_failure, usage_from_response,
     _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence, physical_timing_fields, refusal_failure_payload, provider_cost_value, refusal_conflicts,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
-from ouroboros.transport_custody import ProcessingNotStarted, release_pre_dispatch_attempt, report_attempt_end, single_send_claim
+from ouroboros.transport_custody import (
+    ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _named_lock, _number, _TERMINAL,
@@ -282,13 +283,13 @@ class AttemptRequest:
     # Whether the candidate's own OpenRouter routing may admit endpoints outside its tier pool; None: no candidate.
     provider_routing_pinned: Optional[bool] = None
     unpriced_add_on: bool = False  # Token rates alone cannot price this sealed request.
+    has_nontext_input: bool = False  # Sealed OpenRouter payload carries non-text input (checked against endpoint conditional_charges).
     opencode_go: bool = False  # the exact dispatched route, not a response-supplied billing claim
     candidate_image_digests: Optional[tuple[str, ...]] = None
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
     sealed_layout: Optional[Dict[str, Any]] = None  # the send copy's layout facts for the sealed manifest (``llm_attempt._SEALED_LAYOUT``)
-
     def settlement_policy(self) -> dict:
-        return {key: True for key in ("provider_reported_cost_only", "unpriced_add_on") if getattr(self, key)}
+        return {k: True for k in ("provider_reported_cost_only", "unpriced_add_on", "has_nontext_input") if getattr(self, k)}
 @dataclass(frozen=True)
 class AttemptReservation:
     attempt_id: str
@@ -302,6 +303,7 @@ class AttemptReservation:
     scope: Optional[UsageScope] = None
     provider_reported_cost_only: bool = False
     unpriced_add_on: bool = False
+    has_nontext_input: bool = False
     opencode_go: bool = False
 PhysicalAttemptState = Literal["reserved", "released", "dispatched", "settled", "unresolved"]
 PHYSICAL_ATTEMPT_STATES = frozenset(get_args(PhysicalAttemptState))
@@ -608,7 +610,7 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
                      "cached_tokens": cached_tokens,
                      "prompt_cache_ttl": reservation_cache_ttl(request) if cache_write_tokens else None},
         allow_live_fetch=request.allow_live_fetch and (not request.estimate_ordinary_pool or allow_ordinary_lookup),
-        provider=request.provider,
+        provider=request.provider, has_nontext_input=request.has_nontext_input,
         **({"processing_mode": pricing_mode} if pricing_mode else {}),
         **({"routing_pinned": request.provider_routing_pinned} if request.provider_routing_pinned is not None else {}),
     )
@@ -1277,29 +1279,6 @@ def _observe_token_density(request: AttemptRequest, usage: Optional[Dict[str, An
     observe_token_density(request, usage, drive_root_resolver=_drive_root)
 
 
-def _provider_rejection(exc: BaseException, phrase: str, code: int) -> bool:
-    """Match one existing OpenRouter rejection signature."""
-    text = str(exc or "").lower()
-    if phrase not in text:
-        return False
-    status = getattr(exc, "status_code", None)
-    try:
-        status = int(status) if status is not None else None
-    except (TypeError, ValueError):
-        status = None
-    return status == code or f"error code: {code}" in text or f'"code": {code}' in text or f"'code': {code}" in text
-
-
-def _is_pre_routing_rejection(exc: BaseException) -> bool:
-    """True for the exact free OpenRouter router-side 404 signature."""
-    return _provider_rejection(exc, "no endpoints found", 404)
-
-
-def _is_tos_rejection(exc: BaseException) -> bool:
-    """True for the exact free OpenRouter ToS-policy 403 signature."""
-    return _provider_rejection(exc, "prohibited due to a violation of provider terms of service", 403)
-
-
 def _return_physical_claim(attempt_id: str) -> None:
     """Return exactly this actor's proven-unsent claim; paid stamps are separate."""
     state = _PHYSICAL_LIMIT.get()
@@ -1327,6 +1306,13 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         if row["state"] == "released":
             _return_physical_claim(reservation.attempt_id)
         return row["state"]
+    if isinstance(exc, YieldedToOwnerTurn):  # cut by the host for a turn the owner awaits: known end, request goes again
+        from ouroboros._usage_settlement import log_yielded, yielded_settlement
+
+        _transition(reservation, "settled", **yielded_settlement(reservation, exc))
+        _return_physical_claim(reservation.attempt_id)
+        log_yielded(reservation, exc, request)
+        return "settled"
     if isinstance(exc, ProcessingNotStarted) and refusal_conflicts(exc):
         exc.processing_refusal_conflict = True
     payload = _retain_physical_failure(reservation, exc=exc)
@@ -1353,6 +1339,8 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=exc)
         return "settled"
     if provider == "openrouter" and not reservation.provider_reported_cost_only and not tier_conflict:
+        from ouroboros._usage_settlement import _is_pre_routing_rejection, _is_tos_rejection
+
         for reason, predicate in (("pre_routing_rejection", _is_pre_routing_rejection), ("tos_rejection", _is_tos_rejection)):
             if predicate(exc) and not refusal_conflicts(exc, retained_payload=payload):
                 _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason, **physical_timing_fields(exc, reservation.attempt_id))
@@ -1505,10 +1493,10 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
     payload = _retain_physical_failure(reservation, response=response)
     terminal_state = "settled"
     try:
-        usage, cost, final = (extractor(response, payload=payload, provider=request.provider,
-                                        opencode_go=reservation.opencode_go,
-                                        provider_reported_cost_only=request.provider_reported_cost_only or request.unpriced_add_on)
-                              if extractor is usage_from_response else extractor(response))
+        reported_only = (request.provider_reported_cost_only or request.unpriced_add_on
+                         or (request.has_nontext_input and openrouter_has_conditional_media(request.model)))
+        usage, cost, final = (extractor(response, payload=payload, provider=request.provider, opencode_go=reservation.opencode_go,
+                                        provider_reported_cost_only=reported_only) if extractor is usage_from_response else extractor(response))
         usage = dict(usage or {})
         if request.prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
             usage["prompt_cache_ttl"] = request.prompt_cache_ttl

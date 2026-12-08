@@ -20,11 +20,11 @@ not and is spared with a warning. An environment that cannot be READ is never a 
 
 Server selection deliberately does not require custody: missing server entries are the defect this
 sweep repairs. The caller supplies shared-daemon roots only to spare their descendant branches.
-Enforcement requires a
-byte-exact environment source, so kills happen only on /proc hosts (the field-incident platform);
-elsewhere the sweep says so and does nothing — Windows orphans already die with the launcher's
-kill-on-close Job Object, and the ps -E fallback mixes argv into the environment column, which
-must never authorize a kill.
+Enforcement requires a byte-exact environment source, so kills happen only on /proc hosts (the
+field-incident platform). Elsewhere (macOS, a /proc-less POSIX host) the sweep still lists this user's
+processes once and names every same-install candidate as spared, since the ps -E fallback mixes argv
+into the environment column, which must never authorize a kill; it says nothing when there is none.
+Windows does not sweep: its orphans already die with the launcher's kill-on-close Job Object.
 
 CONTRACT (disclosed residual): the lock-implies-orphan inference assumes PID_FILE and DATA_DIR
 derive from one APP_ROOT, which every packaged install satisfies. An owner who deliberately
@@ -349,10 +349,13 @@ def _runs_our_server(pid: int, server_paths: Set[str]) -> bool:
 
 
 def _is_launcher_managed(pid: int, data_dir_values: Set[str]) -> bool:
-    """Whether ``pid``'s live environment carries BOTH launcher assignments.
+    """Whether ``pid``'s live environment carries BOTH launcher assignments, read byte-exactly.
 
     ABSENT and UNREADABLE are equally not-a-proof: a direct run of this checkout lacks the marker,
-    and an environment that could not be read has answered nothing."""
+    and an environment that could not be read has answered nothing. A host without a byte-exact
+    source proves nothing and reads nothing: whatever its ps fallback answered, it is no proof."""
+    if not _env_proof_available():
+        return False
     if (pid_environment_assignment_state(pid, MANAGED_MARKER_ENV, MANAGED_MARKER_VALUE)
             != ENV_ASSIGNMENT_PRESENT):
         return False
@@ -363,12 +366,13 @@ def _is_launcher_managed(pid: int, data_dir_values: Set[str]) -> bool:
 
 
 def find_same_install_server_pids(
-    repo_dir, data_dir, exclude_pids: "Optional[Iterable[int]]" = None
+    repo_dir, data_dir, exclude_pids: "Optional[Iterable[int]]" = None, candidates: "Optional[dict]" = None,
 ) -> "Tuple[List[int], List[int]]":
     """``(proven, unproven)`` pids running this install's ``server.py``, from live kernel state.
 
     ``proven`` carries all three facts and may be killed; ``unproven`` matches the path only and is
-    reported so a spared process is never invisible."""
+    reported so a spared process is never invisible (on a host without /proc, every match).
+    ``candidates``: this user's processes as a listing the caller has just read, else read here."""
     if _pl.IS_WINDOWS:
         return [], []
     server_paths = _path_forms(repo_dir, "server.py")
@@ -377,7 +381,8 @@ def find_same_install_server_pids(
         # The exact-token proof cannot represent a whitespace path, so nothing
         # could ever be proven; the caller (reap) names this once per sweep.
         return [], []
-    candidates = _candidate_commands()
+    if candidates is None:
+        candidates = _candidate_commands()
     if candidates is None:
         # Enumeration itself failed: nothing was CHECKED, which is different from
         # nothing found. Raising (instead of returning empty) routes a MID-sweep
@@ -471,19 +476,9 @@ def reap_same_install_strays(
 ) -> List[int]:
     """Kill proven same-install strays; return the proven pids still alive after the last pass.
 
-    A non-empty return is the caller's signal that starting another generation would collide."""
+    A non-empty return is the caller's signal that starting another generation would collide. Without
+    /proc nothing is proven (``_is_launcher_managed``): one listing, its candidates named, no signal."""
     if _pl.IS_WINDOWS:
-        return []
-    if not _env_proof_available():
-        # ps -E mixes argv and environment into one column, so a KEY=value argv
-        # token reads as an assignment — argv must never authorize a kill. The
-        # field incident is a /proc platform; elsewhere the sweep is honest
-        # about doing nothing rather than killing on a spoofable proof.
-        log.warning(
-            "Same-install stray sweep is report-only on this host (%s): no byte-exact "
-            "environment source (/proc), and the ps fallback cannot distinguish an argv "
-            "token from a real assignment — no process was killed.", reason,
-        )
         return []
     server_paths = _path_forms(repo_dir, "server.py")
     data_dir_values = _path_forms(data_dir)
@@ -493,7 +488,8 @@ def reap_same_install_strays(
             "exact-token identity proof cannot represent — no process was checked.", reason,
         )
         return []
-    if _candidate_commands() is None:
+    listing = _candidate_commands()  # the first pass's own: each later pass reads again (a fork between passes)
+    if listing is None:
         log.warning(
             "Same-install stray sweep could not enumerate processes (%s) — nothing was checked, "
             "which is not a clean sweep.", reason,
@@ -505,7 +501,8 @@ def reap_same_install_strays(
     survivors: List[int] = []
     try:
         for attempt in range(REAP_PASSES):
-            proven, unproven = find_same_install_server_pids(repo_dir, data_dir, exclude_pids)
+            proven, unproven = find_same_install_server_pids(repo_dir, data_dir, exclude_pids, listing)
+            listing = None
             proven_seen.update(proven)
             # Accumulated across passes: a spared process that first appears on
             # pass 2 or 3 (a fork of an unproven direct run mid-sweep) must be
@@ -528,11 +525,11 @@ def reap_same_install_strays(
         log.warning("Same-install stray sweep aborted mid-work (%s)", reason, exc_info=True)
         survivors = sorted(proven_seen - killed)
     if unproven_seen:
-        log.warning(
-            "Sparing same-install server process(es) with no launcher proof (%s): %s — a "
-            "direct run of this checkout, or an environment that could not be read.",
-            reason, sorted(unproven_seen),
-        )
+        why = ("a direct run of this checkout, or an environment that could not be read" if _env_proof_available()
+               else "this host has no byte-exact environment source (/proc), and its ps fallback cannot tell an "
+               "argv token from a real assignment, so no process is killed here")
+        log.warning("Sparing same-install server process(es) with no launcher proof (%s): %s — %s.", reason,
+                    sorted(unproven_seen), why)
     if killed:
         log.info("Reaped same-install stray server process(es) (%s): %s", reason, sorted(killed))
     return sorted(survivors)

@@ -618,11 +618,13 @@ def test_child_with_empty_live_projection_leaves_no_stale_cap_markers(monkeypatc
 @pytest.mark.parametrize(("saved", "launch", "expected"), [
     (None, ("light", "light"), (("light", "environment"), ("light", "environment"))),
     (None, ("light", None), (("light", "environment"), ("full", "default"))),
-    (None, (None, None), (("full", "default"), ("full", "default"))),
+    (None, (None, None), (("light", "default"), ("full", "default"))),
+    ((None, None), (None, None), (("full", "default"), ("full", "legacy"))),
     (("full", "full"), ("light", "light"), (("full", "saved"), ("full", "saved"))),
     (("off", None), ("light", "light"), (("off", "saved"), ("off", "unknown"))),
     ((None, None), ("light", "light"), (("light", "environment"), ("full", "unknown"))),
-], ids=["forwarded-both", "forwarded-owner", "defaults", "explicit-full", "legacy-owner", "legacy-empty"])
+], ids=["forwarded-both", "forwarded-owner", "defaults", "keyless-file", "explicit-full", "legacy-owner",
+        "legacy-empty"])
 def test_settings_supervisor_rows_match_real_task_admission(isolated_settings, monkeypatch, saved, launch, expected):
     import os
 

@@ -128,10 +128,75 @@ def test_unreachable_foreign_or_stopped_daemon_changes_nothing(planned, monkeypa
         raise ClaudexorUnavailable("daemon_unreachable", "fixture: nothing answers", status_code=503)
 
     monkeypatch.setattr(owned, "read_owned_gateway", refused)
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(pin=PIN))  # this process's
     with caplog.at_level(logging.INFO):
         server_restart._stop_owned_daemon_for_new_pin()
     assert planned.calls == []
     assert "keeps the owned Claudexor daemon" in caplog.text and "nothing answers" in caplog.text
+
+
+@pytest.mark.parametrize("current,said", [("3.11.0", True), ("3.10.0", False), ("3.9.0", False)],
+                         ids=["next pin lower", "same pin", "next pin higher"])
+def test_an_engine_that_cannot_be_asked_is_said_from_the_pins_alone(planned, monkeypatch, caplog, current, said):
+    """Item 28b: nothing answers, so the floor cannot be checked; the log says what the pins show when the next
+    generation pins lower than this process does, never a version it did not read; the handoff is unchanged."""
+    def refused():
+        raise ClaudexorUnavailable("daemon_unreachable", "fixture: nothing answers", status_code=503)
+
+    monkeypatch.setattr(owned, "read_owned_gateway", refused)
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager",
+                        lambda: SimpleNamespace(pin=SimpleNamespace(version=current, build_sha="e" * 40)))
+    with caplog.at_level(logging.INFO):
+        server_restart._stop_owned_daemon_for_new_pin()
+    assert planned.calls == [] and "comparison is unavailable" in caplog.text
+    assert (f"Planned restart: Current code pins {current}. The next generation pins 3.10.0. The engine's data minimum "
+            f"could not be checked. If {current} has opened this data, 3.10.0 cannot start with it." in caplog.text) is said
+    assert ("Planned restart: " in caplog.text) is said
+
+
+def test_an_older_policy_module_on_disk_skips_neither_the_remote_check_nor_the_stop(planned, monkeypatch, caplog):
+    """A restore lands an older checkout before its restart, so a first import inside this teardown would read that
+    tree's ``engine_pin_policy``, which has no ``engine_pin_lines`` (real 6.6.3 target dacd9ebe8). The teardown binds
+    its modules at ``server_restart``'s import, so the connected-computer check and the forward stop still run; and a
+    failure while wording the log decides nothing either."""
+    import sys
+    import types
+
+    from ouroboros import engine_pin_policy, remote_engines
+
+    older = types.ModuleType("ouroboros.engine_pin_policy")
+    older.engine_pin_transition = engine_pin_policy.engine_pin_transition  # the older tree holds only the rule
+    monkeypatch.setitem(sys.modules, "ouroboros.engine_pin_policy", older)
+    checked = []
+    monkeypatch.setattr(remote_engines, "check_next_generation", lambda: checked.append("remote"))
+    monkeypatch.setattr(planned.manager, "stop_outcome", lambda: planned.calls.append("daemon_stop") or "stopped")
+    planned.serving("3.9.8", "b" * 40)  # a forward pin: the stop is owed
+    server_restart._stop_owned_daemon_for_new_pin()
+    assert checked == ["remote"] and planned.calls == ["daemon_stop"]
+
+    def unworded(*_a, **_k):
+        raise RuntimeError("fixture: the wording failed")
+
+    monkeypatch.setattr(engine_pin_policy, "engine_pin_lines", unworded)
+    with caplog.at_level(logging.WARNING):
+        server_restart._stop_owned_daemon_for_new_pin()
+    assert checked == ["remote", "remote"] and planned.calls == ["daemon_stop", "daemon_stop"]
+    assert "could not word the engine pin; its decision stands" in caplog.text
+    planned.serving("4.3.0", "b" * 40)  # a lower pin under a failing wording: still kept, never stopped
+    server_restart._stop_owned_daemon_for_new_pin()
+    assert planned.calls == ["daemon_stop", "daemon_stop"]
+
+
+def test_a_kept_newer_engine_is_logged_and_never_messaged_to_the_owner(planned, monkeypatch, caplog):
+    """docs/development/07-managed-update-rule.md: after-update facts reach panel and mind; the host never messages
+    the owner. The kept engine is the log's line here; Accounts carries it."""
+    import supervisor.message_bus as bus
+
+    monkeypatch.setattr(bus, "send_with_budget", lambda *_a, **_k: pytest.fail("no Main message from the restart seam"))
+    planned.serving("4.3.0", "b" * 40)
+    with caplog.at_level(logging.WARNING):
+        server_restart._stop_owned_daemon_for_new_pin()
+    assert planned.calls == [] and "3.10.0 cannot start with the data 4.3.0 used" in caplog.text
 
 
 @pytest.mark.parametrize("pin", [
@@ -143,6 +208,7 @@ def test_unpublished_or_unreadable_pin_changes_nothing(planned, monkeypatch, pin
     monkeypatch.setattr(claudexor_runtime, "load_runtime_pin", pin)
     monkeypatch.setattr(owned, "read_owned_gateway",
                         lambda: pytest.fail("no pin to compare against: the daemon is not even read"))
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: pytest.fail("no next pin: nothing to compare"))
     server_restart._stop_owned_daemon_for_new_pin()
     assert planned.calls == []
 
@@ -196,8 +262,10 @@ def test_newer_release_survives_lower_checkout_pin(planned, caplog, version):
     with caplog.at_level(logging.WARNING):
         server_restart._stop_owned_daemon_for_new_pin()
     assert planned.calls == [] and gateway.closed
-    assert "keeps newer owned Claudexor" in caplog.text
-    assert "cold start still requires a compatible pin" in caplog.text
+    # The log says it in Restore's words: both versions, what stops the kept engine, the way out (engine_pin_lines).
+    assert f"Planned restart: Claudexor {version} is serving now. The next generation pins the older 3.10.0" in caplog.text
+    assert f"3.10.0 cannot start with the data {version} used" in caplog.text
+    assert f"an update to a version that pins {version} or newer" in caplog.text
 
 
 def test_switch_downgrade_keeps_newer_engine(planned, monkeypatch, tmp_path):
@@ -270,7 +338,7 @@ def test_owner_rollback_and_update_doors_keep_the_newer_engine(planned, monkeypa
     assert flags.owner.is_set() and flags.requested.is_set()
     with caplog.at_level(logging.WARNING):
         server_restart._stop_owned_daemon_for_new_pin()
-    assert planned.calls == [] and "keeps newer owned Claudexor 4.3.0" in caplog.text
+    assert planned.calls == [] and "Claudexor 4.3.0 is serving now" in caplog.text
 
 
 @pytest.mark.parametrize("serving,stops", [("4.3.0", []), ("3.9.8", ["daemon_stop"])],

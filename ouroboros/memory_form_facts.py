@@ -391,18 +391,21 @@ def form_counts(snapshot, level):
     return cache[level.addressed]
 
 
-FORM_BINS = {"retold": "my telling", "host": "host facts", "emergency": "emergency without my telling",
-             "window": "Window emergency over unread words"}  # the floor note's words for ``form_counts``' kinds
+# The floor note's words for its bins of reduced forms (``memory_floor.floor_forms``): first the forms a child's parent
+# sent, then ``form_counts``' kinds.
+FORM_BINS = {"sent": "sent by my parent", "retold": "my telling", "host": "host facts",
+             "emergency": "emergency without my telling", "window": "Window emergency over unread words"}
 
 
 def form_fact(fact):
     return f"{fact['lines']} lines/{fact['sources']} sources"
 
 
-def forms_text(forms, kinds=("retold", "host", "emergency")):
-    """``form_counts`` in the floor note's words: each kind's bin, then its labels' lines and sources, or none."""
+def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
+    """Reduced forms as the floor note counts them (``memory_floor.floor_forms``) in its words: each kind's bin, then its
+    labels' lines and sources, or none; the bin of the forms a child's parent sent only where it sent some."""
     return "; ".join(FORM_BINS[kind] + ": " + (", ".join(f"{label}: {form_fact(fact)}" for label, fact in forms.get(
-        kind, {}).items()) or "none") for kind in kinds)
+        kind, {}).items()) or "none") for kind in kinds if kind != "sent" or forms.get(kind))
 
 
 def _conversation_sources(snapshot):

@@ -466,3 +466,40 @@ def test_continuation_copy_follows_an_available_continuation_door(tmp_path, monk
     retained = door != 'ended_task' and window not in ('spent', 'recovered_spent')
     assert result['released'] == (0 if retained else 1)
     assert area.exists() is retained
+
+
+def test_an_expired_local_git_seat_whose_capture_failed_is_captured_and_released(tmp_path, monkeypatch):
+    import subprocess
+
+    from ouroboros import owner_keep, remote_workspace, task_source_store as tss, workspace_residual_seat as wrs
+
+    repo, root = tmp_path / "author", tmp_path / "data"
+    repo.mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    (repo / "f.txt").write_bytes(b"v0\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, capture_output=True)
+    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    local, kept = _seat(root, source, "op-local"), _seat(root, source, "op-kept", task="task-kept")
+    remote = Path(rc.prepare_seat_area(root, TASK, "op-remote", source, remote=True))
+    _work(remote)
+    _custody(monkeypatch, settled=[local, kept, remote])
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    monkeypatch.setattr(remote_workspace, "mirror_seat_result", _boom)  # the remote seat's return failed
+    monkeypatch.setattr(owner_keep, "is_kept", lambda _root, task_id: task_id == "task-kept")
+    prepared, real = [], wrs.prepare_review_seat_release
+    monkeypatch.setattr(wrs, "prepare_review_seat_release", lambda *a, **k: (prepared.append(a[2]), real(*a, **k))[1])
+
+    rp.prune_review_checkouts(root, set(), retention_days=7)  # inside the retention window every seat stays
+    assert local.is_dir() and kept.is_dir() and remote.is_dir() and not prepared
+    assert rc._receipt(root, TASK, "op-local")["status"] == "capture_failed"
+
+    rp.prune_review_checkouts(root, set(), retention_days=7, now=time.time() + LATER)
+    assert prepared == [local] and not local.exists()
+    assert rc._receipt(root, TASK, "op-local")["auto_captured"] is True
+    rows = [r["path"] for r in tss.list_sources(root, TASK, category="workspace_residual")]
+    assert any(tss.get_source_bytes(root, TASK, r) == EDIT for r in rows if "/blobs/" in r)
+    assert kept.is_dir()  # the owner's Keep
+    assert remote.is_dir() and rc._receipt(root, TASK, "op-remote")["status"] == "capture_failed"
+    assert rp.seat_capture_owed(root, type("Row", (), {"execution_root": str(remote)})())

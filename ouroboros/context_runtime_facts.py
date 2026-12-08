@@ -15,6 +15,7 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
@@ -541,13 +542,18 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
             fact["growth_flag"] = count["growth_flag"]  # either count had unreadable items: the growth is qualified
     if removers:
         fact["removers"] = removers
+    with contextlib.suppress(Exception):
+        from ouroboros.task_source_store import read_write_amp
+
+        if write_amp := read_write_amp(data_root):
+            fact["write_amplification"] = write_amp
     return fact or None
 
 
 # The body's own facts: bounds here are transport and memory limits, never judgments. Each item is one
 # short line of text (the Runtime section is indented JSON), kept small for small context windows: clocks
 # are UTC HH:MM of observed_at's day (MM-DD HH:MM on another day), and no phrase carries a verdict.
-_SUPERVISOR_TAIL_BYTES = 256_000  # the same bounded tail the health block reads
+_SUPERVISOR_TAIL_BYTES = 256_000  # the supervisor journal's bounded tail the body facts read
 _OWNER_TURNS_SHOWN = 2  # receipts rendered per context; the ring keeps 100 and the journal every one
 _STALL_ENDS = {"direct_turn_stall": "direct_turn_stall_end", "host_duty_stall": "host_duty_stall_end",
                "supervisor_loop_stall": "supervisor_loop_stall_end"}
@@ -590,8 +596,8 @@ def _supervisor_tail(root: pathlib.Path) -> Dict[str, Any]:
     """One pass over the journal's bounded tail: the newest boot and ``supervisor_load`` rows, the newest
     ``direct_turn`` receipts (a pooled worker has no ring), stall onsets whose end is not in the window
     (an onset's ``_end`` row with the same identity closes it; a closed episode's ``top_frames`` is kept
-    by execution for the receipts). The tail is the one the health block reads, memoized on the file's
-    identity (``jsonl_tail.cached_tail_objects``): one read per context build serves both. An
+    by execution for the receipts). The tail is memoized on the file's identity
+    (``jsonl_tail.cached_tail_objects``): the body fact and the load fact share one read per context build. An
     unreadable or absent journal is no fact: empty, never an error. The newest route-health row is not
     read here: its own file keeps it past this tail (``claudexor_exit_facts.latest_route_health``)."""
     from ouroboros.jsonl_tail import cached_tail_objects

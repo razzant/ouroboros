@@ -17,7 +17,9 @@ Main hears once which calls moved to its local model. The limit of requests at o
 became the owner's own number: an install whose document still shows the 3 earlier releases saved by
 themselves hears once that it now reads as not set. A role nobody set no longer takes an API key's defaults
 beside a subscription Main: an install whose Light or Fallback models ran on a key that way hears once where they
-run now. (Which reviewers run is no longer a notice
+run now. An install without a settings file runs the work its owner gives it on Outgoing (owner, 7 Dec 2026), and an
+older one whose level no variable and no deployment floor holds hears once that it moved there (owner, 8 Dec 2026).
+(Which reviewers run is no longer a notice
 of this module: the review lanes became rows of the subagent catalog, and the
 migration's own one-time report — ``server_maintenance._startup_review_pool_notice``
 — says which rows run now.)
@@ -57,11 +59,17 @@ LIGHT_LOCAL_NOTICE_KEY = "light_local_box_notified"
 MODEL_CAP_NOTICE_KEY = "model_cap_notified"
 SUBAGENT_CAP_NOTICE_KEY = "subagent_cap_notified"
 SUBSCRIPTION_ROLES_NOTICE_KEY = "subscription_roles_notified"
-BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY)
+PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY = "processing_preference_retired_notified"
+PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY = "processing_preference_retired_headless_logged"
+FILELESS_COVERAGE_NOTICE_KEY = "fileless_coverage_notified"
+BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY,
+                            FILELESS_COVERAGE_NOTICE_KEY)
 JUDGED_BY_FACTS_NOTICE_KEYS = (OPTIONAL_BOUNDS_NOTICE_KEY, REVIEW_ENFORCEMENT_NOTICE_KEY, MODEL_CAP_NOTICE_KEY,
-                               SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY)
+                               SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY,
+                               PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY)
 _CALL_CEILING_KEY = "OUROBOROS_PER_CALL_TIMEOUT_CEILING_SEC"
 _REVIEW_ENFORCEMENT_KEY = "OUROBOROS_REVIEW_ENFORCEMENT"
+_PROCESSING_PREFERENCE_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
 # The old dialogue writer's retelling; its cursor file alone holds no retelling to tell about.
 _LEGACY_MEMORY_FILES = ("dialogue_blocks.json", "dialogue_summary.md")
 _NOT_PIECES = frozenset({"gap", "cursor_gap"})
@@ -171,6 +179,109 @@ def review_enforcement_notice(document: Optional[Mapping[str, Any]], environ: Ma
             "message and the Update window name it.")
 
 
+def processing_preference_retired_notice(
+    document: Optional[Mapping[str, Any]],
+    settings: Mapping[str, Any],
+    environ: Mapping[str, str],
+) -> str:
+    """One-time owner notice that global ``OUROBOROS_PROCESSING_PREFERENCE`` is retired.
+
+    Silent unless the raw settings document or launch environment carries a valid non-empty tier.
+    """
+    from ouroboros.model_slots import (
+        MODEL_PROCESSING_PREFERENCES_KEY, ROLE_FOLLOWS, _effective_slot_view, _follow_chain, _role_breaks_follow,
+        model_role_option, normalize_model_role_options, normalize_processing_preference, resolve_processing_preference,
+    )
+
+    tier_words = {"standard": "Standard", "fast": "Fast", "economy": "Flex"}
+    role_names = {"main": "Main", "light": "Light", "vision": "Vision",
+                  "consciousness": "Consciousness", "safety": "Safety", "websearch": "Web search"}
+    saved_raw = document.get(_PROCESSING_PREFERENCE_KEY) if isinstance(document, Mapping) else None
+    saved = ""
+    if saved_raw is not None:
+        try:
+            saved = normalize_processing_preference(saved_raw)
+        except ValueError:
+            saved = ""
+    if saved:
+        label = tier_words.get(saved, saved)
+        raw_prefs: Dict[str, Any] = {}
+        try:
+            raw_prefs = normalize_model_role_options(
+                MODEL_PROCESSING_PREFERENCES_KEY,
+                (document or {}).get(MODEL_PROCESSING_PREFERENCES_KEY),
+            )[0]
+        except ValueError:
+            raw_prefs = {}
+        # Judge which roles break follow on the same proposed-slot view the runtime routes with.
+        eff = _effective_slot_view(document or {})
+        eff.update(dict(settings or {}))
+        kept: List[str] = []
+        follow_main_ordinary: List[str] = []
+        safety_follows: str = ""
+        if not raw_prefs.get("main"):
+            kept.append("Main")
+        for role in (*ROLE_FOLLOWS, "websearch"):
+            if _role_breaks_follow(role, settings=eff):
+                if not raw_prefs.get(role):
+                    kept.append(role_names[role])
+            elif role in ROLE_FOLLOWS and not raw_prefs.get(role):
+                chain = _follow_chain(role, settings=eff)
+                if role == "safety" and "main" not in chain:
+                    try:
+                        safety_tier = resolve_processing_preference("safety", settings=eff)
+                    except ValueError:
+                        safety_tier = ""
+                    safety_label = tier_words.get(safety_tier, "Ultrafast" if safety_tier == "ultrafast" else "Route default")
+                    safety_follows = f"Safety follows Light ({safety_label})"
+                else:
+                    follow_main_ordinary.append(role_names[role])
+        main_chat_kept = bool(
+            str((document or {}).get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip()
+            and not str((document or {}).get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()
+        )
+        if main_chat_kept:
+            kept.append("Main Chat")
+        try:
+            main_tier = str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=eff) or "")
+        except ValueError:
+            main_tier = ""
+        main_label = tier_words.get(main_tier, "Ultrafast" if main_tier == "ultrafast" else "Route default")
+        clauses = []
+        if kept:
+            clauses.append(f"{', '.join(kept)} kept {label}")
+        if follow_main_ordinary:
+            if main_tier == "ultrafast":
+                non_safety = [r for r in follow_main_ordinary if r != "Safety"]
+                if non_safety:
+                    clauses.append(f"{', '.join(non_safety)} follow Main at Route default (Ultrafast is not inherited)")
+                if "Safety" in follow_main_ordinary:
+                    clauses.append("Safety follows Main (Ultrafast)")
+            else:
+                clauses.append(f"{', '.join(follow_main_ordinary)} now follow Main ({main_label})")
+        if safety_follows:
+            clauses.append(safety_follows)
+        detail = "; ".join(clauses) if clauses else f"Main's tier ({main_label}) now drives roles that follow Main"
+        chat_hint = " Choose Default in Main Chat if you want it to follow Main." if main_chat_kept else ""
+        return (f"⚙️ Global Processing ({label}) is retired. {detail}.{chat_hint} "
+                "Existing active concrete Project rooms kept their prior tier, while Web search on Auto, Fallback "
+                "models, and Subagents without their own tier keep their caller's or route default. "
+                "Adjust per-role tiers in Settings → Models.")
+    env_raw = environ.get(_PROCESSING_PREFERENCE_KEY)
+    env_val = ""
+    if env_raw is not None:
+        try:
+            env_val = normalize_processing_preference(env_raw)
+        except ValueError:
+            env_val = ""
+    if not env_val:
+        return ""
+    label = tier_words.get(env_val, env_val)
+    return (f"⚙️ Environment variable {_PROCESSING_PREFERENCE_KEY}={env_val} ({label}) is retired. "
+            "Roles following Main now inherit Main's tier first; the environment variable remains active only as a "
+            "fallback for independent routes until you configure OUROBOROS_MODEL_PROCESSING_PREFERENCES.")
+
+
 def light_local_notice(settings: Mapping[str, Any]) -> str:
     """The owner-facing sentences that an empty Light model now follows its local box for every call (owner,
     2026-11-15), owed once to an install this moves: a cloud Main, an empty Light and its box ticked. Before, only
@@ -247,6 +358,21 @@ def subscription_roles_notice(document: Optional[Mapping[str, Any]], settings: M
             + "; ".join(moved) + ". To put a role on a key again, choose its model in Settings › Models.") if moved else ""
 
 
+def fileless_coverage_notice(document: Optional[Mapping[str, Any]], environ: Mapping[str, str]) -> str:
+    """The line owed once to an older install moved to Outgoing (``light``; owner, 7 and 8 Dec 2026): no settings
+    document (``None``), no ``OUROBOROS_SAFETY_MODE`` in ``environ`` (an empty one is none) and no deployment floor
+    refusing ``light``. One whose owner chat is not bound at a start hears it at the first start that finds one bound;
+    a save that creates the file before that start leaves it untold, on ``light``."""
+    from ouroboros.deployment_policy import choice_refusal
+
+    if document is not None or environ.get("OUROBOROS_SAFETY_MODE") or choice_refusal("OUROBOROS_SAFETY_MODE", "light"):
+        return ""
+    return ("🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: the Safety "
+            "Supervisor reads outgoing actions first, but no longer the selected commands and edits it read on "
+            "+ Commands. This install has no settings file, so the work you give it now runs that way. To go back, "
+            "choose + Commands for “Work you gave it” in Settings › Permissions and checks.")
+
+
 def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
     """The owner-facing sentence that a saved 3 in "Requests at once per model" reads as not set (owner 13.11, 6A).
 
@@ -264,7 +390,9 @@ def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[st
         return ""
     return ('⚙️ "Requests at once per model" held 3 on this install, the number earlier versions saved by themselves. '
             "It now reads as not set: Ouroboros no longer limits API models (the provider's own limits still apply), "
-            "and the built-in local model takes one request at a time. If 3 was your choice, enter it again in Settings → Models → More.")
+            "and the built-in local model and your own server, once it has said it is a local engine and the app "
+            "reaches it directly, take one request at a time. If 3 was your choice, enter it again in Settings → "
+            "Models → More.")
 
 
 def subagent_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
@@ -369,11 +497,22 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             # Display-only backup values never authorize delivery. The Light rule is judged at the first start of
             # this version: an upgraded install with no owner to tell yet (a first state is born with it marked) ran
             # no work under the old rule, so it is marked now and a box it has or gets is never told as news.
+            headless_logged = False
+            if (not state.get(PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY)
+                    and not state.get(PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY)):
+                headless_text = processing_preference_retired_notice(_raw_settings_document(), settings or {}, os.environ)
+                if headless_text:
+                    log.info("%s", headless_text)
+                    headless_logged = True
+
             def judged(st: dict) -> None:  # the subscription roles' rule too: judged at the same first start
                 for marker in (LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY):
                     st.setdefault(marker, utc_now_iso())
+                if headless_logged:
+                    st.setdefault(PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY, utc_now_iso())
 
-            if known and not (state.get(LIGHT_LOCAL_NOTICE_KEY) and state.get(SUBSCRIPTION_ROLES_NOTICE_KEY)):
+            if known and (headless_logged
+                          or not (state.get(LIGHT_LOCAL_NOTICE_KEY) and state.get(SUBSCRIPTION_ROLES_NOTICE_KEY))):
                 update_state(judged)  # an unconfirmed state (a recovery, a stale read) leaves them owed
             return
         owner_chat = int(owner_chat)
@@ -390,6 +529,10 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             text = review_enforcement_notice(_raw_settings_document(), os.environ)
             if text:
                 owed.append((REVIEW_ENFORCEMENT_NOTICE_KEY, text, "review_enforcement_notice"))
+        if not state.get(PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY):
+            text = processing_preference_retired_notice(_raw_settings_document(), settings or {}, os.environ)
+            if text:
+                owed.append((PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY, text, "processing_preference_retired_notice"))
         if not state.get(MODEL_CAP_NOTICE_KEY):
             text = model_cap_notice(_raw_settings_document(), settings or {})
             if text:
@@ -398,6 +541,10 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             text = subagent_cap_notice(_raw_settings_document(), settings or {})
             if text:
                 owed.append((SUBAGENT_CAP_NOTICE_KEY, text, "subagent_cap_notice"))
+        if not state.get(FILELESS_COVERAGE_NOTICE_KEY):
+            text = fileless_coverage_notice(_raw_settings_document(), os.environ)
+            if text:
+                owed.append((FILELESS_COVERAGE_NOTICE_KEY, text, "fileless_coverage_notice"))
         if not state.get(LEGACY_MEMORY_NOTICE_KEY) and message_bus.DATA_DIR:
             try:
                 text = legacy_memory_notice(legacy_memory_facts(message_bus.DATA_DIR))

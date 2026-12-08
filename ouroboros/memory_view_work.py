@@ -89,11 +89,12 @@ def has_program_history(snapshot):
                for word in room.get("lane1", room.get("words", ())))
 
 
-def model_room(snapshot, level, *, floor_note="", opening_address="", observe=None, witness=None):
+def model_room(snapshot, level, *, floor_note="", opening_address="", observe=None, witness=None, pages=None):
     """Draw the selected room forms, carrying declared program bodies beside the system view as data.
 
     The form renderer still decides what is whole, reduced or only addressed. The current incoming note already
     has its own data row. Neither changing modes nor re-reading an ordinary later chat changes the source.
+    ``pages``: where the system part's closed pages of the record end (``memory_view.render_room``).
     """
     from ouroboros.memory_view import render_room
 
@@ -120,7 +121,7 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
                     out = []
         return witness(out, kind, sources, form, room_id) if witness is not None else out
 
-    system = render_room(snapshot, level, floor_note=floor_note, observe=observe, part=part)
+    system = render_room(snapshot, level, floor_note=floor_note, observe=observe, part=part, pages=pages)
     return system, "\n".join((PROGRAM_HISTORY_HEAD, *data.values())) if data else ""
 
 

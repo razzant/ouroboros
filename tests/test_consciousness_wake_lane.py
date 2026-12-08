@@ -216,9 +216,11 @@ def test_the_carrier_binds_the_observation_before_the_turn_runs_and_keeps_the_co
     assert bound["accepted_boundary"]["task_id"] == task_id  # the clock reads it from the terminal (consciousness._settle_wake)
     # The source outlives the wake and is readable by the published digest; a later wake
     # uses the runtime_data handle (``consolidator.retain_memory_source``), no new root.
+    from tests._source_store_helpers import read_retained_source_bytes
+
     raw = read_actor_source_bytes(tmp_path, task_id, {**bound["source"], "root": "artifact_store"})
     assert bound["source"]["read"]["arguments"]["root"] == "runtime_data"
-    assert (tmp_path / bound["source"]["read"]["arguments"]["path"]).read_bytes() == raw
+    assert read_retained_source_bytes(tmp_path, task_id, bound["source"]) == raw
     rows = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
     assert rows[0]["kind"] == "wake_observation" and rows[1]["kind"] == "owner_message"
     assert rows[1]["chat_offset"] == 0 and "owner words" in rows[1]["line"]
@@ -264,8 +266,10 @@ def test_the_bound_source_survives_handoff_and_cleanup_for_a_read_file_consumer(
     settled: list = []
     _settle(task_id, SimpleNamespace(_wake_finished=lambda tid, ok, **kw: settled.append(ok)))
     assert settled == [True] and task_id not in workers.RUNNING and spare.busy_task_id is None  # the turn's row is gone
+    from tests._source_store_helpers import read_retained_source_bytes
+
     bound = seen["task"]["metadata"][wake.WAKE_OBSERVATION_KEY]
-    event_line = (tmp_path / bound["source"]["read"]["arguments"]["path"]).read_text(encoding="utf-8").splitlines()[1]
+    event_line = read_retained_source_bytes(tmp_path, task_id, bound["source"]).decode("utf-8").splitlines()[1]
     assert event_line in seen["during"]
     assert seen["parked"]["metadata"][wake.WAKE_OBSERVATION_KEY] == bound  # a parked wake resumes with it
     durable = load_task_result(tmp_path, task_id)["metadata"][wake.WAKE_OBSERVATION_KEY]

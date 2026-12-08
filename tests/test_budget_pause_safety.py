@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx, _parked, _supervisor_ctx
-from tests.test_budget_pause_holds import _fenced_member, _idle_worker, _source_file
+from tests._source_store_helpers import corrupt_retained_source, delete_retained_source
+from tests.test_budget_pause_holds import _fenced_member, _idle_worker
 
 
 
@@ -324,11 +325,10 @@ def test_invalid_fences_retain_exact_source_locators(tmp_path, monkeypatch, fenc
 
     queue, _, workers = _install_queue(tmp_path, monkeypatch)
     task, row = _parked(tmp_path, monkeypatch, task_id="saved")
-    source = _source_file(tmp_path, "saved", row)
     if source_state == "missing":
-        source.unlink()
+        delete_retained_source(tmp_path, "saved", row["source_ref"])
     elif source_state == "corrupt":
-        source.write_text("broken checkpoint")
+        corrupt_retained_source(tmp_path, "saved", row["source_ref"], b"broken checkpoint")
     queue.persist_queue_snapshot(reason="test")
     snapshot = json.loads(queue.QUEUE_SNAPSHOT_PATH.read_text())
     for field, name in (("budget_root_fences", "budget"), ("acceptance_fences", "acceptance")):

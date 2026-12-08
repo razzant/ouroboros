@@ -506,6 +506,41 @@ def test_a_crash_successor_adopting_what_another_reader_bound_names_its_recorded
     custody._CUSTODY.clear()
 
 
+_ACCEPTED_LEAF = (
+    "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise it by, and "
+    "delegate_wait reads its state. The leaf has its assignment and its workspace to read for itself. What it "
+    "reports is evidence to check. Waiting is your decision: call delegate_wait when you want its facts; a round you "
+    "take while it works re-reads your whole view, at the size your round facts state where measured, and auxiliary "
+    "children stay yours to schedule. Never rebuild its work. Replay an unresolved start with retry_of; an explicit "
+    "selector and new prompt create an independent run. Every captured result still needs your disposition.")
+_ACCEPTED_RECEIPTS = {  # the leaf the host started for a nanny, and a run a crash successor adopted with no end known
+    "fresh_start": {"status": "configured_session_started", "startup": {"status": "started", "run_id": "run-1"}},
+    "adopted_run": {"status": "configured_session_started", "run_id": "run-1",
+                    "recovery": {"status": "adopted", "run_id": "run-1", "liveness": "unobserved"}},
+}
+
+
+@pytest.mark.parametrize("shape", list(_ACCEPTED_RECEIPTS))
+def test_an_accepted_leafs_first_note_states_facts_and_leaves_the_wait_to_the_nanny(tmp_path, shape):
+    """The note a nanny's first round reads beside the receipt of the leaf the host started for it (or of a run a
+    crash successor adopted with no end known) states facts and leaves when to wait to the nanny: the leaf has its
+    assignment and its workspace to read for itself, its report is evidence to check, a round taken while it works
+    re-reads the whole view at the size the round facts record, and auxiliary children stay the nanny's to schedule.
+    It no longer asks the nanny to prepare its verification beside the running leaf (owner, 8 Dec 2026)."""
+    from ouroboros import subagent_bootstrap
+
+    raw = json.dumps(_ACCEPTED_RECEIPTS[shape], ensure_ascii=False, indent=2)
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, raw)
+    [row] = messages
+    head = f"[CONFIGURED SESSION STARTUP / WAKE RECEIPT]\n{raw}\n"
+    assert row["content"].startswith(head), row
+    guidance = row["content"][len(head):]
+    assert guidance == _ACCEPTED_LEAF, guidance
+    assert "parallel judgment" not in guidance and "prepare how you will verify" not in guidance, guidance
+
+
 @pytest.mark.parametrize("shape, held", [
     ("started", "running"), ("started", "succeeded"), ("wake", "succeeded"), ("started", "collected"),
     ("holders", "succeeded"), ("unobserved", "running")])

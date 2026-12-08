@@ -266,6 +266,8 @@ class OwnerChatModelResponse(TypedDict):
     model_choice: ChatModelChoice
     previous_model_choice: ChatModelChoice
     choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
+    processing_choice: NotRequired[ProcessingTier]
+    processing_choice_copied: NotRequired[bool]
 
 
 class ConfirmedChatUltrafast(TypedDict):
@@ -314,7 +316,8 @@ class WorkReason(TypedDict):
 
 class QueuedBehind(TypedDict):
     """The work a ``queued`` reason stands behind (``work_status.queued_reason``): its tree's id, the ``lane``
-    (``project`` or ``folder``, the latter with its ``folder`` path) and that work's ``name`` as the list shows it."""
+    (``folder``, with its ``folder`` path; an older wait may carry none) and that work's ``name`` as the list shows
+    it."""
 
     task_id: str
     lane: str
@@ -332,12 +335,12 @@ class PauseAuthor(TypedDict):
 
 
 class SleepWake(TypedDict):
-    """One clause of what a ``sleeping`` reason waits for (``work_status.sleep_wake``): a ``kind`` of its own selection,
+    """One clause of what a ``sleeping`` reason waits for (``model_sleep.sleep_wake``): a ``kind`` of its own selection,
     with a task's census ``name``, a ``count`` or the chosen instant ``at`` (said in the viewer's clock). A reason's
     clauses are joined by "or", its time last."""
 
-    kind: str  # task | task_or_writes | tasks | all_tasks | runs | service | reviewer | sender | mail | time
-    name: NotRequired[str]  # a chosen task's or sender's work name, as the census holds it.
+    kind: str  # task_or_writes | tasks_or_writes | task | tasks | all_tasks | runs | service | reviewer | mail | time
+    name: NotRequired[str]  # a named task's work name, as the census holds it.
     count: NotRequired[int]
     at: NotRequired[str]
 
@@ -468,9 +471,10 @@ class Work(WorkLeadFields):
     client_message_id: NotRequired[str]
     place_turn: NotRequired[bool]  # a correspondent's Presence turn: Telegram's owner list leaves it out
     convertible_to_project: NotRequired[bool]  # server truth for Main's 1-click Turn into project & row menu
-    unbound_start: NotRequired[bool]  # an accepted delegate start no engine run answers yet: its Stop is a request
-    # taken against the recorded request and the tree, never against a remote run handle; the remote start's true
-    # fate stays unknown until a stop is confirmed (#3428; ``task_control_menu.js``). Said only when true.
+    unbound_start: NotRequired[bool]  # a work listed for another reason also holds an accepted delegate start no
+    # engine run answers yet: its Stop does not reach that start. The sweep asks the engine to cancel a run it later
+    # binds to it when its starter was cancelled, else that run holds again what accepted it or is listed with Stop
+    # (#3428). Said only when true.
 
 
 class RoomStatus(TypedDict):

@@ -1500,13 +1500,13 @@ def prune_orphans(
 
     A plain copy missing or past retention goes only with proof its task is over: its record is terminal, ``live(task_id)``
     (the supervisor's probe: True live, False proven not live, None unknown) answers False, no lineage process lives, and
-    its unique work is proven saved (``copy_capture_proof``). Without a probe or with an unknown answer, age alone deletes
+    its unique work is proven saved (``workspace_residual``). Without a probe or with an unknown answer, age alone deletes
     nothing. ``only`` restricts the pass to those task ids (the free action's previewed rows), leaving every other copy
     untouched. ``only_rows`` (path -> the record previewed) names exact objects: one whose record changed stays.
     Each decision is rechecked under that copy's record lock; a checkout that survives removal keeps its first failure
     stamp and pin; a new process or directory identity retries it. ``reasons``, when given, receives by copy path the typed
     answer a kept copy got from this pass (a body verdict's reason, a busy or unreadable record, the keep gate's refusal);
-    a proof that no longer holds or a remembered keep (``kept_as_before``) names none: the caller reads that fresh.
+    a proof that no longer holds names none: the caller reads that fresh.
     """
     reasons = {} if reasons is None else reasons
     retention = retention_days if retention_days is not None else get_gc_retention_days()
@@ -1527,7 +1527,7 @@ def prune_orphans(
     # Candidate evidence comes without any lock; each decision is rechecked under that copy's own lock.
     from functools import cache, partial
     from ouroboros import body_candidate
-    from ouroboros.copy_capture_proof import kept_as_before, plain_copy_branch
+    from ouroboros.workspace_residual import plain_copy_branch
     from ouroboros.tools.kept_service_outputs import owed_declarations
     owed = cache(partial(owed_declarations, _data_dir(data_dir)))  # the verdicts' one read of the debts, by the first needing it
     verdicts: Dict[str, Dict[str, Any]] = {}
@@ -1561,8 +1561,8 @@ def prune_orphans(
                         continue
                 else:
                     path_exists = bool(entry.get("path")) and work_domain.exists(Path(entry["path"]))
-                    if path_exists and (float(entry.get("created_at") or 0) >= cutoff or kept_as_before(entry, data_dir)):
-                        continue  # the retention term's wait, or a keep this process proved that still stands: no hold
+                    if path_exists and float(entry.get("created_at") or 0) >= cutoff:
+                        continue  # the retention term's wait: no hold
                     if not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
                         reasons[path] = "not_proven_over"
                         continue

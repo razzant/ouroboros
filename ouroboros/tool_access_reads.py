@@ -173,7 +173,7 @@ def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     # user_files even when no finite root contains the address. Its existing
     # resolver decides that reach, including refusals for ordinary parents.
     binding = _access().build_resolved_resource_binding(
-        ctx, root=root or "user_files", operation="read", path=folder)
+        ctx, root=root or "user_files", operation="read", path=folder, allow_virtual=False)
     return str(binding.target_path)
 
 

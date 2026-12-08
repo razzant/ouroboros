@@ -292,7 +292,6 @@ def test_closure_carried_findings_and_unknown_extension_are_accounted_for(harnes
 
 
 def test_ordinary_note_discloses_full_decisions_and_lost_selection_restores_them(harness):
-    from ouroboros.artifacts import task_artifact_dir_path
     ctx = first_plan(harness)
     sub = harness.install({})
     after, receipt, _ = _apply(ctx, _capture(ctx))
@@ -307,8 +306,10 @@ def test_ordinary_note_discloses_full_decisions_and_lost_selection_restores_them
     carried, again, _ = _apply(ctx, short)
     assert again['status'] == 'applied' and again['review_notes'] == {
         'carried_without_revalidation': len(notes_for(ctx))} and again['inherited_selections_unapplied'] == 0
+    from tests._source_store_helpers import delete_retained_source
+
     ref = (again.get('selected_review_history_view') or receipt['selected_review_history_view'])['source_ref']
-    (task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=False) / ref['path']).unlink()
+    delete_retained_source(ctx.drive_root, ctx.task_id, ref)
     cold = _capture(harness.make_ctx())
     assert LONG in str(cold) and 'REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE' in str(cold)
     assert sub.calls == []

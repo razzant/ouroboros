@@ -225,6 +225,46 @@ def test_operator_lane_is_the_commit_gate_dry_run_in_an_isolated_checkout(tmp_pa
     assert not (repo / ".gitignore").exists()
 
 
+def test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_seat_gets_them(tmp_path, monkeypatch):
+    """``--frames-manifest`` resolves against the caller's folder before the isolated checkout is entered; the images
+    are frozen once into the review drive, each seat's request carries the exhibit and its brief names the frames (the
+    session's as project copies, in a checkout that ignores nothing of ours), and the settled custody leaves no
+    project copy behind. Without it, no seat's request carries frames."""
+    import hashlib
+
+    import ouroboros.review_substrate as substrate
+    import scripts.run_external_review as module
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_frames import FRAMES_KEY
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    _operator_fixture(tmp_path, monkeypatch)
+    golden, requests = substrate.run_review_request, []
+    monkeypatch.setattr(substrate, "run_review_request", lambda request, **kw: requests.append(request) or golden(request, **kw))
+    exit_code, _output = _run_operator_lane(module, monkeypatch, tmp_path)
+    assert exit_code == 0 and requests and not any(FRAMES_KEY in request.evidence for request in requests)
+    requests.clear()
+    raw = _png("red")
+    _frames_manifest(tmp_path / "shots", {"after.png": raw})
+    monkeypatch.chdir(tmp_path)
+    exit_code, output = _run_operator_lane(module, monkeypatch, tmp_path, "--frames-manifest=shots/frames.json")
+    assert exit_code == 0, (output / "outcome.json").read_text(encoding="utf-8")
+    frames = requests[0].evidence[FRAMES_KEY]
+    frame = frames["frames"][0]
+    assert frame["sha256"] == hashlib.sha256(raw).hexdigest() and Path(frames["data_root"]) == tmp_path / "drive"
+    assert read_actor_source_bytes(frames["data_root"], frames["task_id"], frame["ref"]) == raw
+    assert all(request.evidence[FRAMES_KEY]["manifest_sha256"] == frames["manifest_sha256"] for request in requests)
+    for request in requests:
+        given = request.session_task or json.dumps(request.messages, ensure_ascii=False)
+        assert frame["sha256"] in given and "no WebKit engine on this install" in given
+    copy = f"project file .review-drive/{frames['task_id']}/frames/{frame['sha256']}.png"
+    assert any(copy in (request.session_task or "") for request in requests), "the session seat reads its project copy"
+    # The review's own checkout keeps no copy or holder mark; the snapshot a seat's retained view took at its
+    # freeze (``state/review_checkouts/views``) goes with the views' own pruning.
+    views = tmp_path / "drive" / "state" / "review_checkouts" / "views"
+    assert not [mark for mark in (tmp_path / "drive").rglob("*.holders") if views not in mark.parents]
+
+
 def test_operator_lane_runs_the_named_preflight_through_review_change(tmp_path, monkeypatch, capsys):
     """Contract approval item 3: ``--preflight-reviewer`` runs the commit gate's own look,
     ``review_change(subject=worktree, surface=preflight)`` on the ONE named row, inside the

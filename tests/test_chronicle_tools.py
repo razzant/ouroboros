@@ -22,7 +22,7 @@ import pytest
 
 from ouroboros import chat_chain, dialogue_store, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.memory_fold_receipt import CLOSE, UNMARKED
+from ouroboros.memory_fold_receipt import ACTING, CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.chronicle import (
     _chronicle_write, _memory_mark, _memory_read, check_quotes, host_stamp, page_covers,
@@ -456,11 +456,11 @@ def test_part_correction_and_decision_go_through_the_store_rules(tmp_path):
     assert shown["effect"] == "\n".join([f"account {account['node_id']}: no selection before this one; this one "
                                          "has it shown; it tells 2 records by room: 5 (2); this selection names 1 of "
                                          "them directly", "the account's own words: 4 tokens; its 1 source's own words: "
-                                         "8 tokens", CLOSE])
+                                         "8 tokens", ACTING])
     hidden = write(ctx, kind="selection", target_id=account["node_id"], replaces=[], shown=False, reason="back")
     assert hidden["effect"] == "\n".join([f"account {account['node_id']}: the one before had it shown; "
                                           "this one has it not shown; it tells 0 records by room: none; this selection "
-                                          "names 0 of them directly", CLOSE])
+                                          "names 0 of them directly", ACTING])
     first = write(ctx, kind="correction", target_id="legacy-b01-r5", text="It was 26.09, not 25.09.")
     assert first["ok"] and first["revision"] == first["node_id"]
     again = json.loads(_chronicle_write(ctx, kind="correction", target_id="legacy-b01-r5", text="second"))
@@ -1088,8 +1088,8 @@ def _github_row(conversation, thread, minute, text, **extra):
 
 def test_a_conversation_page_seals_every_room_of_its_conversation_each_in_its_own_room(tmp_path):
     """S3: ``covers={'to': row, 'conversation': true}`` takes the open rows up to that row of every room of its
-    conversation (three issue threads of one repository), each sealed in its own room, and its reader and an
-    account's preview name each room with the exact reader of its covered rows, the middle thread's too; a later page
+    conversation (three issue threads of one repository), each sealed in its own room, and its reader names each room
+    with the exact reader of its covered rows, the middle thread's too; a later page
     over one of them is ``already_sealed``; another repository and a later row stay open; without ``conversation`` a
     page seals its one room and reads as before; a conversation page lives in a room it seals."""
     from ouroboros import memory_inventory as mi
@@ -1136,9 +1136,6 @@ def test_a_conversation_page_seals_every_room_of_its_conversation_each_in_its_ow
     old["room"]["sealed_by"][0].pop("room_id")  # a capture from before the publisher was recorded
     legacy = held(mv.snapshot_from_json(json.dumps(old)))
     assert "room_id" not in legacy and legacy["publishing_room_gap"] and legacy["read"] == source["read"]
-    account = write(ctx, kind="account", text="The repository, read.", sources=[page["node_id"]], room_id=i3)["node_id"]
-    preview = _memory_read(ctx, proposed_selection={"target_id": account, "replaces": [page["node_id"]]}, room_id=i3)
-    assert all(f"rows: {reader}" in preview for reader in readers.values()), preview  # one reader per covered room
     again = write(ctx, kind="page", room_id=i1, text="dup", covers={"from": addr(rows[0]), "to": addr(rows[0])})
     assert again["ok"] is False and again["reason"] == "already_sealed"
     single = write(ctx, kind="page", room_id=other, text="The other repository.", covers={"to": addr(rows[3])})
@@ -1283,7 +1280,7 @@ def test_writer_receipts_read_no_whole_story_and_survive_a_migrating_store(tmp_p
     shown = write(ctx, kind="selection", target_id=account["node_id"], replaces=[part["node_id"]], reason="tells it")
     assert shown["ok"] and shown["shown"] is True
     assert captures == []  # no writer captured the whole story around its write
-    assert all(result["effect"].endswith(CLOSE) for result in (part, shown))
+    assert part["effect"].endswith(CLOSE) and shown["effect"].endswith(ACTING)
 
 
 @pytest.mark.parametrize("choice, comment", [(0, ""), (0, "  after the frost  "), (None, "  my own answer  ")])
@@ -1383,7 +1380,12 @@ def test_a_notes_only_page_prints_no_rows_figure_and_no_receipt_promises_a_figur
                                        "the page's own words: 2 tokens"]
     # A roomy Max, Low, Nano or an unknown window prices no telling: the closing clause names its condition.
     assert "an integrating start whose gate prices a shortest telling shows it in its facts" in CLOSE
-    assert "the next integrating start's facts show" not in CLOSE and "this task's view is unchanged by it" in CLOSE
+    assert "the next integrating start's facts show" not in CLOSE
+    # It says in story terms what later starts hold, and that this task's own view came before the write (a restored
+    # task's too, whose view its restore captured); it no longer closes on "unchanged".
+    assert ("Later integrating starts hold my story with this write's effect, each telling in place of what it tells"
+            in CLOSE and "this task's own view was captured before this write" in CLOSE)
+    assert "this task's view is unchanged by it" not in CLOSE
 
 
 def test_decisions_name_the_signer_the_status_the_store_checked_and_what_their_record_released(tmp_path):

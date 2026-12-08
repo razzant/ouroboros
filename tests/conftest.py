@@ -897,13 +897,14 @@ def _launcher_no_real_network(request):
 def _isolate_restart_generation(monkeypatch):
     """Panic and parent observation belong to one process generation, not later tests;
     so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
-    looks' memory and a launcher's Quit."""
+    looks' memory, a launcher's Quit and the boot's one reading of its serving checkout (unread: not in place)."""
     from ouroboros import (
         delegate_recovery,
         installation_stop,
         launcher_bootstrap,
         launcher_server_reaper,
         peer_ssh,
+        project_lease,
         server_control,
         store_checkpoint,
     )
@@ -923,6 +924,7 @@ def _isolate_restart_generation(monkeypatch):
         monkeypatch.setattr(launcher, "_panic_exiting", threading.Event())
         monkeypatch.setattr(launcher, "_background", None)  # so is the Background a main() run published
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
+    monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})

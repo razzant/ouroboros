@@ -203,7 +203,8 @@ def _read_binding(ctx: ToolContext, root: str, path: pathlib.Path, entry: bool) 
     from dataclasses import replace
     from ouroboros.tool_access import build_resolved_resource_binding
 
-    binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(path.parent if entry else path))
+    binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(path.parent if entry else path),
+                                              allow_virtual=False)
     return replace(binding, target_path=pathlib.Path(binding.target_path) / path.name) if entry else binding
 
 

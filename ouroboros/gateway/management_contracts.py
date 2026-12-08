@@ -954,6 +954,7 @@ class ModelCatalogItem(TypedDict, total=False):  # the local row: `id` names it;
     use_local: bool
     price: ModelPrice  # OpenRouter rows only, when the catalog states a whole token price (llm_pricing.openrouter_catalog_price)
     price_condition: str  # DeepSeek rows whose published entry prices them only off-peak in USD: ``off_peak_usd``
+    conditional_charges: List[str]  # Positive opt-in/media meters on an OpenRouter text tariff (e.g. image, web_search)
 
 
 class ModelCatalogApiSource(TypedDict):
@@ -983,15 +984,14 @@ class ModelCatalogResponse(TypedDict, total=False):
 
 
 class ModelProcessingEndpoint(TypedDict):
-    """One endpoint of an OpenRouter model: ``service_tier`` as its record states it (null = Standard; ``flex``,
-    ``priority``, ``ultrafast``; another string kept with no ``mode``; absent when the record has no such field or a
-    non-string), ``mode`` the host tier that reads as, ``price`` only where its figure is honest (USD per 1M,
-    input-length tiers, no cache tier, no fee or time condition)."""
+    """One endpoint of an OpenRouter model: ``service_tier`` (null=Standard, ``flex``, ``priority``, ``ultrafast``),
+    ``mode`` (host tier), ``price`` (USD per 1M text tokens), ``conditional_charges`` (positive opt-in/media meters)."""
 
     tag: str
     service_tier: NotRequired[Optional[str]]
     mode: NotRequired[Literal["standard", "fast", "economy", "ultrafast"]]
     price: NotRequired[ModelPrice]
+    conditional_charges: NotRequired[List[str]]
 
 
 class ModelProcessing(TypedDict):
@@ -1378,6 +1378,7 @@ class CommandRefusal(TypedDict):
 
 class GitRollbackRequest(TypedDict):
     target: str  # a commit or tag
+    label: NotRequired[str]  # what the person chose (a release name), naming the switch while ``target`` is executed
 
 
 class GitRollbackResponse(TypedDict):

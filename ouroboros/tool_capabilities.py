@@ -37,7 +37,8 @@ GATEWAY_TOOL_NAMES: frozenset[str] = frozenset({TOOL_GATEWAY_NAME, MCP_GATEWAY_T
 
 # Unified standing built-in residency seeds (SSOT re-exported by ``ouroboros.tool_policy``).
 # Every new built-in defaults to on-demand automatically unless added here by explicit review.
-# Nano holds the 13-tool floor; Low and Max share the 46-tool standing seed (Nano 13 + 33).
+# Nano holds the 13-tool floor; Low and Max share the 51-tool standing seed (Nano 13 + 38), and stand
+# delegate_start too where the work can start an external coding session (tool_policy.agent_sessions_configured).
 NANO_STANDING_SEED: tuple[str, ...] = (
     "finish_task",
     "compact_context",
@@ -48,19 +49,20 @@ NANO_STANDING_SEED: tuple[str, ...] = (
     "run_command", "memory_read", "knowledge_read",
 )
 STANDARD_STANDING_SEED: tuple[str, ...] = NANO_STANDING_SEED + (
-    # Coding & verification (5)
-    "vcs_read", "run_script", "query_code", "apply_patch", "verify_and_record",
+    # Coding, archives & verification (6)
+    "read_archive", "vcs_read", "run_script", "query_code", "apply_patch", "verify_and_record",
     # Main 1-turn chat routing & owner delivery (6)
     "send_user_message", "start_task", "tell_task", "move_to_project", "update_focus", "continue_in_background",
-    # Memory, journal, workpad & structured data (5)
-    "knowledge_write", "journal_write", "workpad_read", "workpad_write", "query_data",
-    # Web, browser, vision, batch edit, GitHub & model switching (7)
-    "web_search", "browse_page", "browser_action", "view_image", "edit_batch", "github_read", "switch_model",
-    # Delegation & task-tree coordination (10)
+    # Memory, history, journal, workpad & structured data (7)
+    "knowledge_write", "chat_history", "journal_read", "journal_write", "workpad_read", "workpad_write", "query_data",
+    # Web, browser, vision, batch edit, GitHub, route inspection & model switching (8)
+    "web_search", "browse_page", "browser_action", "view_image", "edit_batch", "github_read", "inspect_route",
+    "switch_model",
+    # Delegation & task-tree coordination (11)
     "schedule_subagent", "wait_task", "wait_tasks", "get_task_result", "peek_task",
-    "forward_to_worker", "tree_note", "await_messages", "delegate_wait", "delegate_message",
+    "forward_to_worker", "tree_note", "tree_read", "await_messages", "delegate_wait", "delegate_message",
 )
-# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 46 standing built-ins.
+# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 51 standing built-ins.
 CORE_TOOL_NAMES: frozenset[str] = frozenset(STANDARD_STANDING_SEED)
 
 # An actor's own working form: which model thinks (switch_model) and how its own
@@ -117,7 +119,8 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "delegate_start", "delegate_wait", "delegate_cancel", "delegate_answer",
     "delegate_message",
     "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
-    # Bounded media projection: writes derived frames only under artifact_store/video_frames.
+    # Bounded media projection: writes derived frames only under artifact_store/video_frames (a native review
+    # episode's: under its own scratch, removed when the episode ends).
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     # This child's own callable catalog (the name-miss answer points here) and the loader
     # of a permitted schema a route's ceiling or Nano left out; neither grants a tool.

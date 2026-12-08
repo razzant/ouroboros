@@ -917,7 +917,8 @@ def test_periodic_sweep_retries_only_after_it_released_a_latch(monkeypatch, rele
 
 
 def test_a_raising_reap_cannot_pin_the_latch(monkeypatch):
-    """The release and retry live in their own try, ahead of the custody reap."""
+    """The release and retry live in their own try, ahead of the custody reap; the reap's own guard keeps its
+    failure from skipping the delegated reconcile after it (its generation's only one: a boot runs none)."""
     from ouroboros import claudexor_daemon as daemon_mod
     from ouroboros import process_custody as pc
     from ouroboros import server_maintenance as sm
@@ -941,8 +942,9 @@ def test_a_raising_reap_cannot_pin_the_latch(monkeypatch):
     sm._periodic_supervisor_maintenance([0.0], [time.time()])
     for thread in threads:
         thread.join(5)
-    assert order[0] == "clear:supervisor_sweep" and "retry" in order and "reconcile" not in order
+    assert order[0] == "clear:supervisor_sweep" and "retry" in order
     assert "reap" in order, "released and retried regardless of the raising reap"
+    assert order.index("reap") < order.index("reconcile"), "a raising reap no longer skips the reconcile"
 
 
 def test_the_sweep_retry_runs_on_its_own_thread_and_never_blocks_the_tick(monkeypatch):

@@ -1,6 +1,6 @@
-"""One read of a log's bounded tail per context build: the health block's log check and the Runtime
-section's body fact share ``jsonl_tail.cached_tail_objects``, memoized on the file's identity
-(device, inode, size, mtime); an append reads again, an unchanged file never does."""
+"""One read of a log's bounded tail per context build: the health block's log check (``logs/events.jsonl``)
+and the Runtime section's body fact (``logs/supervisor.jsonl``) read through ``jsonl_tail.cached_tail_objects``,
+memoized on the file's identity (device, inode, size, mtime); an append reads again, an unchanged file never does."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ def _row(**fields) -> str:
     return json.dumps({"ts": "2026-10-25T18:00:00+00:00", **fields}) + "\n"
 
 
-def test_one_read_serves_the_health_block_and_the_body_fact_and_an_append_reads_again(tmp_path, monkeypatch):
+def test_one_read_per_log_tail_and_an_append_reads_again(tmp_path, monkeypatch):
     monkeypatch.setattr(jsonl_tail, "_TAILS", {})
     reads: list = []
     real = jsonl_tail.iter_jsonl_objects
@@ -26,8 +26,8 @@ def test_one_read_serves_the_health_block_and_the_body_fact_and_an_append_reads_
     context_health.build_health_invariants(env)
     fact = vitals_fact(tmp_path, observed_at="2026-10-25T20:00:00+00:00")
     assert fact["boot"] == "18:00 o@abcdef123456"
-    assert reads.count(str(supervisor)) == 1, reads  # the health check and the body fact: one read
-    assert reads.count(str(events)) == 1, reads  # the duplicate-processing and provider-error checks: one read
+    assert reads.count(str(supervisor)) == 1, reads  # the body fact: one read
+    assert reads.count(str(events)) == 1, reads  # the provider-error check: one read
 
     with supervisor.open("a", encoding="utf-8") as handle:  # an append changes size and mtime: a fresh read
         handle.write(_row(type="supervisor_load", window_sec=60.0, max_event_lag_sec=0.2, handlers={}, lanes={}))

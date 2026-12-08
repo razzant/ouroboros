@@ -383,6 +383,40 @@ class TestForwardToWorkerTool(unittest.TestCase):
             self.assertEqual(steer["provenance"], "ancestor_task")
             self.assertNotIn("relation", steer)
 
+    def test_a_receipt_says_when_the_recipients_own_sleep_will_not_wake_on_the_letter(self):
+        """#4536: from the record it already read, the writer learns that its letter waits for the recipient's wake
+        (a warm or cold sleep that named other tasks); a sleep that names the writer or takes any mail, a granted wake
+        and an awake recipient add nothing, and every earlier receipt sentence stays."""
+        from ouroboros.budget_pause import set_budget_pause
+        from ouroboros.owner_wait import set_owner_wait
+        from ouroboros.tools.core import _forward_to_worker
+
+        waits = "; this message waits until it wakes."
+        with _temporary_drives() as tmp:
+            canonical, _ = self._peer_tree(tmp)
+
+            def warm(**sleep):
+                set_owner_wait(canonical, "kid", {"wait_id": "w1", "reason": "sleep", "state": "waiting", "task_attempt": 1,
+                                                  "sleep": {"mode": "warm", "any_mail": False, **sleep}})
+                return _forward_to_worker(self._caller(canonical), "kid", "steer")
+
+            self.assertEqual(warm(tasks=["sib2"]), f"Message forwarded to task kid. Task kid is asleep until “sib2” writes "
+                                                   f"or finishes{waits}")
+            self.assertEqual(warm(tasks=["sib2", "nephew"]), "Message forwarded to task kid. Task kid is asleep until one "
+                                                            f"of 2 tasks writes or finishes{waits}")
+            for wakes in ({"tasks": ["me"]}, {"senders": ["me"]}, {"any_mail": True}):  # it names the writer, or any mail
+                self.assertEqual(warm(**wakes), "Message forwarded to task kid", wakes)
+            pause = {"pause_id": "p1", "reason": "sleep", "task_attempt": 1,
+                     "sleep": {"mode": "cold", "tasks": ["nephew"], "wake_at": "2099-01-01T00:00:00+00:00", "any_mail": False}}
+            set_budget_pause(canonical, "sib", {**pause, "state": "paused"})
+            out = _forward_to_worker(self._caller(canonical), "sib", "my objection")
+            self.assertTrue(out.startswith("Message forwarded to task sib: written to its mailbox as a message from a peer "
+                                           "task (your sibling; never owner text or an ancestor's steering); it reads it at "
+                                           "its next checkpoint. Task sib is asleep until “nephew” writes or finishes or "
+                                           f"2099-01-01T00:00:00+00:00{waits} Files cannot be attached"), out)
+            set_budget_pause(canonical, "sib", {**pause, "state": "resume_granted"})  # its wake is granted: it reads soon
+            self.assertNotIn("asleep", _forward_to_worker(self._caller(canonical), "sib", "and another"))
+
     def test_self_is_not_a_sibling(self):
         from ouroboros.owner_mailbox import drain_owner_entries
         from ouroboros.tools.core import _forward_to_worker

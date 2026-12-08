@@ -9,9 +9,12 @@ timeout and Panic keep their meaning. Real child processes; no clock or Popen is
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -153,6 +156,102 @@ def test_a_reader_that_never_fires_keeps_natural_exit_and_the_requested_timeout(
         _run(tmp_path, "sleep 30 & echo $! > child.pid; wait", timeout=2, stop=lambda: False)
     assert expired.value.timeout == 2 and 1.5 < time.monotonic() - started < 10
     assert _gone(int((tmp_path / "child.pid").read_text())), "the timeout still kills the group"
+
+
+@posix_sh
+@pytest.mark.parametrize("reader", [None, lambda: False], ids=["pooled", "in-process"])
+def test_the_requested_timeout_keeps_what_the_command_wrote(tmp_path, reader):
+    """The deadline ends the work as Stop now does, whichever wait ran: the group kill, then one bounded read whose
+    streams ride on the timeout, each line once."""
+    with pytest.raises(subprocess.TimeoutExpired) as expired:
+        _run(tmp_path, "echo before; echo trouble >&2; sleep 30 & echo $! > child.pid; wait; echo after",
+             timeout=1.5, stop=reader)
+    assert (expired.value.output, expired.value.stderr, expired.value.timeout) == ("before\n", "trouble\n", 1.5)
+    assert _gone(int((tmp_path / "child.pid").read_text())), "the timeout still kills the group"
+
+
+@posix_sh
+@pytest.mark.parametrize("reader", [None, lambda: False], ids=["pooled", "in-process"])
+def test_a_descendant_holding_the_pipes_outside_the_group_bounds_the_read_and_keeps_what_arrived(tmp_path, reader):
+    """A descendant that left the command's group still holds its pipes after the kill: the read after it ends within
+    its 5 s bound, and what arrived before the kill still rides on the timeout."""
+    holder = tmp_path / "holder.pid"
+    detached = (f"{shlex.quote(sys.executable)} -c 'import os, pathlib, time; os.setsid(); "
+                "pathlib.Path(\"holder.pid\").write_text(str(os.getpid())); time.sleep(30)'")
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as expired:
+            _run(tmp_path, f"echo before; echo trouble >&2; {detached} & "
+                           "while [ ! -s holder.pid ]; do sleep 0.05; done; sleep 30", timeout=3, stop=reader)
+        assert time.monotonic() - started < 20, "the read after the kill is bounded, far short of the holder's 30 s"
+        assert not pid_provably_gone(int(holder.read_text())), "the holder outlived the kill: the case really ran"
+        streams = [shell_process._stream_text(stream) for stream in (expired.value.output, expired.value.stderr)]
+        assert streams == ["before\n", "trouble\n"]
+    finally:
+        if holder.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(holder.read_text()), signal.SIGKILL)  # the one pid this test detached
+
+
+@posix_sh
+@pytest.mark.parametrize("ending", ["pooled-deadline", "in-process-deadline", "stop-now"])
+def test_the_wait_reaps_its_killed_child_while_a_detached_descendant_keeps_the_pipe(tmp_path, ending):
+    """The wait as an executor's raw child meets it: after the caller's own kill the bounded read times out on a pipe a
+    detached descendant holds, and the killed child is still reaped before the wait raises, so its exit code is known
+    to the caller's memory facts and custody retirement (``pid_provably_gone`` reads an unreaped zombie as alive).
+    Stop now still observes that exit."""
+    holder = tmp_path / "holder.pid"
+    detached = (f"{shlex.quote(sys.executable)} -c 'import os, pathlib, time; os.setsid(); "
+                "pathlib.Path(\"holder.pid\").write_text(str(os.getpid())); time.sleep(30)'")
+    proc = subprocess.Popen(["sh", "-c", f"echo before; {detached} & while [ ! -s holder.pid ]; do sleep 0.05; done; "
+                             "sleep 30"], cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    stop = {"pooled-deadline": None, "in-process-deadline": lambda: False,
+            "stop-now": lambda: holder.exists() and bool(holder.read_text())}[ending]
+    try:
+        with pytest.raises(CommandStopped if ending == "stop-now" else subprocess.TimeoutExpired) as ended:
+            shell_process.communicate_or_stop(proc, 30 if ending == "stop-now" else 3, stop,
+                                              lambda: os.killpg(proc.pid, signal.SIGKILL))  # the group only
+        assert not pid_provably_gone(int(holder.read_text())), "the holder outlived the kill: the case really ran"
+        assert proc.returncode == -signal.SIGKILL and pid_provably_gone(proc.pid), "reaped, not left a zombie"
+        assert ending != "stop-now" or ended.value.exit_observed is True
+    finally:
+        if holder.exists():
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(holder.read_text()), signal.SIGKILL)  # the one pid this test detached
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+@posix_sh
+@pytest.mark.parametrize(("reader", "closes"),[(None, False), (lambda: False, False), (lambda: False, True)],
+                         ids=["pooled", "in-process", "in-process-pipes-closed-early"])
+def test_a_failed_read_after_the_kill_keeps_what_earlier_waits_carried(tmp_path, monkeypatch, caplog, reader, closes):
+    """The read after the kill is best effort: when it raises, each stream keeps the latest value an earlier wait
+    carried, also when later slices read nothing because the command closed its pipes and kept running."""
+    killed, kill, communicate = [], shell_process._kill_process_group, subprocess.Popen.communicate
+    monkeypatch.setattr(shell_process, "_kill_process_group", lambda proc: killed.append(proc) or kill(proc))
+
+    def failing_after_the_kill(self, *args, **kwargs):
+        if any(self is proc for proc in killed):
+            raise OSError("injected read fault")
+        return communicate(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", failing_after_the_kill)
+    close = "sleep 1; exec >&- 2>&-; " if closes else ""
+    try:
+        with caplog.at_level(logging.DEBUG, logger=shell_process.__name__), \
+                pytest.raises(subprocess.TimeoutExpired) as expired:
+            _run(tmp_path, f"echo before; echo trouble >&2; {close}sleep 30 & echo $! > child.pid; wait",
+                 timeout=2, stop=reader)
+        streams = [shell_process._stream_text(stream) for stream in (expired.value.output, expired.value.stderr)]
+        assert streams == ["before\n", "trouble\n"]
+        assert "No output read after the command's end" in caplog.text
+        assert _gone(int((tmp_path / "child.pid").read_text())), "the kill ran before the read"
+    finally:
+        for proc in killed:  # the failed read left the parent's ends open
+            proc.stdout.close()
+            proc.stderr.close()
 
 
 @posix_sh
@@ -390,3 +489,40 @@ def test_a_stopped_command_is_the_calling_tools_typed_failure_with_its_masked_ou
     assert "started ***" in result.text and "finished" not in result.text and secret not in result.text
     facts = consume_last_process_facts()
     assert facts["killed_by_host"] is True and "timed_out" not in facts and "exit_code" not in facts
+
+
+def test_a_poll_that_timed_out_before_the_command_ended_keeps_nothing_alive():
+    """Only the wait that reaches its deadline keeps its exception (to re-raise it whole): an earlier poll's timeout
+    leaves no cycle through the wait's frame, so a command that ends well is freed at once, with no garbage collection,
+    and a deadline still re-raises the wait's own exception with the requested timeout."""
+    import gc
+    import weakref
+
+    class Proc:
+        args = ["probe"]
+
+        def __init__(self, polls_before_end):
+            self.left = polls_before_end
+
+        def communicate(self, timeout=None):
+            if self.left:
+                self.left -= 1
+                raise subprocess.TimeoutExpired(self.args, timeout, output=b"partial")
+            return b"partial and the rest", b""
+
+        def poll(self):
+            return 0
+
+    proc = Proc(polls_before_end=1)
+    alive = weakref.ref(proc)
+    gc.disable()
+    try:
+        assert shell_process.communicate_or_stop(proc, 30, lambda: None, lambda: True) == (b"partial and the rest", b"")
+        del proc
+        assert alive() is None, "an earlier poll's timeout keeps the finished command alive"
+    finally:
+        gc.enable()
+
+    with pytest.raises(subprocess.TimeoutExpired) as ended:
+        shell_process.communicate_or_stop(Proc(polls_before_end=10**6), 0.05, lambda: None, lambda: True)
+    assert ended.value.timeout == 0.05 and ended.value.args == (["probe"], 0.05), repr(ended.value)

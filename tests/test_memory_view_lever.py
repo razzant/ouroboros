@@ -333,8 +333,16 @@ def test_compact_range_form_keeps_an_authored_capsule_for_uncovered_owner_words(
         assert stamps and all(abs(datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(
             stamp)) < datetime.timedelta(minutes=5) for stamp in stamps)
     assert dict(floor.kept_level(snap, ctx.context_fit_plan.max_projection.memory_facts).addressed)['F7a'] == ('1',)
-    sources = list(tmp_path.rglob('*.json'))
-    assert any(snap.room['lane1'][0]['line'] in path.read_text() for path in sources)
+    from tests._source_store_helpers import list_retained_sources, read_retained_source_bytes
+
+    texts = [p.read_text() for p in tmp_path.rglob('*.json')]
+    artifacts_dir = tmp_path / 'task_results' / 'artifacts'
+    if artifacts_dir.is_dir():
+        for task_dir in artifacts_dir.iterdir():
+            if task_dir.is_dir():
+                for name in list_retained_sources(tmp_path, task_dir.name):
+                    texts.append(read_retained_source_bytes(tmp_path, task_dir.name, f'source_handles/context_checkpoints/{name}').decode('utf-8', 'replace'))
+    assert any(snap.room['lane1'][0]['line'] in text for text in texts)
 
 
 def test_a_view_selection_keeps_its_mode_s_connections_form():
@@ -562,13 +570,14 @@ def test_unreadable_retained_metadata_is_not_silently_regenerated(tmp_path, monk
     from ouroboros import artifacts, memory_form_facts
 
     ctx, _messages, _snapshot = _ordinary_context(tmp_path)
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source
+
     first = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     ref = first["source"]
-    path = artifacts.task_artifact_dir_path(tmp_path, ctx.task_id) / ref["path"]
     if damage == "absent":
-        path.unlink()
+        delete_retained_source(tmp_path, ctx.task_id, ref)
     else:
-        path.write_bytes(b"!" * ref["size"])  # Same size can still fail the digest.
+        corrupt_retained_source(tmp_path, ctx.task_id, ref, b"!" * ref["size"])  # Same size can still fail the digest.
     monkeypatch.setattr(memory_form_facts, "ordinary_composition", lambda *_: pytest.fail("missing map regenerated"))
     shown = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     assert shown["status"] == "unavailable" and shown["reason"] == "retained_metadata_source_unreadable"

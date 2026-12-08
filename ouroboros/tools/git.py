@@ -1002,6 +1002,16 @@ def _commit_reviewed(ctx: ToolContext, commit_message: str = "", *args: Any, **k
     from ouroboros.tools.review_collection import default_commit_continuation, publish_commit_delivery
     if refusal := default_commit_continuation(ctx, kwargs):  # the review comes first, its outcome shown (owner 11.10)
         return publish_commit_delivery(ctx, _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=refusal)))
+    from ouroboros.review_frames import freeze_frames_manifest, tool_frames_admission, tool_manifest_path
+    manifest = str(kwargs.pop("frames_manifest", "") or "").strip()
+    try:  # the author's frames, frozen once here with this commit's subject: their bytes are read now, never again
+        if manifest and any(kwargs.get(key) is not None for key in ("review_reference", "author_disposition", "continue_seats")):
+            raise ValueError("frames_manifest attaches the author's frames to a review wave; collecting or continuing "
+                             "by review_reference and an author continuation start none. Nothing was frozen: omit it here")
+        kwargs["frames"] = freeze_frames_manifest(tool_manifest_path(ctx, manifest), **tool_frames_admission(ctx)) if manifest else {}
+    except ValueError as exc:
+        return publish_commit_delivery(ctx, _publish_tool_result(ctx, ToolResult(
+            status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}")))
     return publish_commit_delivery(ctx, name_review_record(ctx, _repo_commit_push(ctx, commit_message, *args, **kwargs)))
 
 
@@ -1023,8 +1033,8 @@ def _commit_request_refusals(ctx: ToolContext, *, root: str, preflight_reviewer:
         return None, _COMMIT_ROOT_REFUSAL
     wake_on = set_aside_wrong_step_fields(ctx, continuation, wake_on)  # never a refusal (06.11)
     selector = "" if collecting and not (skipped or continuation) else preflight_reviewer
-    error = _commit_preflight_choice_error(selector, skipped=skipped, continuation=continuation,
-                                         ctx=ctx, goal=goal, scope=scope, review_rebuttal=review_rebuttal)
+    error = _commit_preflight_choice_error(selector, skipped=skipped, continuation=continuation, ctx=ctx, goal=goal, scope=scope,
+                                         review_rebuttal=review_rebuttal, frames=getattr(ctx, "_commit_review_frames", None))
     if collecting and not error:
         bind_commit_wake(ctx, None, None)
         return None, ""
@@ -1108,19 +1118,21 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
                        scope: str = "", review_reference: Optional[dict] = None,
                        author_disposition: Optional[dict] = None, root: str = "",
                        preflight_reviewer: str = "", reviewers: Optional[List[str]] = None, reason: str = "",
-                       wake_on: Any = None, since_review: str = "", continue_seats: Optional[list] = None) -> str:
+                       wake_on: Any = None, since_review: str = "", continue_seats: Optional[list] = None,
+                       frames: Optional[Dict[str, Any]] = None) -> str:
     """Stage, review, and commit files with unified pre-commit review."""
     from ouroboros import body_candidate  # lazy: the Git tools reach the candidate owner only when committing
     skip_advisory_pre_review = bool(skip_advisory_review or skip_advisory_pre_review)
     preflight_reviewer = str(preflight_reviewer or "").strip()
-    _reset_commit_review_state(ctx)
+    _reset_commit_review_state(ctx, frames)  # ``frames``: the author's, frozen by ``_commit_reviewed`` at intake
     ctx._review_since = str(since_review or "").strip()  # read when the wave prepares its history
     ctx._left_review_wait = None  # a new commit act is the author's explicit next choice
     continuation, collecting_reference = review_reference is not None or author_disposition is not None, review_reference is not None and author_disposition is None
     from ouroboros.tools.review_collection import collect_commit_reference, collected_open_peer
     if collecting_reference or continue_seats is not None:
         source = collect_commit_reference(ctx, review_reference, commit_message=commit_message, continue_seats=continue_seats,
-            mutations=(review_rebuttal, goal, scope, reviewers, reason, preflight_reviewer, ctx._review_since, author_disposition))
+            mutations=(review_rebuttal, goal, scope, reviewers, reason, preflight_reviewer, ctx._review_since, author_disposition,
+                       frames))
         if isinstance(source, str):  # refused, or a settled outcome read back: no staging, no Git effect
             return source
         commit_message = source.commit_message
@@ -1412,6 +1424,7 @@ def _run_git_network_cmd(cmd: List[str], cwd: pathlib.Path) -> str:
 
 def get_tools() -> List[ToolEntry]:
     from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+    from ouroboros.review_frames import FRAMES_MANIFEST_SCHEMA
     from ouroboros.review_doctrine import AUTHOR_DISPOSITION_SCHEMA
     from ouroboros.review_waiting import wake_on_schema
     reviewed_commit_contract = (  # one contract, two leads: the older name keeps it whole for callers that see only that name
@@ -1442,6 +1455,7 @@ def get_tools() -> List[ToolEntry]:
         "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": "With review_reference and no author_disposition: " + CONTINUE_SEATS_SCHEMA["description"]},
         "author_disposition": AUTHOR_DISPOSITION_SCHEMA,
         "since_review": {"type": "string", "default": "", "description": "A review_record_id of an earlier change review of this repository (another task, or a copy such as a reviewed candidate) to compare with: the panel is shown what changed since its subject, its verdict only as a label of those earlier bytes; no PASS or finding carries over. Unknown, foreign or unreadable is a stated comparison gap. Omitted: this task's earlier reviews of this checkout."},
+        "frames_manifest": FRAMES_MANIFEST_SCHEMA,
     }
     return [
         ToolEntry("commit_reviewed", {"name": "commit_reviewed", "description": reviewed_commit_description,
