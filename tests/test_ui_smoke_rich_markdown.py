@@ -430,10 +430,10 @@ def test_ui_browser_early_reply_enhancement_keeps_formula_paragraph_selection(en
                 const sel = document.getSelection();
                 sel.setBaseAndExtent(from, 0, to, 8);
                 const original = String(sel);
-                const render = mermaid.run;
-                const diagram = new Promise(resolve => { mermaid.run = async (...args) => {
+                const render = mermaid.render;
+                const diagram = new Promise(resolve => { mermaid.render = async (...args) => {
                     try { return await render.apply(mermaid, args); }
-                    finally { mermaid.run = render; requestAnimationFrame(resolve); }
+                    finally { mermaid.render = render; requestAnimationFrame(resolve); }
                 }; });
                 enhanceChatMarkdown(root);
                 await diagram;
