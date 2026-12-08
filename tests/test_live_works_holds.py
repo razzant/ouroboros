@@ -140,11 +140,11 @@ def test_an_ended_root_under_a_pause_projects_closed_stop_without_repeating_own_
     # t and v are also live place turns: Presence marks their rows in the head.
     roster, unlisted, produced = peer_roster.independent_roots, peer_roster.unlisted_live_work, []
 
-    def produce(root, listed):  # what the producer returned, as it returned it
+    def produce(root, listed, **_batch):  # what the producer returned, as it returned it
         produced.append(unlisted(root, listed))
         return produced[-1]
 
-    monkeypatch.setattr(peer_roster, "independent_roots", lambda root: {
+    monkeypatch.setattr(peer_roster, "independent_roots", lambda root, **_batch: {
         **roster(root), "presence_turns": [{"task_id": task_id, "row": {}, "state": "running"} for task_id in ("t", "v")]})
     monkeypatch.setattr(peer_roster, "unlisted_live_work", produce)
     present = live_works_present(tmp_path)

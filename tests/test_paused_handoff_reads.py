@@ -109,7 +109,10 @@ def test_the_display_read_addresses_the_open_set_index(tmp_path, monkeypatch, re
     with usage_store.read(tmp_path) as txn:
         plan = [str(row[-1]) for row in txn.conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
     assert any("attempts_open" in step for step in plan), plan
-    assert not any(step.startswith("SCAN attempts") for step in plan), plan
+    if reader == "trees_model_requests":  # two states of the open set: a search of its index, never a walk
+        assert not any(step.startswith("SCAN attempts") for step in plan), plan
+    else:  # the whole open set: one pass over the open-set index alone, never a root's history
+        assert [step for step in plan if "attempts" in step] == ["SCAN attempts USING INDEX attempts_open"], plan
 
 
 @pytest.mark.parametrize("state", ["none", "reserved", "abandoned", "settled", "dispatched", "unresolved",
@@ -193,8 +196,9 @@ def test_the_display_read_is_flat_against_history_and_unsent_rows(tmp_path):
 
 
 def test_the_roster_read_gives_each_tree_its_single_read_in_order(tmp_path):
-    """Every open state of three trees, timed so that time order (then row) differs from row order and from the
-    open-set index's (state, row) order; settled rows and a tree with nothing open beside them."""
+    """Every open state of three trees, timed so that time order differs from write order and from the open-set
+    index's (state, row) order: each tree's list is its single read's, in write order (``decode_attempts``);
+    settled rows and a tree with nothing open beside them."""
     from ouroboros import owner_pause
 
     chains = _templates(tmp_path)
@@ -206,7 +210,7 @@ def test_the_roster_read_gives_each_tree_its_single_read_in_order(tmp_path):
     for rid in ROOTS[:2]:
         ids = [row["attempt_id"] for row in batch[rid]]
         numbers = [int(ident.rsplit("-", 1)[1]) for ident in ids]
-        assert numbers == sorted(numbers, key=lambda n: (-(n // 2), n)), ids
+        assert numbers == sorted(numbers), ids
         assert {ident.split("-")[1] for ident in ids} == {"unresolved", "reserved", "abandoned", "dispatched"}
     assert batch[ROOTS[2]] == []
 
