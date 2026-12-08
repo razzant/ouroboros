@@ -291,6 +291,11 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
                                         readers=actor_readers(tools._ctx), fine=ordinary_fine)
         if cut:
             seed, record = view, {**(record or {}), "physical_cut": cut}
+        if ordinary_measure(seed) + reserve > capacity:
+            # The cut spent every unprotected unit and the known window still cannot hold the view: the next
+            # round would refuse pre-send the same way, so decline (the honest size-refusal terminal follows)
+            # instead of starting another model-free round (cycle #12 reproduction, backlog item 5).
+            return _cannot_help(limit_ctx, plan)
     if measure(seed) >= measure(messages):
         return _cannot_help(limit_ctx, plan)
     if not record:

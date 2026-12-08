@@ -1101,3 +1101,27 @@ def test_a_retrys_room_is_what_its_refusal_states(message, refused_at, keeps):
     room = _refused_retry_room(ctx, retry, usage[SIZE_REFUSAL_KEY])
     assert (room is not None and room >= REFUSED_RETRY_ROOM_TOKENS) is keeps, (room, usage[SIZE_REFUSAL_KEY])
     assert ("density" in usage[SIZE_REFUSAL_KEY]) is bool(message)
+def test_a_renewal_whose_seed_still_cannot_fit_declines_instead_of_spinning(tmp_path):
+    """The cross-round gap behind the 09:50-09:53 UTC churn (backlog item 5): when the renewed seed still
+    exceeds a KNOWN window after the physical cut spent every unprotected unit, the next round would refuse
+    pre-send exactly the same way, so renewal must decline (the honest ``context_overflow`` terminal follows)
+    instead of returning True and starting another model-free round."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_renewal import renew_after_refusal
+
+    # A window no renewal can hold: a protected system row alone exceeds it (the cut never spends one,
+    # as it never spends the owner's words in the real system).
+    ctx = _round(tmp_path, _real_plan(window=20_000), words=0)
+    ctx.messages.append({"role": "system", "content": "core " * 20_000})
+    # One tool exchange a renewal CAN remove, so renewal keeps finding "progress" round after round.
+    ctx.messages.append({"role": "assistant", "content": None, "tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "x", "arguments": "{}"}}]})
+    ctx.messages.append({"role": "tool", "tool_call_id": "call_1", "content": "row " * 2_000})
+    ctx.accumulated_usage.update({"_context_capacity_total_tokens": 20_000,
+                                  "_context_response_reserve_tokens": 1_000,
+                                  lmc.CONTEXT_REFUSAL_ROUND_KEY: ctx.round_idx})
+    limit_ctx = SimpleNamespace(accumulated_usage=ctx.accumulated_usage, round_idx=1, messages=ctx.messages,
+                                drive_root=tmp_path, drive_logs=tmp_path / "logs", task_id="t", tool_schemas=[],
+                                event_queue=None, context_fit_plan=ctx.context_fit_plan)
+    assert renew_after_refusal(limit_ctx, ctx.tools) is False
