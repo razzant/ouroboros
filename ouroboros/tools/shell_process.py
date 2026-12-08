@@ -85,26 +85,28 @@ class CommandStopped(subprocess.SubprocessError):
 def unfinished_command_result(ctx: Any, ended: subprocess.SubprocessError, timeout_sec: int, tool: Optional[str], *,
                               root: str, cwd: Any) -> str:
     """The result of a run_command/run_script child that never returned, after its handler published the process
-    facts. A timeout keeps its legacy text, typed ``TOOL_TIMEOUT`` by the adapter. Stop now (``CommandStopped``) is
-    the calling ``tool``'s typed ``SHELL_ERROR``, never a success: the host killed the command; everything it wrote
-    is kept, masked, beside whether its exit was observed."""
-    if isinstance(ended, CommandStopped):
-        from ouroboros.tools.tool_result import _publish_process_result
+    facts: the calling ``tool``'s typed ``TOOL_TIMEOUT`` for its timeout, its ``SHELL_ERROR`` for Stop now
+    (``CommandStopped``), never a success. The host killed the command; everything it wrote follows the host's words,
+    masked. A timeout whose wait read neither stream says whether the command wrote anything is unknown."""
+    from ouroboros.tools.tool_result import _publish_process_result
 
+    if isinstance(ended, CommandStopped):
         seen = ("its exit was observed" if ended.exit_observed
                 else "its exit was NOT observed, so whether it still runs is unknown")
         return _publish_process_result(ctx, "SHELL_ERROR", (
             f"⚠️ SHELL_ERROR ({tool or 'run_command'}): Stop now ended this turn while the command ran; the host sent "
             f"its process tree the timeout's own kill and {seen}{_oom_note(ended)} (root={root}, cwd={cwd}).\n\n"
             f"{_format_process_output(ended.output, ended.stderr)}"))
-    return (
-        f"⚠️ TOOL_TIMEOUT (run_command): command exceeded the per-command timeout of {timeout_sec}s "
+    wrote = ("The interrupted wait returned none of the command's output; whether it wrote any is unknown."
+             if ended.output is None and ended.stderr is None
+             else _format_process_output(_stream_text(ended.output), _stream_text(ended.stderr)))
+    return _publish_process_result(ctx, "TOOL_TIMEOUT", (
+        f"⚠️ TOOL_TIMEOUT ({tool or 'run_command'}): command exceeded the per-command timeout of {timeout_sec}s "
         f"and the host killed what it could still reach of its process tree{_oom_note(ended)}; a background child may survive untracked (root={root}, cwd={cwd}). NOTE: this is the per-command "
         f"FOREGROUND timeout, NOT the task deadline. For genuinely long-running compute (training, "
         f"sampling, large builds/downloads), start it with start_service and poll "
         f"service_status/service_logs while you do other work{_service_memory_note()}, or pass an explicit timeout_sec=<seconds> "
-        f"(only the task's own deadline or budget narrows it) — and preserve a best-effort deliverable before the task deadline."
-    )
+        f"(only the task's own deadline or budget narrows it) — and preserve a best-effort deliverable before the task deadline.\n\n{wrote}"))
 
 
 def _oom_note(ended: Any) -> str:
@@ -159,35 +161,50 @@ def turn_control_reader(ctx: Any) -> Optional[Callable[[], Optional[bool]]]:
     return read
 
 
-def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: Optional[Callable[[], Any]] = None,
-                        end: Optional[Callable[[], Any]] = None) -> tuple:
-    """The one command wait. Without ``stop`` it is ``proc.communicate(timeout)``, as before. With a reader
-    the same requested timeout is waited in slices of the in-flight control cadence
-    (``config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC``); its deadline raises ``TimeoutExpired`` for the caller's
-    own kill. Only a reader answering True stops: ``end()`` stops the work through the caller's own kill
-    (False: it could not confirm the backend's end), the output is read with a 5 s bound and
-    ``CommandStopped`` is raised. An unknown read (``None``) stops nothing and claims no absent Stop."""
-    if stop is None:
-        return proc.communicate(timeout=timeout)
+def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: Optional[Callable[[], Any]],
+                        end: Callable[[], Any]) -> tuple:
+    """The one command wait. Without ``stop`` it is one ``proc.communicate(timeout)``. With a reader the same
+    requested timeout is waited in slices of the in-flight control cadence (``config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC``)
+    and only a reader answering True stops: an unknown read (``None``) stops nothing and claims no absent Stop. The
+    deadline and Stop now end the work alike: ``end()`` once, the caller's own kill (False: it could not confirm the
+    backend's end), then one read of what the command wrote, bounded at 5 s. ``TimeoutExpired`` carries those streams
+    raw (bytes, str or None), ``CommandStopped`` decoded. A stream that read did not return keeps the latest an earlier
+    wait carried; a stream no wait returned stays ``None``: unknown, never "no output"."""
     from ouroboros import config
 
     deadline = None if timeout is None else time.monotonic() + timeout
-    while True:
-        part = config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC
+    seen, stopped = (None, None), False  # per stream, the latest an expired wait carried (POSIX keeps what it read)
+    while not stopped:
+        part = timeout if stop is None else config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC
         try:
-            return proc.communicate(timeout=part if deadline is None else min(part, max(0.0, deadline - time.monotonic())))
-        except subprocess.TimeoutExpired:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(proc.args, timeout) from None
-        if stop() is True:
-            break
-    confirmed = end() if end is not None else None
+            return proc.communicate(timeout=part if stop is None or deadline is None
+                                    else min(part, max(0.0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired as expired:
+            seen = _kept_streams(expired, seen)
+            if stop is None or (deadline is not None and time.monotonic() >= deadline):
+                break
+        stopped = stop() is True
+    confirmed = end()
     try:
         output, stderr = proc.communicate(timeout=5)
-    except subprocess.TimeoutExpired as exc:  # a descendant outside the group may still hold a pipe
-        output, stderr = exc.output, exc.stderr
-    output, stderr = (value.decode(errors="replace") if isinstance(value, bytes) else value or "" for value in (output, stderr))
-    raise CommandStopped(proc.args, output, stderr, exit_observed=proc.poll() is not None and confirmed is not False)
+    except subprocess.TimeoutExpired as late:  # a descendant outside the group may still hold a pipe
+        output, stderr = _kept_streams(late, seen)
+    except Exception:  # the read is best effort: what earlier waits carried stays
+        log.debug("No output read after the command's end", exc_info=True)
+        output, stderr = seen
+    if not stopped:
+        raise subprocess.TimeoutExpired(proc.args, timeout, output=output, stderr=stderr)
+    raise CommandStopped(proc.args, _stream_text(output), _stream_text(stderr),
+                         exit_observed=proc.poll() is not None and confirmed is not False)
+
+
+def _kept_streams(expired: subprocess.TimeoutExpired, seen: tuple) -> tuple:
+    """Per stream, what ``expired`` carried, else what an earlier wait did: one stream never replaces the other."""
+    return tuple(now if now is not None else before for now, before in zip((expired.output, expired.stderr), seen))
+
+
+def _stream_text(value: Any) -> str:
+    return value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else value or ""
 
 
 @contextmanager
@@ -380,9 +397,6 @@ def _tracked_subprocess_run(cmd, **kwargs):
         return ended
     except (subprocess.TimeoutExpired, CommandStopped) as interrupted:
         ended = interrupted
-        if isinstance(interrupted, subprocess.TimeoutExpired):
-            _kill_process_group(proc)
-            proc.wait(timeout=5)
         raise
     finally:  # after this wait's own group kill its members may still be exiting: retirement re-reads briefly
         retire_tracked(proc, killed=isinstance(ended, (subprocess.TimeoutExpired, CommandStopped)) or None)
@@ -450,9 +464,6 @@ def execute_local_gated(executor, cmd, cwd, deadline, *, env, target, drive_root
         return ended
     except (subprocess.TimeoutExpired, CommandStopped) as interrupted:
         ended = interrupted
-        if isinstance(interrupted, subprocess.TimeoutExpired):
-            kill_process_tree(proc)
-            proc.wait(timeout=5)
         raise
     finally:
         we._FOREGROUND.pop(proc, None)
@@ -772,11 +783,7 @@ def _shell_env_for_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> dict:
         wd = pathlib.Path(work_dir).resolve(strict=False)
     except Exception:
         return env
-    try:
-        in_repo = wd == system_repo or wd.is_relative_to(system_repo)
-    except AttributeError:  # pragma: no cover - py<3.9
-        in_repo = str(wd) == str(system_repo) or str(wd).startswith(str(system_repo) + os.sep)
-    if in_repo:
+    if wd == system_repo or wd.is_relative_to(system_repo):
         return env
     return scrub_repo_from_pythonpath(env, system_repo)
 
@@ -792,11 +799,6 @@ def command_bound_spent(ctx: ToolContext | None) -> bool:
 
     execution_left = explicit_execution_window_remaining(ctx)
     return deadline_expired(ctx) or (execution_left is not None and execution_left <= 0)
-
-
-def command_bound_refusal_text(tool_name: str) -> str:
-    return (f"⚠️ TASK_DEADLINE_BLOCKED ({tool_name}): this task's deadline or execution budget is already "
-            "spent, so no command was started. Finalize with the verified work so far.")
 
 
 def _longest_command_wait() -> tuple[int, str]:
@@ -850,7 +852,8 @@ def command_start_refusal(ctx: ToolContext | None, tool_name: str, override_sec:
     (``command_bound_spent``), or its timeout asks for a wait this platform cannot represent
     (``_longest_command_wait``), a non-finite one included. A representable timeout is never narrowed here."""
     if command_bound_spent(ctx):
-        return command_bound_refusal_text(tool_name)
+        return (f"⚠️ TASK_DEADLINE_BLOCKED ({tool_name}): this task's deadline or execution budget is already "
+                "spent, so no command was started. Finalize with the verified work so far.")
     requested, source = _requested_command_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, override_sec)
     longest, bound = _longest_command_wait()
     if 0 < requested <= longest:  # compared as parsed: a JSON integer may lie past any float, NaN compares false
@@ -909,9 +912,6 @@ def command_timeout_for_call(tool_name: str, args: Mapping[str, Any], ctx: ToolC
     return _resolve_effective_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, ctx, override_sec=args.get("timeout_sec"))
 
 
-# R5 (node-runtime sprint): the render moved to the typed process-facts SSOT
-# (signal naming, lived_ms/resolved_runtime disclosure); the historical private
-# spelling stays importable here for call sites and tests.
 from ouroboros.tools.process_facts import describe_returncode as _describe_returncode  # noqa: E402, F401 — historical private spelling for call sites and tests
 
 

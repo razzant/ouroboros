@@ -9,9 +9,12 @@ timeout and Panic keep their meaning. Real child processes; no clock or Popen is
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -153,6 +156,72 @@ def test_a_reader_that_never_fires_keeps_natural_exit_and_the_requested_timeout(
         _run(tmp_path, "sleep 30 & echo $! > child.pid; wait", timeout=2, stop=lambda: False)
     assert expired.value.timeout == 2 and 1.5 < time.monotonic() - started < 10
     assert _gone(int((tmp_path / "child.pid").read_text())), "the timeout still kills the group"
+
+
+@posix_sh
+@pytest.mark.parametrize("reader", [None, lambda: False], ids=["pooled", "in-process"])
+def test_the_requested_timeout_keeps_what_the_command_wrote(tmp_path, reader):
+    """The deadline ends the work as Stop now does, whichever wait ran: the group kill, then one bounded read whose
+    streams ride on the timeout, each line once."""
+    with pytest.raises(subprocess.TimeoutExpired) as expired:
+        _run(tmp_path, "echo before; echo trouble >&2; sleep 30 & echo $! > child.pid; wait; echo after",
+             timeout=1.5, stop=reader)
+    assert (expired.value.output, expired.value.stderr, expired.value.timeout) == ("before\n", "trouble\n", 1.5)
+    assert _gone(int((tmp_path / "child.pid").read_text())), "the timeout still kills the group"
+
+
+@posix_sh
+@pytest.mark.parametrize("reader", [None, lambda: False], ids=["pooled", "in-process"])
+def test_a_descendant_holding_the_pipes_outside_the_group_bounds_the_read_and_keeps_what_arrived(tmp_path, reader):
+    """A descendant that left the command's group still holds its pipes after the kill: the read after it ends within
+    its 5 s bound, and what arrived before the kill still rides on the timeout."""
+    holder = tmp_path / "holder.pid"
+    detached = (f"{shlex.quote(sys.executable)} -c 'import os, pathlib, time; os.setsid(); "
+                "pathlib.Path(\"holder.pid\").write_text(str(os.getpid())); time.sleep(30)'")
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as expired:
+            _run(tmp_path, f"echo before; echo trouble >&2; {detached} & "
+                           "while [ ! -s holder.pid ]; do sleep 0.05; done; sleep 30", timeout=3, stop=reader)
+        assert time.monotonic() - started < 20, "the read after the kill is bounded, far short of the holder's 30 s"
+        assert not pid_provably_gone(int(holder.read_text())), "the holder outlived the kill: the case really ran"
+        streams = [shell_process._stream_text(stream) for stream in (expired.value.output, expired.value.stderr)]
+        assert streams == ["before\n", "trouble\n"]
+    finally:
+        if holder.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(holder.read_text()), signal.SIGKILL)  # the one pid this test detached
+
+
+@posix_sh
+@pytest.mark.parametrize(("reader", "closes"), [(None, False), (lambda: False, False), (lambda: False, True)],
+                         ids=["pooled", "in-process", "in-process-pipes-closed-early"])
+def test_a_failed_read_after_the_kill_keeps_what_earlier_waits_carried(tmp_path, monkeypatch, caplog, reader, closes):
+    """The read after the kill is best effort: when it raises, each stream keeps the latest value an earlier wait
+    carried, also when later slices read nothing because the command closed its pipes and kept running."""
+    killed, kill, communicate = [], shell_process._kill_process_group, subprocess.Popen.communicate
+    monkeypatch.setattr(shell_process, "_kill_process_group", lambda proc: killed.append(proc) or kill(proc))
+
+    def failing_after_the_kill(self, *args, **kwargs):
+        if any(self is proc for proc in killed):
+            raise OSError("injected read fault")
+        return communicate(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", failing_after_the_kill)
+    close = "sleep 1; exec >&- 2>&-; " if closes else ""
+    try:
+        with caplog.at_level(logging.DEBUG, logger=shell_process.__name__), \
+                pytest.raises(subprocess.TimeoutExpired) as expired:
+            _run(tmp_path, f"echo before; echo trouble >&2; {close}sleep 30 & echo $! > child.pid; wait",
+                 timeout=2, stop=reader)
+        streams = [shell_process._stream_text(stream) for stream in (expired.value.output, expired.value.stderr)]
+        assert streams == ["before\n", "trouble\n"]
+        assert "No output read after the command's end" in caplog.text
+        assert _gone(int((tmp_path / "child.pid").read_text())), "the kill ran before the read"
+    finally:
+        for proc in killed:  # the failed read left the parent's ends open
+            proc.stdout.close()
+            proc.stderr.close()
 
 
 @posix_sh
