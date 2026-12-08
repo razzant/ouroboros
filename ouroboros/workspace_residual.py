@@ -220,7 +220,7 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         return {"remove": True, "keep_branch": _branch_may_hold_commits(row, base), "reason": "checkout_missing"}
     keep = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
     try:
-        work = safe_checkout_work(path, readonly=not prepare)
+        work = safe_checkout_work(path)
         if not work.get("tip"):
             return keep
         kb = _keeps_commits(row, work["tip"], base)
@@ -363,11 +363,11 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
         return {"refusal": refusal}
     keep_branch, commits_alone = False, False
     try:
-        work = safe_checkout_work(path, readonly=True)
+        work = safe_checkout_work(path)
         if work.get("held_gitlinks") or any(is_nested_repository_entry(path, rel) for rel in work["ignored"]):
             return {"refusal": "nested_repository"}
         base = str(row.get("base_sha") or "")
-        unsaved = sorted({*work["tracked"], *work["untracked"], *safe_staged_diverging_paths(path, readonly=True)})
+        unsaved = sorted({*work["tracked"], *work["untracked"], *safe_staged_diverging_paths(path)})
         keep_branch = _keeps_commits(row, work["tip"], base)
         if keep_branch is None:
             return {"refusal": "commits_unprotected"}
@@ -384,8 +384,6 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
                 return {"refusal": "nested_repository"}
             sizes[rel] = int(seen_lstat.st_size) if seen_lstat is not None else 0
         index = safe_index_path(path)
-        if index is None:
-            return {"refusal": "record_unreadable"}
         sig = hashlib.sha256(json.dumps([work["tip"], _stat_of(path), _stat_of(index), [
             (rel, _stat_of(path / rel)) for rel in sorted({*work["tracked"], *work["untracked"], *work["ignored"]}, key=os.fsencode)
         ]], ensure_ascii=True).encode()).hexdigest()

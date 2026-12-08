@@ -17,10 +17,9 @@ from ouroboros.workspace_residual import (
     is_nested_repository_entry,
 )
 from ouroboros.workspace_residual_git import (
-    _SAFE_GIT_FLAGS,
     ResidualCaptureRefused,
-    _git_run,
-    host_git_capture_env,
+    _capture_env,
+    _git,
     safe_checkout_work,
     safe_has_diff,
 )
@@ -37,15 +36,14 @@ def _capture_dir(home: pathlib.Path, marker: Mapping[str, Any]) -> pathlib.Path:
 
 
 def safe_seat_unanchored_count(area: pathlib.Path, tip: str, *, git: Optional[Mapping[str, Any]] = None) -> int:
-    with host_git_capture_env(area, git=git, include_refs=True) as (op_env, _layout):
-        return int(_git_run(area, *_SAFE_GIT_FLAGS, "rev-list", "--count", tip, "--not", "--branches", env=op_env).stdout.strip() or "0")
+    env = _capture_env(area, git)
+    return int(_git(area, "rev-list", "--count", tip, "--not", "--branches", env=env).stdout.strip() or "0")
 
 
 def safe_commit_header(area: pathlib.Path, tip: str, *, git: Optional[Mapping[str, Any]] = None) -> List[str]:
-    with host_git_capture_env(area, git=git) as (op_env, _layout):
-        return _git_run(
-            area, *_SAFE_GIT_FLAGS, "show", "-s", "--no-show-signature", "--format=%T%n%P%n%s", tip, env=op_env,
-        ).stdout.decode("utf-8", "replace").splitlines()
+    return _git(
+        area, "show", "-s", "--no-show-signature", "--format=%T%n%P%n%s", tip, env=_capture_env(area, git),
+    ).stdout.decode("utf-8", "replace").splitlines()
 
 
 def _seat_commit_base(

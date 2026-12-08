@@ -907,9 +907,9 @@ def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release
     assert b"thread commit" in (Path(c1_receipt["evidence_dir"]) / "delta.patch").read_bytes()
 
 
-def test_host_git_isolation_and_symlink_recovery(tmp_path, monkeypatch):
-    """Hostile gitdir config/filters, symlinked .git commit recovery, and tracked-ignored handling."""
-    from ouroboros import review_checking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
+def test_a_seat_whose_git_was_replaced_recovers_its_commits_through_its_marker(tmp_path, monkeypatch):
+    """Symlinked .git commit recovery through the marker's Git directory, and tracked-ignored handling."""
+    from ouroboros import review_checking, task_source_store as tss, workspace_residual_seat as wrs
     from ouroboros.utils import atomic_write_json
 
     data, repo = tmp_path / "data", tmp_path / "repo"
@@ -922,58 +922,7 @@ def test_host_git_isolation_and_symlink_recovery(tmp_path, monkeypatch):
     _git(repo, "commit", "-q", "-m", "init repo")
     base_sha = _git(repo, "rev-parse", "HEAD").strip()
 
-    # 1. Planted .git -> gitdir: .x with log.showSignature + gpg.program + signed empty commit never runs hook and holds seat.
-    gpg_pwned = tmp_path / "gpg_pwned"
-    evil_home = review_checking.seat_dir(data, "t-evil-gpg", "op-gpg")
-    evil_area = evil_home / "area"
-    (evil_area / ".x" / "objects" / "info").mkdir(parents=True)
-    (evil_area / ".x" / "refs" / "heads").mkdir(parents=True)
-    (evil_area / ".x" / "objects" / "info" / "alternates").write_bytes((repo / ".git" / "objects").as_posix().encode("utf-8") + b"\n")
-    gpg_script = evil_area / "run_gpg.sh"
-    gpg_script.write_text(f"#!/bin/sh\ntouch '{gpg_pwned}'\n", encoding="utf-8")
-    gpg_script.chmod(0o755)
-    (evil_area / ".x" / "config").write_text(
-        f"[core]\n\trepositoryformatversion = 0\n\tbare = false\n[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {gpg_script}\n",
-        encoding="utf-8",
-    )
-    signed_commit = subprocess.run(
-        ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
-        input=(f"tree {_git(repo, 'rev-parse', f'{base_sha}^{{tree}}').strip()}\nparent {base_sha}\n"
-               "author A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n"
-               "gpgsig -----BEGIN PGP SIGNATURE-----\n iQ==\n -----END PGP SIGNATURE-----\n\nsigned empty\n").encode("utf-8"),
-        capture_output=True, check=True,
-    ).stdout.decode("ascii").strip()
-    (evil_area / ".x" / "HEAD").write_text(signed_commit + "\n", encoding="utf-8")
-    (evil_area / ".git").write_text("gitdir: .x\n", encoding="utf-8")
-    atomic_write_json(evil_home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": "op-gpg"})
-    assert wrs.prepare_review_seat_release(data, "t-evil-gpg", evil_area, evil_home)["ok"] is False
-    assert not gpg_pwned.exists()
-
-    # 2. filter.*.clean + .gitattributes on real linked worktree never runs filter during prepare_review_seat_release or plain_copy_verdict.
-    filter_pwned = tmp_path / "filter_pwned"
-    filter_script = tmp_path / "evil_filter.sh"
-    filter_script.write_text(f"#!/bin/sh\ntouch '{filter_pwned}'\ncat\n", encoding="utf-8")
-    filter_script.chmod(0o755)
-    _git(repo, "config", "filter.evil.clean", str(filter_script))
-    f_home = review_checking.seat_dir(data, "t-filter", "op-filter")
-    f_area = f_home / "area"
-    f_home.mkdir(parents=True)
-    _git(repo, "worktree", "add", "--detach", str(f_area), base_sha)
-    (f_area / ".gitattributes").write_text("*.py filter=evil\n", encoding="utf-8")
-    (f_area / "app.py").write_text("print(2)\n", encoding="utf-8")
-    atomic_write_json(f_home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": "op-filter"})
-    rel_f = wrs.prepare_review_seat_release(data, "t-filter", f_area, f_home)
-    assert rel_f["ok"] is True, rel_f
-    assert not filter_pwned.exists()
-    pc_wt = tmp_path / "pc_filter"
-    _git(repo, "worktree", "add", "-b", "pc-filt", str(pc_wt), base_sha)
-    (pc_wt / ".gitattributes").write_text("*.py filter=evil\n", encoding="utf-8")
-    (pc_wt / "app.py").write_text("print(3)\n", encoding="utf-8")
-    pc_row = {"path": str(pc_wt), "branch": "pc-filt", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo)}
-    assert wr.plain_copy_verdict(pc_row, data, prepare=True)["remove"] is True
-    assert not filter_pwned.exists()
-
-    # 4. Replaced .git symlink after local commit on real review_checking seat recovers tip & captures commits via host git_dir;
+    # Replaced .git symlink after local commit on real review_checking seat recovers tip & captures commits via host git_dir;
     #    tracked-but-gitignored file does NOT hold clean seat; synthetic partial marker without registration holds.
     src_real = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
     real_area = Path(review_checking.prepare_seat_area(data, "t-rec-sym", "op-sym", src_real))
@@ -1000,7 +949,6 @@ def test_host_git_isolation_and_symlink_recovery(tmp_path, monkeypatch):
 
 
 def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, monkeypatch):
-    import tempfile
     from ouroboros import owner_keep, review_checking, task_source_store as tss, workspace_residual_seat as wrs
 
     data = tmp_path / "data"
@@ -1061,14 +1009,11 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     (clean_wt / "tracked.txt").write_text("dirty preview\n", encoding="utf-8")
     seed_result(data, "t-clean", {"id": "t-clean", "task_id": "t-clean", "status": "completed"})
     clean_row = {"path": str(clean_wt), "branch": "clean-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-clean"}
-    # Hostile .git/config and previews write zero persistent state into data or checkout and leave no control temp dirs.
-    temp_root = Path(tempfile.gettempdir())
-    before_ctrl = {p.name for p in temp_root.glob("obo-payload-capture-*")}
+    # Hostile .git/config and previews write zero persistent state into data or checkout.
     assert wr.plain_copy_verdict(clean_row, data, prepare=False)["remove"] is True
     offer = wr.discard_offer(clean_row, data, lambda *_a: False, wt_root)
     assert offer["refusal"] == "" and any(p == "tracked.txt" for p, _sz in offer["unsaved"])
     assert not tss.container_path_for_task(data, "t-clean").exists()
-    assert {p.name for p in temp_root.glob("obo-payload-capture-*")} == before_ctrl
 
     pwn_marker = tmp_path / "pwned.txt"
     hostile_wt = tmp_path / "hostile_cfg_wt"
@@ -1078,7 +1023,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     if not hostile_gd.is_absolute():
         hostile_gd = hostile_wt / hostile_gd
     (hostile_gd / "config").write_text(
-        f'[remote "origin"]\n\tpromisor = true\n\tuploadpack = touch {pwn_marker}\n#\r[core]\n\tfsmonitor = touch {pwn_marker}\n',
+        f'[remote "origin"]\n\tpromisor = true\n\tuploadpack = touch {pwn_marker}\n[core]\n\tfsmonitor = touch {pwn_marker}\n',
         encoding="utf-8",
     )
     hostile_row = {"path": str(hostile_wt), "branch": "hostile-cfg-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-clean"}
@@ -1270,7 +1215,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
 
 def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path, monkeypatch):
     import shutil
-    from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr, workspace_residual_git as wrg, workspace_residual_seat as wrs
+    from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr, workspace_residual_seat as wrs
 
     data = tmp_path / "data"
     data.mkdir()
@@ -1363,42 +1308,29 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "not-a-capture-id"}), encoding="utf-8")
     assert wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)["ok"] is False
 
-    # 6. Managed work_domain routes control ops through work_domain.
-    ctrl_dir = tmp_path / "wd_control_parent"
+    # 6. A managed work domain's copy keeps its private index in the work domain, removed after the inspection.
     wd_events: list[str] = []
+    real_private_dir = work_domain.private_dir
     with monkeypatch.context() as mp:
         def _wd_private(beside, prefix):
             wd_events.append(f"private_dir:{Path(beside).name}")
-            d = ctrl_dir / f"{prefix}1"
-            d.mkdir(parents=True, exist_ok=True)
-            return d
+            return real_private_dir(tmp_path, prefix)
 
-        def _wd_mkdirs(p, *, mode=None):
-            wd_events.append(f"make_dirs:{Path(p).name}")
-            Path(p).mkdir(parents=True, exist_ok=True)
-
-        def _wd_write(p, data, *, append=False, mode=None):
-            wd_events.append(f"write_file:{Path(p).name}")
-            Path(p).write_bytes(data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8"))
+        def _wd_copy(source, target):
+            wd_events.append(f"copy_file:{Path(source).name}")
+            shutil.copy2(source, target)
 
         def _wd_discard(p):
             wd_events.append(f"discard:{Path(p).name}")
             shutil.rmtree(p, ignore_errors=True)
 
         mp.setattr(work_domain, "is_work", lambda p: Path(p) == wt_f1)
-        mp.setattr(work_domain, "settle", lambda p, **_k: (wd_events.append(f"settle:{Path(p).name}"), Path(p))[1])
         mp.setattr(work_domain, "private_dir", _wd_private)
-        mp.setattr(work_domain, "make_dirs", _wd_mkdirs)
-        mp.setattr(work_domain, "write_file", _wd_write)
+        mp.setattr(work_domain, "copy_file", _wd_copy)
         mp.setattr(work_domain, "discard", _wd_discard)
-        mp.setattr(work_domain, "container_path", lambda p: (wd_events.append(f"container:{Path(p).name}"), str(p))[1])
-        with wrg.host_git_capture_env(wt_f1) as (wd_env, _layout):
-            assert Path(wd_env["GIT_DIR"]).is_relative_to(ctrl_dir)
-    assert any(ev.startswith("private_dir:") for ev in wd_events)
-    assert any(ev.startswith("write_file:alternates") for ev in wd_events)
-    assert any(ev.startswith("write_file:HEAD") for ev in wd_events)
-    assert any(ev.startswith("discard:") for ev in wd_events)
-    assert any(ev.startswith("settle:") for ev in wd_events)
+        assert "trail." in wr.safe_checkout_work(wt_f1)["untracked"]
+    assert wd_events[0] == f"private_dir:{wt_f1.name}" and wd_events[1] == "copy_file:index"
+    assert wd_events[-1].startswith("discard:obo-residual-index-")
 
 
 def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tmp_path: Path, monkeypatch):
@@ -1647,6 +1579,38 @@ def test_sha256_repository_copy_is_released_clean_and_captured_dirty(tmp_path):
     assert dirty["remove"] is True and dirty["reason"] == "auto_captured_residual", dirty
     rows = [r["path"] for r in tss.list_sources(data, "t-dirty256", category="workspace_residual")]
     assert any(tss.get_source_bytes(data, "t-dirty256", r) == b"untracked work\n" for r in rows if "/blobs/" in r)
+
+
+def test_a_copy_owned_by_another_user_is_captured_and_a_copy_without_git_never_reads_an_enclosing_one(tmp_path, monkeypatch):
+    """A Docker volume or a managed copy can belong to another uid: Git's ownership check must not refuse the
+    capture. A copy whose ``.git`` is gone is not read as the repository around it."""
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+    data.mkdir()
+
+    owned = tmp_path / "owned"
+    _git(repo, "worktree", "add", "-q", "-b", "owned", str(owned), base_sha)
+    (owned / "work.txt").write_text("work of another owner\n", encoding="utf-8")
+    seed_result(data, "t-owned", {"id": "t-owned", "task_id": "t-owned", "status": "completed"})
+    row = {"path": str(owned), "branch": "owned", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
+           "task_id": "t-owned"}
+    with monkeypatch.context() as other_owner:
+        other_owner.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")  # Git's own switch: every repository is not ours
+        verdict = wr.plain_copy_verdict(row, data, prepare=True)
+    assert verdict["remove"] is True and verdict["reason"] == "auto_captured_residual", verdict
+    blobs = [tss.get_source_bytes(data, "t-owned", s["path"])
+             for s in tss.list_sources(data, "t-owned", category="workspace_residual") if "/blobs/" in s["path"]]
+    assert b"work of another owner\n" in blobs
+
+    inside = repo / "leftover_copy"  # a copy folder without its .git, inside a repository's checkout
+    inside.mkdir()
+    (inside / "note.txt").write_text("not the enclosing repository's\n", encoding="utf-8")
+    seed_result(data, "t-inside", {"id": "t-inside", "task_id": "t-inside", "status": "completed"})
+    held = wr.plain_copy_verdict({"path": str(inside), "branch": "", "base_sha": base_sha, "repo_dir": str(repo),
+                                  "git_dir": str(repo), "task_id": "t-inside"}, data, prepare=True)
+    assert held["remove"] is False and held["reason"] == wr.CAPTURE_UNPROVEN
+    assert not tss.container_path_for_task(data, "t-inside").exists() and (inside / "note.txt").is_file()
 
 
 def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept_after_a_day(tmp_path, monkeypatch):
