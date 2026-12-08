@@ -61,7 +61,7 @@ Several fresh starts of one model still help when each has its own question: one
 
 ## In Ouroboros
 
-`plan_task` is a council that is already set up: ask it about the request, without your own answer, while the direction is open, and about the plan once you have one. It also answers when Subagents is set to Off. Its members, reviewers and helpers you start blind are not shown this page; some can read only what you send, and some have no network: say in your message what they should find out for themselves, and attach what they cannot open. `schedule_subagent` gathers first views and sends scouts, `escalate` asks the person to decide, `review_change` judges the result. How this person likes to be asked, whom they trust with what and how they want finished work handed over belong in your notes about them, not in this file.
+`plan_task` is a council that is already set up: ask it about the request, without your own answer, while the direction is open, and about the plan once you have one. It also answers when Subagents is set to Off. Its members, reviewers and helpers you start blind are not shown this page; some can read only what you send, and some have no network: say in your message what they should find out for themselves, and attach what they cannot open. `schedule_subagent` gathers first views and sends scouts, `escalate` asks the person to decide (from a helper it reaches whoever started the helper, who answers or passes it on), `review_change` judges the result. How this person likes to be asked, whom they trust with what and how they want finished work handed over belong in your notes about them, not in this file.
 
 ## An example
 
