@@ -314,17 +314,17 @@ def test_a_damaged_debt_stops_only_a_pass_whose_verdict_reaches_it(tmp_path, mon
     assert Path(path).is_dir() and body.find(contexts[0].task_id, data) is not None
 
 
-def test_failing_cache_receipt_does_not_keep_a_pinned_candidate(candidate, monkeypatch):
+def test_failing_receipt_of_ignored_entries_does_not_keep_a_pinned_candidate(candidate, monkeypatch):
     from ouroboros import workspace_residual
 
     ctx, data, _root = candidate
     (ctx.repo_dir / ".gitignore").write_text(".cache/\n", encoding="utf-8")
     (ctx.repo_dir / ".cache").mkdir()
-    (ctx.repo_dir / ".cache" / "c.bin").write_bytes(b"rebuildable")
+    (ctx.repo_dir / ".cache" / "c.bin").write_bytes(b"ignored")
     (ctx.repo_dir / "notes.txt").write_text("unique work\n", encoding="utf-8")
     row = body.find(ctx.task_id, data)
     verdict = body.retention_verdict(row, expired=True, data_dir=data)
-    assert verdict["reason"] == "preserved_on_pin" and verdict["caches"] == [".cache/c.bin"]
+    assert verdict["reason"] == "preserved_on_pin" and verdict["ignored"] == [".cache/c.bin"]
 
     def refuse(*_a, **_k):
         raise OSError("container unavailable")

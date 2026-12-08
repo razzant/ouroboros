@@ -294,7 +294,7 @@ test('what the pool leaves out is named by reason, item by item, and the saved g
     const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
     assert.match(html, /Kept ·[\s\S]*2 unique work not verified saved · 1 still in use/);
     const reasons = trayHtml(free('ready', { pool: pool({ excluded: [{ reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 }] }) }), read());
-    assert.match(reasons, /1 files only a patch rule calls disposable · 2 for another reason/, 'a reason this client lacks words for is still counted');
+    assert.match(reasons, /1 a repository or files outside its patch could not be saved first · 2 for another reason/, 'a reason this client lacks words for is still counted');
     assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Worktree · unique work not verified saved/);
     assert.match(html, /data-free-excluded="unreadable_record"[\s\S]*Other item · their task record could not be read[\s\S]*\/data\/state\/headless_tasks\/z\.json/);
     assert.doesNotMatch(html.split('data-free-excluded')[1], /size unknown/, 'an item the pool leaves out is not sized, which says nothing');

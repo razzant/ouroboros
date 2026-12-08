@@ -14,7 +14,6 @@ from typing import Any, Dict, List, Mapping, Optional
 from ouroboros.workspace_residual import (
     CAPTURE_UNPROVEN,
     capture_workspace_to_container,
-    classify_ignored_paths,
     is_nested_repository_entry,
 )
 from ouroboros.workspace_residual_git import (
@@ -80,7 +79,7 @@ def _seat_commit_base(
 def prepare_review_seat_release(
     data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, *, marker: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Auto-capture uncaptured diffs/commits/files + disclose caches and write durable receipt."""
+    """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt."""
     from ouroboros.utils import atomic_write_json
 
     if area.is_symlink():
@@ -104,15 +103,13 @@ def prepare_review_seat_release(
             return {"ok": False, "reason": "commits_unprotected"}
         if any(is_nested_repository_entry(area, rel) for rel in work["ignored"]):
             return {"ok": False, "reason": "nested_repository"}
-        caches, non_cache = classify_ignored_paths(area, work["ignored"])
-        if non_cache:
-            return {"ok": False, "reason": CAPTURE_UNPROVEN, "non_cache_ignored": non_cache}
+        ignored = list(work["ignored"])
         capture: Optional[Dict[str, Any]] = None
         cap_id = str(marker.get("capture_id") or "")
-        if safe_has_diff(area, git=git_meta) or work["tracked"] or work["untracked"] or caches or commit_base:
+        if safe_has_diff(area, git=git_meta) or work["tracked"] or work["untracked"] or ignored or commit_base:
             tag = hashlib.sha256(os.fsencode(f"seat:{home.name}:{area}:{cap_id}" if cap_id else f"seat:{home.name}:{area}")).hexdigest()[:12]
             capture = capture_workspace_to_container(
-                pathlib.Path(data_root), task_id, area, work, caches, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
+                pathlib.Path(data_root), task_id, area, work, ignored, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
             )
         evidence_dir = _capture_dir(home, marker)
         receipt = {

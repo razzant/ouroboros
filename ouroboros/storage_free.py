@@ -759,7 +759,7 @@ class FreeSpace:
 
     def _candidates(self, root: pathlib.Path) -> List[Dict[str, Any]]:
         from ouroboros import body_candidate, owner_keep
-        from ouroboros.workspace_residual import classify_ignored_paths, discard_offer, plain_copy_verdict
+        from ouroboros.workspace_residual import discard_offer, is_nested_repository_entry, plain_copy_verdict
         from ouroboros.copy_environments import environment_verdict, scratch_owner
         from ouroboros.headless import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, drive_candidates
         from ouroboros.private_copy_read import _copy_owner, read_records
@@ -839,15 +839,15 @@ class FreeSpace:
                 reason = ""
                 if over and kind == "body_candidate":
                     reason = ("retained_evidence" if body_candidate._retained_scratch(row, classify=True, record_witness=False)
-                              else "unproven_excluded_inputs" if classify_ignored_paths(
-                                  path, list(body_candidate.unique_work(row).get("excluded") or ()))[1] else "")
+                              else "unproven_excluded_inputs" if any(is_nested_repository_entry(path, rel) for rel in
+                                                                     body_candidate.unique_work(row).get("ignored") or ()) else "")
                 elif over:
                     over = live(task_id) is False
                     reason = plain_copy_verdict(row, root)["reason"] if over else ""
                     reason = reason if reason == "capture_unproven" else ""
                 reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now
                 _sorted_into(root, group, "in_use" if not over or reason else "offer", item, reason)
-                if reason in ("capture_unproven", "unproven_excluded_inputs"):
+                if reason == "capture_unproven":
                     offer = discard_offer(row, root, live, _resolve_root())  # held for the plan's life: the largest paths only
                     item.manual = None if offer["refusal"] else {**offer, "unsaved": offer["unsaved"][:UNSAVED_LISTED],
                                                                  "unsaved_count": len(offer["unsaved"])}
