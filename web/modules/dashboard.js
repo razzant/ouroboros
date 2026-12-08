@@ -3,11 +3,14 @@ import { bindTabStrip, renderPageHeader } from './page_header.js';
 import { sectionHoldsTwoPanes } from './layout.js';
 import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow } from './settings_controls.js';
 import { homeAnswers, homeFactsSeen } from './settings_home.js';
 import { rowsOf } from './settings_rows.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { escapeHtmlAttr as escape, setRowMeta } from './ui_primitives.js';
+import { installOutranks, newerStamp, sameDashboardInstall, sameHead } from './update_status.js';
+import { updateReadingForDashboard, updateVerdict } from './updates.js';
 
 // By importance and expected use (docs/DESIGN.md §5): what runs now first and by default (owner 27.11.2026), then
 // the log, what Ouroboros does on its own (consciousness and its places) and what it costs, then
@@ -155,8 +158,7 @@ export function focusSettingRow(panel, id) {
  * its list, and a pressed row opens its page as a level (`☰` gives way to Back, then the page's name, in one row),
  * one `page: true` layer, so Escape, the system's Back and Telegram's Back return to the list. A page opened from a
  * jump gets the shell's return (the round Back) instead. Each row says its
- * page's current answer where the Settings home already knows it (settings_home.js homeAnswers): no read starts here;
- * a page it knows nothing about says what it holds.
+ * page's answer from its own loaded view or what the app and Settings home already know; if none, its purpose.
  */
 export function initDashboard({ state, ws, layers = null, openSettings = null, stateSnapshots = null }) {
     const active = DASHBOARD_TABS.some((tab) => tab.value === state.dashboardActiveSubtab) ? state.dashboardActiveSubtab : FIRST_TAB;
@@ -203,6 +205,39 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     let level = false;   // an explicit choice stays open when two panes narrow to one
     let layered = false;
     let paneShown = false;   // the open page has a box: one column's list hides it
+    const tabAnswers = new Map();
+    let updateFromHeader;
+    // The closed row has separate clocks for the channel's check and the installation's own attempt. Only the
+    // header can change the known channel. The open page still shows its own pending or failed read.
+    let headerUpdate = null;
+    let updateReading = null;
+    let updateInstall = null;
+    const sameAnswer = (a, b) => (a?.key ?? a?.text) === (b?.key ?? b?.text) && a?.owner === b?.owner
+        && a?.checkedAt === b?.checkedAt && sameHead(a?.head, b?.head) && a?.channel === b?.channel && a?.state === b?.state
+        && a?.localRestart === b?.localRestart && sameDashboardInstall(a?.install, b?.install);
+    // A reading that names no channel, or only says a read is under way or did not arrive, is not the channel's.
+    const passing = (reading) => !reading.channel || ['loading', 'checking', 'status_unavailable'].includes(reading.state);
+    // Whether the channel's reading the row holds outranks an arriving one, which then changes nothing: an older check
+    // of the same installed revision (sameHead) never speaks; a reading of another revision speaks unless asked before the
+    // held one (`ticket`); a reading of the channel keeps the row against one that is passing, against an unstamped one
+    // when it is a check, and, both unstamped, as a failed first check against a read that made none ("not checked", or
+    // "unknown" when its git status failed). Another channel's reading is that channel's.
+    function readingOutranks(held, answer) {
+        if (!held || (held.channel && answer.channel && held.channel !== answer.channel)) return false;
+        if (!sameHead(held.head, answer.head)) return answer.ticket > 0 && held.ticket > answer.ticket;
+        if (newerStamp(held.checkedAt, answer.checkedAt)) return true;
+        if (passing(held)) return false;
+        return passing(answer) || Boolean(held.checkedAt && !answer.checkedAt)
+            || (!held.checkedAt && !answer.checkedAt && held.state === 'check_failed' && ['unchecked', 'unknown'].includes(answer.state));
+    }
+    function takeUpdate(answer, byHeader = false) {
+        if (answer.install && !installOutranks(updateInstall?.install, answer.install)) updateInstall = answer;
+        const left = !byHeader && answer.channel && headerUpdate?.channel && answer.channel !== headerUpdate.channel;
+        // An unlabelled header snapshot is an accepted selection change, not a panel read of the last channel.
+        if (byHeader && updateReading?.channel && updateReading.channel !== answer.channel) updateReading = null;
+        if (left || answer.localRestart || answer.install?.show || readingOutranks(updateReading, answer)) return;
+        updateReading = answer;
+    }
 
     function syncLayer() {
         if (!layers) return;
@@ -227,6 +262,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         if (leadName) leadName.textContent = tab?.label || '';
         const wasShown = paneShown;
         paneShown = panelsEl.getClientRects().length > 0;
+        if (wasShown !== paneShown) paintAnswers();
         syncLayer();
         // The open page lost its box while the Dashboard stays (one column's Back, the Dashboard pressed again, a
         // window narrowed to one column): no tab or page event says it. Leaving the Dashboard is `ouro:page-shown`'s.
@@ -235,23 +271,30 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         }
     }
 
-    // What a row says: the answer the Settings home gives its row for the same page, from the app's last state
-    // snapshot and whatever the home has read; with nothing known, what the page holds (its purpose, translated as a
-    // closed table's words), else nothing (its row is one line). An answer's English is the overlay's to translate, as
-    // the producers write it; a purpose is said through tr() already, so the overlay leaves it alone.
+    // While the meter is visible, Costs uses its amount instead of the independent header poll. The attention
+    // mark comes from state. Storage keeps its observation; Updates uses its open panel, otherwise its newer reading.
+    // A reading may say its words again in the current dictionary; its identity and precedence do not depend on it.
     function paintAnswers() {
         const seen = homeFactsSeen();
-        const facts = { ...seen, state: stateSnapshots?.latest?.() || seen.state };
+        const facts = { ...seen, state: stateSnapshots?.latest?.() || seen.state, update: updateFromHeader ?? seen.update };
         let answers = {};
         try { answers = homeAnswers(facts); } catch { /* a row keeps what it showed */ }
         rows.forEach((row) => {
             const tab = row.dataset.dashboardTab;
-            const answer = answers[`dashboard:${tab}`];
+            const fallback = tab === 'updates' && !updateReading && facts.update
+                ? updateReadingForDashboard(facts.update) : answers[`dashboard:${tab}`];
+            const own = tabAnswers.get(tab);
+            const open = paneShown && state.dashboardActiveSubtab === tab;
+            const answer = tab === 'costs' ? (own && open ? { ...own, owner: fallback?.owner } : fallback)
+                : tab === 'updates' ? ((open || own?.localRestart) && own)
+                    || (updateInstall?.install.show && updateInstall) || updateReading || fallback : own || fallback;
             const words = row.querySelector('[data-dashboard-answer]');
-            const purpose = answer?.text ? '' : DASHBOARD_TABS.find((each) => each.value === tab)?.purpose;
+            const said = answer?.say ? answer.say(words) : answer?.text;
+            const purpose = said ? '' : DASHBOARD_TABS.find((each) => each.value === tab)?.purpose;
             if (purpose) words.dataset.i18nFmt = `dashboard.purpose.${tab}`; else delete words.dataset.i18nFmt;
-            const text = answer?.text || (purpose ? tr(`dashboard.purpose.${tab}`, purpose) : '');
-            if (words.textContent !== text) words.textContent = text;
+            if (answer?.say || answer?.composed) words.setAttribute('data-i18n-skip', '');
+            else words.removeAttribute('data-i18n-skip');
+            writeTextInPlace(words, said || (purpose ? tr(`dashboard.purpose.${tab}`, purpose) : ''));
             paintStatusMark(row.querySelector('.dashboard-row-mark'), answer?.owner ? { shape: 'dot', hue: 'owner' } : {});
         });
     }
@@ -293,9 +336,9 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     window.addEventListener('ouro:page-shown', onPageShown);
     window.addEventListener('ouro:dashboard-subtab-shown', onShownTab);
     window.addEventListener('ouro:settings-page-shown', onShownTab);
-    // The memory arrives after the first paint (the boot read) or changes: the purposes, which the overlay leaves to
-    // tr(), are said again at once.
-    window.addEventListener('ouro:language-changed', onShownTab);
+    // Repaint only the short words from the accepted facts; this is not a fresh observation from either reader.
+    const onLanguage = () => { tabAnswers.forEach((answer) => answer?.repaint?.()); paintAnswers(); };
+    window.addEventListener('ouro:language-changed', onLanguage);
     // Costs reads its own limits at a reconnect, as its page is drawn (costs.js): the list may hold it selected and undrawn.
     const offReconnect = ws?.on?.('open', (event) => {
         if (event?.previouslyConnected && state.activePage === 'dashboard' && !document.hidden && state.dashboardActiveSubtab !== 'costs'
@@ -358,6 +401,23 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     return {
         page,
         activateTab,
+        setTabAnswer(tab, answer) {
+            if (sameAnswer(tabAnswers.get(tab), answer)) return;
+            tabAnswers.set(tab, answer);
+            if (tab === 'updates') takeUpdate(answer);
+            if (state.activePage === 'dashboard') paintAnswers();
+        },
+        // `ticket` orders the header's read among the page's (installOutranks); `checkFailed`: its check of this channel
+        // failed, answered or not, so the row no longer says "not checked" (updateVerdict).
+        noteUpdateStatus(status, { ticket = 0, checkFailed = false } = {}) {
+            updateFromHeader = status;
+            let answer;
+            try { if (status) answer = updateReadingForDashboard(status, updateVerdict(status, '', '', checkFailed), '', ticket); } catch { return; }
+            if (!answer || sameAnswer(headerUpdate, answer)) return;
+            headerUpdate = answer;
+            takeUpdate(answer, true);
+            if (state.activePage === 'dashboard') paintAnswers();
+        },
         setControls(tab, node) {
             node.dataset.dashboardControls = tab;
             header.querySelector('.section-lead-page').appendChild(node);
@@ -382,8 +442,11 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             window.removeEventListener('ouro:page-shown', onPageShown);
             window.removeEventListener('ouro:dashboard-subtab-shown', onShownTab);
             window.removeEventListener('ouro:settings-page-shown', onShownTab);
-            window.removeEventListener('ouro:language-changed', onShownTab);
+            window.removeEventListener('ouro:language-changed', onLanguage);
+            tabAnswers.clear();
         },
     };
 }
 
+/** A plain answer (a row's, a page's summary) is one line rewritten in place, its selection keeping its words. */
+export { writeTextInPlace as setDashboardAnswerText };
