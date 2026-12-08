@@ -24,7 +24,7 @@ from ouroboros.utils import update_json_locked, utc_now_iso
 from ouroboros.task_store import patch_document
 from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; historical patch surface
     _REGISTRY_CAP, _SCHEMA_VERSION, _registry_path, _mapping_rows, _registry_document, _read_registry,
-    _delivered_rows, _dispatch_attempts, _exhausted_row, PENDING_CAP, evict_over_cap, owed_row,
+    _delivered_rows, _dispatch_attempts, _exhausted_row, PENDING_CAP, evict_over_cap, owed_row, emitted_answer_record,
 )
 from ouroboros.task_finalization import (
     HOST_AUTHORED_TERMINAL_ORIGINS, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
@@ -88,18 +88,7 @@ def _capture_emitted_answer(drive_root: Any, delivery_id: str, emitted: Dict[str
     try:
         from ouroboros.artifacts import store_actor_source_bytes
 
-        record = {"delivery_id": delivery_id, "task_id": task_id, "chat_id": int(emitted["chat_id"]),
-                  "text": text, "sent_at": emitted.get("sent_at") or utc_now_iso(), "basis": "send_handler_returned",
-                  **{key: str(emitted.get(key) or "") for key in ("format", "role", "system_type", "terminal_origin")}}
-        # A Presence root's final keeps its conversation's own delivery (``working_checkpoint.registered_answer``).
-        record.update({key: dict(emitted[key]) for key in ("routing", "presence_delivery")
-                       if isinstance(emitted.get(key), dict)})
-        record.update({"terminal_record": emitted["terminal_record"]} if isinstance(emitted.get("terminal_record"), str) else {})
-        if type(resolved := emitted.get("resolved_chat_id")) is type(emitted["chat_id"]) is int:
-            record["resolved_chat_id"] = resolved
-        if (type(attempt := emitted.get("task_attempt")) is int and attempt >= 0
-                and not emitted.get("is_progress") and not record["system_type"] and record["role"] != "system"):
-            record["task_attempt"] = attempt
+        record, sender = emitted_answer_record(delivery_id, task_id, text, emitted)
         ref = store_actor_source_bytes(
             pathlib.Path(drive_root), task_id, category="context_checkpoints", source_id="terminal-delivery",
             data=json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"), extension="json")
@@ -108,12 +97,11 @@ def _capture_emitted_answer(drive_root: Any, delivery_id: str, emitted: Dict[str
         return None
     return {"task_id": task_id, "chat_id": record["chat_id"], "sent_at": record["sent_at"],
             "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "text_chars": len(text),
-            **({"task_attempt": attempt, "terminal_origin": record["terminal_origin"]} if "task_attempt" in record else {}),
-            **({"resolved_chat_id": resolved} if "resolved_chat_id" in record else {}),
+            **sender, **({"resolved_chat_id": record["resolved_chat_id"]} if "resolved_chat_id" in record else {}),
             "basis": record["basis"], "source_ref": ref}
 
 
-def terminal_answer_receipts(drive_root: Any, task_id: str) -> Dict[str, Any]:
+def terminal_answer_receipts(drive_root: Any, task_id: str, *, registry: Optional[Any] = None) -> Dict[str, Any]:
     """What the host can PROVE it emitted as one task's terminal answer, and what it still owes.
 
     ``delivered`` lists exact text digests, routed chats and retained sources
@@ -121,12 +109,14 @@ def terminal_answer_receipts(drive_root: Any, task_id: str) -> Dict[str, Any]:
     All terminal-message families (``final:``, ``cancel:``, ``cascade:``) count toward debt.
     State is ``owed`` for any such pending row, else ``exhausted`` for a retained
     give-up, else ``delivered`` for a receipt, else ``unknown``. Unreadable
-    registry answers ``unknown`` with ``registry: "unreadable"``.
+    registry answers ``unknown`` with ``registry: "unreadable"``. ``registry``, a caller's one read of
+    the document shared over several tasks (``consciousness_observation_views.RegistryRead``), replaces
+    this call's own read; its failure is this call's unreadable registry.
     """
     fact: Dict[str, Any] = {"source": "terminal_delivery_registry", "state": "unknown", "delivered": [],
                             "unverified_delivery_ids": [], "owed_delivery_ids": [], "owed": [], "exhausted": []}
     try:
-        data = _read_registry(drive_root)
+        data = registry() if registry is not None else _read_registry(drive_root)
         receipts, pending = _mapping_rows(data, "receipts", strict=True), _mapping_rows(data, "pending", strict=True)
         exhausted = _mapping_rows(data, "exhausted", strict=True)
         bindings = _mapping_rows(data, "answer_bindings", strict=True)

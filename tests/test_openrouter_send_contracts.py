@@ -84,15 +84,21 @@ def test_child_route_options_inherit_by_default_opt_out_on_openrouter_and_refuse
     assert "for this child alone" in child_serving_note(chosen) and "quantizations admitted=[fp8]" in child_serving_note(chosen)
     assert child_serving_note(base) == ""
 
-    for other in ({"kind": "agent_session", "target_id": "codex"}, {"kind": "api_model", "target_id": "openai::gpt-5"},
-                  {"kind": "api_model", "target_id": "qwen-light (local)"}):  # dispatch runs this one locally
+    lane_refusal = "⚠️ no_serving_choice_on_lane: subagent route '{}' ({}) has no OpenRouter serving options."
+    for other, said in (
+            ({"kind": "agent_session", "target_id": "codex"},
+             "⚠️ no_serving_choice_on_lane: route_options applies only to OpenRouter API-model subagents "
+             "(agent_session / subscription rows have no OpenRouter serving options)."),
+            ({"kind": "api_model", "target_id": "openai::gpt-5"}, lane_refusal.format("openai::gpt-5", "openai")),
+            ({"kind": "api_model", "target_id": "qwen-light (local)"},  # dispatch runs this one locally
+             lane_refusal.format("qwen-light (local)", "local"))):
         assert attach_subagent_route_options(ctx, {"route_options": {}}, other, dict(base)) == (base, "")  # no-op
         kept, refusal = attach_subagent_route_options(ctx, {"route_options": {"ignore": ["x"]}}, other, dict(base))
-        assert kept == base and refusal.startswith("⚠️ no_serving_choice_on_lane:")
+        assert kept == base and refusal == said
 
 
-@pytest.mark.parametrize("target", ["openai::gpt-5", "qwen-light (local)"])
-def test_child_options_refused_on_another_lane_queue_no_start(tmp_path, monkeypatch, target):
+@pytest.mark.parametrize("target,lane", [("openai::gpt-5", "openai"), ("qwen-light (local)", "local")])
+def test_child_options_refused_on_another_lane_queue_no_start(tmp_path, monkeypatch, target, lane):
     import ouroboros.safety as safety
     from ouroboros.tools import control
     from ouroboros.tools.registry import ToolRegistry
@@ -106,7 +112,9 @@ def test_child_options_refused_on_another_lane_queue_no_start(tmp_path, monkeypa
     ask = {"subagent_id": "direct", "objective": "Inspect source.", "expected_output": "Findings."}
 
     refused = registry.execute_result("schedule_subagent", {**ask, "route_options": {"ignore": ["baidu"]}})
-    assert refused.status == "error" and "no_serving_choice_on_lane" in refused.text
+    assert (refused.status, refused.code, refused.meta.get("reason")) == ("error", "TOOL_ARG_ERROR", "invalid_route_options")
+    assert refused.text == (f"⚠️ no_serving_choice_on_lane: subagent route '{target}' ({lane}) "
+                            "has no OpenRouter serving options."), refused.text
     assert registry._ctx.pending_events == []  # refused before any start
 
     queued = registry.execute_result("schedule_subagent", {**ask, "route_options": {}})

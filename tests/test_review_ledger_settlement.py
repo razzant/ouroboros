@@ -118,15 +118,16 @@ def test_late_owner_settlement_keeps_the_collected_reply_call_refs(tmp_path):
     assert [s for s in historical if s["role"] == "pending" and s["chars"] == len(note)]
 
 
-def test_additional_pending_does_not_hold_counted_pass(tmp_path):
-    """#3418 (L): an adviser still open never holds a counted answer: the collection settles the record with its verdict
-    and the adviser closes later on the settled record (``counted_roster``, the rule ``build_wave_record`` applies)."""
+@pytest.mark.parametrize(("surface", "held"), [("change", "settled"), ("commit_gate", "pending")])
+def test_additional_pending_does_not_hold_counted_pass(tmp_path, surface, held):
+    """#3418 (L): an adviser still open never holds a counted verdict. A change wave's record settles with it and the
+    adviser closes later on the settled record; a commit gate's record stays open until its adviser's answer is in."""
     record = _record(tmp_path)
-    ledger.revise_record(tmp_path, record["record_id"],
-                         lambda row: {**row, "rows": [row["rows"][0], {**row["rows"][1], "additional": True}]})
+    ledger.revise_record(tmp_path, record["record_id"], lambda row: {
+        **row, "surface": surface, "rows": [row["rows"][0], {**row["rows"][1], "additional": True}]})
     settled = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a")])
-    assert settled["state"] == "settled" and settled["verdict"]["aggregate"] == "PASS", (settled["state"], settled["verdict"])
-    assert ledger.open_additional_seats(settled)
+    assert settled["state"] == held and settled["verdict"]["aggregate"] == "PASS", (settled["state"], settled["verdict"])
+    assert ledger.seat_open(settled["rows"][1]) and bool(ledger.open_additional_seats(settled)) is (held == "settled")
     closed = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("b", "b", parts=BOTH, operation_id="b")])
     assert closed["revision"] == settled["revision"] + 1 and not ledger.open_additional_seats(closed)
     assert closed["state"] == "settled" and closed["verdict"]["aggregate"] == "PASS"
@@ -134,6 +135,41 @@ def test_additional_pending_does_not_hold_counted_pass(tmp_path):
     other = _record(tmp_path)
     pending = ledger.settle_from_collected(tmp_path, other["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a")])
     assert pending["state"] == "pending" and pending["verdict"]["aggregate"] != "PASS"
+
+
+@pytest.mark.parametrize("counted", [True, False])
+def test_a_settled_commit_gate_record_keeps_its_status_across_the_ordinary_repeat(tmp_path, counted):
+    """#5020: a commit gate's record that was written settled — its counted seats closed, an additional reviewer
+    still working — keeps that status. The gate's ordinary repeat of the same attempt, empty or carrying the
+    reviewer's late answer, leaves the state, the verdict, the quorum and the counted seats as they were: the late
+    words arrive there, and no verdict waits for the reviewer."""
+    from tests.test_review_ledger import _plan
+
+    adviser = _raw("b", "b", "in_flight", parts=BOTH, operation_id="op-b", operation_state="in_flight",
+                    late_result_pending=True)
+    raws = [_raw("a", "a", parts=BOTH, operation_id="op-a", operation_state="settled")] * counted + [adviser]
+    plans = [_plan("a", "a", parts=BOTH)] * counted + [_plan("b", "b", parts=BOTH, additional=True)]
+    facts = _facts(raws, rows=plans)
+    expected = ("PASS", "pass") if counted else ("NOT_PERFORMED", "no_counted_reviewers")
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
+    assert record["state"] == "settled", record["state"]
+    assert (record["verdict"]["aggregate"], record["verdict"]["reason"]) == expected
+    assert record["verdict"]["quorum"]["assigned"] == int(counted) and ledger.seat_open(record["rows"][-1])
+
+    # The gate's ordinary repeat of the same attempt, with nothing new, does not reopen the record.
+    fresh = ledger.build_commit_gate_record(facts, record_id=record["record_id"], drive_root=tmp_path).to_dict()
+    again = ledger.revise_record(tmp_path, record["record_id"], lambda r: ledger.settle_pending_payload(r, fresh))
+    assert again["state"] == "settled" and (again["verdict"]["aggregate"], again["verdict"]["reason"]) == expected
+    assert again["verdict"]["quorum"]["assigned"] == int(counted) and ledger.seat_open(again["rows"][-1])
+
+    # The same repeat carrying the reviewer's late answer fills its words; the status and the verdict stay.
+    late = _raw("b", "b", parts=BOTH, operation_id="op-b", operation_state="late_settled")
+    late_facts = _facts([*raws[:-1], late], rows=plans)
+    payload = ledger.build_commit_gate_record(late_facts, record_id=record["record_id"], drive_root=tmp_path).to_dict()
+    closed = ledger.revise_record(tmp_path, record["record_id"], lambda r: ledger.settle_pending_payload(r, payload))
+    assert closed["state"] == "settled" and (closed["verdict"]["aggregate"], closed["verdict"]["reason"]) == expected
+    assert closed["rows"][-1]["status"] == "responded" and closed["rows"][-1]["answers"]
+    assert closed["verdict"]["quorum"]["assigned"] == int(counted)
 
 
 @pytest.mark.parametrize("operation", ["a", "other-producer"])

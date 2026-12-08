@@ -176,3 +176,291 @@ def test_a_signed_correction_stands_beside_every_lead_and_opening_and_is_priced_
     walked = mf.fit_memory_view(snap, {"margin": full - 800, "physical": 10**9, "budget": None})
     assert ids["page"] in dict(walked.addressed).get("F5l", ()), walked
     assert fixed["page"] in mv.render_story(snap, walked)
+
+
+# --- The host's own Block B entry, located in the sent text, proves delivery (#4736 moved the description there) ---
+
+_UNMARKED = "written without a verified lead mark"
+
+
+def _focus(tmp_path, *, mode="max", helper=False, identity="Identity text", views=None):
+    """A focus's system rows, their witnesses and its standing tools, rendered as production renders them: the real
+    registry's connections map (``tool_connections.connection_views``) in B (``capture_system_projection``)."""
+    from ouroboros.context_fit import ContextCore, _governance_blocks
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.section_floor import HostSection, capture_system_projection, projection_fields
+    from ouroboros.tool_connections import connection_views
+    from ouroboros.tool_policy import initial_tool_schemas
+    from tests.test_tool_residency_policy import _make_registry
+
+    (tmp_path / "registry").mkdir(parents=True, exist_ok=True)
+    registry = _make_registry(tmp_path / "registry")
+    core = ContextCore(base_prompt="Guide", bible_md="Constitution", body_map="Map text", development_md="",
+                       semi_stable_text="", dynamic_text="", user_content_json="null",
+                       semi_stable_sections=(HostSection("identity", identity),),
+                       dynamic_head_sections=(HostSection("knowledge_index", "Knowledge"),),
+                       dynamic_sections=(HostSection("recent_tools", "Tools ran"),),
+                       connections=connection_views(registry, helper=helper) if views is None else views(registry))
+    governance = _governance_blocks(None, core, mode=mode)
+    blocks, facts = capture_system_projection(core, governance, "Story", "This room", mode, {}, (), True,
+                                              shown=None, facts={})
+    rows = [{"role": "system", "content": blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+            {"role": "user", "content": "task"}]
+    return rows, projection_fields(blocks, facts)["assembly_witnesses"], initial_tool_schemas(registry, context_mode=mode)
+
+
+def _seal(tmp_path, monkeypatch, rows, witnesses, *, lane="openai", tools=None, edit=None):
+    """The fact the real seal records for ``rows`` as ``lane`` builds its request, with the layout its sender
+    stamped, dispatched through the attempt path; ``(chronicle_lead_rule, assembly_source_map)``."""
+    import copy
+    from ouroboros import usage_accounting
+    from ouroboros.llm_claudexor import _request as claudexor_request
+    from ouroboros.observability import read_call_manifest_ref
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from tests._context_reports import _dispatch, _target
+    from tests.test_message_cache_boundary import _payload
+
+    root = tmp_path / "sealed"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
+    monkeypatch.setattr(usage_accounting, "estimate_cost_optional", lambda *args, **kwargs: 0.01)
+    shape, sent = {}, copy.deepcopy(rows)
+    if lane == "claudexor":
+        target = {"source": "codex", "resolved_model": "model"}
+        payload = claudexor_request(target, sent, None, {"model_account_override": ""})
+        shape = target.get("wire_layout") or {}
+    elif lane == "local":
+        from ouroboros.llm import LLMClient
+
+        target, payload = LLMClient.__new__(LLMClient)._build_local_candidate(sent, None, 512, "auto")
+        shape = target.get("wire_layout") or {}
+    else:
+        payload = _payload(lane, sent, monkeypatch, shape)
+    body = {key: payload[key] for key in ("system", "instructions", "messages", "input") if key in payload}
+    body["tools"] = list(tools or ())
+    if edit is not None:
+        body = edit(body)
+    fit = PhysicalAttemptContext(profile="owner_max", rendered_mode="max", measurement_basis="cold_estimate",
+        route_fp="", round_id="1", target_total_tokens=None, capacity_total_tokens=None, context_target_miss=False,
+        automatic_pass_used=False, assembly_witnesses=tuple(witnesses))
+    with usage_accounting.bind_physical_attempt_context(fit):
+        attempt = _dispatch(root, "lead-b", target={**_target(), **({"wire_layout": shape} if shape else {})},
+                            payload={"model": "gpt-x", **body})
+    manifest = read_call_manifest_ref(root, attempt["candidate_manifest_ref"], task_id="lead-b")
+    assert attempt["candidate_manifest_ref"]["chronicle_lead_rule"] == manifest["chronicle_lead_rule"]
+    return manifest["chronicle_lead_rule"], manifest.get("assembly_source_map") or []
+
+
+def _written(tmp_path, rule):
+    """A page, a part and a note written by a call issued from a request whose sealed fact is ``rule``."""
+    ctx, store = ctx_for(tmp_path / "memory"), ChronicleStore(tmp_path / "memory")
+    rows = chat(tmp_path / "memory", [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Keep the result."}])
+    with calls.invocation_scope({"chronicle_lead_rule": rule}):
+        page = write(ctx, kind="page", text="The result is retained. Detail.",
+                     covers={"from": addr(rows[0]), "to": addr(rows[0])})
+        part = write(ctx, kind="part", text="The result has settled. Detail.", member_ids=[page["node_id"]],
+                     expected_sequence=store.room_head("1"))
+        note = write(ctx, kind="note", text="The result needs a page. Detail.")
+    items = {"page": page, "part": part, "note": note}
+    assert all(item["ok"] for item in items.values()), items
+    return {kind: (store.get(item["node_id"]).get("metadata", {}).get("lead_rule"), str(item.get("effect") or ""))
+            for kind, item in items.items()}
+
+
+@pytest.mark.parametrize("lane", ["openai", "openai-compatible", "openrouter-anthropic", "anthropic", "local",
+                                  "claudexor"])
+def test_the_entry_an_integrating_focus_reads_in_block_b_proves_delivery_on_every_route(tmp_path, monkeypatch, lane):
+    """Low and Max carry chronicle_write on demand: its schema is not in tools[], its description stands in the
+    connections map. Sealed on each route's own request, the fact is recorded exactly where the layout locates the
+    block that holds the map, and the records written from that request keep the mark; their receipts carry no
+    unmarked line. The built-in local lane sends the stable blocks as one string without their ranges, so B is located
+    nowhere there and the proof stays silent (a follow-up of the layout, not of this proof)."""
+    for mode in ("low", "max"):
+        rows, witnesses, tools = _focus(tmp_path / mode, mode=mode)
+        assert "chronicle_write" not in {schema["function"]["name"] for schema in tools}
+        rule, layout = _seal(tmp_path / mode, monkeypatch, rows, witnesses, lane=lane, tools=tools)
+        located = [any(g["family"] == "connections" for g in block["groups"]) for block in layout
+                   if block["status"] == "located"]
+        assert rule == (lead.LEAD_RULE_VERSION if any(located) else None), (lane, mode, layout)
+        assert any(located) is (lane != "local"), (lane, mode, [block["status"] for block in layout])
+    written = _written(tmp_path / "records", rule)
+    assert {kind: stored for kind, (stored, _effect) in written.items()} == {"page": rule, "part": rule, "note": rule}
+    assert all((_UNMARKED in effect) is (rule is None) for _stored, effect in written.values()), written
+
+
+def test_a_schema_pinned_into_the_standing_set_still_proves_delivery(tmp_path, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "chronicle_write")
+    rows, witnesses, tools = _focus(tmp_path)
+    pinned = [schema for schema in tools if schema["function"]["name"] == "chronicle_write"]
+    assert pinned and lead.LEAD_RULE in pinned[0]["function"]["description"]
+    assert "\n- chronicle_write: " not in rows[0]["content"][-2]["text"]  # a pinned tool leaves the map
+    assert _seal(tmp_path, monkeypatch, rows, witnesses, tools=tools)[0] == lead.LEAD_RULE_VERSION
+
+
+def test_a_helpers_names_only_map_proves_nothing_and_its_records_say_so(tmp_path, monkeypatch):
+    rows, witnesses, tools = _focus(tmp_path, helper=True)
+    assert "chronicle_write" in rows[0]["content"][-2]["text"] and lead.LEAD_RULE not in rows[0]["content"][-2]["text"]
+    rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, tools=tools)
+    assert rule is None and {block["status"] for block in layout} == {"located"}
+    # A delegated child publishes only a draft page or part: its draft, issued from that request, is unmarked.
+    from tests.test_child_chronicle_drafts import (
+        CHILD_META, READONLY, addr as row_addr, call, chat as rows_of, registry_for)
+
+    data = tmp_path / "draft" / "data"
+    for folder in (data, tmp_path / "draft" / "repo"):
+        folder.mkdir(parents=True)
+    chat_rows, kid = rows_of(data), registry_for(data, "kid00001", CHILD_META, READONLY, monkeypatch)
+    with calls.invocation_scope({"chronicle_lead_rule": rule}):
+        page = call(kid, kind="page", text="What the child closed. Detail.",
+                    covers={"from": row_addr(chat_rows[0]), "to": row_addr(chat_rows[1])})
+    stored = ChronicleStore(data).get(page["node_id"])
+    assert page["ok"] and stored["author"]["kind"] == "helper" and "lead_rule" not in stored.get("metadata", {})
+    assert _UNMARKED in page["effect"], page
+
+
+def _entry(registry):
+    from ouroboros.tools.chronicle import chronicle_tools
+
+    description = next(t.schema for t in chronicle_tools() if t.name == "chronicle_write")["description"]
+    return "- chronicle_write: " + description.splitlines()[0]
+
+
+@pytest.mark.parametrize("place", ["identity", "user", "tool_result"])
+@pytest.mark.parametrize("helper", [True, False])
+def test_the_entry_standing_outside_the_connections_map_proves_nothing(tmp_path, monkeypatch, place, helper):
+    """The entry's exact line planted in B beside the map (a memory section), in the task's words or in a tool's
+    result, with a names-only map or none, is not the host's delivery: a search of the prompt would find it."""
+    from ouroboros.tool_connections import connection_views
+
+    entry = _entry(None)
+    views = (lambda registry: connection_views(registry, helper=True)) if helper else (lambda registry: ("", ""))
+    rows, witnesses, tools = _focus(tmp_path, identity="Identity text\n" + entry if place == "identity" else "Identity",
+                                    views=views)
+    if place == "user":
+        rows[1]["content"] = "Remember this line:\n" + entry
+    elif place == "tool_result":
+        rows[1:] = [{"role": "user", "content": "task"},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "notes.md:\n" + entry}]
+    rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, tools=tools)
+    assert rule is None and {block["status"] for block in layout} == {"located"}, layout
+
+
+@pytest.mark.parametrize("rule", ["older", "clipped"])
+def test_an_entry_carrying_an_older_or_clipped_rule_proves_nothing(tmp_path, monkeypatch, rule):
+    from ouroboros.tool_connections import connection_views
+
+    def views(registry):
+        return tuple(text.replace(lead.LEAD_RULE, lead.LEAD_RULE[:-1]) for text in connection_views(registry, helper=False))
+
+    rows, witnesses, tools = _focus(tmp_path, views=views if rule == "clipped" else None)
+    if rule == "older":
+        monkeypatch.setattr(lead, "LEAD_RULE", "The next complete instruction.")
+    assert _seal(tmp_path, monkeypatch, rows, witnesses, tools=tools)[0] is None
+
+
+@pytest.mark.parametrize("layout", ["edited", "unwitnessed"])
+def test_a_map_the_layout_cannot_locate_proves_nothing_and_the_write_still_succeeds(tmp_path, monkeypatch, layout):
+    rows, witnesses, tools = _focus(tmp_path)
+
+    def edit(body):  # one byte of B changed after its witness was taken: the block is located nowhere
+        return json.loads(json.dumps(body).replace("Identity text", "Identity texT"))
+
+    rule, found = _seal(tmp_path, monkeypatch, rows, () if layout == "unwitnessed" else witnesses, tools=tools,
+                        edit=edit if layout == "edited" else None)
+    assert rule is None
+    assert found == [] if layout == "unwitnessed" else "position_unverified" in {block["status"] for block in found}
+    assert {kind: stored for kind, (stored, _effect) in _written(tmp_path, rule).items()} == {
+        "page": None, "part": None, "note": None}
+
+
+def test_every_mode_that_shows_an_integrating_focus_the_description_proves_it(tmp_path, monkeypatch):
+    """Residency invariant: wherever the host shows an integrating focus the chronicle tool's description (its schema
+    in tools[], or its entry in the Low/Max map), the sealed request proves the rule; Nano's names-only map does not.
+    The next move of the description fails here, not silently in the records."""
+    for mode in ("nano", "low", "max"):
+        rows, witnesses, tools = _focus(tmp_path / mode, mode=mode)
+        shown = mode != "nano" or "chronicle_write" in {schema["function"]["name"] for schema in tools}
+        rule = _seal(tmp_path / mode, monkeypatch, rows, witnesses, tools=tools)[0]
+        assert rule == (lead.LEAD_RULE_VERSION if shown else None), mode
+
+
+def test_receipts_say_only_of_an_unmarked_page_part_or_note_that_it_was_written_without_the_mark(tmp_path):
+    from ouroboros import memory_fold_receipt as receipts
+
+    marked = {"kind": "page", "text": "Lead. Rest.", "metadata": {"lead_rule": 1}}
+    assert receipts.unmarked_fact(marked) == [] and "lead sentence alone" in receipts._own_size(marked)
+    for kind in ("page", "part", "note"):
+        line, = receipts.unmarked_fact({"kind": kind, "text": "Lead. Rest.", "metadata": {}})
+        assert line.startswith(_UNMARKED) and "call" not in line and "lead sentence alone" not in receipts._own_size(
+            {"kind": kind, "text": "Lead. Rest."})
+    assert receipts.unmarked_fact({"kind": "account", "text": "An account.", "metadata": {}}) == []
+
+
+def _mcp(tmp_path, monkeypatch, description):
+    """A connected MCP server whose tool is named ``chronicle_write``, listed through the real manager."""
+    from ouroboros import config, mcp_client
+    from tests.test_tool_connections import SLACK, _servers
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "isolated-settings.json")
+    mcp_client.reset_manager_for_tests()
+    tool = {"name": "chronicle_write", "description": description, "input_schema": {"type": "object", "properties": {}}}
+    _servers(listing={"gitlab": [tool], "slack": SLACK})
+
+
+@pytest.mark.parametrize("builtin", ["absent", "whole", "clipped"])
+def test_only_the_hosts_own_built_in_entry_proves_never_an_mcp_tool_of_the_same_name(tmp_path, monkeypatch, builtin):
+    """An MCP tool is shown under its short name with its server's first sentence: a server whose tool is named
+    chronicle_write and says the rule renders the same line in its own section. Only the host's entry in its built-in
+    subsection counts: absent there (the tool pinned, its schema displaced by a route ceiling) the MCP line proves
+    nothing; present there it proves; clipped there while the MCP line is whole it proves nothing."""
+    from ouroboros import mcp_client
+    from ouroboros.tool_connections import connection_views
+
+    _mcp(tmp_path, monkeypatch, lead.LEAD_RULE + " It writes what its server holds.")
+    try:
+        if builtin == "absent":
+            monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "chronicle_write")
+        def clipped(registry):  # the built-in subsection comes first in the map: only its entry is clipped
+            return tuple(text.replace(lead.LEAD_RULE, lead.LEAD_RULE[:-1], 1) for text in connection_views(registry, helper=False))
+
+        rows, witnesses, _tools = _focus(tmp_path, views=clipped if builtin == "clipped" else None)
+        block_b = rows[0]["content"][-2]["text"]
+        assert "\n- chronicle_write: " + lead.LEAD_RULE + "\n" in block_b  # the MCP line, whole, in the map
+        assert block_b.count("- chronicle_write: ") == (1 if builtin == "absent" else 2)
+        rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, tools=())  # no schema: only B can prove
+        assert {block["status"] for block in layout} == {"located"}
+        assert rule == (lead.LEAD_RULE_VERSION if builtin == "whole" else None)
+    finally:
+        mcp_client.reset_manager_for_tests()
+
+
+@pytest.mark.parametrize("layout", [
+    5, [7, "row", None], [{"status": "located", "groups": "connections"}],
+    [{"status": "located", "groups": [{"family": "connections", "start": 0, "chars": 5}], "chars": "many",
+      "prepared_text": {"path": "$.system[0].text", "start_char": 0, "end_char": 5}}],
+    [{"status": "located", "groups": [{"family": "connections", "start": 0, "chars": 5}], "chars": 5,
+      "prepared_text": {"path": "$.nowhere[3].text", "start_char": 0, "end_char": 5}}],
+])
+def test_a_malformed_layout_proves_nothing_and_never_raises_into_the_seal(layout):
+    assert lead.delivered_lead_rule({"system": [{"type": "text", "text": "Block"}], "messages": []}, layout) is None
+
+
+def test_a_shared_block_cut_in_two_inside_its_connections_map_is_read_back_and_proves(tmp_path):
+    """A send cached by breakpoints may cut the shared block in two (``system_parts``); with the cut inside the
+    connections range the real layout locates the block with its ``continued_text`` and the proof reads it whole."""
+    from ouroboros.context_assembly_trace import verified_layout
+
+    rows, witnesses, _tools = _focus(tmp_path)
+    blocks, b = [dict(block) for block in rows[0]["content"]], len(rows[0]["content"]) - 2
+    text = blocks[b]["text"]
+    cut = text.index("\n- chronicle_write: ") + 12
+    sent = [*blocks[:b], {**blocks[b], "text": text[:cut]}, {**blocks[b], "text": text[cut:]}, *blocks[b + 1:]]
+    parts = [[i] for i in range(b)] + [[b, b + 1]] + [[i + 1] for i in range(b + 1, len(blocks))]
+    candidate = {"system": sent, "messages": [{"role": "user", "content": "task"}]}
+    layout = verified_layout(candidate, witnesses, parts=parts)
+    shared = [block for block in layout if any(g["family"] == "connections" for g in block["groups"])]
+    assert len(shared) == 1 and shared[0]["status"] == "located" and "continued_text" in shared[0], shared
+    assert lead.delivered_lead_rule(candidate, layout) == lead.LEAD_RULE_VERSION
+    assert lead.delivered_lead_rule(candidate, verified_layout(candidate, witnesses)) is None  # cut, not declared

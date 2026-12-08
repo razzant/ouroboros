@@ -168,15 +168,15 @@ def ended_without_success(row: Any) -> bool:
     and its outcome word says so (``outcome_phase``: a stored failure whose own final answer reached the chat before
     its finalization was cut reads Done everywhere, owner 15.11); not stopped by my human (an
     ``owner_continue.OWNER_STOP_SOURCES`` origin, Panic included, read here: a stopped root's retained budget cause can
-    answer ``hard_limit_reached`` before the offer reads the stop) nor wrapped up at their word
-    (``owner_requested_finalization``); not cancelled by a focus's tool or by the linked Ouroboros whose letter it
-    was; not a wake (work a wake started is not one);
+    answer ``hard_limit_reached`` before the offer reads the stop) nor wrapped up at their word, as the wake's
+    interruption lines judge both (``task_finalization.owner_ended``); not cancelled by a focus's tool or by the
+    linked Ouroboros whose letter it was; not a wake (work a wake started is not one);
     no successor: a Continue past ``bound``, a supersession or a retry under another id. A Continue bound and not yet
     admitted keeps it (its line names the successor). Presence's own rows are not judged here: ``fallen_works`` skips
     them by their typed column."""
-    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, recorded_cause
     from ouroboros.owner_continue import OWNER_STOP_SOURCES
     from ouroboros.project_dialogue import outcome_phase
+    from ouroboros.task_finalization import owner_ended
     from supervisor.cancel_publication import PEER_CANCEL_SOURCE  # the letter's own sender cancelled it: its choice
 
     if not isinstance(row, dict) or str(row.get("status") or "") not in FALLEN_STATUSES:
@@ -189,7 +189,7 @@ def ended_without_success(row: Any) -> bool:
     origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
     if str(origin.get("source") or "") in OWNER_STOP_SOURCES | {AGENT_TOOL_SOURCE, PEER_CANCEL_SOURCE}:
         return False
-    if recorded_cause(row) == REASON_OWNER_REQUESTED_FINALIZATION:
+    if owner_ended(row):
         return False
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     if is_consciousness_origin(metadata) and wake_cause(metadata):
@@ -228,7 +228,7 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
     own body records that, its reader; never its summary again (its terminal line carried that once). ``named_above``:
     this observation's interrupted project work line already gives its title, cause, offer and reader, so it stands
     here without a second copy of them (a later wake lists it whole)."""
-    from ouroboros.outcomes import recorded_cause
+    from ouroboros.task_finalization import typed_cause
     from ouroboros.owner_continue import offer_view
     from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
     from ouroboros.terminal_time import terminal_time_fact
@@ -247,7 +247,7 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
                 f"interrupted project work line above{lineage}")
     title = _clip_preview(row.get("title") or row.get("description") or row.get("text") or "title not recorded", 100)
     origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
-    cause = recorded_cause(row) or "not recorded"
+    cause = typed_cause(row) or "not recorded"  # a pre-start ceiling or deadline names itself, as on the wake's line
     if origin.get("source"):  # a cancel records its cause as its origin
         cause += f"; cancel source {origin['source']}"
     continuing = continue_offer_words(offer_view(row, task_id) or {})

@@ -478,6 +478,158 @@ def test_new_host_payload_captures_before_attention(focus, monkeypatch, state, f
         assert lookup.status_code == 200 and lookup.json()["place_id"] == place.place_id
 
 
+# --- the total budget at the place door (owner 2A, BIBLE P8: the limit refuses new paid admission) ------------------
+
+
+def _spend(monkeypatch, model, spent, local=""):
+    """The focus's route (the consciousness slot) and the door's read of the total budget: True spent, False room,
+    None a ledger that cannot be read."""
+    from ouroboros.usage_ledger import UsageLedgerCorrupt
+
+    def reached(_root):
+        if spent is None:
+            raise UsageLedgerCorrupt("the usage ledger cannot be read")
+        return spent
+
+    monkeypatch.setenv("OUROBOROS_MODEL_CONSCIOUSNESS", model)
+    monkeypatch.setenv("USE_LOCAL_CONSCIOUSNESS", local)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_reached", reached)
+
+
+def _place_attention(root):
+    """Each captured arrival's recorded attention on its room row, by source event id (None: not settled heard)."""
+    from ouroboros import dialogue_store
+
+    with dialogue_store.transaction(root, write=False) as conn:
+        rows = conn.execute("SELECT client_message_id, dispatch_input FROM dialogue WHERE stream='chat'").fetchall()
+    return {row["client_message_id"]: json.loads(row["dispatch_input"] or "{}").get("place_attention") for row in rows}
+
+
+@pytest.mark.parametrize("model,local,spent,expected", [
+    ("openai/gpt-5.2", "", True, "heard"),  # an API focus at a spent budget: heard, final
+    ("claudexor::codex=gpt-6-astra", "", True, "message"),  # a subscription focus still starts
+    ("local-model", "true", True, "message"),  # so does one on the local lane
+    ("openai/gpt-5.2", "", False, "message"),  # room left: the paid focus starts as before
+    ("openai/gpt-5.2", "", None, "retry"),  # unknown is no answer: a typed retry, never heard, never a start
+])
+@pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
+def test_a_spent_total_budget_hears_a_paid_wake_and_starts_a_free_one(focus, monkeypatch, model, local, spent,
+                                                                     expected):
+    """A wake whose focus needs paid admission is heard at a spent total budget, with no task document, and its resend
+    replays that answer; a subscription or local focus starts as before. An unreadable ledger is a typed retry."""
+    from starlette.testclient import TestClient
+    from ouroboros.gateway import host_service
+    from ouroboros.presence_runner import presence_turn_task_id
+    from ouroboros.task_results import load_task_result
+    root, _place, admission, event = focus
+    _spend(monkeypatch, model, spent, local)
+    async def authenticated(*_args):
+        return "bridge", {}
+    monkeypatch.setattr(host_service, "_authenticated", authenticated)
+    calls = []
+    def run(**kw):
+        calls.append(kw)
+        return SimpleNamespace(outcome="message", text="Hello", task_id="focus", work_ref="")
+    body = {"event": {k: v for k, v in event.__dict__.items() if k not in {"delivery_reporting_version", "continuation_version", "identity"}}}
+    body["event"]["facts"] = list(event.facts)
+    with TestClient(host_service.create_host_service_app(root, presence_runner=run)) as client:
+        answers = [client.post("/presence/turn", json=body) for _ in range(2 if expected == "heard" else 1)]
+    attention = _place_attention(root)
+    assert list(attention) == [event.source_event_id], "captured once, before any money question"
+    if expected == "retry":
+        assert answers[0].status_code == 503, answers[0].text
+        assert answers[0].json()["code"] == "cost_accounting_unavailable"
+        assert answers[0].json()["disposition"] == "retry" and answers[0].json()["retry_after"] == 60
+        assert attention[event.source_event_id] is None and not calls
+    elif expected == "heard":
+        assert [answer.json()["outcome"] for answer in answers] == ["silent", "silent"], answers[-1].text
+        assert attention[event.source_event_id]["reason"] == "budget_exhausted" and not calls
+        assert load_task_result(root, presence_turn_task_id(admission.binding_id, event.source_event_id)) is None
+    else:
+        assert answers[0].status_code == 200 and answers[0].json()["outcome"] == "message", answers[0].text
+        assert len(calls) == 1 and attention[event.source_event_id] is None
+
+
+@pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
+def test_at_a_spent_total_budget_a_routed_arrival_is_heard_and_a_live_author_still_hears_it(focus, monkeypatch):
+    """The door asks the same question when it chose the mind for a follow-up no wake matched: heard, never dispatched.
+    A spent budget stops new paid work, not running work hearing its own conversation: a wake still goes to the
+    conversation's live author."""
+    from starlette.testclient import TestClient
+    from ouroboros import place_intake
+    from ouroboros.gateway import host_service
+    root, _place, _admission, event = focus
+    _spend(monkeypatch, "openai/gpt-5.2", True)
+    offers = []
+    def offer(_root, _captured, arrival, *, wake):
+        offers.append((arrival.source_event_id, wake))
+        if arrival.source_event_id == "routed":  # several readers, or living work not reading now: the mind's
+            return place_intake.ROUTE_TO_MIND, ""
+        return place_intake.HANDED_TO_AUTHOR, "author-1"
+    monkeypatch.setattr(place_intake, "offer_arrival", offer)
+    async def authenticated(*_args):
+        return "bridge", {}
+    monkeypatch.setattr(host_service, "_authenticated", authenticated)
+    calls = []
+    def run(**kw):
+        calls.append(kw)
+        return SimpleNamespace(outcome="message", text="Hello", task_id="focus", work_ref="")
+    def body(source_event_id, facts):
+        wire = {k: v for k, v in replace(event, source_event_id=source_event_id).__dict__.items()
+                if k not in {"delivery_reporting_version", "continuation_version", "identity"}}
+        return {"event": {**wire, "facts": facts}}
+    with TestClient(host_service.create_host_service_app(root, presence_runner=run)) as client:
+        routed = client.post("/presence/turn", json=body("routed", ["direct_message"]))  # a follow-up, no wake match
+        authored = client.post("/presence/turn", json=body("mention", ["mention"]))
+    assert routed.json()["outcome"] == authored.json()["outcome"] == "silent", (routed.text, authored.text)
+    assert offers == [("routed", True), ("mention", True)] and not calls
+    attention = _place_attention(root)
+    assert attention["routed"]["reason"] == "budget_exhausted"
+    assert (attention["mention"]["reason"], attention["mention"]["recipient"]) == ("current_author", "author-1")
+
+
+@pytest.mark.parametrize("model,spent,expected", [
+    ("openai/gpt-5.2", True, "silent"),
+    ("claudexor::codex=gpt-6-astra", True, "started"),
+    ("openai/gpt-5.2", None, "cost_accounting_unavailable"),
+])
+def test_the_carrier_asks_the_total_budget_again_before_its_start(focus, monkeypatch, model, spent, expected):
+    """The turn's own re-read before its RUNNING write, in whichever process carries it, asks the same question: heard
+    at a spent budget for a paid focus (no agent, no task document), started for a free one, a retry when the ledger
+    cannot be read."""
+    from ouroboros.gateway.host_service_places import _presence_exception
+    from ouroboros.presence_runner import PresenceTurnError, PresenceTurnGate, run_presence_turn
+    from ouroboros.task_results import load_task_result
+    root, _place, admission, event = focus
+    _spend(monkeypatch, model, spent)
+    started = []
+
+    class Started(Exception):
+        """The turn passed its re-read and reached its agent; nothing past that runs here."""
+
+    def agent(**_kwargs):
+        started.append(True)
+        raise Started
+
+    captured = capture_presence_event(admission, event, drive_root=root)  # heard first, as both doors do
+    def run():
+        return run_presence_turn(admission=admission, event=event, repo_dir=root, drive_root=root, agent_factory=agent,
+                                 gate=PresenceTurnGate(2, state_root=root / "state"))
+    if expected == "started":
+        with pytest.raises(Started):
+            run()
+    elif expected == "silent":
+        assert run().outcome == "silent" and not started
+        assert load_task_result(root, captured["id"]) is None
+    else:
+        with pytest.raises(PresenceTurnError) as refused:
+            run()
+        assert (refused.value.code, refused.value.disposition, refused.value.retry_after) == (expected, "retry", 60)
+        assert not started
+        answer = _presence_exception(refused.value, 409)  # what /presence/turn answers: the door's own 503 retry
+        assert answer.status_code == 503 and json.loads(answer.body)["disposition"] == "retry"
+
+
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
 def test_off_retry_keeps_unknown_attempt_custody(focus, monkeypatch):
     from starlette.testclient import TestClient

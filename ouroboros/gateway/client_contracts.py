@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
 from ouroboros.gateway.peer_contracts import PeerLinkView
+from ouroboros.gateway.reference_contracts import HostNotice
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
     ChatModelChoice, ChatModelRoute, MainBindingConditions, MainChatChoice, OwnerChatModelRequest, OwnerChatModelResponse,
     OwnerChatProcessingRequest, OwnerChatProcessingResponse,
@@ -525,6 +526,7 @@ class RecentWakesView(TypedDict):
 
     recent_wakes: Optional[List[RecentWake]]
     recent_wakes_coverage: NotRequired[str]  # names the cap or the typed read failure; absent without a clock
+    recent_wakes_coverage_notice: NotRequired[HostNotice]  # stable template and inert values beside the English fallback
 
 
 class PlaceConnectRequest(TypedDict):
