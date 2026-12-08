@@ -98,13 +98,14 @@ def live_works_present(root, *, exclude=""):
     ``work_stop.stop_view`` in ``works`` and ``other_live_work`` alike."""
     from ouroboros.peer_roster import independent_roots
 
-    roster = independent_roots(pathlib.Path(root))
+    attempts: dict = {}  # every live tree's open model attempts in ONE read, shared by both lists
+    roster = independent_roots(pathlib.Path(root), attempts=attempts)
     works = [work_entry(row) for row in roster["roots"] if row["task_id"] != exclude]
     from ouroboros.peer_roster import unlisted_live_work
 
     listed = {row["task_id"] for row in roster["roots"]}
     # Copies: ``live_place_turns`` marks a row, and the dicts the producer returned stay as it returned them.
-    other = [dict(row) for row in unlisted_live_work(pathlib.Path(root), listed)]
+    other = [dict(row) for row in unlisted_live_work(pathlib.Path(root), listed, attempts=attempts)]
     other += live_place_turns(listed | {exclude}, other, roster.get("presence_turns") or ())
     return {"works": works,
             "incomplete": roster["incomplete"] or any(row.get("unavailable") for row in other),
