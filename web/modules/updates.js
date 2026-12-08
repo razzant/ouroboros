@@ -1562,9 +1562,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     const readInView = (options = { preservePhase: true }) => { if (livePageShown('updates') && page.parentElement.getClientRects().length && !statusRefreshPromise) loadStatus(options); };
     // The page on screen under either list is this one reader (live_pages.js). Opened (its tab, its Settings row, a door) it
     // reads; returned to beside its list, a visit no tab event announces, it reads under what is shown, a door's own
-    // opening first. A restart asked for or owed is the reconnect's and the boot's to end: a showing reads nothing over it.
+    // opening first. What such a read may say over a restart asked for or owed is the read's own rule (loadStatus `kept`).
     watchLivePage('updates', state, { shown(how) {
-        if (['restarting', 'restart_required'].includes(phase)) return;
         if (how === 'returned') return void queueMicrotask(readInView);
         loadStatus({ fetchRemote: false });
         versions.load();

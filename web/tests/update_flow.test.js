@@ -463,19 +463,27 @@ test('all successful restart paths share one lifecycle entry', () => {
 });
 
 
-test('a showing of Updates reads at rest, under either list, and never over a restart that is owed or asked for', async (t) => {
-    // The real panel on the seam that tells it when it is on screen (live_pages.js). The host's status offers an update
-    // throughout; Replace and Restart are answered here in memory, so nothing is updated and nothing restarts.
+test('a showing of Updates reads the server under either list: at rest it says the status, and a restart that is owed or asked for stands over what a server that still owes it answers', async (t) => {
+    // The real panel on the seam that tells it when it is on screen (live_pages.js). Replace and Restart are answered here in
+    // memory, so nothing is updated and nothing restarts. The status is answered as the server answers it: an update on
+    // offer, and from the moment its Replace answered "restart required" that attempt too, as every status read then holds
+    // it (ouroboros/gateway/update_progress.py `_finish`, `_public`: the record ends `restart_required` for the generation
+    // that serves; gateway/control.py `_managed_update_payload`: its transaction stays open, its check before the restart passed).
     const { mount, window, document, ws, routes } = setup(t);
     const reply = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
     const asked = { status: 0, versions: 0, sent: [] };
-    const answer = (path, body) => routes.set(path, (_url, init = {}) => { asked.sent.push(`${init.method} ${path}`); return reply(body); });
+    const OWED = { update_tx: { active: true, phase: 'pending_boot_smoke', task_id: '', restart_required: false, attempt_id: 'tx-1', pre_restart_smoke: 'passed' },
+        update_progress: { operation_id: 'op-1', generation: 'server-1', current_generation: true, active: false, stage: 'checking', result: 'restart_required',
+            restart_required: true, error: 'restart callback is unavailable', outcome: '', tx_attempt_id: 'tx-1',
+            started_at: '2026-12-07T00:01:00Z', stage_started_at: '2026-12-07T00:01:10Z' } };
+    let holds = {};
+    const answer = (path, body, then = () => {}) => routes.set(path, (_url, init = {}) => { asked.sent.push(`${init.method} ${path}`); then(); return reply(body); });
     routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
     routes.set('/api/update/status', () => { asked.status += 1; return reply({ managed: true, update_channel: 'stable', available: true, check_ok: true,
-        safe_to_apply: true, behind: 1, latest_version: '2.0', checked_at: '2026-12-07T00:00:00Z' }); });
+        safe_to_apply: true, behind: 1, latest_version: '2.0', checked_at: '2026-12-07T00:00:00Z', ...holds }); });
     routes.set('/api/git/log', () => { asked.versions += 1; return reply({ commits: [], tags: [] }); });
     answer('/api/update/preflight', { merge_plan: { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) } });
-    answer('/api/update/apply', { status: 'restart_required' });
+    answer('/api/update/apply', { status: 'restart_required', error: 'restart callback is unavailable' }, () => { holds = OWED; });
     answer('/api/command', { ok: true });
     const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates', settingsPath: '' };
     initUpdates({ mount, ws, state });
@@ -497,23 +505,24 @@ test('a showing of Updates reads at rest, under either list, and never over a re
     const body = mount.querySelector('#page-updates');
     const panel = () => [body.querySelector('#updates-summary').textContent, primary.textContent, primary.disabled];
     const reads = () => [asked.status, asked.versions];
+    // Every showing asks the server: a return the status alone, once; an opening the status and the versions.
+    const everyShowing = async (expected, words) => {
+        let [status, versions] = reads();
+        for (const [how, show] of Object.entries(showings)) {
+            if (how === 'Settings returned to') { await underSettings(); [status, versions] = reads(); }
+            await show();
+            const opened = how === 'its tab chosen again' || how === 'its Settings row pressed';
+            assert.deepEqual([panel(), reads()], [expected, [status += 1, versions += opened ? 1 : 0]], `${how}: ${words}`);
+        }
+        assert.equal(body.parentElement, level, 'the one body stands under Settings while Settings shows it');
+        await underDashboard();
+        assert.deepEqual([panel(), body.parentElement], [expected, mount], `back under the Dashboard, which takes the body back: ${words}`);
+    };
     tab('updates');
     await settle();
     const offer = panel();
     assert.deepEqual([offer[1], offer[2], reads()], ['Update to 2.0', false, [1, 1]], 'at rest the panel offers the update the status names');
-
-    // At rest every showing reads: a return the status alone, once; an opening the status and the versions.
-    let [status, versions] = reads();
-    for (const [how, show] of Object.entries(showings)) {
-        if (how === 'Settings returned to') { await underSettings(); [status, versions] = reads(); }
-        await show();
-        const opened = how === 'its tab chosen again' || how === 'its Settings row pressed';
-        assert.deepEqual([panel(), reads()], [offer, [status += 1, versions += opened ? 1 : 0]], `${how}: an ordinary showing reads again`);
-    }
-    assert.equal(body.parentElement, level, 'the one body stands under Settings while Settings shows it');
-    await underDashboard();
-    assert.equal(body.parentElement, mount, 'and the Dashboard takes it back');
-    [status, versions] = reads();
+    await everyShowing(offer, 'an ordinary showing reads again');
 
     // Recovery's Replace is answered "landed, restart it yourself": the panel owes a restart and says how.
     const replaced = body.querySelector('#btn-update-replace').fire('click');
@@ -524,24 +533,20 @@ test('a showing of Updates reads at rest, under either list, and never over a re
     await settle();
     const owed = panel();
     assert.deepEqual(owed, ['The update needs a restart that could not be requested automatically.', 'Restart now', false]);
-    [status, versions] = reads();
-    const everyShowing = async (expected, words) => {
-        for (const [how, show] of Object.entries(showings)) {
-            if (how === 'Settings returned to') await underSettings();
-            await show();
-            assert.deepEqual([panel(), reads()], [expected, [status, versions]], `${how}: ${words}`);
-        }
-        await underDashboard();
-        assert.deepEqual([panel(), reads()], [expected, [status, versions]], `back under the Dashboard: ${words}`);
-    };
-    await everyShowing(owed, 'the instruction stays, and no read replaces it with the update offer');
+    await everyShowing(owed, 'the server is asked, still owes the restart, and the instruction stays: no read puts the update offer in its place');
 
-    // Restart now is asked for: the control waits, disabled, for the reconnect.
+    // Restart now is asked for: the control waits, disabled, for the reconnect, whatever a showing reads meanwhile.
     await primary.fire('click');
     await settle();
     const waiting = panel();
     assert.deepEqual(waiting, ['Restarting the server…', 'Restarting…', true]);
-    await everyShowing(waiting, 'a pending restart stays pending: no second Update or Restart is offered');
+    for (const [how, show] of Object.entries(showings)) {
+        if (how === 'Settings returned to') await underSettings();
+        await show();
+        assert.deepEqual(panel(), waiting, `${how}: a pending restart stays pending: no second Update or Restart is offered`);
+    }
+    await underDashboard();
+    assert.deepEqual(panel(), waiting, 'back under the Dashboard: a pending restart stays pending');
     assert.deepEqual(asked.sent, ['POST /api/update/preflight', 'POST /api/update/apply', 'POST /api/command'], 'each action was asked once');
 });
 
