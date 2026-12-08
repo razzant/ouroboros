@@ -254,6 +254,52 @@ def test_a_known_zero_price_is_admitted_and_root_caps_still_refuse_everything(da
     assert refused.value.limit_scope == "root"
 
 
+def test_a_doors_read_of_the_global_limit_is_the_reservations(data_root, monkeypatch):
+    """What a door asks before it opens new work (``usage_admission.global_limit_reached``) is the fact a paid
+    reservation is refused on: the live limit over this root's known spend. No limit is never reached; a quick read
+    that gets no answer in its wait leaves the decision to the exact read; an unreadable ledger is no answer."""
+    from ouroboros import usage_store
+    from ouroboros.usage_admission import global_limit_reached
+
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", data_root / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    paid = _paid(data_root, reservation_usd=0.01, global_limit_usd=None)  # the reservation reads the live limit too
+    assert global_limit_reached(data_root) is False
+    ua.release_attempt(ua.reserve_attempt(paid))  # room: the paid reservation passes
+    _reach_global_limit(data_root)
+    assert global_limit_reached(data_root) is True
+    with pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(paid)
+    monkeypatch.setenv("TOTAL_BUDGET", "1.0000000005")  # within the predicate's allowance of $1 known: reached for both
+    assert global_limit_reached(data_root) is True
+    with pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(paid)
+    from ouroboros import settings_setup_contract
+    resolve, limits = settings_setup_contract.resolve_total_budget_usd, iter([1.0, 5.0])
+    monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", lambda: next(limits))
+    assert global_limit_reached(data_root) is False  # raised while the door read: the deciding read counts the new limit
+    monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", resolve)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # a non-positive budget is the owner's "no global limit"
+    assert global_limit_reached(data_root) is False
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    exact = usage_store.read
+
+    def busy_display(root, *, allow_stale=False):
+        if allow_stale:
+            raise ua.UsageLockUnavailable("display wait elapsed", reason="contention")
+        return exact(root)
+
+    monkeypatch.setattr(usage_store, "read", busy_display)
+    assert global_limit_reached(data_root) is True
+
+    def unreadable(root, *, allow_stale=False):
+        raise ua.UsageLedgerCorrupt("usage store unreadable")
+
+    monkeypatch.setattr(usage_store, "read", unreadable)
+    with pytest.raises(ua.UsageLedgerCorrupt):
+        global_limit_reached(data_root)
+
+
 # ---- the queue (pre-worker hold, owner 2A) and saved work at the limit (owner 4A) ----------------------
 
 def _install_queue(tmp_path, monkeypatch):
