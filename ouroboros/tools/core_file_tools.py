@@ -491,7 +491,13 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
                     kinds[batch[-1]] = item[1] if work else ""
         except FileNotFoundError:
             if not work:
-                cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+                try:
+                    cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+                except (OSError, ValueError) as exc:  # neither loose entries nor a readable container
+                    if folder == target:
+                        raise
+                    gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
+                    continue
             if not batch:
                 if folder == target:
                     raise
@@ -503,7 +509,10 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
             continue
         else:
             if not work and not cut:
-                cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+                try:
+                    cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+                except (OSError, ValueError) as exc:  # loose entries still list; the unread container is a named gap
+                    gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
         checkpoint = _checkpoint_path(folder)
         if checkpoint and len(checkpoint[2]) == 2:
             gaps["packed_index_not_scanned"].append(shown(folder))
