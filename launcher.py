@@ -91,6 +91,7 @@ from ouroboros.launcher_background import (Background, DesktopApi, activate_runn
                                            request_panic_consciousness_start, request_tray_cleanup,
                                            restore_tray_after_handoff, stop_tray_before_exit)
 from ouroboros.launcher_server_reaper import QuitEngineStop, reap_same_install_strays as _reap_same_install_strays_impl
+from ouroboros.launcher_startup_failure import FailurePageApi, StartOutput, StartupFailure, log_hint
 from ouroboros.launcher_context_menu import attach_every_window, enable_quote_menu
 from ouroboros.launcher_readiness import wait_for_server as _wait_for_server
 from ouroboros.launcher_window_chrome import paint_room, transfer_when_windowed
@@ -280,6 +281,7 @@ _quit = QuitEngineStop(LAUNCHER_STOP_GRACE_SEC)  # only an explicit Quit ends th
 # branch, for the case where the launcher, not the agent, decided the restart.
 _agent_restart_requested = threading.Event()
 _agent_exit_before_ready = threading.Event()  # the child exited before it served: the UI wait ends now
+_start_output: Optional[StartOutput] = None  # the latest start's own output: what its Startup Failed window shows
 _webview_window = None
 # Linux-only browser-fallback flag (#56): set by _detect_headless() when no
 # pywebview GUI backend can initialize. Stays False on macOS/Windows — the
@@ -459,7 +461,7 @@ def _cleanup_recorded_server_group_for_pid(pid: int, reason: str = "agent_exit")
 
 def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
     """Start server.py as the managed agent subprocess; None once the shutdown latch refused the start."""
-    global _agent_proc, _agent_job, _agent_start
+    global _agent_proc, _agent_job, _agent_start, _start_output
     # Stdlib-only; import before spawning so broken server imports cannot leave its pipe undrained.
     from ouroboros.process_logging import copy_capped_output
     from ouroboros.settings_integrity import skill_settings
@@ -534,9 +536,12 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
         log.info("Agent pid %d assigned to Windows Job Object", proc.pid)
 
     _write_server_process_record(proc, port=port, server_py=server_py, server_host_source=host_source)
-    # The server blocks once its output pipe fills, so the copy drains until the pipe ends.
-    threading.Thread(target=copy_capped_output, args=(proc.stdout, DATA_DIR / "logs" / "agent_stdout.log"),
-                     kwargs={"report": log}, name="agent-output-copy", daemon=True).start()
+    # The server blocks once its output pipe fills, so the copy drains until the pipe ends, keeping its last bytes.
+    tail = bytearray()
+    copier = threading.Thread(target=copy_capped_output, args=(proc.stdout, DATA_DIR / "logs" / "agent_stdout.log"),
+                              kwargs={"report": log, "tail": tail}, name="agent-output-copy", daemon=True)
+    copier.start()
+    _start_output = StartOutput(proc, copier, tail)
     return proc
 
 
@@ -720,9 +725,10 @@ def _kill_orphaned_children(reason: str = "window_close") -> None:
 
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
     """Start/monitor agent; restart on code 42 or bounded crashes."""
-    global _external_host_result, _generation_port
+    global _external_host_result, _generation_port, _start_output
     crash_times: list[float] = []
     while not _shutdown_event.is_set():
+        _start_output = None  # until this generation's own copy runs: a failure before it shows no earlier output
         unresolved = _pre_generation_cleanup()
         if unresolved:
             # Starting now could put a second generation on the same data directory: a known
@@ -1179,8 +1185,7 @@ def main(argv=()):
             _show_windows_message(
                 "Ouroboros — Startup Failed",
                 "Windows UI runtime initialization failed.\n\n"
-                f"{reason}\n\n"
-                "Check launcher.log for details.",
+                f"{reason}\n\n" + log_hint(_log_dir),
             )
             return
 
@@ -1383,27 +1388,18 @@ def main(argv=()):
 
     if not server_ready:
         log.error("Agent failed to become healthy on port %d; aborting UI startup.", actual_port)
+        exited = _agent_exit_before_ready.is_set()  # it ended by itself: its exit code, never one this stop causes
         _shutdown_event.set()
         stopped = stop_agent()
         lifecycle_thread.join(timeout=5)
+        failure = StartupFailure.of(_start_output, exited, APP_VERSION, _log_dir)  # opening again is the retry
         if _headless:
             _startup_teardown("startup_failure", stopped)  # a Quit signal accepted meanwhile still ends the engine
-            print(
-                "Ouroboros failed to start: the local agent server did not become ready.\n"
-                f"See {_log_dir / 'launcher.log'} and {_log_dir / 'agent_stdout.log'} for details.",
-                file=sys.stderr,
-            )
+            print(failure.details, file=sys.stderr)
             sys.exit(1)
         paint_room(background.attach_setup(webview.create_window(
-            "Ouroboros — Startup Failed",
-            html=_window_page("Ouroboros — Startup Failed", (
-                "<h2>Ouroboros failed to start</h2>"
-                "<p>The local agent server did not become ready.</p>"
-                '<p class="muted">Check launcher.log and agent_stdout.log in the Ouroboros data directory '
-                "for details.</p>")),
-            width=520,
-            height=260,
-        )))
+            "Ouroboros — Startup Failed", html=_window_page("Ouroboros — Startup Failed", failure.page, failure.css),
+            js_api=FailurePageApi(_log_dir), width=760, height=560)))
         webview.start(private_mode=False)
         background.ended_before_main(lambda: _quit.stop_engine(server_stopped=stopped))  # after the server stop
         return

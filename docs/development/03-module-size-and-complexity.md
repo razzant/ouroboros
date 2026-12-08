@@ -49,7 +49,7 @@ Every continuity surface obeys `producer → canonical full source → bounded p
 
 - Producers persist the full event/artifact before publishing projections or wakeups; canonical sources, not caches, own identity, order, bytes and integrity.
 - Bounded projections name omissions and supply an actor-resolvable source ref; `source_complete` is coverage only, never permission to infer. Over-limit tool outputs persist exact sources with no exemption; only `source_unavailable` withholds dispatch.
-- `api_chat` result reviewers cannot open produced files, so content judgment stays at most `partial`.
+- A packet result seat cannot open produced files and is told so, so its content judgment stays at most `partial`; a native `api_chat` seat or a session on the owned engine reads their retained copies, a session on another computer only what was staged for it.
 - Consumers authorizing PASS, destructive rewrites or contract replacements materialize the named source first; an unverified claim that a host could retrieve more is not a known `partial` marker.
 - Canonical results, reviews, identity decisions and summaries retain or promote referenced sources before execution-root GC; unavailable legacy sources stay explicit gaps.
 
