@@ -73,11 +73,12 @@ _OPENROUTER_TEXT_METERS = frozenset({
     "input_cache_write_1h", "internal_reasoning", "discount",
 })
 # Opt-in add-on and non-text media meters: zero on proven text-only calls, guarded at send time
-# (``transport_custody.carries_add_on_charge`` / ``carries_nontext_modality``) and on Vision display.
-_OPENROUTER_CONDITIONAL_METERS = frozenset({
-    "web_search", "image", "image_token", "audio", "input_audio_cache",
+# (``transport_custody.carries_add_on_charge`` / ``carries_nontext_input`` / ``carries_nontext_output``) and on Vision display.
+OPENROUTER_MEDIA_METERS = frozenset({
+    "image", "image_token", "audio", "input_audio_cache",
     "image_output", "audio_output", "video",
 })
+_OPENROUTER_CONDITIONAL_METERS = OPENROUTER_MEDIA_METERS | frozenset({"web_search"})
 _OPENROUTER_KNOWN_METERS = _OPENROUTER_TEXT_METERS | _OPENROUTER_CONDITIONAL_METERS
 
 
@@ -199,32 +200,56 @@ def classify_openrouter_tariff(
             if not (allow_unreadable_cache_rates and key in _OPENROUTER_OPTIONAL_CACHE_METERS)):
         return "unknown", ()
     conditional: set[str] = set()
-    for index, part in enumerate((pricing, *({**pricing, **tier} for tier in overrides))):
+    # Evaluate provider-order per-key overrides cumulatively (matching _openrouter_override_schedule):
+    # each override inherits prior band values for omitted keys, plus base for bands without a numeric threshold.
+    def _check_band(part: dict, *, is_base: bool) -> str:
         given = {key: value for key, value in part.items() if key not in ("overrides", "min_prompt_tokens")
                  and value is not None}
         if not all(_number(value) for key, value in given.items() if str(key).startswith("utc_")):
-            return "unknown", ()  # An unreadable window is an unreadable schedule.
+            return "unknown"  # An unreadable window is an unreadable schedule.
         non_utc = {key: value for key, value in given.items() if not str(key).startswith("utc_")}
         figures: Dict[str, float] = {}
+        skipped_cache = False
         for key, value in non_utc.items():
             if not isinstance(value, bool) and _number(value) and float(value) >= 0:
                 figures[key] = float(value)
             elif allow_unreadable_cache_rates and key in _OPENROUTER_OPTIONAL_CACHE_METERS:
+                skipped_cache = True
                 continue  # optional cache tier stays None in _openrouter_rate_per_million
             else:
-                return "unpriced", ()  # an unreadable, negative or non-finite charge is no free one
-        if index == 0 and ("prompt" not in figures or "completion" not in figures):
-            return "unpriced", ()
+                return "unpriced"  # an unreadable, negative or non-finite charge is no free one
+        if is_base and ("prompt" not in figures or "completion" not in figures):
+            return "unpriced"
         if any(value != 0 for key, value in figures.items() if key not in _OPENROUTER_KNOWN_METERS):
-            return "unpriced", ()
+            return "unpriced"
         if figures.get("internal_reasoning", 0) not in (0, figures.get("completion")):
-            return "unpriced", ()
+            return "unpriced"
         for key in _OPENROUTER_CONDITIONAL_METERS:
             if figures.get(key, 0) > 0:
                 conditional.add(key)
-        if not (figures.get("prompt") or figures.get("completion")) and any(
-                value > 0 for key, value in figures.items() if key not in ("prompt", "completion", "discount")):
-            return "unpriced", ()
+        if not (figures.get("prompt") or figures.get("completion")) and (
+                skipped_cache or any(
+                    value > 0 for key, value in figures.items() if key not in ("prompt", "completion", "discount"))):
+            return "unpriced"
+        return ""
+
+    base_cond = _check_band(pricing, is_base=True)
+    if base_cond:
+        return base_cond, ()
+    # Validate each standalone override against base AND each cumulative prompt-length threshold band.
+    thresholds = sorted({m for tier in overrides if (m := _openrouter_minimum(tier)) is not None})
+    bands: list[dict] = [{**pricing, **tier} for tier in overrides]
+    for minimum in thresholds:
+        assembled = dict(pricing)
+        for tier in overrides:
+            t_min = _openrouter_minimum(tier)
+            if t_min is None or minimum + 1 > t_min:
+                assembled.update(tier)
+        bands.append(assembled)
+    for band in bands:
+        cond = _check_band(band, is_base=False)
+        if cond:
+            return cond, ()
     return "", tuple(sorted(conditional))
 
 

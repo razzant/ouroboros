@@ -395,6 +395,8 @@ class _RecoveryLadderMixin:
         rotated = f"ouroboros-session-{digest}"
         if isinstance(target, dict) and target.get("openrouter_session_base"):
             from ouroboros.openrouter_attribution import seal_openrouter_session_id
+            # target is freshly resolved per chat() call; keeping the rotated base ensures any
+            # subsequent tier rebind on this rerouted attempt preserves the rotated session.
             target["openrouter_session_base"] = rotated
             seal_openrouter_session_id(target, payload)
         else:
@@ -600,7 +602,12 @@ class _RecoveryLadderMixin:
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
                     _before_dispatch(target, candidate, request),
                 )
-                note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
+                from ouroboros.pricing import openrouter_has_conditional_media
+                note_wire_send_succeeded(
+                    last_physical_attempt_capture(), target,
+                    unpriced_add_on=request.unpriced_add_on or (
+                        request.has_nontext_input and openrouter_has_conditional_media(request.model)),
+                )
                 note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
@@ -820,7 +827,12 @@ class _RecoveryLadderMixin:
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
                     _before_dispatch(target, candidate, request),
                 )
-                note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
+                from ouroboros.pricing import openrouter_has_conditional_media
+                note_wire_send_succeeded(
+                    last_physical_attempt_capture(), target,
+                    unpriced_add_on=request.unpriced_add_on or (
+                        request.has_nontext_input and openrouter_has_conditional_media(request.model)),
+                )
                 await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)

@@ -984,3 +984,34 @@ test('with no newer document the store\'s own settings read is the one adopted',
     await reading;
     assert.deepEqual(store.tiers(), { main: 'fast', default: '' });
 });
+
+test('readDetail preserves endpoint conditional_charges so Vision hides text-only tier prices', async () => {
+    const { routeTiers } = await import('../modules/processing_choice.js');
+    const route = { model: 'google/gemini-4-neon', use_local: false };
+    const store = createModelCatalogStore({
+        readCatalog: async () => ({
+            items: [{ id: 'google/gemini-4-neon', value: 'google/gemini-4-neon', provider: 'openrouter',
+                price: { input: 1.5, output: 7.5 }, conditional_charges: ['image'],
+                processing_transport: ['standard', 'fast', 'economy'] }],
+            api_sources: [{ id: 'openrouter', label: 'OpenRouter', processing_transport: ['standard', 'fast', 'economy'] }],
+        }),
+        readProcessing: async (value) => ({
+            value,
+            processing: {
+                modes: ['standard', 'economy'], complete: true,
+                endpoints: [
+                    { mode: 'standard', tag: 'google-vertex', price: { input: 3, output: 15 }, conditional_charges: ['image'] },
+                    { mode: 'economy', tag: 'google-ai-studio', price: { input: 1.5, output: 7.5 }, conditional_charges: ['image'] },
+                ],
+            },
+        }),
+    });
+    await store.read();
+    await store.readDetail(route);
+    const detail = store.detail(route);
+    assert.deepEqual(detail.endpoints[1].conditional_charges, ['image']);
+    const textTiers = routeTiers({ index: store.index(), route, detail, sourceLabel: 'OpenRouter' });
+    const visionTiers = routeTiers({ index: store.index(), route, detail, sourceLabel: 'OpenRouter', media: true });
+    assert.match(textTiers.explain('economy'), /\$1\.50/);
+    assert.doesNotMatch(visionTiers.explain('economy'), /\$1\.50/);
+});

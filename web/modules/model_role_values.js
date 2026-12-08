@@ -145,7 +145,7 @@ export function modelRoleTarget(row, rows) {
 
 // Whether `entry` stops following its target role: explicit model, or local box ticked under a cloud Main
 // (matching Python `model_slots._role_breaks_follow` / `route_choice.model_role_slot_override`).
-function roleBreaksFollow(entry, main, localSlot) {
+export function roleBreaksFollow(entry, main, localSlot = null) {
     if (entry.source !== 'inherit' && Boolean(entry.model)) return true;
     const isLocal = (row) => Boolean(row && (row.local || localSlot?.(row.slot.slot)));
     const mainLocal = Boolean(main && (main.source === 'local' || isLocal(main)));
@@ -244,16 +244,16 @@ export function roleSummaryWords(slot, { settings, slots, pageRows, local, mainL
         const targetValue = valueOf(lightBreaks ? 'light' : 'main') || valueOf('main');
         const onLocal = local('light') || (!lightBreaks && mainLocal);
         const words = routeWords(targetValue, { local: onLocal, modelSources: sources, engines });
-        const [account, tier] = row ? [modelRoleOption(row, pageRows, 'account'), modelRoleOption(row, pageRows, 'processing_preference')] : ['', ''];
-        const win = row && !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context') || 0)) : '';
+        const [account, tier] = row ? [modelRoleOption(row, pageRows, 'account', local), modelRoleOption(row, pageRows, 'processing_preference', local)] : ['', ''];
+        const win = row && !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context', local) || 0)) : '';
         return { follows: true, name: [words.name, account && !onLocal && isSubscriptionSource(parseModelSource(targetValue).source)
             ? `account ${account}` : '', tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`,
             lightBreaks ? 'as Light' : 'as Main, via Light'].filter(Boolean).join(' · ') };
     }
     const base = route(slot, 'Main');
-    if (!row || !base.follows || local(slot)) return base;
-    const tier = modelRoleOption(row, pageRows, 'processing_preference');
-    const win = !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context') || 0)) : '';
+    if (!row || row.source !== 'inherit' || (local(slot) && !mainLocal)) return base;
+    const tier = modelRoleOption(row, pageRows, 'processing_preference', local);
+    const win = !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context', local) || 0)) : '';
     const extra = [tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`].filter(Boolean);
     return extra.length ? { ...base, name: [base.name, ...extra].join(' · ') } : base;
 }

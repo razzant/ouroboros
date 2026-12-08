@@ -58,6 +58,7 @@ MODEL_CAP_NOTICE_KEY = "model_cap_notified"
 SUBAGENT_CAP_NOTICE_KEY = "subagent_cap_notified"
 SUBSCRIPTION_ROLES_NOTICE_KEY = "subscription_roles_notified"
 PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY = "processing_preference_retired_notified"
+PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY = "processing_preference_retired_headless_logged"
 BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY)
 JUDGED_BY_FACTS_NOTICE_KEYS = (OPTIONAL_BOUNDS_NOTICE_KEY, REVIEW_ENFORCEMENT_NOTICE_KEY, MODEL_CAP_NOTICE_KEY,
                                SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY,
@@ -184,8 +185,8 @@ def processing_preference_retired_notice(
     Silent unless the raw settings document or launch environment carries a valid non-empty tier.
     """
     from ouroboros.model_slots import (
-        MODEL_PROCESSING_PREFERENCES_KEY, ROLE_FOLLOWS, _role_breaks_follow,
-        model_role_option, normalize_model_role_options, normalize_processing_preference,
+        MODEL_PROCESSING_PREFERENCES_KEY, ROLE_FOLLOWS, _effective_slot_view, _follow_chain, _role_breaks_follow,
+        model_role_option, normalize_model_role_options, normalize_processing_preference, resolve_processing_preference,
     )
 
     tier_words = {"standard": "Standard", "fast": "Fast", "economy": "Flex"}
@@ -208,33 +209,60 @@ def processing_preference_retired_notice(
             )[0]
         except ValueError:
             raw_prefs = {}
+        # Judge which roles break follow on the same proposed-slot view the runtime routes with.
+        eff = _effective_slot_view(document or {})
+        eff.update(dict(settings or {}))
         kept: List[str] = []
-        followers: List[str] = []
+        follow_main_ordinary: List[str] = []
+        safety_follows: str = ""
         if not raw_prefs.get("main"):
             kept.append("Main")
         for role in (*ROLE_FOLLOWS, "websearch"):
-            if _role_breaks_follow(role, settings=dict(document or {})):
+            if _role_breaks_follow(role, settings=eff):
                 if not raw_prefs.get(role):
                     kept.append(role_names[role])
             elif role in ROLE_FOLLOWS and not raw_prefs.get(role):
-                followers.append(role_names[role])
-        if (str((document or {}).get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip()
-                and not str((document or {}).get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()):
+                chain = _follow_chain(role, settings=eff)
+                if role == "safety" and "main" not in chain:
+                    try:
+                        safety_tier = resolve_processing_preference("safety", settings=eff)
+                    except ValueError:
+                        safety_tier = ""
+                    safety_label = tier_words.get(safety_tier, "Ultrafast" if safety_tier == "ultrafast" else "Route default")
+                    safety_follows = f"Safety follows Light ({safety_label})"
+                else:
+                    follow_main_ordinary.append(role_names[role])
+        main_chat_kept = bool(
+            str((document or {}).get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip()
+            and not str((document or {}).get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()
+        )
+        if main_chat_kept:
             kept.append("Main Chat")
         try:
-            main_tier = str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=dict(settings)) or "")
+            main_tier = str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=eff) or "")
         except ValueError:
             main_tier = ""
         main_label = tier_words.get(main_tier, "Ultrafast" if main_tier == "ultrafast" else "Route default")
         clauses = []
         if kept:
             clauses.append(f"{', '.join(kept)} kept {label}")
-        if followers:
-            clauses.append(f"{', '.join(followers)} now follow Main ({main_label})")
+        if follow_main_ordinary:
+            if main_tier == "ultrafast":
+                non_safety = [r for r in follow_main_ordinary if r != "Safety"]
+                if non_safety:
+                    clauses.append(f"{', '.join(non_safety)} follow Main at Route default (Ultrafast is not inherited)")
+                if "Safety" in follow_main_ordinary:
+                    clauses.append("Safety follows Main (Ultrafast)")
+            else:
+                clauses.append(f"{', '.join(follow_main_ordinary)} now follow Main ({main_label})")
+        if safety_follows:
+            clauses.append(safety_follows)
         detail = "; ".join(clauses) if clauses else f"Main's tier ({main_label}) now drives roles that follow Main"
-        return (f"⚙️ Global Processing ({label}) is retired. {detail}. "
-                "Existing concrete Project rooms kept their prior tier, while Fallback models and Subagents without "
-                "their own tier keep their caller's or route default. Adjust per-role tiers in Settings → Models.")
+        chat_hint = " Choose Default in Main Chat if you want it to follow Main." if main_chat_kept else ""
+        return (f"⚙️ Global Processing ({label}) is retired. {detail}.{chat_hint} "
+                "Existing active concrete Project rooms kept their prior tier, while Web search on Auto, Fallback "
+                "models, and Subagents without their own tier keep their caller's or route default. "
+                "Adjust per-role tiers in Settings → Models.")
     env_raw = environ.get(_PROCESSING_PREFERENCE_KEY)
     env_val = ""
     if env_raw is not None:
@@ -448,16 +476,22 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             # Display-only backup values never authorize delivery. The Light rule is judged at the first start of
             # this version: an upgraded install with no owner to tell yet (a first state is born with it marked) ran
             # no work under the old rule, so it is marked now and a box it has or gets is never told as news.
-            if not state.get(PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY):
+            headless_logged = False
+            if (not state.get(PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY)
+                    and not state.get(PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY)):
                 headless_text = processing_preference_retired_notice(_raw_settings_document(), settings or {}, os.environ)
                 if headless_text:
                     log.info("%s", headless_text)
+                    headless_logged = True
 
             def judged(st: dict) -> None:  # the subscription roles' rule too: judged at the same first start
                 for marker in (LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY):
                     st.setdefault(marker, utc_now_iso())
+                if headless_logged:
+                    st.setdefault(PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY, utc_now_iso())
 
-            if known and not (state.get(LIGHT_LOCAL_NOTICE_KEY) and state.get(SUBSCRIPTION_ROLES_NOTICE_KEY)):
+            if known and (headless_logged
+                          or not (state.get(LIGHT_LOCAL_NOTICE_KEY) and state.get(SUBSCRIPTION_ROLES_NOTICE_KEY))):
                 update_state(judged)  # an unconfirmed state (a recovery, a stale read) leaves them owed
             return
         owner_chat = int(owner_chat)

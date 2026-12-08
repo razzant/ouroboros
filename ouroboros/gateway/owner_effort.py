@@ -299,15 +299,21 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         except ValueError as exc:
             return unsaved_error(str(exc), 400, code="chat_model_invalid")
     with settings_document_mutation():
+        extra_processing: dict = {}
         if project_id:
             try:  # its own model on a server engine: the owner's consent lands in this same room write
                 previous, choice = update_project_model_choice(request_drive_root(request), project_id, choice)
             except ValueError as exc:
                 return unsaved_error(str(exc), 404, code="project_unavailable")
+            from ouroboros import projects_registry as _projects
+            from ouroboros.composer_cognition import project_processing_choice
+            _row = _projects.get_project(request_drive_root(request), project_id) or {}
+            extra_processing = {"processing_choice": project_processing_choice(_row),
+                                "processing_choice_copied": _row.get("processing_choice_copied") is True}
         else:
             previous, choice = write_main_chat_model(request, choice)
         result = {"ok": True, "project_id": project_id, "model_choice": choice, "previous_model_choice": previous,
-                  "choice_token": model_choice_token(project_id, choice)}
+                  "choice_token": model_choice_token(project_id, choice), **extra_processing}
         if choice["kind"] == "model":
             from ouroboros.gateway.ui_preferences import record_model_recent
             from ouroboros.gateway.owner_settings import CommitBoundary, post_commit_failure_response

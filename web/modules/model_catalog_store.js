@@ -118,7 +118,11 @@ function detailOf(value, data) {
     if (data?.value !== value || !modes.length) throw new Error('no tiers read for this model');
     return { state: 'ok', modes: new Set(modes), complete: said.complete === true,
         endpoints: (Array.isArray(said.endpoints) ? said.endpoints : []).filter((endpoint) => typeof endpoint?.mode === 'string')
-            .map((endpoint) => ({ mode: endpoint.mode, tag: String(endpoint.tag || ''), price: endpoint.price ?? null })) };
+            .map((endpoint) => ({
+                mode: endpoint.mode, tag: String(endpoint.tag || ''), price: endpoint.price ?? null,
+                ...(Array.isArray(endpoint.conditional_charges) && endpoint.conditional_charges.length
+                    ? { conditional_charges: endpoint.conditional_charges } : {}),
+            })) };
 }
 
 /**

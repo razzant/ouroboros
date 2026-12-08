@@ -1882,3 +1882,50 @@ test('the question before the Main chat\'s Ultrafast says what it follows, what 
     assert.match(CHAT_ULTRAFAST_SCOPE, /a new room does not copy Ultrafast/);
     assert.equal(await confirmChatUltrafast({ dialog: async () => false, doc }), false);
 });
+
+test('a Project room with a copied tier can claim it on tap, prices other models without it, and adopts server tier on model switch', async () => {
+    const r = room({
+        main: KIMI,
+        choice: { kind: 'model', model: KIMI, use_local: false },
+        tier: 'economy',
+        tiers: { main: 'economy', default: '' },
+        storeOptions: {
+            recents: [route(GLM), route(KIMI)],
+            catalog: {
+                items: [
+                    { ...openrouter(KIMI), price: { input: 2, output: 8 }, processing_transport: ['standard', 'fast', 'economy'] },
+                    { ...openrouter(GLM), price: { input: 1, output: 4 }, processing_transport: ['standard', 'fast', 'economy'] },
+                ],
+                api_sources: [{ id: 'openrouter', label: 'OpenRouter', processing_transport: ['standard', 'fast', 'economy'] }],
+            },
+        },
+    });
+    r.modelAnswer.value = { ok: true, project_id: 'p7', model_choice: { kind: 'model', model: GLM, use_local: false },
+        previous_model_choice: { kind: 'model', model: KIMI, use_local: false },
+        choice_token: tokenOf('p7', GLM), processing_choice: '', processing_choice_copied: false };
+    r.controls.syncState(r.state({
+        main_route: { model: KIMI, use_local: false },
+        projects: [{ id: 'p7', chat_id: 7, cognition: COGNITION, model_choice: { kind: 'model', model: KIMI, use_local: false },
+            processing_choice: 'economy', processing_choice_copied: true }],
+    }));
+    await r.open();
+    await flush();
+    // Other models in the sheet show their catalog price because picking them drops the copied tier on the server.
+    const glmFacts = r.rows().find((entry) => entry.key === `route|${GLM}`)?.facts || '';
+    assert.match(glmFacts, /\$1 in \/ \$4 out/, 'non-current model keeps catalog price while room tier is copied');
+    // Pressing the already-shown copied Flex segment posts to claim it as the room's own tier!
+    await r.chooseTier('economy');
+    await r.controls.pendingSave();
+    assert.equal(r.tierPosts().length, 1);
+    assert.equal(r.tierPosts()[0].processing, 'economy');
+    // Re-sync copied state and switch model: server reply clears capsule tier immediately (no stale flash).
+    r.controls.syncState(r.state({
+        main_route: { model: KIMI, use_local: false },
+        projects: [{ id: 'p7', chat_id: 7, cognition: COGNITION, model_choice: { kind: 'model', model: KIMI, use_local: false },
+            processing_choice: 'economy', processing_choice_copied: true }],
+    }));
+    await r.take(`route|${GLM}`);
+    await r.controls.pendingSave();
+    assert.equal(r.el.querySelector('.chat-capsule-tier').hidden, true, 'capsule clears dropped copied tier immediately from POST reply');
+    r.controls.destroy();
+});

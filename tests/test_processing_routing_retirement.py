@@ -7,10 +7,11 @@ import logging
 
 import pytest
 
-from ouroboros import composer_cognition, config, projects_registry as projects, upgrade_notices
+from ouroboros import composer_cognition, config, model_slots, projects_registry as projects, upgrade_notices
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY,
     MODEL_CONTEXT_WINDOWS_KEY,
+    MODEL_CONTEXT_WINDOWS_KEY as WINDOWS,
     MODEL_PROCESSING_PREFERENCES_KEY as ROLES,
     PROCESSING_PREFERENCE_KEY as GLOBAL,
     ROLE_FOLLOWS,
@@ -312,3 +313,141 @@ def test_unrelated_settings_update_on_upgrading_install_does_not_trip_safety_gua
     assert saved["OWNER_NOTE"] == "ok"
     assert GLOBAL not in saved
     assert json.loads(saved[ROLES]) == {"main": "economy", "light": "economy"}
+
+
+def test_upgrade_migration_and_notice_preserve_unauthored_proposed_light_and_safety(isolated_runtime):  # noqa: F811
+    """Default OpenRouter / single-direct installs omit OUROBOROS_MODEL_LIGHT (provider proposal supplies it).
+    Retiring OUROBOROS_PROCESSING_PREFERENCE must keep Flex on Light & Safety and report accurate notices."""
+    from ouroboros import upgrade_notices
+
+    # 1. OpenRouter with unauthored Light (proposed openai/gpt-6-luna) -> Light & Safety keep Flex!
+    raw_unauthored = {"OPENROUTER_API_KEY": "sk-or-test", "OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "economy"}
+    eff = config.settings_of_document(raw_unauthored, present=True)
+    assert eff["OUROBOROS_MODEL_LIGHT"]
+    assert model_slots.resolve_processing_preference("main", settings=eff) == "economy"
+    assert model_slots.resolve_processing_preference("light", settings=eff) == "economy"
+    assert model_slots.resolve_processing_preference("safety", settings=eff) == "economy"
+    notice = upgrade_notices.processing_preference_retired_notice(raw_unauthored, eff, {})
+    assert "Light" in notice.split("kept Flex")[0]
+    assert "Safety follows Light (Flex)" in notice
+    assert "Web search on Auto" in notice
+
+    # 2. Explicitly blank OUROBOROS_MODEL_LIGHT: "" follows Main without stamping a redundant light override.
+    raw_blank_light = {**raw_unauthored, "OUROBOROS_MODEL_LIGHT": ""}
+    eff_blank = config.settings_of_document(raw_blank_light, present=True)
+    assert "light" not in json.loads(eff_blank[ROLES])
+    assert model_slots.resolve_processing_preference("light", settings=eff_blank) == "economy"
+    assert model_slots.resolve_processing_preference("safety", settings=eff_blank) == "economy"
+
+    # 3. Legacy OUROBOROS_VISION_MODEL alias is promoted before migration so Vision keeps Flex.
+    raw_legacy_vision = {**raw_blank_light, "OUROBOROS_VISION_MODEL": OTHER_MODEL}
+    eff_vision = config.settings_of_document(raw_legacy_vision, present=True)
+    assert json.loads(eff_vision[ROLES]).get("vision") == "economy"
+
+    # 4. Main on Ultrafast: notice does not claim ordinary followers inherit Ultrafast.
+    raw_ultra = {
+        "OPENROUTER_API_KEY": "sk-or-test", "OUROBOROS_MODEL": MAIN_MODEL, "OUROBOROS_MODEL_LIGHT": "",
+        GLOBAL: "economy", ROLES: json.dumps({"main": "ultrafast"}),
+    }
+    eff_ultra = config.settings_of_document(raw_ultra, present=True)
+    notice_ultra = upgrade_notices.processing_preference_retired_notice(raw_ultra, eff_ultra, {})
+    assert "Ultrafast is not inherited" in notice_ultra
+    assert "Safety follows Main (Ultrafast)" in notice_ultra
+
+
+def test_room_migration_guards_wrong_root_unreadable_settings_and_write_prologue(isolated_runtime, tmp_path):  # noqa: F811
+    """ensure_project_processing_migrated never reads process settings for another root or stamps on read errors,
+    and preserve_project_cognition completes pending room migration before save_settings drops the retired key."""
+    from ouroboros import composer_cognition, projects_registry as projects
+    from ouroboros.startup_migrations import watermarks
+
+    # Alternate data root is neither migrated from process SETTINGS_PATH nor stamped complete.
+    other_root = tmp_path / "other_install"
+    other_root.mkdir()
+    config.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "fast"}), encoding="utf-8")
+    assert composer_cognition.ensure_project_processing_migrated(other_root) == 0
+    assert not watermarks(other_root).get("retired_global_processing_rooms_v1")
+
+    # Unreadable settings.json leaves watermark unstamped so next boot retries.
+    config.SETTINGS_PATH.write_text("{corrupt json", encoding="utf-8")
+    assert composer_cognition.ensure_project_processing_migrated(isolated_runtime) == 0
+    assert not watermarks(isolated_runtime).get("retired_global_processing_rooms_v1")
+
+    # Recovery via write prologue: if startup migration had not stamped yet, save_settings migrates rooms first.
+    config.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "economy"}), encoding="utf-8")
+    row = projects.create_project(isolated_runtime, "pending-room", origin="owner_ui")
+    composer_cognition.update_project_processing_choice(isolated_runtime, row["id"], "")
+    assert not watermarks(isolated_runtime).get("retired_global_processing_rooms_v1")
+    config.save_settings({**config.load_settings(), "OWNER_NOTE": "triggers-prologue"})
+    assert watermarks(isolated_runtime).get("retired_global_processing_rooms_v1") == 1
+    migrated_row = projects.get_project(isolated_runtime, row["id"])
+    assert migrated_row["processing_choice"] == "economy"
+
+
+def test_main_chat_explicit_tier_seed_drops_on_room_model_switch_and_summary_projects_copied(isolated_runtime):  # noqa: F811
+    """Main Chat's explicit ordinary tier copies to a new room with processing_choice_copied=True, is projected in
+    projects_summary, and drops when switching models or rejoining Main; same-route assignment copies Main's tier."""
+    from ouroboros import composer_cognition, projects_registry as projects
+
+    save_owner({"OUROBOROS_MODEL": MAIN_MODEL, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"})
+    created = projects.create_project(isolated_runtime, "from-chat-fast", origin="owner_ui")
+    assert created["processing_choice"] == "fast" and created.get("processing_choice_copied") is True
+    summary = {r["id"]: r for r in projects.projects_summary(isolated_runtime, limit=10)}[created["id"]]
+    assert summary["processing_choice"] == "fast" and summary.get("processing_choice_copied") is True
+    # Switching model drops the copied Fast seed.
+    composer_cognition.update_project_model_choice(
+        isolated_runtime, created["id"], {"kind": "model", "model": OTHER_MODEL, "use_local": False},
+    )
+    after = projects.get_project(isolated_runtime, created["id"])
+    assert after.get("processing_choice", "") == "" and "processing_choice_copied" not in after
+    # Explicit start assignment matching Main's exact route still copies Main's ordinary tier once.
+    save_owner({"OUROBOROS_MODEL": MAIN_MODEL, "OUROBOROS_MAIN_CHAT_PROCESSING": "", ROLES: json.dumps({"main": "economy"})})
+    same = composer_cognition.new_room_choice(
+        config.load_settings(), assigned={"model_choice": {"kind": "model", "model": MAIN_MODEL, "use_local": False}},
+    )
+    assert same["processing_choice"] == "economy" and same["processing_choice_copied"] is True
+
+
+def test_stateless_env_fallback_reaches_named_api_review_seat_and_headless_notice_logs_once(isolated_runtime, monkeypatch, caplog):  # noqa: F811
+    """Named API review seats read the stateless env fallback when blank, and headless notice logs once across boots."""
+    import logging
+    from ouroboros import reviewer_slot_config, upgrade_notices
+    from supervisor import state as sup_state
+
+    subagents = json.dumps({
+        "enabled": True,
+        "items": [{"subagent_id": "rev1", "recommended_use": "review", "enabled": True,
+                   "review_eligible": True, "route": {"kind": "api_model", "target_id": MAIN_MODEL}}],
+    })
+    save_owner({"OUROBOROS_MODEL": MAIN_MODEL, "OUROBOROS_SUBAGENTS": subagents})
+    monkeypatch.setenv(GLOBAL, "standard")
+    model_slots._ENV_RETIRED_PROCESSING_WARNED = False
+    rows = reviewer_slot_config.review_pool_rows()
+    assert len(rows) == 1 and rows[0].processing_preference == "standard"
+
+    # Headless notice logs once across two boots while leaving owner chat notice eligible.
+    sup_state.init_state()
+    with caplog.at_level(logging.INFO, logger="ouroboros.upgrade_notices"):
+        upgrade_notices.startup_upgrade_notices(config.load_settings())
+        upgrade_notices.startup_upgrade_notices(config.load_settings())
+    hits = [r.getMessage() for r in caplog.records if "OUROBOROS_PROCESSING_PREFERENCE=standard" in r.getMessage()]
+    assert len(hits) == 1
+    st = sup_state.load_state()
+    assert st.get(upgrade_notices.PROCESSING_PREFERENCE_RETIRED_HEADLESS_LOGGED_KEY)
+    assert not st.get(upgrade_notices.PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY)
+
+
+def test_inherited_vision_tier_and_window_do_not_leak_onto_other_physical_route(isolated_runtime):  # noqa: F811
+    """Blank Vision inherits Main's Fast tier & manual window on Main's route, never onto a different direct model."""
+    save_owner({
+        "OUROBOROS_MODEL": MAIN_MODEL,
+        "OUROBOROS_MODEL_VISION": "",
+        ROLES: json.dumps({"main": "fast"}),
+        WINDOWS: json.dumps({"main": 200000}),
+    })
+    # On Main's route: inherits both Fast and 200000.
+    assert model_slots.resolve_processing_preference("vision", model=MAIN_MODEL, use_local=False) == "fast"
+    assert model_slots.model_role_option(WINDOWS, "vision", model=MAIN_MODEL, use_local=False) == 200000
+    # On a different physical route (e.g. vlm_query(model="openai::gpt-5-mini")): neither leaks!
+    assert model_slots.resolve_processing_preference("vision", model="openai::gpt-5-mini", use_local=False) == ""
+    assert model_slots.model_role_option(WINDOWS, "vision", model="openai::gpt-5-mini", use_local=False) == 0

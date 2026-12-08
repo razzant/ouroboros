@@ -298,7 +298,9 @@ def test_a_new_room_names_mains_effective_route(room, main, choice):
 
 @pytest.mark.parametrize("model", ["claudexor::codex", "vendor/a\nb"])
 def test_a_main_whose_route_is_no_model_choice_leaves_a_new_room_following_it(model):
-    assert new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {"processing_choice": "fast"}
+    assert new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {
+        "processing_choice": "fast", "processing_choice_copied": True,
+    }
 
 
 def test_a_room_made_while_main_runs_locally_keeps_that_model_when_mains_local_box_is_cleared(room):

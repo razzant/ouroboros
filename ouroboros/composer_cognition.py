@@ -11,12 +11,14 @@ The model new work starts on is each room's own. A Project keeps it on its regis
 absent, the room follows the configured Main), the Main chat in two settings of its own (``MAIN_CHAT_MODEL_KEY``,
 ``MAIN_CHAT_PROCESSING_KEY``) that no role reads. A new Project starts with a concrete model of its own
 (``new_room_choice``): the one its start was allowed to name for it, else the one new work in the Main chat would
-run on at that moment, and the Main chat's tier. It is the room's from then on, on Auto and its route's own window;
-Main's binding (its account, window and tier) is never carried. ``model_choice_copied`` marks a model its owner did
-not choose for that room, until they choose there; following Main is a choice they make too.
-Admission and the work's lead belong to ``route_choice``. The processing tier (``processing_choice``) is an
-independent axis beside the model; absent, work keeps the default resolution (Main's tier for work that follows
-Main, the default tier for a model of the room's own).
+run on at that moment, and copies Main Chat's ordinary tier (or Main's ordinary tier when the room starts on Main's
+route, never Ultrafast) once with ``processing_choice_copied``. It is the room's from then on, on Auto and its
+route's own window; Main's binding (its account and window) is never carried. ``model_choice_copied`` marks a model
+its owner did not choose for that room, until they choose there; following Main is a choice they make too.
+``processing_choice_copied`` marks a tier seed copied at creation: switching to another model or rejoining Main drops
+it in one tap, while choosing any tier in the room (including claiming the shown seed) clears the marker and binds it
+as the room's own choice. Admission and the work's lead belong to ``route_choice``; absent a room tier, work keeps
+default resolution (Main's tier for work that follows Main, the route's default for a model of the room's own).
 
 The Main chat's Ultrafast is its owner's consent to one destination's price, named as they were shown it: the
 model, its locality and the subscription profile its new work is pinned to (``""``: Auto, an API connection or the
@@ -211,30 +213,46 @@ def new_room_choice(settings: Mapping[str, Any] | None = None, assigned: Mapping
 
         settings = config.load_settings()
     chat_choice, tier, _consent = main_chat_saved(settings)
-    choice, tier_copied = chat_choice, False
+    # Any ordinary tier copied from Main Chat (or Main) at room creation is a seed until the room's owner chooses there.
+    choice, tier_copied = chat_choice, bool(tier and tier != "ultrafast")
     given = assigned if isinstance(assigned, Mapping) else {}
     named, copied = _tolerant_choice(given.get("model_choice"), "a new room's start"), True
+    from ouroboros.gateway.models import _local_model_entry
+    from ouroboros.gateway.owner_effort import _effective_main_route
+    from ouroboros.provider_models import parse_model_route
+
+    def _main_start_choice() -> dict:
+        main = _effective_main_route(dict(settings))
+        local = _local_model_entry(dict(settings)) if main["use_local"] else None
+        return _tolerant_choice({"kind": "model", "model": local["id"] if local else main["model"],
+                                 "use_local": main["use_local"]}, "Main")
+
+    def _matches_main_route(candidate: Mapping[str, Any]) -> bool:
+        main_choice = _main_start_choice()
+        if candidate.get("kind") != "model" or main_choice.get("kind") != "model":
+            return False
+        a = parse_model_route(candidate.get("model"), use_local=bool(candidate.get("use_local")))
+        b = parse_model_route(main_choice.get("model"), use_local=bool(main_choice.get("use_local")))
+        if a.local or b.local:
+            return a.local == b.local
+        return (a.kind, a.connection, a.model) == (b.kind, b.connection, b.model)
+
+    copy_main_tier = False
     if named["kind"] == "model":
         choice, copied = named, given.get("model_choice_copied") is True
+        copy_main_tier = not tier and _matches_main_route(named)
     elif choice["kind"] != "model":
-        from ouroboros.gateway.models import _local_model_entry
-        from ouroboros.gateway.owner_effort import _effective_main_route
+        choice = _main_start_choice()
+        copy_main_tier = not tier
+    if copy_main_tier:
+        from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCES, model_role_option
 
-        main = _effective_main_route(dict(settings))
-        # The local lane runs the one configured model whatever id Main's route keeps (a subscription's too, with its
-        # Local box): the room takes that model, named as the catalog's Local row names it.
-        local = _local_model_entry(dict(settings)) if main["use_local"] else None
-        choice = _tolerant_choice({"kind": "model", "model": local["id"] if local else main["model"],
-                                   "use_local": main["use_local"]}, "Main")
-        if not tier:
-            from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCES, model_role_option
-
-            try:
-                main_tier = str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=dict(settings)) or "")
-            except ValueError:
-                main_tier = ""
-            if main_tier in PROCESSING_PREFERENCES:
-                tier, tier_copied = main_tier, True
+        try:
+            main_tier = str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=dict(settings)) or "")
+        except ValueError:
+            main_tier = ""
+        if main_tier in PROCESSING_PREFERENCES:
+            tier, tier_copied = main_tier, True
     model = {"model_choice": choice, **({"model_choice_copied": True} if copied else {})} if choice["kind"] == "model" else {}
     processing = ({"processing_choice": tier, **({"processing_choice_copied": True} if tier_copied else {})}
                   if tier and tier != "ultrafast" else {})
@@ -314,9 +332,10 @@ def _update_room(drive_root: Any, project_id: str, change) -> Any:
 
 
 def update_project_model_choice(drive_root: Any, project_id: str, choice: Mapping[str, Any]) -> tuple[dict, dict]:
-    """Save just this room's model choice; its processing tier stays. Every door (the composer, a request in chat)
-    writes here: a model of its own on a server engine is judged on the row as this write reads it, and the owner's
-    consent lands in the same write (``remote_recipients.judge_room_choice``)."""
+    """Save this room's model choice. An explicit room tier stays, while a copied tier seed
+    (``processing_choice_copied``) drops when switching models or rejoining Main. Every door (the composer,
+    a request in chat) writes here: a model of its own on a server engine is judged on the row as this write
+    reads it, and the owner's consent lands in the same write (``remote_recipients.judge_room_choice``)."""
     from ouroboros.remote_recipients import judge_room_choice
 
     current = normalize_model_choice(choice)
@@ -438,17 +457,25 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
 
     Copies a valid non-empty legacy global tier onto active concrete Project rooms whose ``processing_choice`` is
     blank, guarded by ``state/migrations.json`` so it runs at most once per install and never overwrites later edits.
+    Leaves the watermark unstamped when targeting another data root or when settings/registry cannot be read cleanly.
     """
     from ouroboros import config, projects_registry as registry
     from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, normalize_processing_preference
-    from ouroboros.settings_integrity import read_settings_json_verified
+    from ouroboros.project_admission import could_be_first_registry
+    from ouroboros.settings_integrity import read_settings_json_strict
     from ouroboros.startup_migrations import stamp, watermarks
 
     if watermarks(drive_root).get("retired_global_processing_rooms_v1"):
         return 0
     if raw_settings is None:
-        raw_settings = (read_settings_json_verified(config.SETTINGS_PATH)
-                        if config.SETTINGS_PATH.exists() else None)
+        if Path(drive_root).resolve() != Path(config.DATA_DIR).resolve():
+            return 0  # another installation's root: never copy this process's settings or stamp it done
+        try:
+            raw_settings = read_settings_json_strict(config.SETTINGS_PATH, behind_writer=True)
+        except FileNotFoundError:
+            raw_settings = {}
+        except Exception:
+            return 0  # unreadable / in-progress write: leave watermark unstamped for the next boot
     legacy = ""
     if isinstance(raw_settings, Mapping) and PROCESSING_PREFERENCE_KEY in raw_settings:
         try:
@@ -457,17 +484,21 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
             legacy = ""
     migrated = 0
     path = registry._registry_path(drive_root)
-    if legacy and path.exists():
-        with registry._file_write_lock(path):
-            data = registry._load(drive_root, strict=True, project_id="")
-            for row in data["projects"]:
-                if (row.get("lifecycle") == registry.PROJECT_ACTIVE
-                        and project_model_choice(row)["kind"] == "model"
-                        and not project_processing_choice(row)):
-                    row["processing_choice"] = legacy
-                    migrated += 1
-            if migrated:
-                registry._save(drive_root, data)
+    if legacy:
+        if not path.exists():
+            if not could_be_first_registry(drive_root):
+                return 0  # recoverable primary loss: wait until registry recovery completes
+        else:
+            with registry._file_write_lock(path):
+                data = registry._load(drive_root, strict=True, project_id="")
+                for row in data["projects"]:
+                    if ((row.get("lifecycle") or registry.PROJECT_ACTIVE) == registry.PROJECT_ACTIVE
+                            and project_model_choice(row)["kind"] == "model"
+                            and not project_processing_choice(row)):
+                        row["processing_choice"] = legacy
+                        migrated += 1
+                if migrated:
+                    registry._save(drive_root, data)
     stamp(drive_root, retired_global_processing_rooms_v1=1)
     return migrated
 
@@ -477,6 +508,10 @@ def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path,
     """Settings-write prologue; the caller already owns the settings file lock. A write leaving each document key
     Main's cognition reads as ``saved`` holds it cannot move it, whatever the environment supplies: no registry read."""
     from ouroboros import config
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY
+
+    if isinstance(saved, Mapping) and PROCESSING_PREFERENCE_KEY in saved:
+        ensure_project_processing_migrated(settings_path.parent, raw_settings=saved)
 
     if saved is not None and all(saved.get(key) == settings.get(key) for key in (
             *COGNITION_KEYS, "OUROBOROS_CONTEXT_MODE_AUTO_LOW", EFFORT_FORMAT_KEY)):

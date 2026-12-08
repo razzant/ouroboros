@@ -754,17 +754,11 @@ def test_flex_pool_uses_exclusive_prompt_threshold_and_free_discount_is_not_paid
     ({"model": "google/gemini-4-neon", "modalities": ["text", "image"]}, True),
     ({"model": "google/gemini-4-neon", "extra_body": {"image_config": {"aspect_ratio": "1:1"}}}, True),
     ({"model": "google/gemini-4-neon", "audio": {"voice": "alloy"}}, True),
-    ({"model": "google/gemini-4-neon", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/a.png"}}]}]}, True),
-    ({"model": "google/gemini-4-neon", "messages": [{"role": "tool", "content": [{"type": "tool_result", "content": [{"type": "image", "source": {}}]}]}]}, True),
     ({"model": "google/gemini-4-neon", "messages": [{"role": "tool", "content": [{"type": "tool_result", "content": [{"type": "text", "text": "ok"}]}]}]}, False),
 ])
-def test_send_time_pricing_fields_fail_closed_on_addons_and_nontext_modalities(payload, expected_unknown, monkeypatch):
+def test_send_time_pricing_fields_fail_closed_on_addons_and_nontext_modalities(payload, expected_unknown):
     from ouroboros.transport_custody import attempt_pricing_fields
 
-    # Seed a conditional media surcharge on the target model so non-text input fails closed.
-    media_row = PricingSchedule((1.5, None, None, 7.5), source={"conditional_charges": ["image", "audio"]})
-    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({"google/gemini-4-neon": media_row}, ""))
-    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {})
     target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "usage_model": "google/gemini-4-neon"}
     fields = attempt_pricing_fields(target, {**payload, "service_tier": "flex"})
     if expected_unknown:
@@ -773,26 +767,94 @@ def test_send_time_pricing_fields_fail_closed_on_addons_and_nontext_modalities(p
         assert "force_unknown_reservation" not in fields and "unpriced_add_on" not in fields
 
 
-def test_send_time_pricing_fields_keep_token_reservation_for_token_billed_vision_models(monkeypatch):
-    """Models without conditional media meters bill images as prompt tokens and keep normal reservations."""
+def test_send_time_nontext_input_evaluated_at_pricing_seam_cold_and_warm(monkeypatch):
+    """Non-text OpenRouter input sets has_nontext_input and is checked against fetched endpoint conditional_charges
+    at reservation AND settlement (cold workers, :nitro/:floor, endpoint-only surcharges fail closed; pure
+    token-billed vision models keep linear token reservations and settlements)."""
+    from pathlib import Path
+    from ouroboros._usage_settlement import settlement_fields
+    from ouroboros.pricing import PricingSchedule, estimate_cost_optional, openrouter_has_conditional_media, spend_coverage
     from ouroboros.transport_custody import attempt_pricing_fields
+    from ouroboros.usage_accounting import AttemptRequest, AttemptReservation, _reservation_cost
 
-    token_only = PricingSchedule((3.0, None, None, 15.0), source={"conditional_charges": ["web_search"]})
-    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({"anthropic/claude-test": token_only}, ""))
-    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {})
-    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "usage_model": "anthropic/claude-test"}
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "usage_model": "google/gemini-4-neon"}
     image_payload = {
-        "model": "anthropic/claude-test", "service_tier": "default",
+        "model": "google/gemini-4-neon", "service_tier": "default",
         "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/a.png"}}]}],
     }
-    assert attempt_pricing_fields(target, image_payload) == {"provider_routing_pinned": False}
-    # Non-text output or web_search add-on still fails closed even without a conditional media meter.
+    tool_image_payload = {
+        "model": "google/gemini-4-neon", "service_tier": "default",
+        "messages": [{"role": "tool", "content": [{"type": "tool_result", "content": [{"type": "image", "source": {}}]}]}],
+    }
+    assert attempt_pricing_fields(target, image_payload) == {"has_nontext_input": True, "provider_routing_pinned": False}
+    assert attempt_pricing_fields(target, tool_image_payload) == {"has_nontext_input": True, "provider_routing_pinned": False}
+    # Cold worker: display_tariffs empty, live endpoint fetch returns conditional image surcharge -> reservation & settlement unknown.
+    media_ep = PricingSchedule((1.0, None, None, 4.0), source={"processing": "standard", "conditional_charges": ["image"]})
+    token_ep = PricingSchedule((1.0, None, None, 4.0), source={"processing": "standard", "conditional_charges": ["web_search"]})
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({}, ""))
+    monkeypatch.setattr("ouroboros.pricing.get_pricing", lambda provider=None, model=None, allow_live_fetch=True: {"ep1": media_ep})
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {"ep1": media_ep})
+    req_media = AttemptRequest(
+        model="google/gemini-4-neon", provider="openrouter", prompt_tokens_estimate=1000,
+        max_completion_tokens=1000, submitted_processing_mode="default", has_nontext_input=True,
+        provider_routing_pinned=False,
+    )
+    assert _reservation_cost(req_media) is None
+    res_media = AttemptReservation("a1", Path("."), "google/gemini-4-neon", "openrouter", None,
+                                   submitted_processing_mode="default", has_nontext_input=True)
+    settled = settlement_fields(res_media, {"prompt_tokens": 1000, "completion_tokens": 1000, "service_tier": "default"},
+                                cost_usd=None, cost_final=False, estimate_cost_optional=estimate_cost_optional)
+    assert settled["cost_usd"] is None
+    # :nitro/:floor shortcuts resolve against /models display tariffs too.
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({"google/gemini-4-neon": media_ep}, ""))
+    assert openrouter_has_conditional_media("google/gemini-4-neon:nitro") is True
+    assert openrouter_has_conditional_media("google/gemini-4-neon:floor") is True
+    # Vision spend_coverage surfaces conditional-media OpenRouter models as unknown under spending limits.
+    cov = spend_coverage({"OPENROUTER_API_KEY": "sk-or-test", "OUROBOROS_MODEL": "google/gemini-4-neon",
+                          "OUROBOROS_MODEL_VISION": "google/gemini-4-neon"})
+    assert "Vision" in cov[0]
+    # Pure token-billed vision model (no media meters in conditional_charges) keeps real token reservation & settlement!
+    monkeypatch.setattr("ouroboros.pricing.get_pricing", lambda provider=None, model=None, allow_live_fetch=True: {"ep1": token_ep})
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {"ep1": token_ep})
+    req_token = AttemptRequest(
+        model="google/gemini-token-vision", provider="openrouter", prompt_tokens_estimate=1000,
+        max_completion_tokens=1000, submitted_processing_mode="default", has_nontext_input=True,
+        provider_routing_pinned=False,
+    )
+    assert _reservation_cost(req_token) == pytest.approx(0.005)
+    assert estimate_cost_optional("google/gemini-token-vision", 1000, 1000, provider="openrouter",
+                                  processing_mode="default", has_nontext_input=True) == pytest.approx(0.005)
+    # Non-text output or web_search add-on still fails closed unconditionally at attempt_pricing_fields.
     assert attempt_pricing_fields(target, {**image_payload, "modalities": ["text", "image"]}) == {
         "force_unknown_reservation": True, "unpriced_add_on": True,
     }
     assert attempt_pricing_fields(target, {**image_payload, "web_search_options": {}}) == {
         "force_unknown_reservation": True, "unpriced_add_on": True,
     }
+
+
+def test_classify_openrouter_tariff_cumulative_overrides_and_zero_text_bad_cache():
+    """Per-key cumulative length overrides catch inherited distinct internal_reasoning, and $0/$0 with
+    an unreadable optional cache rate never publishes a free label."""
+    from ouroboros.llm_pricing import classify_openrouter_tariff
+
+    # Band >1000 sets completion & internal_reasoning to $12/M; band >2000 lowers only completion to $6/M.
+    # At 2001 tokens, inherited internal_reasoning ($12/M) != completion ($6/M) -> unpriced!
+    stacked = {
+        "prompt": "0.000001", "completion": "0.000004", "web_search": "0.01",
+        "overrides": [
+            {"min_prompt_tokens": 1000, "completion": "0.000012", "internal_reasoning": "0.000012"},
+            {"min_prompt_tokens": 2000, "completion": "0.000006"},
+        ],
+    }
+    assert classify_openrouter_tariff(stacked)[0] == "unpriced"
+    # $0/$0 with negative optional cache write must stay unpriced even when allow_unreadable_cache_rates=True.
+    free_bad_cache = {"prompt": "0", "completion": "0", "input_cache_write": "-0.000001"}
+    assert classify_openrouter_tariff(free_bad_cache, allow_unreadable_cache_rates=True)[0] == "unpriced"
+    # Nonzero text prices with negative optional cache write keep existing compatibility (omitted cache rate).
+    paid_bad_cache = {"prompt": "0.000001", "completion": "0.000002", "input_cache_write": "-0.000001"}
+    assert classify_openrouter_tariff(paid_bad_cache, allow_unreadable_cache_rates=True) == ("", ())
 
 
 @pytest.mark.parametrize("pricing", [

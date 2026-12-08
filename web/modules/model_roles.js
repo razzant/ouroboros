@@ -30,7 +30,7 @@ import { modelChooserHtml, bindModelChoosers, updateModelChooser } from './model
 import { SHELL_ICONS } from './page_icons.js';
 import { MAP_KEYS, MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
     localFallbackValue, modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, moveRoleOptions,
-    roleBody, roleSummaryWords, safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
+    roleBody, roleBreaksFollow, roleSummaryWords, safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
 
 export { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelContextNote, modelRoleMap, roleBody, routeWords, safetyChain, usesLocalSuffix };
 export { resolveModelRoleAssignments } from './model_role_values.js';
@@ -388,8 +388,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             ? `${hostId}-${row.id}` : row.slot.inputId;
     }
 
+    const mainRow = () => rows.find((entry) => entry.slot.slot === 'main') || null;
     const inheritedProcessingLabel = (row) => (row.slot.slot === 'fallback' ? 'The work\'s tier'
-        : row.source === 'inherit' ? `Follow ${inheritName(row)}` : 'Route default');
+        : row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot) ? `Follow ${inheritName(row)}` : 'Route default');
 
     function detailsHtml(row) {
         if (!showContext) return '';
@@ -585,11 +586,13 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const price = only && catalogPrice && !effectiveTier && effectiveSource(row).split('@')[0] === 'openrouter'
                 ? fmt('Catalog rate · {price}', { price: catalogPrice }) : catalogPrice;
             const unlisted = rowCatalog?.read_state === 'ok' && !rowCatalog.items.length;
-            const inheritFacts = !row.model && row.source === 'inherit' && !local && !remoteNote(row) && !keyNote(row) && !note
+            const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
+            const inheritFacts = sameLaneInherit && !remoteNote(row) && !keyNote(row) && !note
                 ? [tierNamed(heldTier) ? tierWord(heldTier) : '', !row.context && effectiveContext ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
             const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
+            const localLine = local && inheritFacts.length ? `Uses the local runtime · ${inheritFacts.join(' · ')}` : 'Uses the local runtime.';
             const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows) ? 'Choose a model or remove this fallback.'
-                : local ? 'Uses the local runtime.'
+                : local ? localLine
                 : remoteNote(row) || keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : inheritLine)
                     : sourceId(row) ? (unlisted ? 'No models were listed for this source. Your selection is kept.'
                         : 'Uses your subscription. No API key required.') : price || PRICE_UNKNOWN);

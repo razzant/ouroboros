@@ -425,7 +425,8 @@ export function createTierStrip({ doc = globalThis.document, id = 'tier', onChoo
         const made = event.target?.closest?.('[data-tier]');
         if (!made || made.hidden || made.getAttribute('aria-disabled') === 'true' || view.busy) return;
         const tier = made.dataset.tier;
-        if (tier === view.choice) return;
+        // A copied room tier can be pressed again to claim it as the room's own choice (clears processing_choice_copied).
+        if (tier === view.choice && !view.copied) return;
         onChoose(tier);
     };
     const onKey = (event) => {

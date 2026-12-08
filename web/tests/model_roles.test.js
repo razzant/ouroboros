@@ -1871,3 +1871,34 @@ test('a window being typed when the source it follows moves keeps its text, and 
     assert.equal(move('remote:studio:codex'), 1);
     assert.deepEqual([field.value, row.context, row.typedFor], ['1000', '1000', undefined], 'back there it is the row\'s own again');
 });
+
+test('roleSummaryWords shows Main manual window on All-models-local and hides it on cloud-Main local-Light break', async () => {
+    const { roleSummaryWords, modelRoleRows, roleBreaksFollow } = await import('../modules/model_role_values.js');
+    const { routeWords, windowWords } = await import('../modules/chat_model_routes.js');
+    const { tierNamed, tierWord } = await import('../modules/processing_choice.js');
+    const slots = {
+        main: { slot: 'main', settingKey: 'OUROBOROS_MODEL', settingsToggleId: 'use-local-main' },
+        light: { slot: 'light', settingKey: 'OUROBOROS_MODEL_LIGHT', settingsToggleId: 'use-local-light' },
+        safety: { slot: 'safety', settingKey: 'OUROBOROS_MODEL_SAFETY' },
+    };
+    const allLocal = {
+        OUROBOROS_MODEL: 'qwen', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_SAFETY: '',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 131072 }),
+    };
+    const localFn = (slot) => slot === 'main' || slot === 'light';
+    const pageRows = modelRoleRows(allLocal, Object.values(slots));
+    const route = (slot, follows) => routeWords(allLocal[slots[slot].settingKey], { follows, local: localFn(slot) });
+    const lightWords = roleSummaryWords('light', {
+        settings: allLocal, slots, pageRows, local: localFn, mainLocal: true,
+        route, routeWords, tierNamed, tierWord, windowWords, sources: [], engines: [],
+    });
+    assert.match(lightWords.name, /131K window/, 'same-lane local Light shows inherited Main manual window');
+    // Reverse: cloud Main + local Light breaks follow.
+    const mixed = { ...allLocal, USE_LOCAL_MAIN: 'false' };
+    const mixedRows = modelRoleRows(mixed, Object.values(slots));
+    const lightRow = mixedRows.find((r) => r.slot.slot === 'light');
+    const mainRow = mixedRows.find((r) => r.slot.slot === 'main');
+    assert.equal(roleBreaksFollow(lightRow, mainRow, (s) => s === 'light'), true);
+});

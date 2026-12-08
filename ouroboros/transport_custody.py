@@ -775,18 +775,15 @@ def attempt_pricing_fields(target: dict, payload: dict) -> dict:
         return {}
     if carries_add_on_charge(payload) or carries_nontext_output(payload):
         return {"force_unknown_reservation": True, "unpriced_add_on": True}
-    if carries_nontext_input(payload):
-        from ouroboros.pricing import openrouter_has_conditional_media
-        if openrouter_has_conditional_media(str(target.get("usage_model") or payload.get("model") or "")):
-            return {"force_unknown_reservation": True, "unpriced_add_on": True}
+    nontext = {"has_nontext_input": True} if carries_nontext_input(payload) else {}
     extra = payload.get("extra_body")
     carrier = extra if isinstance(extra, dict) and "service_tier" in extra else payload
     if "service_tier" not in carrier:
-        return {"estimate_ordinary_pool": True}
+        return {**nontext, "estimate_ordinary_pool": True}
     if carrier["service_tier"] not in ("default", "flex", "priority", "ultrafast"):
-        return {"force_unknown_reservation": True}
-    return {"provider_routing_pinned": routing_admits_any_endpoint(sealed_provider_routing(payload),
-                                                                   flex=carrier["service_tier"] == "flex")}
+        return {**nontext, "force_unknown_reservation": True}
+    return {**nontext, "provider_routing_pinned": routing_admits_any_endpoint(
+        sealed_provider_routing(payload), flex=carrier["service_tier"] == "flex")}
 
 
 def submitted_processing_mode(target: Dict[str, Any], payload: Dict[str, Any]) -> str:

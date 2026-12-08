@@ -730,6 +730,9 @@ def test_default_fallback_tier_matches_the_real_call_and_explicit_standard(direc
             _legacy_catalog(page)
             _load(page, server['url'])
             room = _post(page, '/api/projects', {'name': 'Fixture · Fallback tier'})['project']
+            assert room.get('processing_choice') == 'fast' and room.get('processing_choice_copied') is True
+            # Clear the room's copied tier so work falls back to fallback:0's own Flex tier.
+            _post(page, '/api/owner/chat-processing', {'project_id': room['id'], 'processing': ''})
             prefix = _open_project(page, room)
             _send(page, prefix, marker)
             assert provider.held(marker)
