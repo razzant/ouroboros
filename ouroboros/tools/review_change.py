@@ -1005,8 +1005,6 @@ def _as_report(record: Any, drive: Any, text: str) -> None:
     """The system seat answers ``report``, outside the verdict questions: the verdict
     is recomputed over no question (never PASS) and the report is retained as the
     seat's answer."""
-    from ouroboros.review_ledger import retain_text_source
-
     for seat in record.rows:
         seat["parts"], seat["parts_answered"] = [REPORT_PART], [REPORT_PART] if seat["parts_answered"] else []
         if text:
