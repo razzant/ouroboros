@@ -207,6 +207,26 @@ def test_subject_paths_distinguish_literal_spelling_and_keep_authored_text(tmp_p
     assert json.loads(labels[0]) == names[0] and rows[0]["path"] == names[0]
 
 
+def test_each_delivery_is_told_its_means_as_a_fact(tmp_path, monkeypatch):
+    """K14 W5: the packet seat is told, before the subject, that it holds only the text and what it was not shown; each
+    retrieving seat that a copy stands alone (a page's links do not resolve beside it); a seat on the owned engine is
+    not told it runs elsewhere."""
+    from ouroboros.tools import review_result as rr
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    subject = SimpleNamespace(diff_text=rr._SUBJECT_HEAD + "asked\n\n## The reply\n\nok\n",
+                              spec=SimpleNamespace(root=str(project)))
+    prepared, refusal, _blocked = rr.prepare_result_review(ctx, subject)
+    assert refusal is None, refusal
+    prompt = prepared["prompt"]
+    assert prompt.index(rr._PACKET_MEANS) < prompt.index("# THE SUBJECT") and "A copy stands alone" not in prompt
+    briefs = dict(zip(prepared["row_plan"]["slot_ids"], prepared["row_plan"]["session_tasks"]))
+    assert briefs["t1"] == "" and {"t2", "s1"} <= set(briefs)
+    for seat in ("t2", "s1"):
+        assert "A copy stands alone under its digest name" in briefs[seat], seat
+        assert rr._REMOTE_COPIES not in briefs[seat] and rr._PACKET_MEANS not in briefs[seat], seat
+
+
 def test_every_seat_answers_the_one_result_question_and_the_same_subject_is_reused_free(tmp_path, monkeypatch):
     ctx, _project = _foreign_project(tmp_path, monkeypatch)
     _reply(ctx, "The report is ready: report.md lists the three findings.")

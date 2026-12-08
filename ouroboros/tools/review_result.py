@@ -72,7 +72,15 @@ _AUTHOR_WORDS = ("## The author's own goal and questions for this review", "## S
 _READ_SUBJECT = "The subject's exact text is retained at {source}; read it whole. "
 _READ_IN_PLACE = ("Every produced file the subject names has the exact copy named beside it: read that copy, which holds the bytes this "
                   "subject names; its live path may have changed since. A symbolic link is its exact link text, named there whole. A file "
-                  "without a retained copy is an unverified gap (the subject says why); unverified live-path contents are not proof.")
+                  "without a retained copy is an unverified gap (the subject says why); unverified live-path contents are not proof. "
+                  "A copy stands alone under its digest name: a page's links to its stylesheet, pictures or scripts do not resolve "
+                  "there; any of those files the task produced is named in the subject under its own path.")
+# Each delivery's means, as facts: a packet seat holds only the text; a session seat on another computer reaches only what
+# was staged for it there (``remote_workspace``: nothing a text merely mentions travels).
+_PACKET_MEANS = ("You have no tools and cannot open any file: you have only the text below. A produced file marked \"no "
+                 "excerpt\", and the part of a text file past its excerpt, were not shown to you.")
+_REMOTE_COPIES = ("This session runs on another computer: the exact copies the subject names are on the host, and only what "
+                  "lies inside the folder staged for you travelled there; a file you could not open is a gap you name.")
 
 
 def result_contract_fingerprint() -> str:
@@ -106,7 +114,8 @@ def result_contract_words() -> Tuple[list, list, list]:
            *words_material(RESULT_WORDS_SOURCE), *(answer_text(reply=reply, produced=material, verification="⟨verification⟩")
              for reply, material in (("⟨reply⟩", produced), ("", {})))]
     return (own, [RESULT_USER_TURN, triad_stable_head(RESULT_LAYER, ""), _packet_prompt("⟨head⟩", "⟨subject⟩")],
-            [_retrieving_task("⟨head⟩", source, "⟨subject⟩") for source in ("⟨source⟩", None)])
+            [_retrieving_task("⟨head⟩", source, "⟨subject⟩", remote=remote) for source in ("⟨source⟩", None)
+             for remote in (False, True)])
 
 
 def latest_reply(ctx: Any) -> str:
@@ -319,12 +328,14 @@ def _brief_head(*, goal: str, scope: str, review_rebuttal: str, rubric: Optional
 
 
 def _packet_prompt(head: str, subject_text: str) -> str:
-    return f"{head}\n\n---\n\n# THE SUBJECT\n\n{subject_text}"
+    return f"{head}\n\n{_PACKET_MEANS}\n\n---\n\n# THE SUBJECT\n\n{subject_text}"
 
 
-def _retrieving_task(head: str, source: Any, subject_text: str) -> str:
+def _retrieving_task(head: str, source: Any, subject_text: str, *, remote: bool = False) -> str:
+    """A retrieving seat's brief; ``remote``: the seat's session runs on an engine other than the owned one."""
     where = _READ_SUBJECT.format(source=source) if source else ""
-    return f"{head}\n\n{where}{_READ_IN_PLACE}\n\n---\n\n# THE SUBJECT\n\n" + subject_text
+    means = f"{_READ_IN_PLACE} {_REMOTE_COPIES}" if remote else _READ_IN_PLACE
+    return f"{head}\n\n{where}{means}\n\n---\n\n# THE SUBJECT\n\n" + subject_text
 
 
 def prepare_result_review(ctx: Any, subject: Any, *, goal: str = "", scope: str = "",
@@ -351,10 +362,11 @@ def prepare_result_review(ctx: Any, subject: Any, *, goal: str = "", scope: str 
     tasks, policies, shas = [""] * count, [None] * count, [""] * count
     texts: Dict[str, str] = {}
     manifests: List[Dict[str, Any]] = []
+    engines = list(row_plan.get("engines") or [])  # '' = the owned engine (an absent tail too)
     for index in range(count):
         if not row_plan_retrieves(row_plan, index):
             continue
-        task = _retrieving_task(head, source, subject.diff_text)
+        task = _retrieving_task(head, source, subject.diff_text, remote=bool(index < len(engines) and engines[index]))
         digest = hashlib.sha256(task.encode("utf-8")).hexdigest()
         tasks[index], shas[index], texts[digest] = task, digest, task
         policies[index] = {"output_contract": REVIEW_JSON_ARRAY_CONTRACT, "output_shape": "array"}

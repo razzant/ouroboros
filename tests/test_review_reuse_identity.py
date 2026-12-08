@@ -747,7 +747,7 @@ def result_wave(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("owner, seat", [
-    ("_AUTHOR_WORDS", "t1"), ("_READ_SUBJECT", "s1"), ("_READ_IN_PLACE", "t2"),
+    ("_AUTHOR_WORDS", "t1"), ("_READ_SUBJECT", "s1"), ("_READ_IN_PLACE", "t2"), ("_PACKET_MEANS", "t1"),
 ])
 def test_a_changed_result_instruction_buys_one_new_wave_and_the_new_contract_then_replays_free(result_wave, owner,
                                                                                               seat):
