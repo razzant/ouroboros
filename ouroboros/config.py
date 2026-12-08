@@ -498,7 +498,8 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
         allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
-        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = ()) -> dict:
+        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = (),
+        drive_root: Any = None) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
     key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
@@ -571,13 +572,17 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in prepared:
             prepared[key] = normalize_model_role_options(key, prepared[key])[1]
+    if isinstance(stored, dict) and "OUROBOROS_PROCESSING_PREFERENCE" in stored:
+        from ouroboros.model_slots import carry_env_slot_processing_migration
+        carry_env_slot_processing_migration(prepared, stored, settings_of_document(stored, present=True))
     from ouroboros import remote_placement
     remote_placement.carry_legacy_computers(prepared, stored if isinstance(stored, dict) else None)  # beside the roster
     prepared = strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
     if judge is not None:  # it refuses before the effects below: rooms' cognition, the upgrades a locked read saves
         judge(prepared)
     from ouroboros.composer_cognition import preserve_project_cognition
-    preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {})
+    preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {},
+                               data_dir=drive_root if drive_root is not None else DATA_DIR)
     return prepared
 
 
@@ -865,8 +870,10 @@ def normalize_settings_raw(raw: dict) -> dict:
     if _passes != 1 and "OUROBOROS_REVIEW_MAX_CYCLES" not in loaded:
         loaded["OUROBOROS_REVIEW_MAX_CYCLES"] = str(max(0, _passes) + 1)
     loaded.pop("OUROBOROS_REVIEW_ENFORCEMENT", None)  # value-aware notice: upgrade_notices.review_enforcement_notice
+    from ouroboros.model_slots import migrate_retired_processing_preference
     from ouroboros.review_pool_migration import apply_at_read_seam
     _retained = apply_at_read_seam(loaded)  # the lanes become reviewer rows BEFORE the purge
+    migrate_retired_processing_preference(loaded)  # valid legacy global tier migrates BEFORE the purge
     dropped = tuple(key for key in RETIRED_SETTING_KEYS if key in loaded and key not in _retained)
     for _retired in dropped:
         loaded.pop(_retired, None)
@@ -941,6 +948,7 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     ``sources_out`` (given) receives each key the read took from that environment with a text naming a value of its
     type (no fallback stood in: ``_coerce_setting_value``), mapped to the value it read, normalized and before the
     deployment policy's overlay, which is a constraint on the operator's choice and never the choice itself."""
+    from ouroboros.model_slots import apply_retired_processing_for_env_slots
     from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
     from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, local_fallback_only, propose_unauthored_model_slots
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
@@ -976,6 +984,7 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     # Unauthored slots and the never-configured catalog follow the configured access; a local-only Fallback names its lane.
     propose_unauthored_model_slots(settings, authored_model_slots(loaded) | env_authored)
     settings.update(local_fallback_only(loaded, settings))
+    apply_retired_processing_for_env_slots(settings, raw, env_authored)
     apply_at_read_seam(settings, merged=True)
     if sources_out is not None:
         sources_out.update({key: settings.get(key) for key in sources_out})

@@ -89,8 +89,8 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_LIGHT | openai/gpt-6-luna | Light model |
 | OUROBOROS_MODEL_SAFETY | (empty) | Safety checker (empty → Light → Main); outside Cyber Pro only owner writes (Safety endpoints, model-wait card) change it; provider re-proposal of unauthored slot saves (audited); deployment checker replaces |
 | OUROBOROS_MODEL_ACCOUNTS | {} | Role managed-account pins (empty = Auto) |
-| OUROBOROS_PROCESSING_PREFERENCE | "" | Global `standard`/`fast`/`economy` (empty = adapter default) |
-| OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (inherit global; only `main` accepts `ultrafast`) |
+| OUROBOROS_PROCESSING_PREFERENCE | (retired) | Migrated on read into `OUROBOROS_MODEL_PROCESSING_PREFERENCES` (`model_slots.migrate_retired_processing_preference`); launch env remains a fallback below role inheritance |
+| OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (empty single-model roles follow `model_slots.ROLE_FOLLOWS` for ordinary tiers; only `main` accepts `ultrafast`, inherited by `safety` only) |
 | OUROBOROS_MAIN_CHAT_MODEL | "" | Main chat's new-work model, a new room's first (empty: Main's route now) |
 | OUROBOROS_MAIN_CHAT_PROCESSING | "" | Its tier; Ultrafast names a route (API: also its saved revision) |
 | OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | Role context-window assertions (0 = Auto; no reviewer authority). Ollama loads follow §6; a larger load needs RAM/VRAM |

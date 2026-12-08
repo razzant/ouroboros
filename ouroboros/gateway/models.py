@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
-from ouroboros.llm_pricing import openrouter_catalog_price
+from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_catalog_price
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
@@ -138,7 +138,11 @@ async def _fetch_openrouter_model_catalog(
         window = item.get("context_length")
         if type(window) is int and window > 0:
             entry["context_window"] = window
-        models.append(entry if price is None else {**entry, "price": price})
+        if price is not None:
+            entry = {**entry, "price": price}
+            if conditional := classify_openrouter_tariff(item.get("pricing"), allow_unreadable_cache_rates=True)[1]:
+                entry["conditional_charges"] = list(conditional)
+        models.append(entry)
     return models
 
 

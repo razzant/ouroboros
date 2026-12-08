@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
 
@@ -100,3 +102,56 @@ def is_openrouter_endpoint(base_url: Any) -> bool:
         return False
     return (parts.scheme == "https" and parts.hostname == "openrouter.ai" and port in (None, 443)
             and "@" not in parts.netloc)
+
+
+# Soft discretionary OpenRouter routing preferences that sticky session_id can otherwise defeat.
+# Hard filters (only/ignore/max_price/quantizations/zdr/data_collection) apply before stickiness,
+# ``order`` overrides stickiness, and ``require_parameters``/``allow_fallbacks`` toggle across rounds.
+_SOFT_ROUTING_KEYS = ("sort", "preferred_max_latency", "preferred_min_throughput")
+
+
+def openrouter_session_key(
+    base: str,
+    *,
+    connection: str = "",
+    service_tier: str = "",
+    provider_routing: Any = None,
+) -> str:
+    """Fold serving determinants into OpenRouter's sticky ``session_id``.
+
+    Returns ``base`` byte-identical when on built-in OpenRouter with omitted tier and no soft
+    ranking (zero cold-cache churn on upgrade). Otherwise hashes ``base``, named connection,
+    wire ``service_tier``, and soft ranking (absent ``order``) into a bounded key.
+    """
+    seed = str(base or "").strip()
+    if not seed:
+        return ""
+    conn = str(connection or "").strip()
+    tier = str(service_tier or "").strip()
+    soft: Dict[str, Any] = {}
+    if isinstance(provider_routing, Mapping) and "order" not in provider_routing:
+        for key in _SOFT_ROUTING_KEYS:
+            if key in provider_routing and provider_routing[key] is not None:
+                soft[key] = provider_routing[key]
+    if not conn and not tier and not soft:
+        return seed
+    soft_json = json.dumps(soft, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str) if soft else ""
+    digest = hashlib.sha256(f"{seed}\0conn={conn}\0tier={tier}\0soft={soft_json}".encode("utf-8")).hexdigest()[:32]
+    return f"ouroboros-session-{digest}"
+
+
+def seal_openrouter_session_id(target: Mapping[str, Any], payload: Dict[str, Any]) -> None:
+    """Recompute ``extra_body.session_id`` on an OpenRouter payload from ``target['openrouter_session_base']``."""
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.transport_custody import sealed_provider_routing, submitted_processing_mode
+
+    extra = payload.get("extra_body")
+    base = str(target.get("openrouter_session_base") or "").strip()
+    if not isinstance(extra, dict) or not base or not extra.get("session_id"):
+        return
+    route = parse_model_route(str(target.get("usage_model") or ""))
+    conn = route.connection if route.valid and route.kind == "openrouter" else ""
+    tier = submitted_processing_mode(dict(target), payload)
+    extra["session_id"] = openrouter_session_key(
+        base, connection=conn, service_tier=tier, provider_routing=sealed_provider_routing(payload),
+    )

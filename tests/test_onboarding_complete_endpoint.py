@@ -201,7 +201,7 @@ def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboar
     assert response.status_code == 200, response.text
     preview = response.json()
     assert preview["computers"] == {"new_sessions": "test-box", "agents": {"home": "local"}}
-    assert preview["processing_preference"] == "fast"
+    assert preview["processing_preference"] == ""
     routes = {row["subagent_id"]: row["route"] for row in preview["available_subagents"]["items"]}
     assert "engine" not in routes["follows"] and "engine" not in routes["home"]
     assert (routes["old"]["engine"], routes["old"]["credential_profile_id"]) == ("test-box", "remote-a")
@@ -264,7 +264,7 @@ def test_the_preview_places_every_old_row_by_what_is_saved_for_its_id(onboarding
 
     saved = _preview(onboarding).json()
     assert saved["computers"] == {"new_sessions": "test-box", "agents": places}
-    assert saved["processing_preference"] == "fast" and saved[_GUARD]
+    assert saved["processing_preference"] == "" and saved[_GUARD]
     routes = {row["subagent_id"]: row["route"] for row in saved["available_subagents"]["items"]}
     assert (routes["old"]["engine"], routes["old"]["credential_profile_id"]) == ("lab", "remote-a")
     assert "engine" not in routes["kept"] and "engine" not in routes["home"]
@@ -351,10 +351,9 @@ def test_an_old_row_edited_in_setup_is_still_saved_on_its_computer(onboarding):
     ({"OUROBOROS_SUBAGENT_COMPUTERS": json.dumps({"home": "lab"})},
      lambda saved, rows, computers: (computers["home"], computers["kept"], computers["twin"]) == ("lab", "test-box", "test-box")),
     ({"OUROBOROS_NEW_SESSIONS_COMPUTER": "lab"}, lambda saved, rows, computers: saved["OUROBOROS_NEW_SESSIONS_COMPUTER"] == "lab"),
-    ({"OUROBOROS_PROCESSING_PREFERENCE": "fast"}, lambda saved, rows, computers: saved["OUROBOROS_PROCESSING_PREFERENCE"] == "fast"),
     ({SUBAGENTS_SETTING: json.dumps({"enabled": True, "items": [*_old_rows()[:2], _row("home", False, "mac-b")]})},
      lambda saved, rows, computers: rows["home"]["route"]["credential_profile_id"] == "mac-b"),
-], ids=["agent-engine", "default-engine", "processing-tier", "account"])
+], ids=["agent-engine", "default-engine", "account"])
 def test_a_selection_whose_assignment_moved_before_start_is_refused_and_a_fresh_read_saves(onboarding, elsewhere, persisted):
     _install(onboarding, _old_rows())
     preview = _preview(onboarding).json()
@@ -397,11 +396,11 @@ def test_a_first_run_start_carrying_its_preview_read_saves(onboarding):
     assert onboarding.saved()[SUBAGENTS_SETTING]
 
 
-def test_the_guard_covers_the_processing_tier_only_where_the_save_does_not_write_it(onboarding):
+def test_the_guard_covers_only_the_active_assignment_keys(onboarding):
     without = _preview(onboarding).json()[_GUARD]
     with_tier = _preview(onboarding, OUROBOROS_PROCESSING_PREFERENCE="fast").json()[_GUARD]
 
-    assert set(without) - set(with_tier) == {"OUROBOROS_PROCESSING_PREFERENCE"} and len(with_tier) == 3
+    assert set(without) == set(with_tier) and "OUROBOROS_PROCESSING_PREFERENCE" not in without and len(with_tier) == 3
 
 
 @pytest.mark.parametrize("sent", [None, "stale", {}, {SUBAGENTS_SETTING: "x", "ultrafast": "[]"}])

@@ -19,7 +19,7 @@ UPGRADE_TYPES = frozenset({"reviewer_default_notice", "optional_bounds_notice", 
                            "command_timeout_notice", "review_enforcement_notice", "model_cap_notice", "subagent_cap_notice",
                            "taken_walk_notice",
                            "historical_retirement_notice", "light_local_box_notice", "subscription_roles_notice",
-                           "fileless_coverage_notice"})
+                           "processing_preference_retired_notice", "fileless_coverage_notice"})
 PAUSE_TYPE = "task_pause_notice"
 
 

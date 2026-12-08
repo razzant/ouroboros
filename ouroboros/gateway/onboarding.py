@@ -593,7 +593,6 @@ ASSIGNMENTS_FIELD = "assignments_if_unchanged"
 ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
                        "Reload saved agents, check them, then start again.")
-_PROCESSING_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
 # A preview's own field: the model settings its proposals may fill (absent: any the catalog proposes; ``[]``: none,
 # the draft is compiled exactly as sent). The wizard names the slots nobody chose.
 PROPOSE_MODELS_FIELD = "propose_models"
@@ -601,10 +600,10 @@ PROPOSE_MODELS_FIELD = "propose_models"
 
 def _assignment_keys(body: Mapping[str, Any]) -> Tuple[str, ...]:
     """The saved facts that decide where each agent runs and which agents are copies: the roster and both engine
-    settings, and the processing tier unless this body writes it itself (the save then writes what was compared)."""
+    settings."""
     from ouroboros.remote_placement import PLACEMENT_KEYS
 
-    return (SUBAGENTS_SETTING, *PLACEMENT_KEYS, *(() if _PROCESSING_KEY in body else (_PROCESSING_KEY,)))
+    return (SUBAGENTS_SETTING, *PLACEMENT_KEYS)
 
 
 def _assignment_tokens(body: Mapping[str, Any], document: Mapping[str, Any]) -> Optional[Dict[str, str]]:
@@ -1043,7 +1042,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         "model_settings": preset.model_settings,
         "available_subagents": shown,
         "computers": {"new_sessions": new_sessions_computer(current), "agents": agents},
-        "processing_preference": str(current.get("OUROBOROS_PROCESSING_PREFERENCE") or ""),
+        "processing_preference": "",
         **({ASSIGNMENTS_FIELD: read} if read else {}),
         # What the limits of this draft cannot count, as Dashboard › Costs names it after the save.
         "known_spend_gaps": gaps, "partly_counted_spend": partial,

@@ -39,6 +39,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     subagent_cap_notice: ['⚙️ "At once, for one task" held 6 '],
     light_local_box_notice: ['⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere.'],
     subscription_roles_notice: ['⚙️ Main runs on a subscription here, so roles you have not set '],
+    processing_preference_retired_notice: ['⚙️ Global Processing (', '⚙️ Environment variable '],
     fileless_coverage_notice: ['🛡️ Since this update an install without a settings file runs the work you give it '],
     budget_notice: ['🚫 Model budget reached. '],
     runtime_liveness_notice: ['⚠️ A chat turn looks wedged '],

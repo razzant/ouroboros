@@ -19,7 +19,7 @@ from ouroboros.secret_masking import (
 )
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
-    PROCESSING_PREFERENCE_KEY, normalize_model_role_options, normalize_processing_preference,
+    normalize_model_role_options,
 )
 from ouroboros.provider_models import compatible_endpoint_configured, parse_claudexor_model, provider_for_model
 from ouroboros.provider_connections import canonical_builtin_consent, configured_connections, connection_rows, normalize_connections
@@ -546,7 +546,6 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     state.update(budget_state)
     state["modelAccounts"] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, settings.get(MODEL_ACCOUNTS_KEY))[0]
     state["modelContextWindows"] = normalize_model_role_options(MODEL_CONTEXT_WINDOWS_KEY, settings.get(MODEL_CONTEXT_WINDOWS_KEY))[0]
-    state["processingPreference"] = normalize_processing_preference(settings.get(PROCESSING_PREFERENCE_KEY))
     state["modelProcessingPreferences"] = normalize_model_role_options(MODEL_PROCESSING_PREFERENCES_KEY, settings.get(MODEL_PROCESSING_PREFERENCES_KEY))[0]
     # A loaded settings document carries every slot (defaults-merged), so a blank one
     # is a saved "inherit Main" and shows as saved; only a slot the document lacks
@@ -787,11 +786,6 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
                 prepared[key] = normalize_model_role_options(key, data[key])[1]
             except ValueError as exc:
                 return {}, str(exc)
-    if PROCESSING_PREFERENCE_KEY in data:
-        try:
-            prepared[PROCESSING_PREFERENCE_KEY] = normalize_processing_preference(data[PROCESSING_PREFERENCE_KEY])
-        except ValueError as exc:
-            return {}, str(exc)
     prepared.update(models)
     prepared.update(keys)
     if _COMPATIBLE_CONSENT in data:

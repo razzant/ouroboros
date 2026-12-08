@@ -266,6 +266,8 @@ class OwnerChatModelResponse(TypedDict):
     model_choice: ChatModelChoice
     previous_model_choice: ChatModelChoice
     choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
+    processing_choice: NotRequired[ProcessingTier]
+    processing_choice_copied: NotRequired[bool]
 
 
 class ConfirmedChatUltrafast(TypedDict):
