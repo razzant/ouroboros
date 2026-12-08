@@ -325,12 +325,12 @@ test('the card words a wait and offers sign-in from the access its refusal prove
 
 test('the picker tells its role editor the tier the waiting call pays, and no other setting', async () => {
     const { pickerDocument } = await import('../modules/model_wait.js');
-    const settings = { OPENROUTER_API_KEY: 'k', OUROBOROS_PROCESSING_PREFERENCE: 'fast', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
-    const tier = (patch) => pickerDocument(settings, row(patch)).OUROBOROS_PROCESSING_PREFERENCE;
+    const settings = { OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
+    const tier = (patch) => pickerDocument(settings, row(patch)).OUROBOROS_MODEL_PROCESSING_PREFERENCES.main;
     assert.equal(tier({ processing_preference: 'economy' }), 'economy', 'a Fast or Economy call: the editor names no catalog price');
-    assert.equal(tier({ processing_preference: 'standard' }), 'standard', 'the call pays Standard although the default is Fast');
+    assert.equal(tier({ processing_preference: 'standard' }), 'standard', 'the call pays Standard');
     assert.equal(tier({ processing_preference: '' }), '', 'the route default, as captured');
-    assert.equal(tier({}), 'fast', 'a row from before the field takes the default tier');
+    assert.equal(tier({}), '', 'a row without a captured tier takes route default');
     const loaded = pickerDocument(settings, row({ processing_preference: 'standard' }));
     assert.equal(loaded.OPENROUTER_API_KEY, 'k');
     assert.equal(loaded.model, row().model);

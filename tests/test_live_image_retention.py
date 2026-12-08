@@ -56,9 +56,13 @@ def test_fresh_adoptions_bound_pixels_checkpoints_and_room_readers(host_world, r
                     assert len(image_positions(host.messages)) == 2
                     size=len(json.dumps(host.messages).encode())
                     start=time.monotonic(); host.checkpoint('ready'); elapsed=time.monotonic()-start
-                    readers=list(task_artifact_dir_path(host.ctx.drive_root,host.ctx.task_id).rglob('room-*.json'))
+                    from ouroboros import task_source_store as tss
+
+                    sizes = [p.stat().st_size for p in task_artifact_dir_path(host.ctx.drive_root, host.ctx.task_id).rglob('room-*.json')]
+                    sizes.extend(int(row['size']) for row in tss.list_sources(host.ctx.drive_root, host.ctx.task_id, category='context_checkpoints')
+                                 if row['path'].rsplit('/', 1)[-1].startswith('room-'))
                     measurements.append(dict(looks=(interval+1)*5,canonical_bytes=size,
-                        largest_reader=max(p.stat().st_size for p in readers),checkpoint_seconds=round(elapsed,4)))
+                        largest_reader=max(sizes),checkpoint_seconds=round(elapsed,4)))
                     assert size < 500000 and measurements[-1]['largest_reader'] < 500000
                     import re
                     from ouroboros.evidence_packs import handle_bytes

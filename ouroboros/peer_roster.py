@@ -18,7 +18,7 @@ and wake sources, the owner's Pause with the author it declared, a monetary
 pause; an unrecognized reason stays ``unknown`` with that reason) -- for a root
 that waits, its ``tails`` (what of its tree still runs, typed and worded as the
 owner's card says it, ``gateway/work_status.py``) -- for a queued root another
-tree keeps out of its Project's or its folder's lane, that holder, the lane and its Project as its
+tree keeps out of its folder's lane, that holder, the lane, the folder and its Project as its
 published queue row says (``lane_wait``, ``dispatch_choice.lane_waits``) -- and the dated authored
 focus of any root that has not settled.  The task result is read per row; the
 open delegated runs are one custody read per roster.  A source a row's read could not
@@ -127,9 +127,12 @@ def _sleep_facts(sleep: Any) -> Dict[str, Any]:
     """A sleep's recorded mode and wake sources: names and ids only, never pins.
 
     ``model_sleep.selectors`` already bounds each list, so nothing is cut here.
-    A service is named by its own name; its pinned start (pid, pgid) is
-    execution custody, not a wake condition.
+    Its named tasks are one list (``model_sleep.named_tasks``: an older row's
+    senders read in). A service is named by its own name; its pinned start
+    (pid, pgid) is execution custody, not a wake condition.
     """
+    from ouroboros.model_sleep import named_tasks
+
     if not isinstance(sleep, dict):
         return {}
     facts: Dict[str, Any] = {}
@@ -137,8 +140,8 @@ def _sleep_facts(sleep: Any) -> Dict[str, Any]:
         facts["mode"] = str(sleep["mode"]).strip()
     if _iso_text(sleep.get("wake_at")):
         facts["wake_at"] = _iso_text(sleep.get("wake_at"))
-    for key in ("senders", "tasks", "runs"):
-        ids = [item.strip() for item in sleep.get(key) or [] if isinstance(item, str) and item.strip()]
+    for key, listed in (("tasks", named_tasks(sleep)), ("runs", sleep.get("runs"))):
+        ids = [item.strip() for item in listed or [] if isinstance(item, str) and item.strip()]
         if ids:
             facts[key] = ids
     services = [str(pin["name"]) for pin in sleep.get("services") or []
@@ -311,7 +314,7 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
     ``members`` for executor-observation matching (without opening a separate tree), the open delegated runs
     (``work_projection._open_runs``) and ``starts`` -- every open (invocation, lookup_only) pair this same read
     saw, recorded on each tree the read knows. Listing and display are separate questions (#3428): a tree is
-    LISTED only while a helper row, an open run or an accepted lookup-only decision reaches it; a root's own row
+    LISTED only while a helper row or an open run reaches it, never for a start alone; a root's own row
     answers its start set without opening any door. A read that could not decode every row flags each tree
     ``starts_partial``: possibly short, never a complete list. Never raises; unreadable custody is named in ``gaps``."""
     from supervisor.owner_pause_control import warm_paused_member
@@ -329,18 +332,20 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
                 continue
             task_id = str(row.get("id") or task.get("id") or "")
             root_id = str(task.get("root_task_id") or "").strip()
+            # A row that states no root is its own tree's root (``task_results.resolve_task_lineage``).
+            own = root_id or str(task.get("original_task_id") or task_id)
             if task_id:
-                members.setdefault(root_id or str(task.get("original_task_id") or task_id), set()).add(task_id)
+                members.setdefault(own, set()).add(task_id)
             if root_id and root_id != task_id:
                 # A member parked warm under its root's Pause holds its worker, but its stack waits.
                 if status_key == "running" and not warm_paused_member(row):
                     tree(root_id)["running"].append(task_id)
                 else:
                     tree(root_id)["pending"] += 1
-            elif root_id:
+            elif own:
                 # The root's own row keeps no listing open -- its own row is the door -- but this read answers
                 # for that tree's start set too, so `_tree_tails` says what ONE snapshot saw (#3428).
-                tree(root_id)
+                tree(own)
     try:
         from ouroboros.delegate_custody_current import open_work_custody
         from ouroboros.gateway.work_projection import _open_runs  # D01->D11 is lazy-only
@@ -350,14 +355,12 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
             entry = tree(root_id)
             entry["runs"].extend(runs)
             entry["members"] = members.get(root_id, ())
-        # An accepted lookup-only start keeps its ended tree listed until the request binds or closes (#3428):
-        # Inclusion stays the accepted decision's: an unaccepted ordinary start opens no door and draws no row.
-        # What is DISPLAYED beside an entry this read made is every open (invocation, lookup_only) pair it saw
+        # A start, accepted or not, is a fact on its task and lists no tree: it attaches only to a tree this read
+        # already holds. What is DISPLAYED beside such an entry is every open (invocation, lookup_only) pair it saw
         # -- a request that binds between the roster's reads keeps its unconfirmed form instead of falling out
         # of both, and a tree the read answered needs no second read to say so.
         for root_id, invocations in starts.items():
-            entry = (tree(root_id) if any(lookup_only for _invocation, lookup_only in invocations)
-                     else trees.get(root_id))
+            entry = trees.get(root_id)
             if entry is not None:
                 entry["starts"] = list(invocations)
         for entry in trees.values():
@@ -447,7 +450,7 @@ def _tree_tails(root: Any, tree: Optional[Dict[str, Any]], fence: Any, root_task
             # after the snapshot still names the run nobody can confirm rather than nothing (#3428).
             runs.extend(_typed_unbound(invocation) for invocation, _lookup_only in entries)
     elif entries:
-        # An ended tree's accepted lookup-only starts (#3428), named by the custody read: runs nobody can
+        # A listed tree's accepted lookup-only starts (#3428), named by the custody read: runs nobody can
         # confirm until the request binds, exactly as the work projection says them.
         runs.extend(_typed_unbound(invocation) for invocation, lookup_only in entries if lookup_only)
     if entries is not None and tree.get("starts_partial") and unavailable is not None:
@@ -664,10 +667,9 @@ def unlisted_live_work(drive_root: pathlib.Path, listed: set) -> List[Dict[str, 
     for root_id, tree in sorted(live.items()):
         if root_id in listed:
             continue
-        if not (tree["running"] or tree["pending"] or tree["runs"]
-                or any(lookup_only for _invocation, lookup_only in tree.get("starts") or ())):
-            # An entry this read made only to ANSWER the tree's start set (the root's own row, or a tree whose
-            # only starts are unaccepted) keeps no work of its own running: no phantom row (#3428).
+        if not (tree["running"] or tree["pending"] or tree["runs"]):
+            # An entry this read made only to ANSWER the tree's start set (the root's own row) keeps no work of
+            # its own running: no phantom row (#3428).
             continue
         unavailable = {}
         try:
@@ -770,7 +772,7 @@ def roster_fingerprint(roster: Dict[str, Any], *, exclude: str = "") -> tuple:
 _WAIT_LABELS = {"owner": "owner answer", "review": "review", "model": "model access", "budget": "budget pause",
                 "authority": "technical wait", "sleep": "sleep", "owner_pause": "Pause", "hold": "held", "unknown": "unknown wait"}
 _WAIT_DETAILS = ("quiz_id", "reason", "text", "by", "release", "role", "mode", "retained", "state", "settlement", "rail", "until",
-                 "reset_at", "wake_at", "senders", "tasks", "runs", "services", "any_mail")
+                 "reset_at", "wake_at", "tasks", "runs", "services", "any_mail")
 # What a source this read could not open (``row["unavailable"]``) leaves unknown on its row, never absent.
 _UNAVAILABLE_MEANS = {"task_result": "its waits, open questions and settlement are unknown, not ended",
                       "unbound_starts": "the list of unconfirmed delegate starts could not be read, whole or at all",

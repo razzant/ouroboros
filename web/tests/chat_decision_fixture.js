@@ -41,6 +41,11 @@ export class NodeStub {
     // Like the DOM, inserting a node moves it: it leaves its old parent first.
     append(...nodes) { nodes.forEach((node) => { detach(node); node.parentNode = this; this.children.push(node); }); }
     appendChild(node) { this.append(node); return node; }
+    // The stub has no text nodes: a string given to prepend (a separating space) is left out.
+    prepend(...nodes) {
+        nodes.filter((node) => typeof node !== 'string').reverse()
+            .forEach((node) => { detach(node); node.parentNode = this; this.children.unshift(node); });
+    }
     // A parentless node stands in for a mounted root until it is removed.
     get isConnected() { return this.parentNode ? this.parentNode.isConnected : !this.detached; }
     remove() {

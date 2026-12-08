@@ -86,8 +86,6 @@ class _Observations:
         self.reviews: Dict[str, bool] = {}
         self.models: Dict[str, list] = {}
         self.gaps: List[Dict[str, Any]] = []
-        # A failed tail-root batch read (``prime_tail_roots``) makes the projection incomplete without a retry.
-        self.tail_roots_unreadable = False
         # Roots whose stored record this read explicitly could not open: an unknown identity, never the same
         # fact as a record that reads as absent (#3428). ``_work_of`` collects the episode ids it had to stand
         # in for their work here -- along the chain, not just at the failed read -- and ``_project`` says them:
@@ -118,36 +116,6 @@ class _Observations:
             if signature is not None and self.results[task_id] is not None:
                 self.signatures[task_id] = signature
         return self.results[task_id]
-
-    def prime_tail_roots(self, roots: Iterable[str]) -> None:
-        """Read only the changed roots that lookup-only starts bring into the projection, in one batch. A failed
-        batch or a refused row is an addressed gap that makes the projection incomplete, never an absent record."""
-        from ouroboros.task_results import load_task_results
-
-        missing = {}
-        for root_id in roots:
-            stamp, held = _signature(self.drive_root, root_id), self.previous.get(root_id)
-            if stamp is not None and held is not None and held[0] == stamp:
-                self.results[root_id], self.signatures[root_id] = held[1], stamp
-            else:
-                missing[root_id] = stamp
-        loaded = load_task_results(self.drive_root, list(missing))
-        aggregate = loaded.get("_unavailable")
-        for root_id, stamp in missing.items():
-            row = loaded.get(root_id) or {}
-            failure = aggregate if aggregate is not None else row.get("_refused")
-            if failure is not None:
-                # An unreadable record is an addressed gap and an incomplete projection, never an absent task
-                # that quietly rebinds the work's identity (#3428); no second store read is attempted here.
-                self.results[root_id] = None
-                self.unreadable.add(root_id)
-                self.tail_roots_unreadable = True
-                self.gaps.append({"reason": "episode_record_unavailable", "task_id": root_id,
-                                  "error": type(failure).__name__})
-                continue
-            self.results[root_id] = row
-            if stamp is not None and self.results[root_id]:
-                self.signatures[root_id] = stamp
 
     def effective(self, task_id: str) -> Dict[str, Any]:
         """One effective result through the shared canonical/replica reader, memoized for this projection only.
@@ -637,12 +605,10 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
 
     obs = _Observations(drive_root)
     custody = _work_custody(drive_root, obs)
-    lookup_roots = {tree for tree, starts in custody[1].items() if any(lookup_only for _, lookup_only in starts)}
     # The signatures of every result this projection may read, in one short transaction (the hot rows only).
     known = {str(row.get("activity_id") or "") for row in owners} | set(raw) | set(obs.previous)
     try:
-        with snapshot([(drive_root, task_id) for task_id in known | lookup_roots if task_id]):
-            obs.prime_tail_roots(lookup_roots)
+        with snapshot([(drive_root, task_id) for task_id in known if task_id]):
             projected = _project(drive_root, owners, raw, complete, obs, bindings, questions, verdicts, custody=custody)
     finally:
         if publication_roots is not None:
@@ -738,7 +704,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         complete = False
         obs.gaps.append({"reason": "answer_upkeep_unavailable"})
     held, unbound, unavailable = custody if custody is not None else _work_custody(drive_root, obs)
-    complete = complete and not unavailable and not obs.tail_roots_unreadable
+    complete = complete and not unavailable
     memo: Dict[str, Tuple[str, str]] = {}
     groups: Dict[str, Dict[str, Any]] = {}
 
@@ -778,14 +744,16 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         entry["name"] = entry["name"] or name
     if member_runs:
         obs.member_run_activity = observe_member_runs(drive_root, member_runs)
-    for root_id, starts in unbound.items():
+    for tree, starts in (unbound.items() if groups else ()):
+        # A listed work says the accepted starts of every tree it groups, an earlier episode's too. The start lists
+        # no work and adds no Stop target: its tree stands beside ``roots``, never in them. A tree whose record did
+        # not open may belong to any listed work: that unknown is a named gap (``_work_of`` marks it unverified).
         if any(lookup_only for _, lookup_only in starts):
-            work_id, name = _work_of(root_id, raw, obs, memo)
-            entry = group(work_id)
-            entry["roots"].add(root_id)
-            entry["name"] = entry["name"] or name
-            # An accepted start no engine run answers yet: this work's Stop stays a recorded request.
-            entry["unbound_start"] = True
+            entry = groups.get(tree) or groups.get(_work_of(tree, raw, obs, memo)[0])  # a work's own id needs no read
+            if entry is not None:
+                entry.setdefault("start_trees", set()).add(tree)
+            elif tree in obs.unreadable:
+                obs.gaps.append({"reason": "episode_record_unavailable", "task_id": tree})
     works: List[Dict[str, Any]] = []
     moved: Dict[str, List[Dict[str, Any]]] = {}  # owner actions the measurement placed in a room not their work's
     project_chat_ids: frozenset[int] | None = frozenset()
@@ -829,9 +797,14 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                 drive = facts.get("budget_drive_root") or drive_root
                 if fence_closed(obs.fence(root_id, drive)):
                     paused_roots[root_id] = drive
-        for tree in sorted(entry["roots"]):
-            pending = {invocation for invocation, lookup_only in unbound.get(tree, ())
-                       if lookup_only or tree in paused_roots}
+        pending: set[str] = set()  # a start two trees of this work carry is said once
+        for tree in sorted(entry["roots"] | entry.get("start_trees", set())):
+            # A work listed for another reason shows its trees' accepted starts (no run answers them, so its Stop
+            # cannot reach them); a tree with nothing else is not listed for them.
+            starts = unbound.get(tree, ())
+            if any(lookup_only for _, lookup_only in starts):
+                entry["unbound_start"] = True
+            pending.update(invocation for invocation, lookup_only in starts if lookup_only or tree in paused_roots)
             drive = paused_roots.get(tree)
             if drive and _root_key(drive) != _root_key(drive_root):
                 other, gap = unbound_run_tails(drive, tree)
@@ -839,7 +812,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                 if gap:
                     complete = False
                     obs.gaps.append({"reason": "delegated_custody_unavailable", "task_id": tree, "error": gap})
-            entry["runs"].extend(_typed_unbound(invocation) for invocation in sorted(pending))
+        entry["runs"].extend(_typed_unbound(invocation) for invocation in sorted(pending))
         current_row = current_state = None
         current_root = ""
         if live_roots:
@@ -883,13 +856,19 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         if verdicts is not None:  # the work keeps its home; where each of its owner actions stands is the measurement's
             for member in members:
                 ws.settle_actions(member, str(room_row.get("chat_id") or 0), verdicts, moved, unconfirmed)
+        current_id = str(episode["task_id"])
+        # The live episode's own record is read once, before its row is built: a read that failed is that row's
+        # gap and an incomplete projection, whatever asked for it (the identity walk or the controls below).
+        durable = obs.result(current_id) if current_row is not None else None
+        unread = entry["roots"] & obs.unverified
+        if current_row is not None and current_id in obs.unreadable:
+            unread, complete = unread | {current_id}, False
         work = ws.roll_up_work(work_id, members, episode=episode, name=name, room=room_row.get("chat_id"),
                                focus=(facts or {}).get("focus"), runs=entry["runs"], outcome=outcome,
                                gaps=[{"reason": "episode_record_unavailable", "task_id": root}
-                                     for root in sorted(entry["roots"] & obs.unverified)])
-        current_id = str(episode["task_id"])
-        # The root owns a queue/direct row, an open run or an accepted lookup-only start: the cascade Stop
-        # already reaches each (queue_transitions.task_subtree_is_live). No other unknown start adds a Stop target.
+                                     for root in sorted(unread)])
+        # The root owns a queue/direct row or an open run: the cascade Stop already reaches each
+        # (queue_transitions.task_subtree_is_live). No unbound start adds a Stop target.
         # Every other root is the earlier attempt; a retry attempt's own original stands for the same episode. An
         # answered later episode that holds nothing itself is no Stop target: its older custody owners keep theirs.
         earlier = sorted(root for root in entry["roots"] if root not in {current_id, current_root})
@@ -904,7 +883,6 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                                    earlier_check=checkable)
         from ouroboros.owner_model import eligibility
 
-        durable = obs.result(current_id) if current_row is not None else None
         if (durable and current_state["activity"] in {"working", "queued", "waiting"}
                 and not eligibility(durable) and durable.get("status") not in _TRULY_TERMINAL_STATUSES):
             controls.append({"action": "model", "target": current_id})

@@ -910,6 +910,16 @@ def test_cancellation_uses_adopted_terminal_for_live_delegation(qenv, monkeypatc
         if pending:
             assert transport.cancels == []
             assert stored["delegated_runs_unreconciled"] == ["invocation:inv-owned"]
+            # The audit event and the owner's receipt say what the item is; no engine was asked about it.
+            from supervisor import terminal_delivery
+            audited = [row for row in map(json.loads, (root / "logs" / "events.jsonl").read_text(
+                encoding="utf-8").splitlines()) if row.get("type") == "delegated_runs_unreconciled"][-1]
+            said = [audited["detail"]]
+            if not captured:  # the captured worker's row names the roomless chat 0: no receipt is built for it
+                said.append(terminal_delivery.build_unreviewed_salvage_event(
+                    root, {"id": task_id, "chat_id": 7}, task_id, outcome="stopped by the owner",
+                    settled_status="cancelled", unreconciled_runs=audited["run_ids"])["text"])
+            assert all("start no run answered" in text and "engine" not in text for text in said), said
             swept = dc.reconcile_orphaned_runs(root, set(), gateway_factory=lambda: transport,
                                                replay_pending=lambda: True)
             assert recovered_keys == ["inv-owned"]

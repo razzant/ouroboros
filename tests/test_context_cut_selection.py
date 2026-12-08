@@ -43,9 +43,11 @@ def test_cut_any_kind_oldest_first_and_exact(tmp_path, shape):
     else:
         assert positions == list(range(2, max(positions)+1)), 'one kind leaves in strictly oldest order'
     assert kept[:2] == rows[:2] and kept[-1] == rows[-1]
+    from tests._source_store_helpers import list_retained_sources
+
     assert json.loads(read_actor_source_bytes(tmp_path, shape, receipt['source'])) == original == rows
     assert len(calls) <= math.ceil(math.log2(len(rows))) + 2, f'{len(calls)} seals must be logarithmic'
-    assert len(list(task_artifact_dir_path(tmp_path, shape).rglob('*.json'))) == 1
+    assert len(list_retained_sources(tmp_path, shape)) == 1
     # Removing one fewer whole row must miss: the exact cut is not a new start reserve.
     previous = [*kept[:3], rows[positions[-1]], *kept[3:]]
     assert tokens(previous) > usable
@@ -121,12 +123,18 @@ def test_opus_p1_one_cut_fit_publishes_two_files_not_per_seal(host_world, packag
         seals.append(1)
         return native(*a, **kw)
     monkeypatch.setattr(setup, 'measure_session_wire', measure)
-    root = task_artifact_dir_path(host.ctx.drive_root, host.ctx.task_id)
-    before = set(root.rglob('*.json'))
+    from ouroboros import task_source_store as tss
+    from tests._source_store_helpers import list_retained_sources
+
+    before = {name for name in list_retained_sources(host.ctx.drive_root, host.ctx.task_id) if name.endswith('.json')}
     started = time.monotonic()
     _, request, evidence = setup.session_candidate(host, provider['session'], LiveOptions())
-    files = set(root.rglob('*.json')) - before
-    result = dict(seals=len(seals), files=len(files), bytes=sum(p.stat().st_size for p in files),
+    files = {name for name in list_retained_sources(host.ctx.drive_root, host.ctx.task_id) if name.endswith('.json')} - before
+    total_bytes = sum(
+        (tss.get_source_info(host.ctx.drive_root, host.ctx.task_id, f'source_handles/context_checkpoints/{name}') or {}).get('size', 0)
+        for name in files
+    )
+    result = dict(seals=len(seals), files=len(files), bytes=total_bytes,
                   seconds=round(time.monotonic()-started, 3), input=request.prompt_tokens_estimate)
     record_property('p1_cost', json.dumps(result))
     assert any(r['rung'] == 'physical_cut' for r in evidence['recovery'])

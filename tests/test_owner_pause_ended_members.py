@@ -431,6 +431,35 @@ def test_a_requested_pause_types_its_tail_as_the_work_does_and_never_promotes_un
     assert [control["action"] for control in work["controls"]] == (["stop"] if stoppable else [])
 
 
+@pytest.mark.parametrize("open_run", [False, True], ids=["start_only", "open_run"])
+def test_a_requested_pause_offers_stop_for_an_open_run_never_for_an_accepted_start(tmp_path, monkeypatch, open_run):
+    """An owner Pause over an answered root whose tree holds an accepted start no run answers: the paused work says
+    the start as its unknown tail and carries the fact the Stop confirmation reads, yet offers no Stop, since no
+    door takes one for a start (``gateway.state._ended_tail``). With an open run in the same tree the Stop is
+    offered at the door that reaches the run. Resume is offered in neither: its door refuses while the start's
+    outcome is unknown, as for any unbound start."""
+    from supervisor.owner_pause_control import request_owner_pause
+    from supervisor.queue import task_subtree_is_live
+    from tests._owner_pause_ended_helpers import _decide, _pending
+
+    def tail(root):
+        assert _decide(root, _pending(root, "child-dead", "lost"))
+        if open_run:
+            _run(root)
+
+    queue, _workers, _engine = _tail_tree(tmp_path, monkeypatch, root_status="completed", tail=tail)
+    assert request_owner_pause("root-1", request_id="press", by={"actor": "owner", "text": "", "at": "t"})["ok"]
+    assert _tick(queue) == [] and _fence(tmp_path)["state"] == "requested"
+    [work] = _works(tmp_path)
+    assert work["unbound_start"] is True and work["because"][0]["code"] == "paused_by_owner", work
+    assert [(item["state"], item["ids"]) for item in work["tails"]] == [
+        ("unknown", ["run-leaf", "lost"] if open_run else ["lost"])]
+    assert task_subtree_is_live("root-1") is open_run
+    assert [(control["action"], control["target"]) for control in work["controls"]] == (
+        [("stop", "root-1")] if open_run else [])
+    assert queue.resume_budget_paused_task("root-1")["error"] == "owner_pause_effects_unsettled"
+
+
 def test_no_pause_no_stop_a_nannys_death_alone_leaves_the_healthy_leaf_running(tmp_path, monkeypatch):
     """The inverted floor stands without a Pause; a budget latch keeps its own release, custody or not."""
     from ouroboros import delegate_custody as dc

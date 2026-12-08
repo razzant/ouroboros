@@ -1422,7 +1422,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
             "chat_id": project.get("chat_id"),
             "working_dir": project.get("working_dir") or "",
             "cognition": project_cognition(project, cognition),
-            "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project),
+            "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project), **({"processing_choice_copied": True} if project.get("processing_choice_copied") is True else {}),
             "provenance": project.get("provenance") or "",
             "last_active_at": project.get("last_active_at") or "",
             **({key: project[key] for key in ("last_message_at", "last_message_source")} if "last_message_at" in project else {}),

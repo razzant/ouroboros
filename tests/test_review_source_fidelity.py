@@ -305,10 +305,12 @@ def test_a_legacy_wave_snapshot_keeps_the_mask_its_wave_recorded(tmp_path):
     from ouroboros.tools.plan_review_artifacts import compact_wave
     from tests._legacy_plan_shared import seed_plan_review_state, v2_state
 
+    from tests._source_store_helpers import delete_retained_source
+
     masked_text, masked, first = _recorded_legacy_wave(tmp_path, 1, "OPENAI_API_KEY=***REDACTED***", True)
     clean_text, clean, second = _recorded_legacy_wave(tmp_path, 2, "Use the agreed outline", False)
     lost_text, lost, third = _recorded_legacy_wave(tmp_path, 3, "GITHUB_TOKEN=***REDACTED***", True)
-    _stored(tmp_path, third["wave_artifact"]).unlink()
+    delete_retained_source(tmp_path, TASK_LEGACY, third["wave_artifact"])
     seed_plan_review_state(tmp_path, TASK_LEGACY, v2_state(compact_wave(first), second, third))
     read = plan_chat_reader(tmp_path, TASK_LEGACY)
 
@@ -343,14 +345,18 @@ def test_only_the_wave_record_may_fail_beside_a_legacy_snapshot_the_snapshot_its
     from ouroboros.tools.plan_review_artifacts import compact_wave
     from tests._legacy_plan_shared import seed_plan_review_state, v2_state
 
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source, read_retained_source_bytes
+
     altered_text, altered_record, first = _recorded_legacy_wave(tmp_path, 1, "Use the agreed outline", False)
-    _same_size_other_bytes(_stored(tmp_path, first["wave_artifact"]))  # the wave record fails its sha256
+    w_raw = read_retained_source_bytes(tmp_path, TASK_LEGACY, first["wave_artifact"])
+    corrupt_retained_source(tmp_path, TASK_LEGACY, first["wave_artifact"], w_raw[:-2] + (b"0" if w_raw[-2:-1] != b"0" else b"1") + w_raw[-1:])  # fails sha256
     _gone_text, gone, second = _recorded_legacy_wave(tmp_path, 2, "Option A is faster", False)
-    _stored(tmp_path, gone).unlink()
-    _stored(tmp_path, second["wave_artifact"]).unlink()
+    delete_retained_source(tmp_path, TASK_LEGACY, gone)
+    delete_retained_source(tmp_path, TASK_LEGACY, second["wave_artifact"])
     _tampered_text, tampered, third = _recorded_legacy_wave(tmp_path, 3, "Ship on Friday", False)
-    _same_size_other_bytes(_stored(tmp_path, tampered))
-    _stored(tmp_path, third["wave_artifact"]).unlink()
+    t_raw = read_retained_source_bytes(tmp_path, TASK_LEGACY, tampered)
+    corrupt_retained_source(tmp_path, TASK_LEGACY, tampered, t_raw[:-2] + (b"0" if t_raw[-2:-1] != b"0" else b"1") + t_raw[-1:])
+    delete_retained_source(tmp_path, TASK_LEGACY, third["wave_artifact"])
     outside = {**tampered, "path": "outside/snapshot.jsonl", "sha256": "d" * 64}
     fourth = {**compact_wave(third), "cycle_index": 4, "request_fingerprint": "4" * 64, "dialogue_source_ref": outside}
     seed_plan_review_state(tmp_path, TASK_LEGACY, v2_state(compact_wave(first), compact_wave(second), third, fourth))
@@ -380,9 +386,11 @@ def test_an_ask_attaching_a_legacy_snapshot_whose_wave_record_is_lost_delivers_i
     from tests._legacy_plan_shared import seed_plan_review_state, v2_state
     from tests.test_plan_task_tool import _record, _user_text, _write
 
+    from tests._source_store_helpers import delete_retained_source
+
     h = plan_harness
     text, ref, recorded = _recorded_legacy_wave(h.drive, 1, "GITHUB_TOKEN=***REDACTED***", True)
-    _stored(h.drive, recorded["wave_artifact"]).unlink()
+    delete_retained_source(h.drive, TASK_LEGACY, recorded["wave_artifact"])
     seed_plan_review_state(h.drive, TASK_LEGACY, v2_state(compact_wave(recorded)))
     sub = h.install({})
     locator = f"chat:1@{ref['sha256']}"

@@ -89,7 +89,7 @@ def test_update_has_no_filename_based_protected_route():
 def test_other_owner_repo_mutations_share_the_managed_update_lock():
     for endpoint in (control.api_reset, control.rollback_through_door, control.api_git_promote):
         assert "_acquire_repo_mutation_lock" in inspect.getsource(endpoint)
-    assert "rollback_through_door" in inspect.getsource(control._git_rollback_fenced)
+    assert "rollback_through_door" in inspect.getsource(control.api_git_rollback)
     # Reset must not unlink the directory containing the lock while holding it.
     reset_source = inspect.getsource(control.api_reset)
     assert '"locks"' not in reset_source
@@ -223,9 +223,9 @@ def test_restore_keeps_the_event_loop_responsive(monkeypatch):
     def blocked_restore(*_args, **_kwargs):
         started.set()
         assert release.wait(2)
-        return JSONResponse({"status": "ok"})
+        return 200, {"status": "ok"}
 
-    monkeypatch.setattr(control, "_git_rollback_fenced", blocked_restore)
+    monkeypatch.setattr(control, "rollback_through_door", blocked_restore)
 
     async def exercise():
         task = asyncio.create_task(control.api_git_rollback(_Request({"target": "v1"})))

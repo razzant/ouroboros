@@ -19,7 +19,7 @@ import {
     routeModelInputHtml, routeCatalogPick, routeTargetFromModel, routeSupportsAccount, effortSelectHtml,
     encodeRouteChoice, indexProfilesByHarness, mintStableId, profileOptionsFor,
     routeChoiceGroups, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
-    PROCESSING_CHOICES, PROCESSING_PREFERENCE_KEY, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
+    PROCESSING_CHOICES, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
     splitSessionTarget, tierPriced, withoutPrice } from './route_editor_primitives.js';
 import { catalogPrograms } from './model_program.js';
 import { modelChooserHtml, bindModelChoosers } from './model_chooser.js';
@@ -1199,8 +1199,8 @@ export function createAvailableSubagentsEditor({
             if (page) {
                 const button = event.target;
                 if (await CONFIRMS.removeEntry({ name: copies.size === 1 ? '1 copy' : `${copies.size} copies` }, null, null, page.ctx.ask)) {
-                    void write('', () => null, { busy: button, dependencies: [NEW_SESSIONS_KEY, PROCESSING_PREFERENCE_KEY],
-                        edit: (roster, fresh) => without(roster, copiesOf(roster, fieldComputers(fresh), String(fresh?.[PROCESSING_PREFERENCE_KEY] || ''))) });
+                    void write('', () => null, { busy: button, dependencies: [NEW_SESSIONS_KEY],
+                        edit: (roster, fresh) => without(roster, copiesOf(roster, fieldComputers(fresh), '')) });
                 }
                 return;
             }
@@ -1433,7 +1433,7 @@ export function createAvailableSubagentsEditor({
         adopt(settings) {
             const meta = settings?._meta?.available_subagents || {};
             state.supportsScopes = settings?._meta?.setup_contract?.scopedModelCatalogs === true;
-            state.processingPreference = String(settings?.[PROCESSING_PREFERENCE_KEY] || '');
+            state.processingPreference = '';
             state.tickCaption = reviewerTickCaption(settings?.OUROBOROS_RUNTIME_MODE);
             setSourceContext({ settings, providerProfiles: settings?._meta?.setup_contract?.providerProfiles });
             if (page) { state.computers = fieldComputers(settings); if (page.entry) readFieldEngines(state, settings, () => paint({ discoveryOnly: true })); }  // the Engine field and what that engine serves: Settings only

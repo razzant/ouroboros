@@ -65,9 +65,9 @@ export function mountVersionList({ commits, more, releases, branch, onRestore,
                     date: commit.date, message: commit.message, target: commit.sha, restorable: true,
                 }));
             });
-            (data.tags || []).forEach((tag) => {
+            (data.tags || []).forEach((tag) => {  // a release row shows its name and restores the commit it peels to
                 if (tag.sha && seenTagShas.has(tag.sha)) return;
-                commits.appendChild(row({ label: tag.tag, date: tag.date, message: tag.message, target: tag.tag, restorable: true }));
+                commits.appendChild(row({ label: tag.tag, date: tag.date, message: tag.message, target: tag.sha || tag.tag, restorable: true }));
             });
             if (!commits.children.length) commits.innerHTML = '<div class="updates-empty">No earlier version found.</div>';
         } catch (err) {

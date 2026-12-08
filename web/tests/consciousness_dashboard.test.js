@@ -40,6 +40,9 @@ test('Dashboard keeps two titled wake lists and their separate empty sentences',
 
 test('Dashboard keeps the host headline as its only clock', (t) => {
     t.mock.method(Date, 'now', () => Date.parse('2027-01-15T12:00:00Z'));
+    // A clock in any script's digits (`١١:٣٠` in Arabic), and the device's own clock for each moment the facts carry.
+    const anyClock = /\p{Nd}{2}:\p{Nd}{2}|[Dd]ue|since|[Nn]ext wake/u;
+    const deviceClock = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
     for (const [status, detail, next_wake_at] of [
         ['due', 'Due since 11:00; the wake-up has not started yet.', '2027-01-15T11:30:00Z'],
         ['sleeping', 'Sleeping until 13:00.', '2027-01-15T13:00:00Z'],
@@ -49,7 +52,11 @@ test('Dashboard keeps the host headline as its only clock', (t) => {
             appointment_at: '2027-01-15T11:00:00Z' });
         const text = strip(summaryHtml(snapshot));
         assert.equal(text.split(detail).length - 1, 1);
-        assert.doesNotMatch(text.replace(detail, ''), /\d\d:\d\d|[Dd]ue|since|[Nn]ext wake/);
+        const rest = text.replace(detail, '');
+        assert.doesNotMatch(rest, anyClock);
+        for (const iso of [next_wake_at, '2027-01-15T11:00:00Z']) {
+            assert.equal(rest.includes(deviceClock(iso)), false, `no second clock for ${iso}`);
+        }
         assert.deepEqual(headlineView(snapshot), { text: detail, position: '', moving: false });
     }
 });
@@ -773,7 +780,10 @@ test('a held own wake is its own block under the headline, its controls those of
     const held = normalizeConsciousness({ enabled: true, status: 'wake_paused', position: 'Also on its own and in places',
         live_wake_task_id: 'e629aa8e', live_wake_held: true, detail: 'Its own wake-up is paused: the total budget was spent.',
         detail_note: 'Raising Total budget in Costs alone resumes nothing: raise it, then Resume.',
-        live_wake_hold: { cause: 'total_budget', ceiling_usd: null, started_at: '2026-11-27T17:20:16+00:00' } });
+        live_wake_hold: { cause: 'total_budget', ceiling_usd: null, started_at: new Date(2026, 10, 27, 20, 20, 16).toISOString() } });
+    // Its start on the viewer's clock, in the device locale's digits (`20:20` in English).
+    const started = new Date(Date.UTC(2026, 10, 27, 20, 20))
+        .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
     let snapshot = held;
     const controller = initConsciousnessDashboard({ mount, ws: { send() {}, isConnected: () => true },
         state: { activePage: 'chat' }, stateSnapshots, read: async () => snapshot,
@@ -782,7 +792,7 @@ test('a held own wake is its own block under the headline, its controls those of
         await controller.refresh();
         const block = holder.querySelector('.cx-held');
         assert.equal(block.hidden, false);
-        assert.match(block.querySelector('.cx-held-name').textContent, /^Own time · \d\d:\d\d$/);
+        assert.equal(block.querySelector('.cx-held-name').textContent, `Own time · ${started}`);
         assert.equal(block.querySelector('.cx-held-text').textContent, held.detail);
         const summary = mount.regions.get('[data-cx-summary]').innerHTML;
         assert.doesNotMatch(summary, /total budget|consciousness-headline-(state|note)/, 'the head says the hold no second time');

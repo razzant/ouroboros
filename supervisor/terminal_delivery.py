@@ -1478,11 +1478,11 @@ def build_unreviewed_salvage_event(
         if named:
             disclosure_lines += [
                 "",
-                "⚠️ DELEGATED RUNS NOT RECONCILED: the teardown could not reach the "
-                "engine to settle "
+                "⚠️ DELEGATED RUNS NOT RECONCILED: the teardown left "
                 + ", ".join(named)
-                + ". They may still be running and mutating the workspace until the "
-                "orphan sweep catches them.",
+                + " open. A run may keep working and changing the workspace until the custody sweep "
+                "settles it; an `invocation:` item is a start no run answered, its outcome unknown; "
+                "a `patch:` item is a run whose patch awaits its decision.",
             ]
         if unknown:
             disclosure_lines += [
@@ -1549,9 +1549,9 @@ def deliver_unreviewed_salvage(
     event queue; the supervisor's ``send_message`` handler performs the actual
     chat send with its ordinary formatting and transport behavior.
 
-    ``unreconciled_runs`` names delegated runs the teardown could NOT settle
-    (engine unreachable): the owner is being told the task is stopped, so a run
-    that may still be mutating the tree belongs in the same message.
+    ``unreconciled_runs`` names what the teardown left open (an open run, a start
+    no run answered, a patch awaiting its decision): the owner is being told the
+    task is stopped, so what may still change the tree belongs in the same message.
     """
     event = build_unreviewed_salvage_event(
         pathlib.Path(drive_root), task, task_id,

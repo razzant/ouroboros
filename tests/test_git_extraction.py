@@ -138,8 +138,13 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # One review history per work (31f085d86): review_rebuttal, which both aliases share, adds that every later code
     # review of this task reads it, whichever copy or checkout it reviews. That description is the only change from
     # 5b923344….
+    # The author's frames reach every reviewer: both aliases take frames_manifest, the JSON manifest of the frames the
+    # author rendered of this change (ouroboros/review_frames.py). That one new property is the only change from
+    # c3337f71….
+    # One list of named tasks (#4536, #5166): wake_on in both aliases ends this wait on a selected task's letter or
+    # terminal (an older senders is read as tasks). That description is the only change from 316562f9….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "c3337f718e93904aec0499b2f6d6740796bf1870c74ce02e51fb22649afa7578"
+        "f8814f5e0c1736d1048ea1b605f315826a8d55370d344ebf04f9d95caf4a365d"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

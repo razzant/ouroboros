@@ -301,15 +301,18 @@ test('one corrupt option refuses that card only, preserving index integrity', ()
     } finally { fx.restore(); }
 });
 
-// What the injected Markdown is handed: the question, and the stake after its label. The stub DOM has no text nodes,
-// so the label's own span (question_presentation.js mountQuizStake) is pinned by the real renderer instead
-// (tests/test_history_reply_browser.py, the Project question's search scene).
+// What the injected Markdown is handed: the question, and the stake as the asker wrote it; the card's `At stake:` is
+// its own span (question_presentation.js mountQuizStake). The stub DOM has no text nodes, so the label leading the
+// first paragraph is pinned by the real renderer (tests/test_history_reply_browser.py, the Project question's search
+// scene).
 test('question and stake reach the injected markdown pipeline', () => {
     const fx = fixture({ renderMarkdown: (text) => `<md>${text}</md>` });
     try {
         const card = fx.decision.buildQuizCard(WS_MSG);
         assert.equal(card.querySelector('.chat-quiz-question').innerHTML, '<md>Merge now?</md>');
-        assert.equal(card.querySelector('.chat-quiz-stake').innerHTML, '<md>At stake: release timing</md>');
+        const stake = card.querySelector('.chat-quiz-stake');
+        assert.equal(stake.innerHTML, '<md>release timing</md>');
+        assert.equal(stake.querySelector('.chat-quiz-stake-label').textContent, 'At stake:');
     } finally { fx.restore(); }
 });
 

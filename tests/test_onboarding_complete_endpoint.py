@@ -201,7 +201,7 @@ def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboar
     assert response.status_code == 200, response.text
     preview = response.json()
     assert preview["computers"] == {"new_sessions": "test-box", "agents": {"home": "local"}}
-    assert preview["processing_preference"] == "fast"
+    assert preview["processing_preference"] == ""
     routes = {row["subagent_id"]: row["route"] for row in preview["available_subagents"]["items"]}
     assert "engine" not in routes["follows"] and "engine" not in routes["home"]
     assert (routes["old"]["engine"], routes["old"]["credential_profile_id"]) == ("test-box", "remote-a")
@@ -264,7 +264,7 @@ def test_the_preview_places_every_old_row_by_what_is_saved_for_its_id(onboarding
 
     saved = _preview(onboarding).json()
     assert saved["computers"] == {"new_sessions": "test-box", "agents": places}
-    assert saved["processing_preference"] == "fast" and saved[_GUARD]
+    assert saved["processing_preference"] == "" and saved[_GUARD]
     routes = {row["subagent_id"]: row["route"] for row in saved["available_subagents"]["items"]}
     assert (routes["old"]["engine"], routes["old"]["credential_profile_id"]) == ("lab", "remote-a")
     assert "engine" not in routes["kept"] and "engine" not in routes["home"]
@@ -351,10 +351,9 @@ def test_an_old_row_edited_in_setup_is_still_saved_on_its_computer(onboarding):
     ({"OUROBOROS_SUBAGENT_COMPUTERS": json.dumps({"home": "lab"})},
      lambda saved, rows, computers: (computers["home"], computers["kept"], computers["twin"]) == ("lab", "test-box", "test-box")),
     ({"OUROBOROS_NEW_SESSIONS_COMPUTER": "lab"}, lambda saved, rows, computers: saved["OUROBOROS_NEW_SESSIONS_COMPUTER"] == "lab"),
-    ({"OUROBOROS_PROCESSING_PREFERENCE": "fast"}, lambda saved, rows, computers: saved["OUROBOROS_PROCESSING_PREFERENCE"] == "fast"),
     ({SUBAGENTS_SETTING: json.dumps({"enabled": True, "items": [*_old_rows()[:2], _row("home", False, "mac-b")]})},
      lambda saved, rows, computers: rows["home"]["route"]["credential_profile_id"] == "mac-b"),
-], ids=["agent-engine", "default-engine", "processing-tier", "account"])
+], ids=["agent-engine", "default-engine", "account"])
 def test_a_selection_whose_assignment_moved_before_start_is_refused_and_a_fresh_read_saves(onboarding, elsewhere, persisted):
     _install(onboarding, _old_rows())
     preview = _preview(onboarding).json()
@@ -397,11 +396,11 @@ def test_a_first_run_start_carrying_its_preview_read_saves(onboarding):
     assert onboarding.saved()[SUBAGENTS_SETTING]
 
 
-def test_the_guard_covers_the_processing_tier_only_where_the_save_does_not_write_it(onboarding):
+def test_the_guard_covers_only_the_active_assignment_keys(onboarding):
     without = _preview(onboarding).json()[_GUARD]
     with_tier = _preview(onboarding, OUROBOROS_PROCESSING_PREFERENCE="fast").json()[_GUARD]
 
-    assert set(without) - set(with_tier) == {"OUROBOROS_PROCESSING_PREFERENCE"} and len(with_tier) == 3
+    assert set(without) == set(with_tier) and "OUROBOROS_PROCESSING_PREFERENCE" not in without and len(with_tier) == 3
 
 
 @pytest.mark.parametrize("sent", [None, "stale", {}, {SUBAGENTS_SETTING: "x", "ultrafast": "[]"}])
@@ -1453,18 +1452,30 @@ def test_the_preset_save_does_not_stall_on_its_own_lock(onboarding):
     assert elapsed < 1.0, f"the preset save waited {elapsed:.2f}s on a lock it held"
 
 
-def test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install(onboarding):
+@pytest.mark.parametrize("forwarded", [None, "full", "off"], ids=["plain", "forwarded-full", "forwarded-off"])
+def test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install(onboarding, monkeypatch, forwarded):
     """D-8 closure proof. The desktop `save_wizard` bridge existed for exactly
     ONE reason: a genuinely fresh install had to author the new-install `light`
     safety coverage, and neither the shared validator nor the generic settings
     endpoint may lower safety. Removing that bridge is only honest if the same
-    completion the desktop window now posts still lands `light`."""
+    completion the desktop window now posts still lands `light` beside own life
+    `full`, which its first write saves as any write that creates the file does.
+    The wizard authors no level: an operator's forwarded `OUROBOROS_SAFETY_MODE`
+    survives Finish in either direction, its key left out of the file."""
+    from ouroboros import config
+
     assert not onboarding.settings_path.exists()   # genuinely fresh
+    monkeypatch.delenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", raising=False)
+    if forwarded:
+        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
 
     response = onboarding.client.post("/api/onboarding/complete", json=dict(WIZARD_PAYLOAD))
 
     assert response.status_code == 200, response.text
-    assert onboarding.saved()["OUROBOROS_SAFETY_MODE"] == "light"
+    saved = onboarding.saved()
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        None if forwarded else "light", "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == (forwarded or "light", "full")
 
 
 def test_a_completion_over_an_existing_install_can_never_lower_safety(onboarding):
