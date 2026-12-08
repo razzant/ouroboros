@@ -521,6 +521,43 @@ def test_the_account_doors_of_costs_wear_the_sign_of_where_they_lead_from_the_li
     assert page.evaluate(same) and held, "the same buttons, and no read was answered meanwhile"
 
 
+# A dictionary takes effect (i18n.js applyPayload: a language chosen in another window, an updated dictionary).
+DICTIONARY = """async (payload) => { const app = [...document.scripts].find((script) => /app\\.js/.test(script.src)).src;
+    (await import(new URL('modules/i18n.js', app).href)).applyPayload(payload); }"""
+
+
+@pytest.mark.parametrize("under", ["settings", "dashboard"])
+def test_another_dictionary_says_the_answer_of_costs_again_on_the_row_of_the_list_that_shows_it(ui, under):
+    """Costs is open and its accounting read says the ledger cannot be read: the page's headline and its row in the list
+    beside it both say "Unavailable". A dictionary revision says both again in its words, under Settings' list as under
+    the Dashboard's, and so does the next one, and English; no cost read is made for any of them."""
+    page, _ = _open(ui, width=1087, height=600)
+    reads = []
+
+    def unavailable(route):
+        reads.append(route.request.url)
+        route.fulfill(content_type="application/json", body=json.dumps({"accounting": {"error_code": "ledger_unavailable"}}))
+
+    page.route("**/api/cost-breakdown", unavailable)
+    _nav(page, under, 1087)
+    row = f'{HOME} [data-settings-open="costs"]' if under == "settings" else '[data-dashboard-tab="costs"]'
+    page.locator(row).press("Enter")
+    answer = f"{row} [data-{'settings' if under == 'settings' else 'dashboard'}-answer]"
+    said = lambda: page.evaluate("(row) => [document.querySelector(row).textContent, document.querySelector('#cost-spent').textContent]", answer)
+    page.wait_for_function("(row) => document.querySelector(row).textContent === 'Unavailable' && document.querySelector('#cost-spent').textContent === 'Unavailable'",
+                           arg=answer)
+    assert page.evaluate(WHERE, "costs")["place"] == f"page-{under}"
+    asked = len(reads)
+    for payload, words in (({"language": "fr", "english": False, "revision": 1, "entries": {"Unavailable": {"text": "Indisponible"}}}, "Indisponible"),
+                           ({"language": "fr", "english": False, "revision": 2, "entries": {"Unavailable": {"text": "Non disponible"}}}, "Non disponible"),
+                           ({"language": "en", "english": True, "revision": 3, "entries": {}}, "Unavailable")):
+        page.evaluate(DICTIONARY, payload)
+        page.wait_for_function("(words) => document.querySelector('#cost-spent').textContent === words", arg=words)
+        page.evaluate(SETTLED)  # what the overlay itself walks is said at its next frame
+        assert said() == [words, words], f"the row under {under} and the page's headline say the same words"
+    assert len(reads) == asked, "and no cost read was made for a dictionary"
+
+
 def test_leaving_costs_by_one_columns_back_ends_its_pending_read_and_opening_it_again_reads_anew(ui):
     """On a phone Back from Costs shows the Dashboard's list and no tab or page event says Costs was left. The quota read
     Costs has out is released then, as when another tab is chosen, and opening Costs again reads anew."""

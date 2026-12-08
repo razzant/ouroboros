@@ -1,6 +1,7 @@
 import { formatLimitUsd, formatUsd, number } from './storage_format.js';
 import { apiFetch, withinRequestLifetime } from './api_client.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
+import { translateString } from './i18n.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { rowsOf } from './settings_rows.js';
 import { statusMarkHtml } from './status_mark.js';
@@ -517,7 +518,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         bar.setAttribute('style', `--spend-share: ${available && view.share !== null ? view.share.toFixed(1) : 0}%`);
         details.hidden = !available;
         patchRows(facts, available ? view.facts.flatMap(([label, value]) => [['dt', label, label], ['dd', label, value]]) : [], factCell);
-        onTabAnswer?.({ text: available && view.of ? `${headline} ${view.of}` : headline });
+        // The page's line for its row, under either list. The row says it in the dictionary of the moment, as the overlay
+        // says the headline above (`say`: a row of Settings is kept out of the overlay's walk, and a held line is said
+        // again when the dictionary changes, with no read).
+        const text = available && view.of ? `${headline} ${view.of}` : headline;
+        onTabAnswer?.({ text, say: (node) => translateString(text, node) });
     }
 
     // The allowance's facts under its field: the consciousness snapshot read when the tab is shown, refreshed and
