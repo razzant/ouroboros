@@ -901,12 +901,12 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
                      directory_revision: Optional[tuple] = None) -> List[Tuple[pathlib.Path, Any]]:
     """A chain's rotated segments with their stats, oldest first, without the live file's alias; a complete
     listing is reused while the live inode and ``archive/``'s mtime hold, the newest archive re-stat'ed; once either
-    moves, names are listed again and only that newest and the names not captured before are stat'ed. A reused stat
-    is the one taken when its name was first listed: its size is exact (a closed segment's bytes never change;
-    compression keeps them), its identity may predate a re-identification in place (macOS compression: ``ditto`` +
-    ``os.replace``), so a consumer that compares physical identity verifies with ``fstat``. Confined readers supply the
-    held directory's revision and IO seams; their cache key cannot reuse an ordinary path-based capture. Both use
-    this existing per-chain metadata cache, never a body cache."""
+    moves, names are listed again and only that newest, the names not captured before and a kept stat naming the live
+    inode are stat'ed. A reused stat is the one taken when its name was first listed: its size is exact (a closed
+    segment's bytes never change; compression keeps them), its identity may predate a re-identification in place (macOS
+    compression: ``ditto`` + ``os.replace``), so a consumer that compares physical identity verifies with ``fstat``.
+    Confined readers supply the held directory's revision and IO seams; their cache key cannot reuse an ordinary
+    path-based capture. Both use this existing per-chain metadata cache, never a body cache."""
     inspect = stat or pathlib.Path.stat
     cache_name = str(path) if directory_revision is None else (str(path), "confined")
     try:  # the live identity first: without a live file the archive is not stat'ed (the boot's cost contract)
@@ -924,7 +924,8 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
         if strict:
             raise
         return []
-    known = dict(cached[1][:-1]) if cached else {}  # kept stats: never the last newest, never compared with live
+    # kept stats, never the last newest; one naming the live inode may be this reader's own renamed file: re-stat'ed
+    known = {name: seen for name, seen in cached[1][:-1] if (seen.st_dev, seen.st_ino) != key[:2]} if cached else {}
     complete, closed = True, []
     for segment in segments:
         try:
@@ -934,7 +935,7 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
                 raise JsonlChainUnreadable(f"cannot stat {segment}: {exc}") from exc
             complete = False
             continue
-        if segment in known or key is None or (observed.st_dev, observed.st_ino) != key[:2]:
+        if key is None or (observed.st_dev, observed.st_ino) != key[:2]:
             closed.append((segment, observed))
     if key is not None and complete:
         _CLOSED_SEGMENTS[cache_name] = (key, tuple(closed))
@@ -1392,7 +1393,6 @@ def sanitize_task_for_event(
                 sanitized["text_full_path"] = f"tasks/{filename}"
             except Exception:
                 log.debug("Failed to persist full task text to Drive during sanitization", exc_info=True)
-                pass
         else:
             sanitized["text_truncated"] = False
 

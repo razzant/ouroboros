@@ -3,13 +3,18 @@
 Closed segments never change after their rename, so their stats are reused while the live
 file keeps its inode and ``archive/`` its mtime; the newest archive is re-stat'ed (an unlocked
 append can still grow it). A rotation, of this chain or of another that shares ``archive/``,
-lists the names again and stats only that newest and the names it has not captured before.
+lists the names again and stats only that newest and the names it has not captured before; a
+kept stat naming the reader's live inode is stat'ed again, as it can be that reader's own file.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+from types import SimpleNamespace
+
+import pytest
 
 from ouroboros import utils
 
@@ -75,6 +80,38 @@ def test_another_chains_rotation_in_the_same_archive_restats_only_this_chains_ne
     assert [pathlib.PurePosixPath(path).name for path in stats if "/archive/chat_" in path] in (
         [], [first[-2]]), stats  # at most its newest, which a late append can grow
     assert _segments(other) == ["events_20261001T000000.jsonl", "events_20261002T000000.jsonl", "events.jsonl"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to rename a file a reader holds open")
+def test_a_reader_holding_its_live_file_across_two_rotations_reads_each_row_once(tmp_path):
+    live = _chain(tmp_path, 3)
+    rotated = ("chat_20261020T000000.jsonl", "chat_20261021T000000.jsonl")
+
+    def after_the_live_open(path, live_stat, *, strict):
+        # Between this reader's live open and its listing the chain rotates twice and another reader
+        # captures both archives; the first of them is the file this reader holds as its live one.
+        for name, row in zip(rotated, ('{"n": "second live"}\n', '{"n": "third live"}\n')):
+            live.rename(tmp_path / "archive" / name)
+            live.write_text(row, encoding="utf-8")
+        assert _segments(live)[-3:] == [*rotated, "chat.jsonl"]
+        return utils._closed_segments(path, live_stat, strict=strict)
+
+    with utils.jsonl_chain_handles(live, strict=True, closed_segments=after_the_live_open) as handles:
+        rows = [json.loads(handle.read())["n"] for _path, handle in handles]
+    assert rows == [0, 1, 2, "second live", "live"]  # the held file once, as the live generation
+
+
+def test_a_kept_stat_naming_the_live_inode_stays_when_a_fresh_stat_shows_another_file(tmp_path):
+    # Compression re-identifies a closed segment in place (a copy, then os.replace): its kept stat names
+    # an inode number a later live file may reuse. The fresh stat keeps the real segment in the chain.
+    live = _chain(tmp_path, 3)
+    first = _segments(live)
+    oldest = tmp_path / "archive" / first[0]
+    kept = oldest.stat()
+    (tmp_path / "archive" / "compressing.tmp").write_bytes(oldest.read_bytes())
+    os.replace(tmp_path / "archive" / "compressing.tmp", oldest)
+    reused = SimpleNamespace(st_dev=kept.st_dev, st_ino=kept.st_ino)
+    assert [path.name for path, _stat in utils._closed_segments(live, reused, strict=True)] == first[:-1]
 
 
 def test_a_grown_newest_archive_and_a_removed_archive_are_seen(tmp_path):
