@@ -47,7 +47,7 @@ _RECENT_LOG_BYTES = 256_000
 
 
 def _iter_recent_jsonl(path: pathlib.Path, max_bytes: int = _RECENT_LOG_BYTES):
-    """The log's bounded tail, read once per file identity and shared with the Runtime section's body fact."""
+    """The log's bounded tail, memoized per file identity (``jsonl_tail.cached_tail_objects``)."""
     yield from cached_tail_objects(path, max_bytes)
 
 

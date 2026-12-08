@@ -103,8 +103,8 @@ TELEMETRY_EVENT_HANDLERS = {
     "review_wave_budget_partial_unknown": _handle_typed_telemetry,
     "plan_task_deadline_skip": _handle_typed_telemetry,
     "task_message_injected": _handle_task_message_injected,
-    # #Q-2b: the owner's quiz answer landed in a worker round — same
-    # duplicate-detection telemetry as its task-message sibling.
+    # #Q-2b: the owner's quiz answer landed in a worker round — a typed
+    # telemetry row in events.jsonl, as its task-message sibling writes one.
     "quiz_answer_injected": _handle_typed_telemetry,
     "presence_result": _handle_presence_result,
 }
