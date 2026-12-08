@@ -19,7 +19,7 @@ import httpx
 import pytest
 
 from ouroboros import peer_channel, peer_win_endpoint, platform_layer
-from ouroboros.peer_links import PeerLinkError
+from ouroboros.peer_link_store import PeerLinkError
 from ouroboros.peer_win_endpoint import WindowsChannelEndpoint
 
 LINK = "link_win_desc"

@@ -346,7 +346,7 @@ def write_owner_only_bytes(path: pathlib.Path, content: bytes, *, landing: str =
     owner (``platform_layer.restrict_to_owner``), before any byte lands: no window shows the content
     under a wider mode, and an existing file's mode is never carried over (unlike ``write_bytes_atomic``).
     ``landing`` names that temporary ``.<name>.tmp.<landing>`` for a caller that must find exactly it after a
-    stop between its creation and the replace (``peer_links``); without it the name is unique per call."""
+    stop between its creation and the replace (``peer_link_store``); without it the name is unique per call."""
     from ouroboros import platform_layer
     path = pathlib.Path(path)
     assert_test_data_path(path)

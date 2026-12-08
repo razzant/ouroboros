@@ -74,7 +74,7 @@ def link_tag(link_id: str) -> str:
 
 def validate_session(value: Any, *, field: str = "session") -> str:
     """Strictly require a 12-character lowercase hex session identifier."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if not isinstance(value, str) or not SESSION_RE.fullmatch(value):
         raise PeerLinkError("invalid_session", f"{field} must be 12 lowercase hexadecimal characters", 400)
@@ -91,7 +91,7 @@ def next_channel_session(prev_session: str = "") -> str:
     prev_val = _session_int(str(prev_session or ""))
     nxt = max(now_ms, prev_val + 1)
     if nxt > 0xFFFFFFFFFFFF:
-        from ouroboros.peer_links import PeerLinkError
+        from ouroboros.peer_link_store import PeerLinkError
 
         raise PeerLinkError("channel_session_exhausted", "introduce the linked Ouroboros again", 409)
     return f"{nxt:012x}"
@@ -99,18 +99,18 @@ def next_channel_session(prev_session: str = "") -> str:
 
 def allocate_channel_session(root: Any, link_id: str) -> str:
     """Choose the next strictly increasing 12-hex session number for ``link_id`` on the opening side."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    row = peer_links.read_registry(root)["links"].get(str(link_id or "")) or {}
+    row = peer_link_store.read_registry(root)["links"].get(str(link_id or "")) or {}
     return next_channel_session(str(row.get("channel_session") or ""))
 
 
 def pending_automatic_opener(root: Any, alias: str) -> str:
     """Find a connected automatic introduction to this SSH name that still needs a local code check."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.places import place_records
 
-    candidates = {lid: row.get("place_id") for lid, row in peer_links.read_registry(root)["links"].items()
+    candidates = {lid: row.get("place_id") for lid, row in peer_link_store.read_registry(root)["links"].items()
                   if isinstance(row, dict) and is_channel_link(row) and row.get("channel_role") == ROLE_OPENER
                   and row.get("ssh_auto") is True and row.get("ssh_alias") == alias
                   and not (row.get("revoked_at") or row.get("remote_unknown_at") or row.get("code_confirmed_at"))}
@@ -132,7 +132,7 @@ def resolve_door_dir(root: Any) -> pathlib.Path:
     1. ``<data_dir>/state/peer`` if its longest derived socket path (``r-<16hex>-<12hex>.sock``) is ``<= 100`` bytes.
     2. ``/tmp/ouroboros-peer-<uid>/<16-hex-of-realpath(data_dir)>``.
     """
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if not is_door_supported():
         raise PeerLinkError("peer_door_unsupported", "the letters door is supported on POSIX systems only", 501)
@@ -163,7 +163,7 @@ def receiver_socket_path(root: Any, link_id: str, session: str) -> pathlib.Path:
 
 def _verify_dir_lstat(path: pathlib.Path, *, uid: int, label: str = "door directory") -> os.stat_result:
     """Strictly verify via ``lstat`` that ``path`` is a real directory, not a symlink, owned by ``uid``, mode 0700."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     try:
         st = os.lstat(path)
@@ -183,7 +183,7 @@ def _verify_dir_lstat(path: pathlib.Path, *, uid: int, label: str = "door direct
 
 
 def _create_or_verify_0700_dir(path: pathlib.Path, *, uid: int, create: bool, label: str) -> os.stat_result | None:
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     created = False
     if create:
@@ -205,7 +205,7 @@ def _create_or_verify_0700_dir(path: pathlib.Path, *, uid: int, create: bool, la
 
 def _ensure_door_dir(root: Any, *, create: bool) -> tuple[pathlib.Path, os.stat_result | None]:
     """Return the verified directory and a cleanup identity only for a fallback we just made."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     door_dir = resolve_door_dir(root)
     uid = os.getuid()
@@ -238,7 +238,7 @@ def verify_door_dir(root: Any) -> pathlib.Path:
 
 def verify_channel_socket(root: Any, sock_path: pathlib.Path, *, require_exists: bool = True) -> pathlib.Path:
     """Verify ``door_dir`` (0700, owned, not symlink) and ``sock_path`` via ``lstat`` (socket, not symlink, owned)."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if not is_door_supported():
         raise PeerLinkError("peer_door_unsupported", "channel links require the POSIX letters door", 501)
@@ -299,7 +299,7 @@ def door_status(root: Any) -> dict[str, Any]:
 
 def require_door_running(root: Any) -> tuple[str, str]:
     """Require a live, lstat-verified letters door for ``root``; return ``(door_dir, door_socket)``."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if not is_door_supported():
         raise PeerLinkError("peer_door_unsupported", _HOSTING_UNSUPPORTED if IS_WINDOWS
@@ -328,7 +328,7 @@ DOOR_UNSUPPORTED = "the letters door needs Unix-domain sockets (macOS, Linux) or
 def require_local_door_running(root: Any) -> tuple[str, str]:
     """Require this installation's live letters door before opening a channel: the POSIX socket door, or on
     Windows the loopback TCP door registered by this server; return ``(door_dir, door_endpoint)``."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if not IS_WINDOWS:
         return require_door_running(root)
@@ -343,7 +343,7 @@ def require_local_door_running(root: Any) -> tuple[str, str]:
 def verify_opener_endpoint(root: Any, link_id: str) -> Any:
     """This opener's verified channel end for ``link_id``: the owned ``l-<link16>.sock`` on POSIX, the live
     descriptor of its ``ssh.exe`` on Windows; refused ``channel_end_missing`` when absent."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if not IS_WINDOWS:
         return verify_channel_socket(root, opener_socket_path(root, link_id), require_exists=True)
@@ -383,7 +383,7 @@ def link_identity(link: Any) -> tuple[str, str, str, str]:
 
 def channel_socket_for_link(link: Any) -> pathlib.Path:
     """Derive the local Unix socket path for a channel ``OutgoingLink``."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if isinstance(link, Mapping):
         raise TypeError("channel_socket_for_link requires an OutgoingLink")
@@ -398,7 +398,7 @@ def channel_socket_for_link(link: Any) -> pathlib.Path:
 
 def channel_socket_for_row(root: Any, link_id: str, row: Mapping[str, Any]) -> pathlib.Path:
     """Derive the local Unix socket path for a registry link row."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     role = str(row.get("channel_role") or "")
     if role == ROLE_OPENER:
@@ -415,7 +415,7 @@ def link_target_valid(link: Any) -> tuple[bool, str, str]:
     pre-wire ``channel_unavailable`` (waiting for connection without burning passes); an invalid door dir,
     invalid session/role, symlink, non-socket or foreign owner is refused immediately.
     """
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
     if is_channel_link(link):
         if str(getattr(link, "peer_url", "") or "").strip():
@@ -427,7 +427,7 @@ def link_target_valid(link: Any) -> tuple[bool, str, str]:
         try:
             sock = channel_socket_for_link(link)
             verify_channel_socket(link.drive_root, sock, require_exists=False)
-        except peer_links.PeerLinkError as exc:
+        except peer_link_store.PeerLinkError as exc:
             return False, exc.code, f"{exc}; nothing was sent"
         return True, "", ""
     if not peer_links.loopback_url(link.peer_url):
@@ -525,24 +525,24 @@ def _cleanup_stale_receiver_sockets(door_dir: pathlib.Path, link_id: str, *,
 
 
 def _active_channel_row(root: Any, link_id: str) -> dict:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    row = peer_links.read_registry(root)["links"].get(link_id)
+    row = peer_link_store.read_registry(root)["links"].get(link_id)
     if row is None or row.get("revoked_at"):
-        raise peer_links.PeerLinkError("link_unknown", "no such active link", 401)
+        raise peer_link_store.PeerLinkError("link_unknown", "no such active link", 401)
     if not is_channel_link(row):
-        raise peer_links.PeerLinkError("peer_channel_refused", "this link is not a channel link", 400)
+        raise peer_link_store.PeerLinkError("peer_channel_refused", "this link is not a channel link", 400)
     return row
 
 
 def check_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]:
     """Observe the exact session after the letters door has authenticated this link. No announce or flush."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
     sess = validate_session(session)
     row = _active_channel_row(root, link_id)
     if row.get("channel_session") != sess:
-        raise peer_links.PeerLinkError("channel_session_stale", "checked session is not the active session", 409)
+        raise peer_link_store.PeerLinkError("channel_session_stale", "checked session is not the active session", 409)
     return {"ok": True, "link_id": link_id, "session": sess, "code_check": peer_links._code_check(row)}
 
 
@@ -557,9 +557,9 @@ def set_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]
 
     The acknowledgement includes this installation's code check from the committed link row.
     """
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
-    link_id = peer_links._valid_link_id(link_id)
+    link_id = peer_link_store._valid_link_id(link_id)
     sess = validate_session(session)
     sess_val = _session_int(sess)
 
@@ -569,11 +569,11 @@ def set_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]
     cur = str(row.get("channel_session") or "")
     cur_val = _session_int(cur)
     if cur_val >= 0 and sess_val < cur_val:
-        raise peer_links.PeerLinkError("channel_session_stale",
-                                       "announced channel session is older than the active session", 409)
+        raise peer_link_store.PeerLinkError("channel_session_stale",
+                                            "announced channel session is older than the active session", 409)
     if sess_val > cur_val and role != ROLE_RECEIVER:
-        raise peer_links.PeerLinkError("channel_session_stale",
-                                       "only the opening side may advance the channel session", 409)
+        raise peer_link_store.PeerLinkError("channel_session_stale",
+                                            "only the opening side may advance the channel session", 409)
 
     door_dir: pathlib.Path | None = None
     if sess_val > cur_val:
@@ -583,27 +583,27 @@ def set_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]
     def apply(document: dict) -> dict[str, Any]:
         live = document["links"].get(link_id)
         if live is None or live.get("revoked_at"):
-            raise peer_links.PeerLinkError("link_unknown", "no such active link", 401)
+            raise peer_link_store.PeerLinkError("link_unknown", "no such active link", 401)
         if not is_channel_link(live):
-            raise peer_links.PeerLinkError("peer_channel_refused", "this link is not a channel link", 400)
+            raise peer_link_store.PeerLinkError("peer_channel_refused", "this link is not a channel link", 400)
         live_role = str(live.get("channel_role") or "")
         live_cur = str(live.get("channel_session") or "")
         live_val = _session_int(live_cur)
         if live_val >= 0 and sess_val < live_val:
-            raise peer_links.PeerLinkError("channel_session_stale",
-                                           "announced channel session is older than the active session", 409)
+            raise peer_link_store.PeerLinkError("channel_session_stale",
+                                                "announced channel session is older than the active session", 409)
         changed = sess_val != live_val
         if changed:
             if live_role != ROLE_RECEIVER:
-                raise peer_links.PeerLinkError("channel_session_stale",
-                                               "only the opening side may advance the channel session", 409)
+                raise peer_link_store.PeerLinkError("channel_session_stale",
+                                                    "only the opening side may advance the channel session", 409)
             live["channel_session"] = sess
             live["channel_updated_at"] = utc_now_iso()
         live["channel_announce_seq"] = int(live.get("channel_announce_seq") or 0) + 1
         return {"ok": True, "link_id": link_id, "session": sess, "changed": changed,
                 "code_check": peer_links._code_check(live)}
 
-    result = peer_links.update_registry(root, apply)
+    result = peer_link_store.update_registry(root, apply)
     if result.get("changed") and door_dir is not None:
         _cleanup_stale_receiver_sockets(door_dir, link_id, older_than_session=sess, uid=os.getuid())
     return result
@@ -662,7 +662,7 @@ async def _read_channel_answer(sock_path: Any, headers: dict[str, str], body: di
 
 async def _bounded_channel_answer(target: tuple[pathlib.Path, dict[str, str]], body: dict[str, str],
                                   *, check: bool, deadline_sec: float) -> tuple[int, bytes]:
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     try:
         # The cancellable socket operation includes connect, write, response line/headers and the entire body.
@@ -673,15 +673,15 @@ async def _bounded_channel_answer(target: tuple[pathlib.Path, dict[str, str]], b
 
 
 def _channel_target(root: Any, link_id: str, row: Mapping[str, Any]) -> tuple[Any, dict[str, str]]:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
     if IS_WINDOWS and row.get("channel_role") == ROLE_OPENER:
         own_sock = verify_opener_endpoint(root, link_id)
     else:
         own_sock = verify_channel_socket(root, channel_socket_for_row(root, link_id, row), require_exists=True)
-    secret = peer_links._read_secret(root, link_id)
+    secret = peer_link_store._read_secret(root, link_id)
     if not secret:
-        raise peer_links.PeerLinkError("link_unknown", "this link has no key here", 401)
+        raise peer_link_store.PeerLinkError("link_unknown", "this link has no key here", 401)
     headers = {
         peer_links.LINK_HEADER: f"{link_id}.{secret}",
         peer_links.INSTALL_HEADER: peer_links._current_install_id(root) or str(row.get("own_install_id") or ""),
@@ -693,7 +693,7 @@ def _channel_target(root: Any, link_id: str, row: Mapping[str, Any]) -> tuple[An
 
 def channel_return_target(root: Any, link_id: str, session: str) -> tuple[pathlib.Path, dict[str, str]]:
     """Resolve a callback exclusively from the receiving installation's current link row."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     row = _active_channel_row(root, link_id)
     if row.get("channel_role") != ROLE_RECEIVER or row.get("channel_session") != session:
@@ -705,7 +705,7 @@ async def observe_channel_return(target: tuple[pathlib.Path, dict[str, str]], li
     """Send a terminal, read-only check over -R; never opt in to a callback on this leg."""
     import httpx
 
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     try:
         status, body = await _bounded_channel_answer(target, {"check": session}, check=True,
@@ -733,7 +733,7 @@ def _channel_exchange(root: Any, link_id: str, row: Mapping[str, Any], sess: str
     """Reach only the peer over this link's socket, with the same credentials for check and announce."""
     import httpx
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
     target = _channel_target(root, link_id, row)
     if check and row.get("channel_role") == ROLE_OPENER:
@@ -744,7 +744,7 @@ def _channel_exchange(root: Any, link_id: str, row: Mapping[str, Any], sess: str
             target, {"check" if check else "session": sess}, check=check, deadline_sec=_CHANNEL_ANSWER_OVERALL_DEADLINE_SEC,
         ))
     except (httpx.HTTPError, OSError) as exc:
-        raise peer_links.PeerLinkError(
+        raise peer_link_store.PeerLinkError(
             "channel_unreachable",
             f"the peer letters door did not answer over the channel: {type(exc).__name__}",
             502,
@@ -767,15 +767,15 @@ def _channel_exchange(root: Any, link_id: str, row: Mapping[str, Any], sess: str
             with contextlib.suppress(Exception):
                 peer_links.mark_remote_unknown(root, link_id)
         status = status_code if 400 <= status_code < 500 or (check and status_code == 503) else 502
-        raise peer_links.PeerLinkError(code or f"channel_{operation}_refused", detail, status)
+        raise peer_link_store.PeerLinkError(code or f"channel_{operation}_refused", detail, status)
     try:
         ack = json.loads(body)
     except (ValueError, RecursionError) as exc:
-        raise peer_links.PeerLinkError(
+        raise peer_link_store.PeerLinkError(
             "malformed_response", f"the peer letters door answered channel {operation} without JSON", 502,
         ) from exc
     if not _valid_channel_ack(ack, link_id, sess, check=check):
-        raise peer_links.PeerLinkError(
+        raise peer_link_store.PeerLinkError(
             "malformed_response", f"the peer letters door returned an invalid channel {operation} acknowledgement", 502,
         )
     return ack
@@ -783,9 +783,9 @@ def _channel_exchange(root: Any, link_id: str, row: Mapping[str, Any], sess: str
 
 def check_channel(root: Any, link_id: str, session: str) -> dict[str, Any]:
     """Periodic health check: no session update, queue flush, or replay on either side."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    link_id = peer_links._valid_link_id(link_id)
+    link_id = peer_link_store._valid_link_id(link_id)
     return _channel_exchange(root, link_id, _active_channel_row(root, link_id), validate_session(session), check=True)
 
 
@@ -797,20 +797,20 @@ def announce_channel(root: Any, link_id: str, session: Any = "") -> dict[str, An
     - Lower session or greater session from receiver is refused ``channel_session_stale`` (409).
     - On 200: opener records the new session if greater, and this side resumes owed replies & queued messages.
     """
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    link_id = peer_links._valid_link_id(link_id)
+    link_id = peer_link_store._valid_link_id(link_id)
     row = _active_channel_row(root, link_id)
     role = str(row.get("channel_role") or "")
     cur = str(row.get("channel_session") or "")
     sess = validate_session(session if session != "" else cur)
     cur_val, sess_val = _session_int(cur), _session_int(sess)
     if cur_val >= 0 and sess_val < cur_val:
-        raise peer_links.PeerLinkError("channel_session_stale",
-                                       "session number must not be older than the active session", 409)
+        raise peer_link_store.PeerLinkError("channel_session_stale",
+                                            "session number must not be older than the active session", 409)
     if role == ROLE_RECEIVER and cur_val >= 0 and sess_val > cur_val:
-        raise peer_links.PeerLinkError("channel_session_stale",
-                                       "only the opening side may advance the channel session", 409)
+        raise peer_link_store.PeerLinkError("channel_session_stale",
+                                            "only the opening side may advance the channel session", 409)
     ack = _channel_exchange(root, link_id, row, sess, check=False)
 
     def record_announce(document: dict) -> None:
@@ -821,7 +821,7 @@ def announce_channel(root: Any, link_id: str, session: Any = "") -> dict[str, An
                 current["channel_updated_at"] = utc_now_iso()
             current["channel_announce_seq"] = int(current.get("channel_announce_seq") or 0) + 1
 
-    peer_links.update_registry(root, record_announce)
+    peer_link_store.update_registry(root, record_announce)
 
     from ouroboros import peer_channel_queue
 
@@ -834,12 +834,12 @@ def announce_channel(root: Any, link_id: str, session: Any = "") -> dict[str, An
 
 def announce_existing_channels_at_start(root: Any) -> None:
     """At installation startup, announce the current session for each confirmed channel link whose end exists."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     if not is_door_supported():
         return
     try:
-        links = peer_links.read_registry(root)["links"]
+        links = peer_link_store.read_registry(root)["links"]
     except Exception:  # noqa: BLE001 - startup never fails on unreadable registry
         return
     targets: list[tuple[str, str]] = []

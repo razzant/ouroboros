@@ -543,7 +543,7 @@ async def authenticate_peer_scope(
     requests carrying neither peer header return False for the normal owner flow, and peer headers
     require a direct local connection (``require_direct``).
     """
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
     headers = _headers_map(scope)
     presented, invite = headers.get("x-ouroboros-link"), headers.get("x-ouroboros-invite")
@@ -577,7 +577,7 @@ async def authenticate_peer_scope(
         return True
     try:
         caller = await asyncio.to_thread(peer_links.authenticate, root, presented)
-    except peer_links.PeerLinkError as exc:
+    except peer_link_store.PeerLinkError as exc:
         if method not in {"GET", "HEAD"}:
             from ouroboros.peer_letters import audit
 

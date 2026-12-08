@@ -21,6 +21,7 @@ from starlette.testclient import TestClient
 import ouroboros.config as cfg
 import ouroboros.peer_channel as peer_channel
 import ouroboros.peer_door as peer_door
+import ouroboros.peer_link_store as peer_link_store
 import ouroboros.peer_links as peer_links
 import ouroboros.peer_replies as peer_replies
 import ouroboros.peer_ssh as peer_ssh
@@ -249,7 +250,7 @@ _FAKE_REMOTE_OUROBOROS_CLI = textwrap.dedent(
     import json, os, pathlib, sys
     sys.path.insert(0, os.environ["FAKE_REPO_ROOT"])
     os.environ["OUROBOROS_DATA_DIR"] = os.environ["FAKE_REMOTE_DATA_DIR"]
-    from ouroboros import peer_channel, peer_links
+    from ouroboros import peer_channel, peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
 
     root = pathlib.Path(os.environ["FAKE_REMOTE_DATA_DIR"])
@@ -273,7 +274,7 @@ _FAKE_REMOTE_OUROBOROS_CLI = textwrap.dedent(
                 print(json.dumps(out))
             elif sub == "show":
                 lid = args[2]
-                row = peer_links.read_registry(root)["links"].get(lid)
+                row = peer_link_store.read_registry(root)["links"].get(lid)
                 if not row:
                     print(json.dumps({"refusal_code": "link_unknown", "detail": "not found", "status": 401}))
                     sys.exit(1)
@@ -286,7 +287,7 @@ _FAKE_REMOTE_OUROBOROS_CLI = textwrap.dedent(
                 print(json.dumps({"link": peer_links.revoke(root, lid)}))
             else:
                 sys.stderr.write(f"unknown subcommand: {sub}\\n"); sys.exit(1)
-    except peer_links.PeerLinkError as exc:
+    except peer_link_store.PeerLinkError as exc:
         print(json.dumps({"refusal_code": exc.code, "detail": str(exc), "status": exc.status}))
         sys.exit(1)
     """
@@ -411,14 +412,14 @@ def test_connect_ssh_and_confirm_remote_end_to_end(two_node_stand: Dict[str, Any
     assert link["ssh_alias"] == "box-dev" and link["code_check"] == "pending"
     assert link["remote_may_start"] is True  # omitted override: Mac can ask the remote peer for work
 
-    stored = peer_links.read_registry(mac_root)["links"][link_id]
+    stored = peer_link_store.read_registry(mac_root)["links"][link_id]
     assert stored["ssh_alias"] == "box-dev"
     assert stored["remote_door_dir"] == str(peer_channel.ensure_door_dir(srv_root, create=False))
 
     confirmed = mac.post(f"/api/peer-links/{link_id}/confirm", json={"confirm_remote": True})
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["code_check"] == "confirmed"
-    srv_row = peer_links.read_registry(srv_root)["links"][link_id]
+    srv_row = peer_link_store.read_registry(srv_root)["links"][link_id]
     assert srv_row["code_confirmed_at"]
 
     assert _wait_until(lambda: (peer_ssh_manager.channel_status_for_link(mac_root, link_id) or {}).get("state") == "up")
@@ -452,12 +453,12 @@ def test_reconnect_at_session_limit_does_not_wrap_or_forget_link(two_node_stand:
     assert _wait_until(lambda: (peer_ssh_manager.channel_status_for_link(mac_root, lid) or {}).get("state") == "up")
     mgr = peer_ssh_manager.get_manager(mac_root)
     mgr.stop_all()
-    peer_links.update_registry(mac_root, lambda doc: doc["links"][lid].update(channel_session="ffffffffffff"))
+    peer_link_store.update_registry(mac_root, lambda doc: doc["links"][lid].update(channel_session="ffffffffffff"))
     reconnected = mac.post(f"/api/peer-links/{lid}/reconnect", json={})
     assert reconnected.status_code == 200, reconnected.text
     channel = reconnected.json()["link"]["channel"]
     assert (channel["state"], channel["subreason"], channel["next_retry_at"]) == ("failed", "channel_session_exhausted", None)
-    stored = peer_links.read_registry(mac_root)["links"][lid]
+    stored = peer_link_store.read_registry(mac_root)["links"][lid]
     assert stored["channel_session"] == "ffffffffffff" and not stored.get("remote_unknown_at")
 
 
@@ -473,7 +474,7 @@ def test_connect_ssh_they_differ_revokes_both_and_tolerates_remote_unreachable(t
     rev1 = mac.post(f"/api/peer-links/{lid1}/revoke", json={"revoke_remote": True, "expect_pending": True})
     assert rev1.status_code == 200 and rev1.json()["revoked_at"]
     assert rev1.json().get("remote_revoked") is True
-    assert peer_links.read_registry(srv_root)["links"][lid1]["revoked_at"]
+    assert peer_link_store.read_registry(srv_root)["links"][lid1]["revoked_at"]
     assert (peer_ssh_manager.channel_status_for_link(mac_root, lid1) or {}).get("state") == "stopped"
 
     # Case 2: remote unreachable on revoke -> local revoke STILL succeeds cleanly.
@@ -497,7 +498,7 @@ def test_pairing_holder_survives_reconcile_during_live_acceptance(two_node_stand
     original = peer_links._post_introduce
 
     def reconcile_during_accept(*args, **kwargs):
-        registry = peer_links.read_registry(mac_root)
+        registry = peer_link_store.read_registry(mac_root)
         assert link_id not in registry["links"] and link_id in registry["accepting"]
         holder = mgr._holders[link_id].holder
         assert holder.status().state == "up"
@@ -576,7 +577,7 @@ def test_manual_v2_accept_with_ssh_alias_reuses_verified_holder(two_node_stand: 
     rec = mac.post(f"/api/peer-links/{lid}/reconnect", json={})
     assert rec.status_code == 200 and rec.json()["link"]["channel"]["state"] == "up"
     assert rec.json()["link"]["channel"]["subreason"] == "return_check_verified"
-    assert not peer_links.read_registry(mac_root)["links"][lid].get("remote_unknown_at")
+    assert not peer_link_store.read_registry(mac_root)["links"][lid].get("remote_unknown_at")
     holder = peer_ssh_manager.get_manager(mac_root)._holders[lid].holder
     pid = holder.status().master_pid
     duplicate = mac.post("/api/peer-links/accept", json={"invite": inv["invite"], "ssh_alias": "box-dev", "may_start": False})
@@ -662,7 +663,7 @@ def test_lifecycle_matrix_silent_paused_active_panic_disconnect_remote_unknown_s
     # Remote revoke -> reconnect announce sees 401 link_unknown -> marks remote_unknown_at and stops holder.
     peer_links.revoke(srv_root, lid)
     mac.post(f"/api/peer-links/{lid}/reconnect", json={})
-    assert _wait_until(lambda: bool(peer_links.read_registry(mac_root)["links"][lid].get("remote_unknown_at")))
+    assert _wait_until(lambda: bool(peer_link_store.read_registry(mac_root)["links"][lid].get("remote_unknown_at")))
     assert _wait_until(lambda: (peer_ssh_manager.channel_status_for_link(mac_root, lid) or {}).get("state") == "stopped")
     assert peer_ssh_manager.channel_status_for_link(mac_root, lid)["reason"] == "link_unknown"
     assert mac.post(f"/api/peer-links/{lid}/reconnect", json={}).status_code == 409
@@ -749,15 +750,15 @@ def test_halfopen_letter_send_and_end_per_request_session_bump(two_node_stand: D
     assert _wait_until(lambda: (peer_ssh_manager.channel_status_for_link(mac_root, lid) or {}).get("state") == "up")
 
     # End-per-request proof: replacing a settled holder bumps channel_session without changing link code.
-    old_srv_sess = peer_links.read_registry(srv_root)["links"][lid]["channel_session"]
+    old_srv_sess = peer_link_store.read_registry(srv_root)["links"][lid]["channel_session"]
     mgr = peer_ssh_manager.get_manager(mac_root)
     old_holder = mgr._holders[lid].holder
     mgr._stop_entry(lid)
     # Retirement rereads the place itself: an Active link gets its successor without another sync.
     assert _wait_until(lambda: old_holder.is_stopped()
                        and getattr(mgr._holders.get(lid), "holder", old_holder) is not old_holder)
-    assert _wait_until(lambda: peer_links.read_registry(srv_root)["links"][lid]["channel_session"] != old_srv_sess)
-    new_srv_row = peer_links.read_registry(srv_root)["links"][lid]
+    assert _wait_until(lambda: peer_link_store.read_registry(srv_root)["links"][lid]["channel_session"] != old_srv_sess)
+    new_srv_row = peer_link_store.read_registry(srv_root)["links"][lid]
     assert int(new_srv_row["channel_session"], 16) > int(old_srv_sess, 16)
     assert new_srv_row["code"] == orig_code
     with acting_as(srv_root):
@@ -804,29 +805,29 @@ def test_halfopen_letter_send_and_end_per_request_session_bump(two_node_stand: D
 
 
 def test_remote_cli_error_mapping() -> None:
-    with pytest.raises(peer_links.PeerLinkError) as e127:
+    with pytest.raises(peer_link_store.PeerLinkError) as e127:
         peer_ssh_manager._parse_remote_cli_result(PeerSshCommandResult(127, "", "ouroboros_cli_not_found\n"), alias="box-dev")
     assert e127.value.code == "remote_cli_not_found" and e127.value.status == 502
 
-    with pytest.raises(peer_links.PeerLinkError) as e2:
+    with pytest.raises(peer_link_store.PeerLinkError) as e2:
         peer_ssh_manager._parse_remote_cli_result(PeerSshCommandResult(2, '{"refusal_code":"server_unreachable"}', ""), alias="box-dev")
     assert e2.value.code == "remote_server_unreachable" and e2.value.status == 502
 
-    with pytest.raises(peer_links.PeerLinkError) as e_auth:
+    with pytest.raises(peer_link_store.PeerLinkError) as e_auth:
         peer_ssh_manager._parse_remote_cli_result(
             PeerSshCommandResult(255, "", "Permission denied (publickey).", False, REASON_AUTH_REQUIRED),
             alias="box-dev",
         )
     assert e_auth.value.code == "auth_required" and e_auth.value.status == 401
 
-    with pytest.raises(peer_links.PeerLinkError) as e_hk:
+    with pytest.raises(peer_link_store.PeerLinkError) as e_hk:
         peer_ssh_manager._parse_remote_cli_result(
             PeerSshCommandResult(255, "", "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", False, REASON_HOST_KEY_FAILED),
             alias="box-dev",
         )
     assert e_hk.value.code == "host_key_failed" and e_hk.value.status == 502
 
-    with pytest.raises(peer_links.PeerLinkError) as e_to:
+    with pytest.raises(peer_link_store.PeerLinkError) as e_to:
         peer_ssh_manager._parse_remote_cli_result(
             PeerSshCommandResult(255, "", "timed out", True, REASON_COMMAND_TIMEOUT),
             alias="box-dev",
@@ -834,7 +835,7 @@ def test_remote_cli_error_mapping() -> None:
     assert e_to.value.code == "host_unreachable" and e_to.value.status == 504
 
     # S1: exit code 2 with response_interrupted is NOT mislabeled as remote_server_unreachable.
-    with pytest.raises(peer_links.PeerLinkError) as e_int:
+    with pytest.raises(peer_link_store.PeerLinkError) as e_int:
         peer_ssh_manager._parse_remote_cli_result(
             PeerSshCommandResult(2, '{"refusal_code":"response_interrupted","outcome":"unknown"}', ""),
             alias="box-dev",

@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from ouroboros import chat_uploads, store
 from ouroboros.gateway._helpers import json_error, run_sync_to_completion
-from ouroboros.peer_links import is_secret_file, may_be_secret_file
+from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 from ouroboros.server_auth import is_loopback_host
 from ouroboros.utils import safe_relpath
 from ouroboros.contracts.skill_payload_policy import (

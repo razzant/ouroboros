@@ -64,7 +64,7 @@ def verify_descriptor_dir(root: Any) -> pathlib.Path:
     """Create (if needed) and verify ``state/peer``: real directories, owned by this account, owner-only DACL. A
     verified violation is a ``PeerLinkError`` (it lasts until the owner repairs it); a check that could not finish
     stays the plain ``OSError``, for the next attempt to repeat."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
     from ouroboros.platform_layer import windows_tcp_owner
 
     try:
@@ -75,7 +75,7 @@ def verify_descriptor_dir(root: Any) -> pathlib.Path:
 
 def ensure_descriptor_dir(root: Any) -> pathlib.Path:
     """:func:`verify_descriptor_dir` for callers that answer one refusal: an unfinished check is the same 503."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     try:
         return verify_descriptor_dir(root)
@@ -217,7 +217,7 @@ def sweep_dead_descriptors(root: Any, *, link16: str | None = None) -> list[str]
     """Remove descriptors (of one link tag, or all) with a positive ground (:func:`_stale`); return removed names.
     Nothing is removed unless this call verified ``state/peer`` itself: a check of it that could not finish, or a
     verified violation, leaves every entry for a later sweep."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     removed: list[str] = []
     try:

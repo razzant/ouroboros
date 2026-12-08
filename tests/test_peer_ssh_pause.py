@@ -11,7 +11,10 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from ouroboros import delegate_custody, peer_channel, peer_channel_queue, peer_door, peer_links, peer_ssh, peer_ssh_manager, place_projection, places
+from ouroboros import (
+    delegate_custody, peer_channel, peer_channel_queue, peer_door, peer_link_store, peer_links, peer_ssh,
+    peer_ssh_manager, place_projection, places,
+)
 from ouroboros.gateway import tasks
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.gateways.peer import PeerGateway
@@ -37,7 +40,7 @@ def test_pause_keeps_the_same_holder_for_stop_only(tmp_path, monkeypatch, end):
     monkeypatch.setattr(peer_channel, "channel_socket_for_link", lambda _: socket_witness)
     monkeypatch.setattr(peer_channel, "verify_channel_socket", lambda *_a, **_k: None)  # no socket lstat in this double
     for root, role in [(pair.root_a, peer_channel.ROLE_OPENER), (pair.root_b, peer_channel.ROLE_RECEIVER)]:
-        peer_links.update_registry(root, lambda doc: doc["links"][pair.link_id].update(
+        peer_link_store.update_registry(root, lambda doc: doc["links"][pair.link_id].update(
             transport="channel", peer_url="", channel_role=role, channel_session="000000000001",
             ssh_alias="example-box" if role == peer_channel.ROLE_OPENER else "", remote_door_dir="/unused-test-door",
         ))
@@ -254,7 +257,7 @@ def test_a_kept_holder_replaces_a_session_lost_to_the_network(tmp_path, monkeypa
     holder, rises, socket_witness, short = _holder_with_a_fake_rise(pair, monkeypatch)
     try:
         for root, role in [(pair.root_a, peer_channel.ROLE_OPENER), (pair.root_b, peer_channel.ROLE_RECEIVER)]:
-            peer_links.update_registry(root, lambda doc: doc["links"][pair.link_id].update(
+            peer_link_store.update_registry(root, lambda doc: doc["links"][pair.link_id].update(
                 transport="channel", peer_url="", channel_role=role, channel_session="000000000001",
                 ssh_alias="example-box" if role == peer_channel.ROLE_OPENER else "",
                 remote_door_dir=str(socket_witness.parent.parent / "r"),
@@ -393,7 +396,7 @@ def test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic
     monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root: root == pair.root_a)
     monkeypatch.setattr(peer_ssh_manager, "_wake_server_for_reconcile", lambda *_: None)
     for root, role in [(pair.root_a, peer_channel.ROLE_OPENER), (pair.root_b, peer_channel.ROLE_RECEIVER)]:
-        peer_links.update_registry(root, lambda doc: doc["links"][pair.link_id].update(
+        peer_link_store.update_registry(root, lambda doc: doc["links"][pair.link_id].update(
             transport="channel", peer_url="", channel_role=role, channel_session="000000000001",
             ssh_alias="example-box" if role == peer_channel.ROLE_OPENER else "", remote_door_dir="/unused-test-door",
         ))
@@ -426,7 +429,7 @@ def test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic
         """The owner's Reconnect of the paused link while the switch names a Panic or cannot be read."""
         clock.switch = switch
         fresh_calls: list = []
-        with pytest.raises(peer_links.PeerLinkError) as refused:
+        with pytest.raises(peer_link_store.PeerLinkError) as refused:
             manager(fresh_calls)[0].reconnect_link(pair.link_id, wait_sec=0.1)
         return refused.value.code, fresh_calls
 
@@ -447,8 +450,8 @@ def test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic
     assert places.place_records(pair.root_a).places[pair.place_a].state == "paused"
     for why, field, value in (("no longer known there", "remote_unknown_at", "2026-11-30T00:00:00+00:00"),
                               ("not confirmed here", "code_confirmed_at", None)):  # each alone, then put back
-        saved = peer_links.read_registry(pair.root_a)["links"][pair.link_id].get(field)
-        peer_links.update_registry(pair.root_a, lambda doc: doc["links"][pair.link_id].update({field: value}))
+        saved = peer_link_store.read_registry(pair.root_a)["links"][pair.link_id].get(field)
+        peer_link_store.update_registry(pair.root_a, lambda doc: doc["links"][pair.link_id].update({field: value}))
         assert new_start("off") == [], why
-        peer_links.update_registry(pair.root_a, lambda doc: doc["links"][pair.link_id].update({field: saved}))
+        peer_link_store.update_registry(pair.root_a, lambda doc: doc["links"][pair.link_id].update({field: saved}))
     assert new_start("off") == ["set_on_up", "start"], "the restored link opens again"

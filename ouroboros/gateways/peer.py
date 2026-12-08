@@ -53,13 +53,13 @@ def peer_outgoing_speech_refusal(drive_root: Any, place_id: str) -> Optional[Tup
     any actual outgoing POST still honours the place's current Silent/Paused prohibition without
     taking any write lock or mutating ``places.json``.
     """
-    from ouroboros import peer_links, places
+    from ouroboros import peer_link_store, places
 
     pid = str(place_id or "").strip()
     if not drive_root or not pid:
         return None
     if not places.places_path(drive_root).exists():
-        if peer_links.registry_path(drive_root).exists():
+        if peer_link_store.registry_path(drive_root).exists():
             return ("peer_link_unavailable", "this link's place record is missing here; nothing was sent")
         return None
     try:
@@ -276,7 +276,7 @@ class PeerGateway:
                   timeout_sec: Optional[float] = None, stop: str = "") -> Tuple[Any, bool]:
         """One request and whether it went through a Pause of my place (only my Stop's own requests do)."""
         from ouroboros import peer_channel, peer_links
-        from ouroboros.peer_links import PeerLinkError
+        from ouroboros.peer_link_store import PeerLinkError
 
         # The link as it stands at this request, like its key: a client kept across a Pause, an unmarking or a
         # revocation sends nothing then. A Pause still lets my side's own Stop of a letter it started (``stop``)
@@ -575,7 +575,7 @@ class PeerGateway:
         its exact ``in_reply_to``, ``delivered`` and the mailbox record ``msg_id`` its words landed as) confirms
         delivery, the same for a repeat of the same bytes; any other response or unnamed 4xx raises ``unconfirmed``."""
         from ouroboros import peer_channel, peer_links
-        from ouroboros.peer_links import PeerLinkError
+        from ouroboros.peer_link_store import PeerLinkError
 
         letter_id, body, raw = peer_answer_letter(run_id, interaction_id, answers)
         self._check_outgoing_speech()

@@ -15,6 +15,7 @@ import pytest
 from ouroboros import (
     peer_channel,
     peer_channel_queue,
+    peer_link_store,
     peer_links,
     peer_ssh,
     peer_ssh_exec,
@@ -39,7 +40,7 @@ def _link(root, lid, *, ssh_alias="box", state="active", **fields):
                                  account_id="test-peer", state=state)
     row = {"transport": "channel", "channel_role": "opener", "code_confirmed_at": "confirmed",
            "place_id": place.place_id, "ssh_alias": ssh_alias, **fields}
-    peer_links.update_registry(root, lambda doc: doc["links"].__setitem__(lid, row))
+    peer_link_store.update_registry(root, lambda doc: doc["links"].__setitem__(lid, row))
     return place.place_id, row
 
 
@@ -67,7 +68,7 @@ def managed_link(tmp_path, monkeypatch, ssh_stand):
 
         def check_channel(_root, link_id, session):
             if visible.is_set():
-                raise peer_links.PeerLinkError("channel_unreachable", "the test door stopped answering", 502)
+                raise peer_link_store.PeerLinkError("channel_unreachable", "the test door stopped answering", 502)
             return {"ok": True, "link_id": link_id, "session": session,
                     "code_check": "confirmed", "return_check": "verified"}
 
@@ -255,7 +256,7 @@ def _assert_paused_retry(mgr, managed_link, original, panic):
     owner exemption past the switch, and the Pause stays."""
     lid = managed_link.lid
     if panic:
-        with pytest.raises(peer_links.PeerLinkError) as error:
+        with pytest.raises(peer_link_store.PeerLinkError) as error:
             mgr.reconnect_link(lid)
         assert error.value.code == "panic_active"
         assert _wait_until(original.is_stopped, timeout=3), "a paused channel does not stay open under a held Panic"
@@ -338,7 +339,7 @@ def test_owner_reconnect_retries_a_paused_channel_only_and_never_past_a_panic(
     asked, holder = [], SimpleNamespace()
     monkeypatch.setattr(mgr, "_ensure_permanent_holder", lambda link_id, _row, **kw: asked.append((link_id, kw)) or holder)
     if refusal:
-        with pytest.raises(peer_links.PeerLinkError) as error:
+        with pytest.raises(peer_link_store.PeerLinkError) as error:
             mgr._reconcile_link(lid, reconnect=True)
         assert error.value.code == refusal and asked == []
     else:

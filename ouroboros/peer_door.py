@@ -144,7 +144,7 @@ def bound_peer_door_socket(root: Any, *, main_port: int | None = None):
 
 @contextlib.contextmanager
 def _bound_windows_socket(root: Any, *, main_port: int | None):
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
     from ouroboros.platform_layer import windows_tcp_owner
 
     from ouroboros.peer_win_endpoint import sweep_dead_descriptors
@@ -194,7 +194,7 @@ def lend_door_listener(port: int) -> Any:
 
 @contextlib.contextmanager
 def _bound_socket(door_dir: pathlib.Path):
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     sock_path = door_dir / peer_channel.DOOR_SOCKET_NAME
     uid = os.getuid()
@@ -240,7 +240,7 @@ async def serve_peer_door(
     repo_dir: Any = None,
 ) -> None:
     """Start the dedicated letters door on the server's ASGI event loop; never blocks main server boot on refusal."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
     from ouroboros.server_process import _embedded_uvicorn_server
 
     if not peer_channel.is_channel_supported():

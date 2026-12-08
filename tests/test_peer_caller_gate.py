@@ -117,14 +117,15 @@ def test_a_request_carrying_neither_header_is_not_the_classifiers(tmp_path, monk
     while a link key on the same route is answered (refused) from that registry."""
     import asyncio
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.server_auth import NetworkAuthGate
 
     pair = introduce(tmp_path, monkeypatch)
     reads, sent, reached = [], [], []
-    real = peer_links.read_registry
-    monkeypatch.setattr(peer_links, "read_registry", lambda root: reads.append(root) or real(root))
+    real = peer_link_store.read_registry
+    for module in (peer_link_store, peer_links):  # every reader: the store's own and the key check's
+        monkeypatch.setattr(module, "read_registry", lambda root: reads.append(root) or real(root))
 
     async def behind(scope, receive, send):
         reached.append(scope.get("ouroboros_caller"))

@@ -1499,7 +1499,7 @@ def test_r5_f5_a_windows_one_shot_command_refuses_an_older_client_in_the_same_wo
     """F5: pairing and remote checks run one-shot. An older client is refused before any connection, and the owner
     API error (``ssh_too_old``) carries the holder's own sentence: found, needed, how to update."""
     from ouroboros import peer_ssh_manager
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     monkeypatch.setattr(peer_win_ssh, "_run_helper", lambda argv, *_a, **_k: PeerSshCommandResult(
         0, "", "OpenSSH_for_Windows_7.6p1, LibreSSL 2.6.4\r\n"))
@@ -2665,7 +2665,7 @@ def test_r14_a_descriptor_that_cannot_be_written_for_a_moment_is_retried(tmp_pat
                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     """The descriptor write is local storage (an ``OSError`` after the bounded replace retries): a failed attempt,
     retried. A ``PeerLinkError`` (the state directory is not private) stays a lasting refusal."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     def refusing(exc: Exception) -> Any:
         def write(*_a: Any) -> Any:
@@ -2685,10 +2685,10 @@ def test_r14_a_registry_read_that_meets_a_replace_is_retried(tmp_path: pathlib.P
     """Every rise allocates its session from state/peer_links.json, read unlocked. A Windows open that meets another
     thread's replace of that file is denied for a moment (both versions intact): retried, as the other readers in
     utils do, instead of a 503 the holder parks on as invalid_config."""
-    from ouroboros import peer_channel, peer_links
+    from ouroboros import peer_channel, peer_link_store
 
-    peer_links.update_registry(tmp_path,
-                               lambda doc: doc["links"].update({"link_x": {"channel_session": "00000000a1a1"}}))
+    peer_link_store.update_registry(tmp_path,
+                                    lambda doc: doc["links"].update({"link_x": {"channel_session": "00000000a1a1"}}))
     real, denied = pathlib.Path.read_text, [2]
 
     def read_text(self: pathlib.Path, *args: Any, **kwargs: Any) -> str:
@@ -2821,11 +2821,12 @@ def _registry_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
     """A holder whose sessions come from state/peer_links.json, as the manager's allocator reads it. While
     ``denied[0]``, every open of that file is refused as a Windows open meeting a replace. Returns the holder and the
     sessions its rises reached."""
-    from ouroboros import peer_channel, peer_links
+    from ouroboros import peer_channel, peer_link_store
 
     root = tmp_path / "data"
     root.mkdir(exist_ok=True)
-    peer_links.update_registry(root, lambda doc: doc["links"].update({"link_win_rise": {"channel_session": "a1a1"}}))
+    peer_link_store.update_registry(
+        root, lambda doc: doc["links"].update({"link_win_rise": {"channel_session": "a1a1"}}))
     holder = peer_win_ssh.WindowsPeerSshHolder(
         link_id="link_win_rise", alias="train31", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
         next_session=lambda: peer_channel.allocate_channel_session(root, "link_win_rise"), drive_root=root,
@@ -2892,7 +2893,7 @@ def test_r15_p3_the_state_directory_check_parks_only_on_a_verified_violation(
     start, the publishing one after it, retried); a verified violation (foreign owner, reparse point, not a directory)
     stays lasting. Callers that answer one refusal keep ``peer_door_dir_invalid`` for both."""
     from ouroboros import platform_layer
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     failing = _dir_failure(check)
 

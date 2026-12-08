@@ -1325,6 +1325,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/place_guard.py" = "D13"
 "ouroboros/places.py" = "D20"
 "ouroboros/peer_letters.py" = "D20"
+"ouroboros/peer_link_store.py" = "D20"
 "ouroboros/peer_links.py" = "D20"
 "ouroboros/peer_replies.py" = "D20"
 "ouroboros/place_words_history.py" = "D20"  # the words a place change removed, kept first

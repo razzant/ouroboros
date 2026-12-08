@@ -789,7 +789,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
         return main_server_port(self._drive_root)
 
     def _validate_configuration(self) -> Optional[PeerSshFailure]:
-        from ouroboros.peer_links import PeerLinkError
+        from ouroboros.peer_link_store import PeerLinkError
 
         try:
             self._link16 = derive_link16(self._raw_link_id)

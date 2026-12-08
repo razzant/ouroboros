@@ -22,7 +22,7 @@ import pytest
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from ouroboros import peer_channel, peer_door, peer_links
+from ouroboros import peer_channel, peer_door, peer_link_store, peer_links
 from ouroboros.install_identity import acting_as
 from tests._peer_letters_shared import init_control_state, introduce, ready_queue, receiver_client
 
@@ -302,7 +302,7 @@ def _hosting_refused_and_main_port_working(root: pathlib.Path) -> None:
     from ouroboros.server_auth import NetworkAuthGate
 
     for hosting in (peer_channel.resolve_door_dir, peer_channel.require_door_running):
-        with pytest.raises(peer_links.PeerLinkError) as refused:
+        with pytest.raises(peer_link_store.PeerLinkError) as refused:
             hosting(root)
         assert (refused.value.code, refused.value.status) == ("peer_door_unsupported", 501)
     starlette_app = Starlette(routes=collect_routes(data_dir=root))
@@ -376,7 +376,7 @@ def test_t2_windows_door_listens_for_its_ssh_channels_and_hosts_no_remote_invite
         assert (st["listening"], st["error_code"], st.get("transport")) == (True, "", "win_tcp") and port > 0, st
         assert peer_channel.require_local_door_running(root) == (st["door_dir"], f"127.0.0.1:{port}") == (
             st["door_dir"], st["socket_path"])
-        with pytest.raises(peer_links.PeerLinkError, match="macOS or Linux"):
+        with pytest.raises(peer_link_store.PeerLinkError, match="macOS or Linux"):
             peer_channel.require_door_running(root)
         _hosting_refused_and_main_port_working(root)
         status, body = _door_answer(port)
@@ -441,7 +441,7 @@ def test_t2_door_refuses_bad_mode_symlink_and_foreign_owner_without_failing_serv
         if door_dir.exists() or door_dir.is_symlink():
             door_dir.unlink()
         os.symlink(target, door_dir)
-        with pytest.raises(peer_links.PeerLinkError) as exc:
+        with pytest.raises(peer_link_store.PeerLinkError) as exc:
             peer_channel.ensure_door_dir(root_sym, create=True)
         assert exc.value.code == "peer_door_dir_invalid"
 
@@ -460,7 +460,7 @@ def test_t2_door_refuses_bad_mode_symlink_and_foreign_owner_without_failing_serv
             return res
 
         monkeypatch.setattr(os, "lstat", _fake_lstat)
-        with pytest.raises(peer_links.PeerLinkError) as exc:
+        with pytest.raises(peer_link_store.PeerLinkError) as exc:
             peer_channel.verify_door_dir(root_uid)
         assert exc.value.code == "peer_door_dir_invalid"
     finally:
@@ -549,7 +549,7 @@ def test_q6_introduce_enforces_listener_transport_identity(tmp_path, monkeypatch
                     r_sock_path.unlink(missing_ok=True)
 
                 # Both invites remain unused in the registry.
-                reg = peer_links.read_registry(root_b)
+                reg = peer_link_store.read_registry(root_b)
                 assert v1_parsed["link_id"] not in reg["links"]
                 assert v2_parsed["link_id"] not in reg["links"]
         finally:

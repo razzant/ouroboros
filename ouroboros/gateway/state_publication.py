@@ -232,8 +232,8 @@ def _service_files() -> Tuple[Any, ...]:
 
 
 def _place_files(drive_root: str) -> Tuple[Any, ...]:
-    """The place store and the link registry of ``drive_root`` (``places.places_path``, ``peer_links.registry_path``)."""
-    from ouroboros.peer_links import registry_path
+    """``drive_root``'s place store and link registry (``places.places_path``, ``peer_link_store.registry_path``)."""
+    from ouroboros.peer_link_store import registry_path
     from ouroboros.places import places_path
 
     return places_path(drive_root), registry_path(drive_root)

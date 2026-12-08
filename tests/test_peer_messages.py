@@ -369,7 +369,7 @@ def test_claim_2_silent_advises_and_safety_govern_peer_focus_replies(tmp_path, m
     import hashlib
 
     from ouroboros.peer_letters import speech_basis
-    from ouroboros.peer_links import owed_record
+    from ouroboros.peer_link_store import owed_record
     from ouroboros.safety_config import coverage_kind
 
     with acting_as(pair.root_b):
@@ -810,7 +810,7 @@ def test_an_owed_record_that_cannot_be_written_now_is_the_typed_retry_before_any
     it now (a held registry lock, a failed write), the door answers 503 ``peer_links_unreadable`` with the Host's
     retry disposition, never a definite 4xx its sender would record as failed: no turn was dispatched and its
     reservation returned, so the same letter again starts it once."""
-    from ouroboros import peer_links, presence_carrier
+    from ouroboros import peer_link_store, presence_carrier
     from ouroboros.gateway.host_service_places import host_context
     from tests._peer_letters_shared import events
 
@@ -819,14 +819,15 @@ def test_an_owed_record_that_cannot_be_written_now_is_the_typed_retry_before_any
     dispatched = []
     monkeypatch.setattr(presence_carrier, "dispatch_presence_turn",
                         lambda execution, **kw: (dispatched.append(kw["event"]), _early_answer(execution)))
-    real, unwritable = peer_links.record_owed, [True]
+    real, unwritable = peer_link_store.record_owed, [True]
 
     def record_owed(*args, **kwargs):
         if unwritable[0]:
-            raise peer_links.PeerLinkError("peer_links_unreadable", "the owed reply could not be recorded now", 503)
+            raise peer_link_store.PeerLinkError(
+                "peer_links_unreadable", "the owed reply could not be recorded now", 503)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(peer_links, "record_owed", record_owed)
+    monkeypatch.setattr(peer_link_store, "record_owed", record_owed)
     ctx = host_context(pair.root_b)
     body = _msg(letter_id="owed-1", text="Before its record")
     with receiver_client(pair, monkeypatch) as client:
@@ -944,7 +945,7 @@ def test_unstarted_receipt_rechecks_permissions_and_drops_owed_while_started_tur
     import concurrent.futures
     import threading
 
-    from ouroboros import peer_links, presence_carrier
+    from ouroboros import peer_link_store, presence_carrier
     from ouroboros.gateway import peer_letters_api
     from ouroboros.gateway.host_service_places import host_context
     from ouroboros.install_identity import acting_as
@@ -961,7 +962,7 @@ def test_unstarted_receipt_rechecks_permissions_and_drops_owed_while_started_tur
         off_body = _msg(letter_id="settled-off-1", text="Saved while off.")
         assert client.post("/api/letters", json=off_body, headers=pair.headers()).status_code == 200
         with acting_as(pair.root_b):
-            assert peer_links.owed_refs(pair.root_b) == []
+            assert peer_link_store.owed_refs(pair.root_b) == []
             edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=False, may_start=False)
         repeat_off = client.post("/api/letters", json=off_body, headers=pair.headers())
         assert repeat_off.status_code == 200 and repeat_off.json()["state"] == "received"
@@ -976,8 +977,8 @@ def test_unstarted_receipt_rechecks_permissions_and_drops_owed_while_started_tur
         assert first_429.status_code == 429
         assert first_429.json()["refusal_code"] == "consciousness_allowance_exhausted"
         with acting_as(pair.root_b):
-            assert peer_links.message_receipt(pair.root_b, pair.link_id, "unstarted-429") is not None
-            assert peer_links.owed_refs(pair.root_b) == []
+            assert peer_link_store.message_receipt(pair.root_b, pair.link_id, "unstarted-429") is not None
+            assert peer_link_store.owed_refs(pair.root_b) == []
 
         _enable_consciousness(pair.root_b, monkeypatch, enabled=True, autonomy="act", allowance_usd=5.0)
         with acting_as(pair.root_b):
@@ -993,7 +994,7 @@ def test_unstarted_receipt_rechecks_permissions_and_drops_owed_while_started_tur
         assert not_mine_retry.status_code == 403 and not_mine_retry.json()["refusal_code"] == "peer_may_not_start"
         assert dispatched == []
         with acting_as(pair.root_b):
-            assert peer_links.owed_refs(pair.root_b) == []
+            assert peer_link_store.owed_refs(pair.root_b) == []
             edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=False)
 
         # 3. Async pre-start 503 (PresenceTurnNotStarted) cleans owed and still checks permissions on retry.
@@ -1007,7 +1008,7 @@ def test_unstarted_receipt_rechecks_permissions_and_drops_owed_while_started_tur
         res_503 = client.post("/api/letters", json=unstarted_503, headers=pair.headers())
         assert res_503.status_code == 503 and res_503.json()["refusal_code"] == "presence_turn_not_started"
         with acting_as(pair.root_b):
-            assert peer_links.owed_refs(pair.root_b) == []
+            assert peer_link_store.owed_refs(pair.root_b) == []
             edit_place(pair.root_b, pair.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED)
         refused_after_503 = client.post("/api/letters", json=unstarted_503, headers=pair.headers())
         assert refused_after_503.status_code == 403 and refused_after_503.json()["refusal_code"] == "link_paused"
@@ -1032,7 +1033,7 @@ def test_unstarted_receipt_rechecks_permissions_and_drops_owed_while_started_tur
         assert not plain_future.cancelled(), "one reader's timeout must never cancel the shared initial Future"
         turn_id = presence_turn_task_id(pair.place_b, "peer-msg:started-live-1")
         with acting_as(pair.root_b):
-            assert peer_links.owed_refs(pair.root_b) == [(pair.link_id, turn_id)]
+            assert peer_link_store.owed_refs(pair.root_b) == [(pair.link_id, turn_id)]
             edit_place(pair.root_b, pair.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED)
             edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=False, may_start=False)
 
@@ -1044,7 +1045,8 @@ def test_unstarted_receipt_rechecks_permissions_and_drops_owed_while_started_tur
         host_context(pair.root_b).presence_turns.settle_from_frame(
             live_holders[0], result={"outcome": "silent", "text": ""})
         with acting_as(pair.root_b):
-            peer_links.settle_owed(pair.root_b, pair.link_id, turn_id, seen=peer_links.owed_version(pair.root_b, pair.link_id, turn_id))
+            peer_link_store.settle_owed(pair.root_b, pair.link_id, turn_id,
+                                        seen=peer_link_store.owed_version(pair.root_b, pair.link_id, turn_id))
 
 
 def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_future_binding(tmp_path, monkeypatch):
@@ -1062,7 +1064,7 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
     import datetime as dt
     import threading
 
-    from ouroboros import conversation_lease, peer_links, place_intake, presence_carrier
+    from ouroboros import conversation_lease, peer_link_store, place_intake, presence_carrier
     from ouroboros.gateway import peer_letters_api
     from ouroboros.install_identity import acting_as
     from ouroboros.places import (
@@ -1077,10 +1079,10 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
     pair = introduce(tmp_path, monkeypatch, b_lets_a_start=False)
     owed_writes: list[str] = []
     attention_calls: list[str] = []
-    real_record_owed = peer_links.record_owed
+    real_record_owed = peer_link_store.record_owed
     real_decide = place_intake.decide_attention
     real_offer = place_intake.offer_arrival
-    monkeypatch.setattr(peer_links, "record_owed",
+    monkeypatch.setattr(peer_link_store, "record_owed",
                         lambda root, link_id, work_ref, **kw: (owed_writes.append(work_ref),
                                                                real_record_owed(root, link_id, work_ref, **kw))[1])
     monkeypatch.setattr(place_intake, "decide_attention",
@@ -1111,7 +1113,7 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
         assert attention_calls[-1] == "peer-msg:no-owed-handed"
         assert owed_writes == []
         monkeypatch.setattr(place_intake, "offer_arrival", real_offer)
-        monkeypatch.setattr(peer_links, "record_owed", real_record_owed)
+        monkeypatch.setattr(peer_link_store, "record_owed", real_record_owed)
         monkeypatch.setattr(place_intake, "decide_attention", real_decide)
 
     # Re-apply targeted mocks cleanly in a fresh scope for steps 2-4.
@@ -1131,11 +1133,11 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
         assert t_out.status_code == 503 and t_out.json()["refusal_code"] == "presence_start_unconfirmed"
         late_turn = presence_turn_task_id(pair2.place_b, "peer-msg:late-prestart-1")
         with acting_as(pair2.root_b):
-            assert peer_links.owed_refs(pair2.root_b) == [(pair2.link_id, late_turn)]
+            assert peer_link_store.owed_refs(pair2.root_b) == [(pair2.link_id, late_turn)]
         late_exec = held_execs.pop()
         _registry(late_exec).settle_from_frame(late_exec, error=PresenceTurnNotStarted("worker pool never started"))
         with acting_as(pair2.root_b):
-            assert peer_links.owed_refs(pair2.root_b) == [], "late typed pre-start settlement clears owed"
+            assert peer_link_store.owed_refs(pair2.root_b) == [], "late typed pre-start settlement clears owed"
 
         # 3a. PresenceTurnInterrupted (unknown carrier state) or bare resource_refusal_no_resend without proof
         # MUST NOT clear owed; canonical presence_retry_proof DOES clear owed and rechecks permissions on retry.
@@ -1152,8 +1154,9 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
         assert intr_res.status_code == 503 and intr_res.json()["refusal_code"] == "presence_turn_interrupted"
         intr_turn = presence_turn_task_id(pair2.place_b, "peer-msg:intr-1")
         with acting_as(pair2.root_b):
-            assert (pair2.link_id, intr_turn) in peer_links.owed_refs(pair2.root_b)
-            peer_links.settle_owed(pair2.root_b, pair2.link_id, intr_turn, seen=peer_links.owed_version(pair2.root_b, pair2.link_id, intr_turn))
+            assert (pair2.link_id, intr_turn) in peer_link_store.owed_refs(pair2.root_b)
+            peer_link_store.settle_owed(pair2.root_b, pair2.link_id, intr_turn,
+                                        seen=peer_link_store.owed_version(pair2.root_b, pair2.link_id, intr_turn))
 
         def uncertified_refusal(execution, **kw):
             task_id = presence_turn_task_id(kw["admission"].binding_id, kw["event"].source_event_id)
@@ -1173,8 +1176,9 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
         assert uncert.status_code == 200  # retained disposition -> 200 received, owed preserved for producer owner
         no_proof_turn = presence_turn_task_id(pair2.place_b, "peer-msg:no-proof-1")
         with acting_as(pair2.root_b):
-            assert (pair2.link_id, no_proof_turn) in peer_links.owed_refs(pair2.root_b)
-            peer_links.settle_owed(pair2.root_b, pair2.link_id, no_proof_turn, seen=peer_links.owed_version(pair2.root_b, pair2.link_id, no_proof_turn))
+            assert (pair2.link_id, no_proof_turn) in peer_link_store.owed_refs(pair2.root_b)
+            peer_link_store.settle_owed(pair2.root_b, pair2.link_id, no_proof_turn,
+                                        seen=peer_link_store.owed_version(pair2.root_b, pair2.link_id, no_proof_turn))
 
         def certified_refusal(execution, **kw):
             task_id = presence_turn_task_id(kw["admission"].binding_id, kw["event"].source_event_id)
@@ -1197,7 +1201,7 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
         cert_res = client.post("/api/letters", json=cert_msg, headers=pair2.headers())
         assert cert_res.status_code == 503 and cert_res.json()["refusal_code"] == "presence_resources_unavailable"
         with acting_as(pair2.root_b):
-            assert peer_links.owed_refs(pair2.root_b) == [], "canonical presence_retry_proof clears unstarted owed"
+            assert peer_link_store.owed_refs(pair2.root_b) == [], "canonical presence_retry_proof clears unstarted owed"
             edit_place(pair2.root_b, pair2.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED)
         cert_retry = client.post("/api/letters", json=cert_msg, headers=pair2.headers())
         assert cert_retry.status_code == 403 and cert_retry.json()["refusal_code"] == "link_paused"
@@ -1224,7 +1228,7 @@ def test_single_attention_owner_late_prestart_settlement_retry_proof_and_live_fu
         assert joined_fail.status_code == 503 and joined_fail.json()["refusal_code"] == "presence_turn_not_started"
         assert dispatched == ["Race check."], "must never re-dispatch when joined live Future fails"
         with acting_as(pair2.root_b):
-            assert peer_links.owed_refs(pair2.root_b) == []
+            assert peer_link_store.owed_refs(pair2.root_b) == []
         after_fail = client.post("/api/letters", json=race_msg, headers=pair2.headers())
         assert after_fail.status_code == 403 and after_fail.json()["refusal_code"] == "link_paused"
         assert dispatched == ["Race check."]
@@ -1347,7 +1351,7 @@ def test_message_ouroboros_explicit_retry_preserves_original_reply_address_and_b
     """Explicit ``retry_of`` retries the original message under its original ``reply_to`` even after a newer incoming
     message arrives during a focus turn, while omitting ``retry_of`` creates a new message targeting the new address.
     Mismatched task, place, recipient, text or unknown/unreadable retry records are refused, and Safety still runs."""
-    from ouroboros import peer_links, safety
+    from ouroboros import peer_link_store, safety
     from ouroboros import peer_replies
     from ouroboros.gateways import peer as peer_gw
     from ouroboros.install_identity import acting_as
@@ -1416,7 +1420,7 @@ def test_message_ouroboros_explicit_retry_preserves_original_reply_address_and_b
         # Recipient mismatch and place mismatch on recorded sent/ are refused before any POST.
         real_resolve = peer_replies.resolve_message_retry
         with acting_as(pair.root_a):
-            rec = peer_links.sending_record(pair.root_a, pair.link_id, orig_id)
+            rec = peer_link_store.sending_record(pair.root_a, pair.link_id, orig_id)
             monkeypatch.setattr(peer_replies, "resolve_message_retry",
                                 lambda *a: ({**rec, "account_id": "other-install"}, ""))
             wrong_rcpt = json.loads(_message_ouroboros(ctx, place_id=pair.place_a, text="Answer to m-1.",
@@ -1449,7 +1453,7 @@ def test_message_ouroboros_explicit_retry_preserves_original_reply_address_and_b
         # Repeating retry_of AFTER delivery & sent/ cleanup resolves from canonical receipt with ZERO POSTs.
         seen_bodies.clear()
         with acting_as(pair.root_a):
-            assert peer_links.sending_record(pair.root_a, pair.link_id, orig_id) is None
+            assert peer_link_store.sending_record(pair.root_a, pair.link_id, orig_id) is None
             replayed = json.loads(_message_ouroboros(ctx, place_id=pair.place_a, text="Answer to m-1.",
                                                      retry_of=orig_id).text)
         assert replayed["status"] == "received" and replayed["letter_id"] == orig_id
@@ -1485,7 +1489,7 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
     """A confirmed delivery (or definite first-send refusal) whose local receipt write fails saves ``confirmed_state``
     in ``sent/``. Even if the link is later Paused, Revoked, or in Panic, retrying reconciles the exact confirmed
     receipt with zero extra POSTs and never turns it into ``uncertain`` or a refusal."""
-    from ouroboros import peer_links, place_projection, places
+    from ouroboros import peer_link_store, peer_links, place_projection, places
     from ouroboros import peer_replies
     from ouroboros.install_identity import acting_as
     from ouroboros.tools.peer_delegate import _message_ouroboros
@@ -1520,7 +1524,7 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
         assert post_count["n"] == 1
         lid = first["letter_id"]
         with acting_as(pair.root_a):
-            rec = peer_links.sending_record(pair.root_a, pair.link_id, lid)
+            rec = peer_link_store.sending_record(pair.root_a, pair.link_id, lid)
             assert rec and rec["confirmed_state"] == "delivered"
 
         # Now Panic + Pause + Revoke all happen on A, and receipt storage recovers: retry still reconciles delivered
@@ -1535,7 +1539,7 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
         assert reconciled["status"] == "received" and reconciled["letter_id"] == lid, reconciled
         assert post_count["n"] == 1, "already-confirmed delivery never POSTs again"
         with acting_as(pair.root_a):
-            assert peer_links.sending_record(pair.root_a, pair.link_id, lid) is None
+            assert peer_link_store.sending_record(pair.root_a, pair.link_id, lid) is None
         assert [m["text"] for m in _room(client_b, pair.root_b, pair.place_b)] == ["Confirmed once."]
 
     states = [(r["text"], r["transport"]["delivery"]["state"]) for r in _receipts(pair.root_a)]
@@ -1554,13 +1558,14 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
         r1 = peer_replies.send_peer_message(pair_f.root_a, pair_f.place_a, letter_id="msg-fail-1", text="Refused.",
                                             origin={"kind": "tool", "task_id": "t-f"})
         assert r1["state"] == "failed" and r1["recorded"] is False and f_posts["n"] == 1
-        assert peer_links.sending_record(pair_f.root_a, pair_f.link_id, "msg-fail-1")["confirmed_state"] == "failed"
+        assert peer_link_store.sending_record(
+            pair_f.root_a, pair_f.link_id, "msg-fail-1")["confirmed_state"] == "failed"
         fail_receipt["on"] = False
         places.edit_place(pair_f.root_a, pair_f.place_a, "set_state", author=places.AUTHOR_OWNER, state="paused")
         r2 = peer_replies.send_peer_message(pair_f.root_a, pair_f.place_a, letter_id="msg-fail-1", text="Refused.",
                                             origin={"kind": "tool", "task_id": "t-f"})
         assert r2["state"] == "failed" and r2["recorded"] is True and r2.get("earlier") is True
-        assert f_posts["n"] == 1 and peer_links.sending_record(pair_f.root_a, pair_f.link_id, "msg-fail-1") is None
+        assert f_posts["n"] == 1 and peer_link_store.sending_record(pair_f.root_a, pair_f.link_id, "msg-fail-1") is None
     assert [(r["text"], r["transport"]["delivery"]["state"]) for r in _receipts(pair_f.root_a)] == [
         ("Refused.", "failed")]
 
@@ -1569,7 +1574,7 @@ def test_unreadable_history_returns_unknown_without_post_or_fake_receipt_and_rol
     """Unreadable receipt history or unreadable ``sent/`` returns ``unknown`` with zero POSTs and zero fabricated
     ``uncertain`` receipts; a definitely-unstarted ``NOTHING_SENT`` rolls back ``passes`` so it never falsely exhausts
     ``_MAX_PASSES``."""
-    from ouroboros import peer_links, presence_delivery
+    from ouroboros import peer_link_store, peer_links, presence_delivery
     from ouroboros import peer_replies
     from ouroboros.gateways import peer as peer_gw
     from ouroboros.install_identity import acting_as
@@ -1598,15 +1603,15 @@ def test_unreadable_history_returns_unknown_without_post_or_fake_receipt_and_rol
             account_b = str(peer_links.link_of_place(pair.root_a, pair.place_a)[1]["peer_install_id"])
             lid = peer_replies.message_letter_id(pair.link_id, "t-unk", "", "Prior unconfirmed.")
             for _ in range(3):
-                peer_links.record_sending(pair.root_a, pair.link_id, lid, account_id=account_b,
-                                          place_id=pair.place_a, text="Prior unconfirmed.", reply_to="",
-                                          origin={"kind": "tool", "task_id": "t-unk"})
+                peer_link_store.record_sending(pair.root_a, pair.link_id, lid, account_id=account_b,
+                                               place_id=pair.place_a, text="Prior unconfirmed.", reply_to="",
+                                               origin={"kind": "tool", "task_id": "t-unk"})
             monkeypatch.setattr(peer_gw.PeerGateway, "send_message",
                                 lambda *a, **kw: (_ for _ in ()).throw(
                                     peer_gw._unavailable("place_paused", "paused mid-send")))
             res = peer_replies.send_peer_message(pair.root_a, pair.place_a, letter_id=lid, text="Prior unconfirmed.",
                                                  origin={"kind": "tool", "task_id": "t-unk"})
-            rec = peer_links.sending_record(pair.root_a, pair.link_id, lid)
+            rec = peer_link_store.sending_record(pair.root_a, pair.link_id, lid)
         assert res["state"] == "uncertain" and res["held_code"] == "place_paused" and not res.get("spent")
         assert res["code"] == "earlier_attempt_unconfirmed"
         assert rec["passes"] == 3, "unstarted attempt must roll back pass counter instead of burning attempts_spent"
@@ -1618,7 +1623,7 @@ def test_tool_retry_keeps_proven_address_on_rebind_and_unreadable_never_advertis
     ``link_of_place`` rebind never redirects the lookup or send, and an unreadable lookup fails honest ``unknown``.
     (3) Unreadable storage on a fresh call omits ``letter_id`` and does not advertise ``retry_of``, while unreadable
     storage during an explicit ``retry_of`` preserves ``retry_of`` and ``letter_id``."""
-    from ouroboros import peer_links, place_projection, presence_delivery
+    from ouroboros import peer_link_store, peer_links, place_projection, presence_delivery
     from ouroboros import peer_replies
     from ouroboros.gateways import peer as peer_gw
     from ouroboros.tools.peer_delegate import _message_ouroboros, get_tools
@@ -1635,7 +1640,7 @@ def test_tool_retry_keeps_proven_address_on_rebind_and_unreadable_never_advertis
 
     # 3a. Fresh call hitting unreadable link registry or unreadable receipts: no letter_id, no retry_of prompt.
     monkeypatch.setattr(peer_links, "link_of_place", lambda *a: (_ for _ in ()).throw(
-        peer_links.PeerLinkError("peer_links_unreadable", "busy", 503)))
+        peer_link_store.PeerLinkError("peer_links_unreadable", "busy", 503)))
     fresh_reg_err = json.loads(_message_ouroboros(ctx, place_id="place-1", text="Hello.").text)
     assert fresh_reg_err["reason"] == "peer_links_unreadable"
     assert "letter_id" not in fresh_reg_err and "retry_of" not in fresh_reg_err["detail"]
@@ -1649,7 +1654,7 @@ def test_tool_retry_keeps_proven_address_on_rebind_and_unreadable_never_advertis
 
     # 3c. Fresh call hitting unreadable receipts inside send_peer_message: omits letter_id and retry_of hint.
     monkeypatch.setattr(peer_links, "link_of_place", lambda *a: ("link-orig", {"peer_install_id": "inst-orig"}))
-    monkeypatch.setattr(peer_links, "sending_record", lambda *a: None)
+    monkeypatch.setattr(peer_link_store, "sending_record", lambda *a: None)
     monkeypatch.setattr(presence_delivery, "recorded_states", lambda *a: (_ for _ in ()).throw(OSError("db busy")))
     fresh_rcpt_err = json.loads(_message_ouroboros(ctx, place_id="place-1", text="Hello.").text)
     assert fresh_rcpt_err["reason"] == "receipts_unreadable"
@@ -1659,7 +1664,7 @@ def test_tool_retry_keeps_proven_address_on_rebind_and_unreadable_never_advertis
     orig_rec = {"letter_id": "msg-orig1234", "account_id": "inst-orig", "place_id": "place-1",
                 "text": "Hello.", "reply_to": "", "origin": {"kind": "tool", "task_id": "t-bound"}, "passes": 1}
     monkeypatch.setattr(peer_replies, "resolve_message_retry", lambda *a: (orig_rec, ""))
-    monkeypatch.setattr(peer_links, "sending_record", lambda *a: orig_rec)
+    monkeypatch.setattr(peer_link_store, "sending_record", lambda *a: orig_rec)
     retry_rcpt_err = json.loads(_message_ouroboros(ctx, place_id="place-1", text="Hello.",
                                                    retry_of="msg-orig1234").text)
     assert retry_rcpt_err["reason"] == "receipts_unreadable"
