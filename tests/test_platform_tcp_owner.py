@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -368,6 +369,33 @@ def test_live_table_reader_returns_rows_through_the_declared_signature() -> None
         listener.close()
 
 
+class _Win32Stand:
+    """A declared Win32 DLL of ``platform_layer`` (``_kernel32``, ``_ws2_32``) as one test sees it: the functions it
+    is given are answered here; every other one is the real declared function on Windows, where the code under test
+    also locks files, opens processes and closes Jobs through the same object, and absent off Windows, as the DLL is.
+    Round 17a: a ``SimpleNamespace`` in its place broke the native rise at its first lock (``LockFileEx``)."""
+
+    def __init__(self, real: object, **calls: Any) -> None:
+        self.__dict__.update(calls, _real=real)
+
+    def real(self, name: str) -> Any:
+        """The real declared function ``name``; ``AttributeError`` off Windows."""
+        if self.__dict__["_real"] is None:
+            raise AttributeError(f"{name}: there is no Win32 DLL off Windows")
+        return getattr(self.__dict__["_real"], name)
+
+    __getattr__ = real  # reached only for the functions not answered here
+
+
+def _stand_in(monkeypatch: pytest.MonkeyPatch, dll: str, **calls: Any) -> _Win32Stand:
+    """Put a :class:`_Win32Stand` answering ``calls`` in the place of ``platform_layer.<dll>`` for this test."""
+    from ouroboros import platform_layer
+
+    stand = _Win32Stand(getattr(platform_layer, dll, None), **calls)
+    monkeypatch.setattr(platform_layer, dll, stand, raising=False)
+    return stand
+
+
 def test_r15_a_verified_violation_is_told_apart_from_a_check_that_could_not_finish(
         tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Round 15 P3 (Astra R13): a foreign owner, a link or reparse point, a file where the directory should be are
@@ -379,8 +407,8 @@ def test_r15_a_verified_violation_is_told_apart_from_a_check_that_could_not_fini
 
     monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
     monkeypatch.setattr(platform_layer, "_advapi32", SimpleNamespace(GetNamedSecurityInfoW=lambda *_a: 32),
-                        raising=False)
-    monkeypatch.setattr(platform_layer, "_kernel32", SimpleNamespace(LocalFree=lambda *_a: None), raising=False)
+                        raising=False)  # the whole security world: its only reader is platform_tcp_owner
+    _stand_in(monkeypatch, "_kernel32", LocalFree=lambda *_a: None)
     target = tmp_path / "data" / "state" / "peer"
     (tmp_path / "data").mkdir()
     with pytest.raises(OSError, match="error 32") as unread:
@@ -413,10 +441,15 @@ def test_r15_a_verified_violation_is_told_apart_from_a_check_that_could_not_fini
             tcp.verify_windows_owned_path(link, owner_check=lambda _p: True)
 
 
+_TOKEN_HANDLE = 0x1234  # what the recorded OpenProcessToken hands out: never given to a real CloseHandle
+
+
 class _Win32Token:
     """advapi32 stand-in (Win32 method names) holding real SIDs at real addresses: this token's user (TokenUser,
     class 1) and default owner (TokenOwner, class 4), and the owner every object reports. ``failing`` lists token
-    reads that fail once, ``blank`` ones that succeed without naming a SID; ``opened`` is OpenProcessToken's answer."""
+    reads that fail once, ``blank`` ones that succeed without naming a SID; ``opened`` is OpenProcessToken's answer.
+    It is the whole security world: ``platform_layer._advapi32`` has no reader but ``platform_tcp_owner``'s security
+    reads (``restrict_to_owner`` holds its own), so a read not recorded here fails rather than reading a real file."""
 
     def __init__(self, user: bytes, default_owner: bytes, objects: bytes) -> None:
         self.sids: dict[int, object] = {}
@@ -432,7 +465,7 @@ class _Win32Token:
         self.sids[cls] = ctypes.create_string_buffer(sid, len(sid))
 
     def OpenProcessToken(self, _process: object, _access: int, handle: object) -> int:
-        handle._obj.value = 0x1234
+        handle._obj.value = _TOKEN_HANDLE
         return int(self.opened)
 
     def GetTokenInformation(self, _token: object, cls: int, buf: object, _size: int, needed: object) -> int:
@@ -456,15 +489,34 @@ class _Win32Token:
 
 def _win32_token(monkeypatch: pytest.MonkeyPatch, *, user: bytes = USER, default_owner: bytes = ADMINS,
                  objects: bytes = ADMINS) -> _Win32Token:
-    from types import SimpleNamespace
-
+    """Install :class:`_Win32Token` as advapi32. Of kernel32 only the token's own calls are answered (its process,
+    its handle's close, the free of a descriptor it never allocates); locks, processes and Jobs stay real."""
     from ouroboros import platform_layer
 
     token = _Win32Token(user, default_owner, objects)
     monkeypatch.setattr(platform_layer, "_advapi32", token, raising=False)
-    monkeypatch.setattr(platform_layer, "_kernel32", SimpleNamespace(
-        GetCurrentProcess=lambda: -1, CloseHandle=lambda _h: 1, LocalFree=lambda _h: None), raising=False)
+    kernel32 = _stand_in(monkeypatch, "_kernel32", GetCurrentProcess=lambda: -1, LocalFree=lambda _h: None)
+    kernel32.CloseHandle = lambda handle: (1 if getattr(handle, "value", handle) == _TOKEN_HANDLE
+                                           else kernel32.real("CloseHandle")(handle))
     return token
+
+
+def test_r17a_the_recorded_token_leaves_the_rest_of_kernel32_real(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 17a (QUAL-16, native Windows only): the token fixture replaced the one shared kernel32 object, so the
+    rise's first file lock met ``'types.SimpleNamespace' object has no attribute 'LockFileEx'``. Here a recorded
+    "real" DLL stands for Windows: whatever the token does not answer is that DLL's, and the token's own handle is
+    never closed there."""
+    from types import SimpleNamespace
+
+    from ouroboros import platform_layer
+
+    closed: list[object] = []
+    real = SimpleNamespace(LockFileEx=lambda *_a: 1, CloseHandle=lambda handle: closed.append(handle) or 1)
+    monkeypatch.setattr(platform_layer, "_kernel32", real, raising=False)
+    _win32_token(monkeypatch)
+    assert platform_layer._kernel32.LockFileEx is real.LockFileEx
+    assert tcp._current_account_sids() == {USER, ADMINS} and closed == []
+    assert platform_layer._kernel32.CloseHandle(0x88) == 1 and closed == [0x88]
 
 
 @pytest.mark.parametrize("unread", ["TokenUser", "TokenOwner", "token"])

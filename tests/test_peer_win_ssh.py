@@ -2245,10 +2245,12 @@ def _winerror(code: int) -> OSError:
 def door(monkeypatch: pytest.MonkeyPatch) -> Any:
     """The real loan path (``peer_door.lend_door_listener``, ``platform_tcp_owner.lend_listener``) over a real listener
     registered as the door on 50222, only the Win32 calls faked: ``WSAIoctl(SIO_BASE_HANDLE)`` reports ``_BASE`` (or
-    fails with ``base_error``) and ``SetHandleInformation`` is recorded (or fails). ``door(calls, ...)`` installs it."""
+    fails with ``base_error``, the real last error on Windows) and ``SetHandleInformation`` is recorded (or fails).
+    Every other ws2_32 call, and ``ctypes.get_last_error`` on Windows, stays real. ``door(calls, ...)`` installs it."""
     import ctypes
 
-    from ouroboros import peer_door, platform_layer
+    from ouroboros import peer_door
+    from tests.test_platform_tcp_owner import _stand_in
 
     made: list[_DoorListener] = []
 
@@ -2265,6 +2267,8 @@ def door(monkeypatch: pytest.MonkeyPatch) -> Any:
                       _overlapped: Any, _routine: Any) -> int:
             calls.append(("base", code))
             if base_error:
+                if sys.platform == "win32":
+                    ctypes.set_last_error(base_error)  # this thread's copy, which the product reads next
                 return -1
             out._obj.value = _BASE
             return 0
@@ -2274,10 +2278,10 @@ def door(monkeypatch: pytest.MonkeyPatch) -> Any:
             if inherit_error is not None and inheritable:
                 raise inherit_error
 
-        monkeypatch.setattr(platform_layer, "_ws2_32", SimpleNamespace(WSAIoctl=wsa_ioctl), raising=False)
-        monkeypatch.setattr(ctypes, "get_last_error", lambda: base_error, raising=False)
+        _stand_in(monkeypatch, "_ws2_32", WSAIoctl=wsa_ioctl)
         monkeypatch.setattr(os, "set_handle_inheritable", set_handle_inheritable, raising=False)
-        if sys.platform != "win32":
+        if sys.platform != "win32":  # absent off Windows: these stand in for the Windows-only names alone
+            monkeypatch.setattr(ctypes, "get_last_error", lambda: base_error, raising=False)
             monkeypatch.setattr(subprocess, "STARTUPINFO", _StartupInfo, raising=False)
         return listener
 
