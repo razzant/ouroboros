@@ -127,15 +127,16 @@ class ProgramVersions:
 
     @property
     def _root(self) -> str:
-        """The tree where it points now: one reached through a link that moves follows it, as a /static GET does."""
+        """The tree where it points now: one reached through a link that moves follows it, as a /static GET does.
+        Each index pass and each kept answer resolve it once."""
         return os.path.realpath(self._tree)
 
-    def version(self, rel: str) -> str:
-        """``rel``'s version, ``""`` unless it is a regular file inside the tree that held still while it was
-        read. Blocking: call it off the event loop."""
+    def version(self, rel: str, root: str) -> str:
+        """``rel``'s version under ``root`` (the tree as its pass resolved it), ``""`` unless it is a regular file
+        inside the tree that held still while it was read. Blocking: call it off the event loop."""
         try:
-            path = os.path.realpath(os.path.join(self._root, rel))
-            if os.path.commonpath([path, self._root]) != self._root:
+            path = os.path.realpath(os.path.join(root, rel))
+            if os.path.commonpath([path, root]) != root:
                 return ""
             found = os.stat(path)
             if not stat.S_ISREG(found.st_mode):
@@ -155,14 +156,14 @@ class ProgramVersions:
         return digest
 
     def _pass_versions(self, named: frozenset[str]) -> dict[str, str]:
-        rels = set(named)
-        for folder, dirs, files in os.walk(self._root):
-            here = pathlib.PurePath(os.path.relpath(folder, self._root))
+        root, rels = self._root, set(named)
+        for folder, dirs, files in os.walk(root):
+            here = pathlib.PurePath(os.path.relpath(folder, root))
             dirs[:] = [name for name in dirs if name != "node_modules" and (here.parts or name != "tests")]
             rels.update((here / name).as_posix() for name in files if name.endswith(".js"))
         versions = {}
         for rel in sorted(rels):
-            if version := self.version(rel):
+            if version := self.version(rel, root):
                 versions[rel] = version
         with self._lock:  # what this pass did not name leaves the memory
             self._known = {rel: entry for rel, entry in self._known.items() if rel in versions}
@@ -194,8 +195,9 @@ class ProgramVersions:
         """``rel``'s bytes when they are version ``wanted``, else ``None``: one read, proven by its own digest,
         never by a remembered fact. Blocking: call it off the event loop."""
         try:
-            path = os.path.realpath(os.path.join(self._root, rel))
-            if os.path.commonpath([path, self._root]) != self._root or not os.path.isfile(path):
+            root = self._root
+            path = os.path.realpath(os.path.join(root, rel))
+            if os.path.commonpath([path, root]) != root or not os.path.isfile(path):
                 return None
             with open(path, "rb") as file:
                 data = file.read()
