@@ -1498,32 +1498,30 @@ def _review_change_tool_timeout_sec() -> Optional[float]:
 
 
 _DESCRIPTION = (
-    "Review a change WITHOUT committing it: one paid reviewer wave on a subject in any registered repository, "
-    "written to the review ledger. commit_reviewed alone lands in the system repository; other roots use this by "
-    "judgment (it never starts itself and runs no tests: tests.policy=NOT_RUN). Subjects: base..head (commits), "
-    "index (staged) or worktree (live) against base (default HEAD), frozen in an isolated checkout "
-    "(only a synchronous caller reads the body's own staged index live). Mail mid-wave returns a pending outcome; "
-    "reviewers continue. A [Review settled] notice follows while this task runs. review_reference with read=true "
-    "reads the original subject at $0 even after edits and sends nothing; alone, it can also send a chosen, unsent "
-    "continuation (may cost). The body is read against the body layer, the rest against the universal core "
-    "checklist. Panel: outside Cyber Pro an own-body review names ticked reviewers, with a reason when narrowed (else a "
-    "$0 refusal); Cyber Pro and other repositories compose freely. Omitted means the whole pool; an enabled "
-    "unticked row is an added critic (alone, Cyber Pro only: heard, no verdict, no Required review). surface=preflight seats only the ONE enabled row you name, ticked or "
-    "not: an optional early look, never the commit panel. subject=system (surface=system) is /review: one row "
-    "(Main by default) reads the whole system against BIBLE.md and reports. subject=result (surface=result) "
-    "reviews THIS task's result: the reply (answer, default your latest), the files and effects the task produced, "
-    "and what was asked; every seat answers whether the result does what was asked, judged on the result, and on "
-    "the method only where the owner's words or explicit choice fixed it. On a Required root the own-body panel "
-    "rule applies; delivering unreviewed, the host seats the whole pool. A result revised after a review reached "
-    "you is reviewed again only if you ask, delivery being your own acceptance. Auto composes the named rows; "
-    "Cyber Pro and a child's own result review compose freely. Under Auto ask when another mind's check could "
-    "change what you deliver or your human asks for one. Task review Off refuses it; it counts its own paid cycles. The same subject, "
-    "surface, panel and ask return the settled verdict free (reused=true), even after a guide changed; after a "
-    "settled wave formed no verdict they buy a new wave, except a fully answered adviser-only one, returned "
-    "as NOT_PERFORMED (reused=true), while a running or unknown one is collected, never "
-    "resent. A verdict never locks anything. Returns JSON {record_id, "
-    "aggregate, per_question, panel, rows, subject, checklist, tests, cost, reused, findings; a code subject adds "
-    "code_review_allowance, the work's one paid code-review count, collected too} (+ report for subject=system)."
+    'Review without committing through one paid reviewer wave on a registered repo, recorded in the ledger. Only '
+    'commit_reviewed lands system-repo changes. In other repos choose review explicitly; it never self-starts or tests '
+    "(tests.policy=NOT_RUN). Freeze base..head commits, staged index or live worktree against base (default HEAD) in "
+    "isolation. Only a synchronous caller reads the body's staged index live. Mail mid-wave returns pending. Review "
+    'continues and [Review settled] arrives while this task runs. review_reference with read=true rereads the original '
+    'subject after edits for $0 without sending; alone it may send a chosen unsent continuation for pay. Body review '
+    'uses the body layer, other repos the universal core checklist. Panel: outside Cyber Pro an own-body review names '
+    'ticked reviewers, with a reason when narrowed (else a $0 refusal); Cyber Pro and other repositories compose '
+    'freely. Omitted means the whole pool; an enabled unticked row is an added critic (alone, Cyber Pro only: heard, '
+    'no verdict, no Required review). surface=preflight seats only the ONE enabled row you name, ticked or not: an '
+    'optional early look, never the commit panel. subject=system (surface=system) is /review: one row (Main by default) '
+    "reads the whole system against BIBLE.md and reports. subject=result (surface=result) reviews THIS task's result: "
+    'the reply (answer, default your latest), the files and effects the task produced, and what was asked; every seat '
+    "answers whether the result does what was asked, judged on the result, and on the method only where the owner's "
+    'words or explicit choice fixed it. On a Required root the own-body panel rule applies; delivering unreviewed, the '
+    'host seats the whole pool. A result revised after a review reached you is reviewed again only if you ask, delivery '
+    "being your own acceptance. Auto composes the named rows; Cyber Pro and a child's own result review compose "
+    "freely. Under Auto ask when another mind's check could change what you deliver or your human asks for one. Task "
+    'review Off refuses it; it counts its own paid cycles. Same subject, surface, panel and ask reuse the settled '
+    'verdict for free (reused=true), even after a guide change. A settled wave without verdict buys a new one, except '
+    'a fully answered adviser-only wave returns NOT_PERFORMED (reused=true). Collect running or unknown waves without '
+    'resending. Verdicts never lock. Returns JSON {record_id, aggregate, per_question, panel, rows, subject, '
+    "checklist, tests, cost, reused, findings; a code subject adds code_review_allowance, the work's one paid "
+    'code-review count, collected too} (+ report for subject=system).'
 )
 
 

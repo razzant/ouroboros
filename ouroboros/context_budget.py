@@ -359,26 +359,22 @@ def request_context_budget(
     tgt = int(target_tokens) if target_tokens is not None and int(target_tokens) > 0 else None
     if target_input_only and tgt is not None:
         boundary = min(tgt, win) if win is not None else tgt
-        effective_input = min(tgt, max(0, win - reserve)) if win is not None else tgt
+        effective_input: Optional[int] = min(tgt, max(0, win - reserve)) if win is not None else tgt
         margin = math.ceil((min(boundary, boundary_tokens) if boundary_tokens else boundary) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
         free: Optional[int] = effective_input - measured
-
-        def allowance(extra: int) -> Optional[int]:
-            return max(0, math.floor((effective_input - extra) / ratio) - non_memory_tokens)
-
         target_deficit: Optional[int] = max(0, measured - effective_input)
     else:
         known = [v for v in (tgt, win) if v is not None]
         boundary = min(known) if known else None
+        effective_input = boundary - reserve if boundary is not None else None
         margin = (math.ceil((min(boundary, boundary_tokens) if boundary_tokens else boundary) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
                   if boundary is not None else 0)
-        free = boundary - reserve - measured if boundary is not None else None
-
-        def allowance(extra: int) -> Optional[int]:
-            return (max(0, math.floor((boundary - reserve - extra) / ratio) - non_memory_tokens)
-                    if boundary is not None else None)
-
+        free = effective_input - measured if effective_input is not None else None
         target_deficit = max(0, measured + reserve - tgt) if tgt is not None else None
+
+    def allowance(extra: int) -> Optional[int]:
+        return (max(0, math.floor((effective_input - extra) / ratio) - non_memory_tokens)
+                if effective_input is not None else None)
     return {"boundary_tokens": boundary, "target_tokens": target_tokens, "window_tokens": window_tokens,
             "output_reserve_tokens": output_reserve_tokens, "reserve_known": output_reserve_tokens is not None,
             "working_margin_tokens": margin, "non_memory_tokens": non_memory_tokens,

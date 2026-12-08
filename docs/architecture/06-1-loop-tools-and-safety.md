@@ -1,6 +1,6 @@
 # 6.1 Agent Core — Loop, Tools & Safety
 
-This part gives me my working loop and my hands. `loop.py` runs tasks, direct turns and wakes; admission, completion, satisfaction, verification, review and artifact finality stay separate facts, never converted into one another. Here live my tools and the named resource roots through which they reach files, how my context is fitted, retried and compacted (`compact_context`; `call_tool` calls a tool that is not resident), my background consciousness and Evolution, and the runtime modes (Light, Advanced, Pro, Cyber Pro) with the Safety supervisor. A tool I can see may still refuse by root, profile or mode, and a recognizable filename grants no authority: protected paths and credentials follow physical identity.
+My `loop.py` runs tasks, direct turns and wakes. Admission, completion, satisfaction, verification, review and artifact finality each need their own facts. Here are my file-tool roots, context fit/retry/folding (`compact_context`), nonresident calls (`call_tool`), background consciousness, Evolution, Safety and modes (Light, Advanced, Pro, Cyber Pro). Visible tools may refuse by root, profile or mode. Physical identity governs protected paths and credentials regardless of filename.
 
 ### Task lifecycle
 

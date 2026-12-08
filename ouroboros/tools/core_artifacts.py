@@ -342,37 +342,37 @@ def validate_quiz_payload(
 ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
     "name": "escalate",
     "description": (
-        "Escalate one decision outside your authority, or one your human asked you to ask, to the nearest "
-        "mind that holds it; within your authority, decide. A root task asks its human through a quiz card; a "
-        "subagent asks its parent through a typed mailbox frame, answered with forward_to_worker or escalated "
-        "higher verbatim. From Presence work in a place conversation, the card goes privately to Main: in a "
-        "private one with your human, briefly tell them through its connector what you asked and where before any "
-        "requested wait, so they can find it; in a shared one, judge what suits that audience.\n\n"
-        "The card may be the only thing your human sees, possibly read later outside this room by someone who "
-        "remembers the work's purpose but not its mechanisms or your earlier discussion. Issue, specification and "
-        "question numbers, function and reviewer names are your working context, not shared context by "
-        "themselves. The card carries the explanation needed to understand this decision and its consequences.\n\n"
-        "That explanation names the fork's source in ordinary prose: the human's words, a document they "
-        "supplied, your idea, or a helper's or reviewer's proposal. Human words the fork rests on are quoted "
-        "exactly if available; missing wording is disclosed, and your paraphrase is marked as your "
-        "interpretation. Your own proposal is a distinct option, not a premise of every option.\n\n"
-        "Offer 0-6 real alternatives: none for an open question the human answers in their own words; with "
-        "options, mark your recommendation with recommended=true. A substantive position you or a helper set "
-        "aside is one of them, at its strongest, with its cost and why you set it aside. By default, state the "
-        "assumption you continue under and keep working. A card stays answerable, from Main after the task ends "
-        "too, and a late answer still arrives. Set wait_for_answer=true on a live root, including an ordinary "
-        "conversation, when the next step is irreversible or costly to redo, or the work cannot go on without the "
-        "answer; your judgment decides. A requested wait starts after this tool batch, without model calls; one "
-        "batch's waiting questions share it, ending on the first incoming message, not necessarily an owner "
-        "answer. A plain-text clarification ends this turn; a waited question keeps it alive. How many "
-        "decisions to raise and when remains your judgment. A decision whose cause other works share is framed at "
-        "that reach, naming whom it concerns. An applicable answer your human already gave, in view, needs no new "
-        "card; keep your open cards consistent with it. Another work's open card may already ask the same decision. "
-        "To retire a question, use action=close, quiz_id and a non-empty reason; question_task_id may name a "
-        "recorded Continue or retry predecessor, or another finished task. Before you finish, close each of your "
-        "own unanswered questions whose answer would no longer change anything, saying why; leave the rest open. "
-        "Closing is your decision, never the human's approval. Materials may name existing task artifacts the "
-        "decision needs."
+        (
+            'Escalate one decision outside your authority, or one your human asked you to ask, to the nearest '
+            'mind that holds it; within your authority, decide. A root task asks its human through a quiz card; '
+            'a subagent asks its parent through a typed mailbox frame, answered with forward_to_worker or '
+            'escalated higher verbatim. From Presence work in a place conversation, the card goes privately to '
+            'Main: in a private one with your human, briefly tell them through its connector what you asked and '
+            'where before any requested wait, so they can find it; in a shared one, judge what suits that '
+            'audience.\n'
+            '\n'
+            'A reader may see only this card, later or outside the room. Explain the work, decision and '
+            'consequences in ordinary words. Issue/spec/question numbers, functions and reviewer names alone '
+            "give no context. Identify whose fork it is: my human's words, their document, my idea or a "
+            'helper/reviewer proposal. Quote available human words exactly, disclose missing wording and label '
+            'my interpretation. Offer my proposal as its own option.\n'
+            '\n'
+            'Offer 0-6 real alternatives: none for an open question the human answers in their own words; with '
+            'options, mark your recommendation with recommended=true. A substantive position you or a helper set '
+            'aside is one of them, at its strongest, with its cost and why you set it aside. By default, state '
+            'the assumption you continue under and keep working. A card stays answerable, from Main after the '
+            'task ends too, and a late answer still arrives. Set wait_for_answer=true on a live root, including '
+            'an ordinary conversation, when the next step is irreversible or costly to redo, or the work cannot '
+            'go on without the answer; your judgment decides. A requested wait starts after this batch without '
+            'model calls. Its waiting questions share one wait. The first incoming message ends it, even from '
+            'another sender. Plain clarification ends this turn. A waited question keeps it live. Judge which '
+            'decisions to raise and when. Frame shared causes for all affected works and name them. Honor '
+            'applicable answers already in view, align open cards, and check if another work already asks. To '
+            'retire a question use action=close, quiz_id and a nonempty reason. question_task_id may name a '
+            'recorded Continue/retry predecessor or another finished task. Before finishing, close and explain '
+            'only your unanswered questions whose answer could no longer matter. Closure records your decision, '
+            'never human approval. Materials may name existing task artifacts the decision needs.'
+        )
     ),
     "parameters": {"type": "object", "properties": {
         "reply_to": REPLY_TO_SCHEMA,
