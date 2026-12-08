@@ -961,6 +961,34 @@ def test_external_child_task_budget_uses_parent_drive_state(tmp_path, monkeypatc
     assert ctx.task_metadata["budget_drive_root"] == str(parent)
 
 
+def test_task_context_has_no_room_where_the_fence_says_the_limit_is_reached(tmp_path, monkeypatch):
+    """A start's room is the reservation's own number (the projection's ``remaining_known_usd``): $0.30 settled against
+    a total budget of ``repr(0.1 + 0.2)`` leaves none, where the cap minus the settled spend would leave 5.55e-17 and
+    the loop's paid stop would not fire."""
+    from ouroboros import usage_accounting
+    from ouroboros.agent import Env, OuroborosAgent
+
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    for folder in ("state", "logs"):
+        (data / folder).mkdir(parents=True)
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", data / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", repr(0.1 + 0.2))
+    spent = usage_accounting.reserve_attempt(usage_accounting.AttemptRequest(
+        model="test/model", provider="test", reservation_usd=0.3, drive_root=data, task_id="prior-task",
+        root_task_id="prior-task", source="test"))
+    usage_accounting.mark_dispatched(spent)
+    usage_accounting.settle_attempt(spent, {}, cost_usd=0.3, cost_final=True)
+    assert (0.1 + 0.2) - 0.3 > 0, "the float subtraction's room"
+    monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
+    monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **kwargs: ([], {}))
+
+    agent = OuroborosAgent(Env(repo_dir=repo, drive_root=data))
+    _ctx, _messages, cap_info = agent._prepare_task_context({"id": "budget-task", "type": "task", "text": "x"})
+
+    assert cap_info["budget_remaining"] == 0.0 and cap_info["budget_accounting_status"] == "available"
+
+
 def test_task_artifact_endpoint_serves_exact_chat_media_without_task_result(tmp_path):
     from ouroboros.artifacts import collect_task_artifact_records, store_chat_media_bytes
 
