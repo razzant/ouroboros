@@ -627,9 +627,10 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
         row = page.locator(f'{HOME} [data-settings-open="{tab}"]')
         # A row like any other: it leaves for no other place, so no ↗ and no destination in its name.
         assert row.evaluate("(el) => [el.hasAttribute('data-section-out'), el.getAttribute('aria-label')]") == [False, None], tab
-        row.evaluate("(el) => el.scrollIntoView({ block: 'center' })")
-        page.wait_for_timeout(120)
-        top = page.evaluate("(s) => document.querySelector(s).scrollTop", HOME)
+        # The list has said the scroll that brought the row into view (an engine says it with a later frame) before the press.
+        top = row.evaluate("""(el, s) => new Promise((done) => { const home = document.querySelector(s), was = home.scrollTop;
+            el.scrollIntoView({ block: 'center' });
+            if (home.scrollTop === was) done(was); else home.addEventListener('scroll', () => done(home.scrollTop), { once: true }); })""", HOME)
         row.evaluate("(el) => el.click()")
         page.locator(f'#page-settings [data-settings-page="{tab}"] > .dashboard-body').wait_for(state="visible")
         return row, top
@@ -672,6 +673,36 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
     assert page.evaluate(WHERE, "costs") == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}
     assert page.evaluate("""() => { const field = document.activeElement.getBoundingClientRect(), box = document.querySelector('#page-costs').getBoundingClientRect();
         return field.top >= box.top && field.bottom <= box.bottom; }"""), "the matched row is in view"
+
+
+# Every scroll the engine owed before this call has been said when this resolves: a box scrolled now says its own, and an
+# engine says scrolls in the order they were made.
+SCROLLS_SAID = """() => new Promise((done) => { const box = document.createElement('div');
+    box.style.cssText = 'position:fixed;inset:0 auto auto 0;width:10px;height:10px;overflow:auto;opacity:0;pointer-events:none';
+    box.innerHTML = '<div style="height:100px"></div>';
+    document.body.append(box);
+    box.addEventListener('scroll', () => { box.remove(); done(); }, { once: true });
+    box.scrollTop = 50; })"""
+
+
+def test_a_row_pressed_in_the_frame_its_list_was_scrolled_returns_to_where_it_was_pressed(ui):
+    """One column: the row's press hides the list in the very frame the list was scrolled, before the engine has said
+    that scroll. Settings asks the list its place as it hides it, and what the hidden list says afterwards is no place
+    (an engine may say the scroll then, with the box gone, as 0): Back returns where the row was pressed."""
+    page, _ = _open(ui, width=320, height=640)
+    open_settings(page)
+    row = page.locator(f'{HOME} [data-settings-open="evolution"]')
+    # One task, no frame between: the row is brought into view and pressed.
+    top = row.evaluate("""(el, s) => { el.scrollIntoView({ block: 'center' }); const top = document.querySelector(s).scrollTop;
+        el.click(); return top; }""", HOME)
+    assert top > 0, "the row stood below the first screen: the list moved to show it"
+    page.locator('#page-settings [data-settings-page="evolution"] > .dashboard-body').wait_for(state="visible")
+    assert not page.locator(HOME).is_visible()
+    page.evaluate(SCROLLS_SAID)
+    page.locator("#page-settings > .app-page-header [data-shell-back]").click()
+    page.locator(HOME).wait_for(state="visible")
+    assert page.evaluate("(s) => document.querySelector(s).scrollTop", HOME) == top, "Back returns where the row was pressed"
+    assert page.evaluate("() => document.activeElement?.dataset.settingsOpen") == "evolution", "and to its row"
 
 
 # Whether a node lies wholly inside the visible box of Costs' one body (the page's own scroller).

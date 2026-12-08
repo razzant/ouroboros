@@ -287,12 +287,15 @@ export function initSettings(ctx = {}) {
     function paint({ row = '', opened = null, returned = null, quiet = false } = {}) {
         const level = top();
         state.settingsPath = level?.path || '';
+        // A column this paint hides is asked its place first: its last scroll may not have been said yet (onScroll).
+        const before = [homeEl, overviewEl, ...levels.map((each) => each.el)].filter(visible).map((box) => [box, box.scrollTop]);
         const overview = placeOverview(level);
         placeSearch();
         shell.dataset.settingsView = shell.dataset.sectionView = level || overview ? 'page' : 'home';
         if (!level) queueMicrotask(ensurePage);
         paintLead();
         sectionLevels.showTop();
+        before.forEach(([box, at]) => { if (!visible(box)) places.set(box, at); });
         const column = level ? level.el : overview ? overviewEl : homeEl;
         column.scrollTop = places.get(column) || 0;
         if (beside() || overview || !level) homeEl.scrollTop = places.get(homeEl) || 0;
@@ -377,9 +380,10 @@ export function initSettings(ctx = {}) {
         return true;
     }
 
+    // A column that is not shown says no place: an engine says a box's scroll with a later frame, for a box hidden by then as 0.
     const onScroll = (event) => {
         const box = event.target;
-        if (box === homeEl || (overviewEl && box === overviewEl) || levels.some((level) => level.el === box)) places.set(box, box.scrollTop);
+        if ((box === homeEl || (overviewEl && box === overviewEl) || levels.some((level) => level.el === box)) && visible(box)) places.set(box, box.scrollTop);
     };
     const onPageShown = (event) => {
         // Settings opened from outside syncs its layers once its landing is known (openFromOutside's `enter`).

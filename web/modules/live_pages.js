@@ -165,7 +165,9 @@ export function mountLivePage(name, { state, body, control = null, settle = null
     Object.assign(held, { body, control, settle, at: 'dashboard', shown: stated(name, state) });
     held.hosts.dashboard = body.parentElement;
     placeControl(held, Boolean(held.shown));
-    const onScroll = () => { held.tops[held.at] = body.scrollTop; };
+    // A body without a box says no place: an engine says a scroll with a later frame, for a body its list hid by then as 0,
+    // and a body put back undrawn (one column's list) reads 0 too. The place it last said with a box stays.
+    const onScroll = () => { if (body.getClientRects().length) held.tops[held.at] = body.scrollTop; };
     body.addEventListener('scroll', onScroll, { passive: true });
     return () => {
         body.removeEventListener('scroll', onScroll);

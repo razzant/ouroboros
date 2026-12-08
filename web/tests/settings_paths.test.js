@@ -495,6 +495,48 @@ test('returning to the overview keeps the rail passage; explicitly choosing its 
     assert.ok(home.scrollTop < 320 && row.getBoundingClientRect().top >= 0, 'an explicit choice still brings the row into view');
 });
 
+test('one column: a row pressed before the list\'s last scroll was said leaves the list where it stood, and what the hidden list says afterwards is no place', async (t) => {
+    const { content, state, showPage, layers } = world(t);
+    globalThis.requestAnimationFrame = fn => setImmediate(fn);
+    const observers = [];
+    const previous = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class { constructor(fn) { observers.push(this); this.fn = fn; this.seen = []; } observe(box) { this.seen.push(box); } disconnect() {} };
+    t.after(() => { globalThis.ResizeObserver = previous; });
+    registerSettingsPage('test-place', { title: 'Place', mount() {} });
+    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
+    const wide = { on: false };
+    layout(t, controls, content, wide);
+    await controls.open('');
+    await settle();
+    const home = content.querySelector('[data-settings-home]');
+    const shell = content.querySelector('.settings-shell');
+    // One column: the list has a box only while it is the view (settings.css), and a box without one reads 0.
+    home.getClientRects = () => (wide.on || shell.dataset.settingsView === 'home' ? [{ width: 1, height: 1 }] : []);
+    const row = new Stub('button');
+    row.setAttribute('data-settings-open', 'test-place');
+    home.querySelector('[data-settings-list]').appendChild(row);
+    const press = async () => { await home.fire('click', { target: row }); await settle(); home.scrollTop = 0; };
+    const back = async () => { controls.pressedAgain(); await settle(); return [shell.dataset.settingsView, home.scrollTop]; };
+    home.scrollTop = 200;
+    await shell.fire('scroll', { target: home });
+    // Moved on, and the row pressed before the engine said the move (its scroll event comes with the next frame).
+    home.scrollTop = 317;
+    await press();
+    assert.equal(shell.dataset.settingsView, 'page');
+    await shell.fire('scroll', { target: home });  // the engine says the hidden list's scroll now, as 0
+    assert.deepEqual(await back(), ['home', 317], 'Back returns where the row was pressed');
+    // A scroll said while the list is shown is its place, as ever.
+    home.scrollTop = 120;
+    await shell.fire('scroll', { target: home });
+    await press();
+    // Only a column the paint hides is asked: a wider window gives the list its box back before Settings repaints, and
+    // what that box reads then (0 in WebKit) is not its place.
+    wide.on = true;
+    observers.find((observer) => observer.seen.includes(shell)).fn([]);
+    await settle();
+    assert.deepEqual([shell.dataset.settingsView, home.scrollTop], ['page', 120], 'beside its page again, the list stands where it was left');
+});
+
 test('Settings pressed again in the sidebar: two panes keep a first-level page and return from a deeper one; one column shows the list', async (t) => {
     const { env, content, state, showPage, layers } = world(t);
     const drawn = { first: 0, deeper: 0 };

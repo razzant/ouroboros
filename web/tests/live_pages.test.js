@@ -332,6 +332,14 @@ test('the page stands where it was left under each list, and a moved body says i
     w.place('settings');
     w.level('evolution', 'returned');
     assert.equal(w.body.scrollTop, 400, 'Settings\' own place');
+    // A body without a box says no place: an engine may say its scroll after its list hid it, and it reads 0 then.
+    w.body.getClientRects = () => [];
+    scrollTo(0);
+    delete w.body.getClientRects;
+    w.place('dashboard');
+    w.place('settings');
+    w.level('evolution', 'returned');
+    assert.equal(w.body.scrollTop, 400, 'what the hidden body said is not where Settings left it');
 });
 
 test('a field that holds focus is left before its page moves', async (t) => {
