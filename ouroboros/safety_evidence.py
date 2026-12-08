@@ -8,7 +8,8 @@ frame is replaced by its typed records only when they re-render it byte for byte
 producer's attachment manifest and image captions included. Owner words, rules and notes are never shortened; the
 per-place work lines (``work_here``, the previous turn) stay whole. Every row names who wrote it (``with_author``),
 and a later row whose words repeat an earlier row's byte for byte names where they stand instead, wherever that is
-shorter (``same_words_once``, ``GIVEN_ONCE``); every row stays, with all its other facts.
+shorter and, for a row of my human's, in a row of theirs (``same_words_once``, ``GIVEN_ONCE``); every row stays, with
+all its other facts.
 A bundle still over its byte bound is the same capture rendered smaller; what still does not fit is
 held by ``fit_check_prompt`` with its cause and sizes named, and ``provider_size_refusal``,
 ``unparsed_hold`` and ``second_check_failure`` name the causes of a size refusal, an
@@ -452,15 +453,21 @@ def same_words_once(render, sources: list, *, compact: bool = False) -> list:
     """The sources as the Supervisor reads them: a row whose ``content`` is byte for byte an earlier listed row's
     carries ``GIVEN_ONCE`` where ``content`` stood, naming the first row holding those words (``{"content":
     "occasion.sources[<k>].content"}``), wherever the row then renders shorter in this form; a short answer is simply
-    repeated. Every row keeps its place and every other fact, the first row holding the words keeps them, and a row
-    never names a later one; whether two rows are one message stays ``owner_words.source_refs``'s to decide. Rows are
-    copied only where they change."""
-    out, first = list(sources), {}
+    repeated. A row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs) names only the first row
+    of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs. Every
+    row keeps its place and every other fact, a named row keeps its words, and a row never names a later one; whether
+    two rows are one message stays ``owner_words.source_refs``'s to decide. Rows are copied only where they change."""
+    from ouroboros.owner_words import OWNER_SOURCES, PLACE_CONFIRMED
+
+    out, first, theirs, mine = list(sources), {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED}
     for index, row in enumerate(sources):
         if not isinstance(row, Mapping) or row.get("content") is None:
             continue
-        at = first.setdefault(json.dumps(row["content"], ensure_ascii=False, default=repr), index)
-        if at == index:  # the first row holding these words
+        words = json.dumps(row["content"], ensure_ascii=False, default=repr)
+        at = first.setdefault(words, index)
+        if row.get("source") in mine:
+            at = theirs.setdefault(words, index)
+        if at == index:  # the first row holding these words (for a row of my human's: the first of theirs)
             continue
         given = {"content": f"occasion.sources[{at}].content"}
         candidate = {(GIVEN_ONCE if key == "content" else key): (given if key == "content" else value)

@@ -783,6 +783,31 @@ def test_only_an_earlier_rows_exact_words_are_named_and_only_where_naming_is_sho
     assert [row["msg_id"] for row in shown] == [row["msg_id"] for row in rows]
 
 
+@pytest.mark.parametrize("labels, holders", [
+    (("principal_task_message", "origin_message", "owner_mailbox"), [None, None, 1]),
+    (("relayed_peer_message", "place_confirmed", "owner_mailbox", "relayed_peer_message"), [None, None, 1, 0]),
+    (("origin_message", "principal_task_message", "owner_mailbox"), [None, 0, 0]),
+])
+def test_a_row_of_my_humans_names_only_a_row_of_theirs_and_any_other_row_names_the_first(
+        monkeypatch, tmp_path, labels, holders):
+    """My human's long message also stands whole in mail another actor wrote, a parent task's or a sibling's relayed
+    mail, ahead of my human's own rows or after them. A row of my human's (their labels, a confirmed place's included)
+    keeps the words unless an earlier row of theirs holds them, so the words stand under their label, the only text
+    the Supervisor reads as theirs; a later row of theirs names that row, and another author's row names the first row
+    holding the words, theirs or not. Every row keeps its label, author and every other fact."""
+    from ouroboros import safety_evidence
+
+    rows = [{"source": label, "content": GARDEN, "msg_id": f"m{n}",
+             **({"mail_kind": "owner_text"} if label == "owner_mailbox" else {})} for n, label in enumerate(labels)]
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path, _owner_directives=rows)
+    once = _sources(ctx)
+    monkeypatch.setattr(safety_evidence, "same_words_once", lambda _render, sources, compact=False: list(sources))
+    twice = _sources(ctx)
+    assert [row.get("host_given_once_at") for row in once["occasion"]["sources"]] == [
+        None if at is None else {"content": f"occasion.sources[{at}].content"} for at in holders]
+    assert _resolved(once) == twice  # each row's label, author and every other fact as with the words twice
+
+
 def test_a_helper_reads_the_words_carried_to_its_work_and_never_a_siblings(checker, tmp_path):
     """A helper's Supervisor reads my human's later words the host carried to its work, shaped as the corpus rows it
     already reads and with the card they answer; a row held as context because it went to a sibling stays out. A
