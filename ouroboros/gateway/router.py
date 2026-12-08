@@ -22,8 +22,8 @@ def _kept_service_routes() -> list[BaseRoute]:
 
 
 def _ui_client_routes() -> list[BaseRoute]:
-    """Installation-wide owner UI preferences and the install's
-    interface language with its translation memory (``/api/ui/*``)."""
+    """Installation-wide UI preferences, language and the owner task browser view."""
+    from ouroboros.gateway.browser_view import browser_view_routes
     from ouroboros.gateway.ui_i18n import (
         api_ui_i18n_export_get,
         api_ui_i18n_get,
@@ -37,6 +37,7 @@ def _ui_client_routes() -> list[BaseRoute]:
     from ouroboros.gateway.ui_holds import api_ui_holds_post
 
     return [
+        *browser_view_routes(),
         Route("/api/ui/contributions", endpoint=api_ui_contributions, methods=["GET"]),
         Route("/api/ui/preferences", endpoint=api_ui_preferences_get, methods=["GET"]),
         Route("/api/ui/preferences", endpoint=api_ui_preferences_post, methods=["POST"]),

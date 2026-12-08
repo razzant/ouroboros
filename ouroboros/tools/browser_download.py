@@ -168,10 +168,13 @@ def watch_document(page, generation):
     If a binding doesn't expose this fact, keep old observations rather than
     dropping them on a possibly same-document event or an attachment response.
     """
-    generation.navigations, generation.document_epoch = [], 0
+    generation.navigations, generation.document_epoch, generation.view_navigation = [], 0, 0
     impl = getattr(page.main_frame, "_impl_obj", None)
     emitter = getattr(impl, "_event_emitter", None)
     activity = generation.download_requests = RequestActivity(getattr(page, "context", page), page)
+
+    def view_changed(_frame):
+        generation.view_navigation += 1
 
     def commit(event):
         document = event.get("newDocument")
@@ -190,15 +193,19 @@ def watch_document(page, generation):
         if request is not None or event.get("url") != "chrome-error://chromewebdata/":
             generation.document_epoch += 1
         generation.navigations = redirect_targets(request)
+        view_changed(page.main_frame)
 
     def observe(response):
         request = response.request
         if (request.is_navigation_request() and request.redirected_from is not None
                 and (emitter is None or NavigationDownload._navigation_frame(request) != page.main_frame)):
             generation.navigations.extend(redirect_targets(request))
+            view_changed(None)
 
     if emitter is not None:
         emitter.on("navigated", commit)
+    for event in ("frameattached", "framedetached", "framenavigated"):
+        page.on(event, view_changed)
     page.on("response", observe)
 
 

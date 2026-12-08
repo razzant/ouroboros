@@ -8,6 +8,8 @@ I collect browser/CLI routes in `gateway/router.py`; `server.py` adds `/` and st
 
 Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity: §11) resolve inside the configured root: in-root symlinks work, while outside links may list (`is_symlink: true`) but are never read, written, downloaded, deleted or traversed. Chat downloads (`?upload=<id>`) use `chat_uploads.open_upload` in `data/uploads`, independent of the Files root.
 
+The live task browser requires a same-origin owner connection. When the network password is unset, only loopback clients can obtain a browser-view ticket or open its socket. With a password, authenticated network clients can also use both endpoints.
+
 | Method | Path | Note |
 |---|---|---|
 | GET | `/` | |
@@ -146,6 +148,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/circles/{circle_id}` | |
 | DELETE | `/api/circles/{circle_id}` | |
 | POST | `/api/owner/capability-ack` | |
+| POST | `/api/owner/browser-view` | single-use ticket for the live task browser |
 | GET | `/api/ui/contributions` | live controls, speech providers, offers |
 | GET | `/api/ui/preferences` | |
 | POST | `/api/ui/preferences` | |
@@ -244,6 +247,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/mcp/test` | draft probe, unpublished |
 | POST | `/api/mcp/import/preview` | |
 | WS | `/ws` | |
+| WS | `/ws/browser-view` | redeems the ticket; streams transient frames and accepts input from the lease holder |
 | WS | `/ws/call/{call_id}` | admitted call audio/frames (`call_protocol.py`) |
 | STATIC | `/static/*` | |
 | STATIC | `/onboarding/static/*` | |

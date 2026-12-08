@@ -5,6 +5,7 @@ import { clearReloadParams } from './layers.js';
 import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { createRoomHeader, roomBarHtml } from './chat_header.js';
+import { createBrowserViews } from './browser_view.js';
 import { placeRoomEdges, ROOM_EDGE_HTML, watchRoomEdges } from './page_header.js';
 import { pageLabel } from './pages.js';
 import { showToast } from './toast.js';
@@ -329,6 +330,7 @@ export function createChatInstance({
     const LIVE_CARD_CAP = 200;
     const liveCardBound = createLiveCardBound(LIVE_CARD_CAP);
     const liveCardRecords = new Map();
+    const browserViews = createBrowserViews({ chatId, ws, isVisible: isInstanceVisible, withStableViewport });
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
     const reread = () => void refreshHeaderControlState();
@@ -350,6 +352,7 @@ export function createChatInstance({
         if (!preserveWaits) modelWaits.forget(id);
         const record = liveCardRecords.get(id);
         record?.timelineDispose?.();
+        record?.browserViewStop?.();
         if (record) releaseTimeline(record);
         record?.reviewController?.destroy();
         record?.regions?.forEach((dispose) => dispose());
@@ -1229,6 +1232,7 @@ export function createChatInstance({
         record.regions = [[record.detailsEl, 'Scrollable task details'], [record.timelineEl, 'Scrollable task notes']]
             .map(([node, region]) => bindScrollFade(node, { region }));
         liveCardRecords.set(normalizedGroupId, record);
+        record.browserViewStop = browserViews.observe(record);
         liveCardBound.observe(liveCardRecords.size);
         // apply a name that arrived (task_named) before this card existed.
         const early = pendingSuggestedNames.get(normalizedGroupId);
@@ -1676,6 +1680,8 @@ export function createChatInstance({
     // Author controls end; paid-review waits retain their own lifetime.
     function settleLiveCard(record, wasFinished) {
         record.root.dataset.finished = '1';
+        record.browserViewStop?.();
+        record.browserViewStop = null;
         endLetters(messagesDiv, record.groupId);  // its open letters are read no more (peer_letter_card.js)
         if (record.toolFold) {
             upsertToolFoldRow(record, noteToolHostMetrics(record, {}), '', '');
@@ -3368,13 +3374,14 @@ export function createChatInstance({
             // Left in an outage (down after the page's socket opened), it will not hear the reconnect that forgets a
             // readiness polled meanwhile. Before the first open there is none: that open keeps the boot read.
             if (!wsUp() && ws.previouslyConnected?.()) hostStart.forget();
-            roomWork?.leave(); keepPlace(); leaving = true; visit += 1; historyControls.hideNotice();
+            roomWork?.leave(); keepPlace(); leaving = true; browserViews.suspend(); visit += 1; historyControls.hideNotice();
             readReceipt.cancel(); historyReadAbort?.abort(); historyPager.suspend(); historyResyncScheduler.cancel();
             rowSleep.destroy(); chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close();
         },
         stay: () => {
             if (!leaving || destroyed) return;
             leaving = false;
+            browserViews.resume();
             rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
             installChatResizeObservers();
             reviewHydrator.resume(); drawOwedTimelines();
@@ -3412,6 +3419,7 @@ export function createChatInstance({
             disposeReadingGestures();
             document.removeEventListener('selectionchange', retryHistoricalUpserts);
             chatMedia.destroy();
+            browserViews.destroy();
             roomWork?.destroy();
             chatDecision.destroy();
             modelWaits.destroy();

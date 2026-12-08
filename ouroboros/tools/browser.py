@@ -31,7 +31,7 @@ except ImportError:
     _HAS_STEALTH = False
 
 from ouroboros import browser_policy, chromium_runtime
-from ouroboros.tools import browser_download, browser_session
+from ouroboros.tools import browser_download, browser_session, browser_view
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import (
     LegacyTextResultAdapter, ToolResult, _compose_execute_result, _publish_tool_result,
@@ -83,6 +83,16 @@ def _bound_browser_call(fn):
 
 
 _runtime_mode_for_browser = browser_policy.browser_runtime_mode  # one owner for every browser surface
+
+
+def _bound_browser_tool(fn):
+    @functools.wraps(fn)
+    def bound(ctx, *args, **kwargs):
+        with browser_view.agent_call(ctx) as admitted:
+            if not admitted:
+                return "⚠️ BROWSER_OWNER_CONTROL: " + browser_view.OWNED
+            return fn(ctx, *args, **kwargs)
+    return bound
 
 
 def _normalize_browser_engine(engine: str = "") -> str:
@@ -673,6 +683,8 @@ def _ensure_browser(ctx: ToolContext, *, engine: str = "chromium", device: str =
         else:
             call.generation = fresh
         raise
+    if ctx.browser_state is bs:
+        browser_view.discover(ctx)
     return bs.page, bs
 
 
@@ -834,6 +846,7 @@ def _detach_browser(ctx: ToolContext, expected: Any = None) -> tuple[Any, Any]:
             return None, None
         ctx.browser_state = fresh
         setattr(retired, "_retired", True)
+        browser_view.detach(ctx)
         rows = list(getattr(ctx, "_retired_browser_generations", []))
         rows.append(retired)
         setattr(ctx, "_retired_browser_generations", rows)
@@ -1156,9 +1169,13 @@ async def _navigation_block_reason(page: Any, bs: Any, ctx: ToolContext, restric
     dispatched natively by then — a disclosed residual, not a pre-request guard.
     The hops are read on the loop; the decision (DNS, service identity) runs off it.
     """
-    targets = [str(getattr(page, "url", "") or ""), *getattr(bs, "navigations", [])]
+    targets = list(_observed_navigation_targets(page, bs))
     targets.extend(browser_download.redirect_targets(getattr(response, "request", None)))
     return await browser_session.owner_of(bs).decide(_first_url_block, list(dict.fromkeys(targets)), ctx, restricted)
+
+
+def _observed_navigation_targets(page, bs):
+    return (str(getattr(page, "url", "") or ""), *getattr(bs, "navigations", ()))
 
 
 def _first_url_block(targets: List[str], ctx: ToolContext, restricted: bool) -> str:
@@ -1169,6 +1186,7 @@ def _first_url_block(targets: List[str], ctx: ToolContext, restricted: bool) -> 
     return ""
 
 
+@_bound_browser_tool
 @_bound_browser_call
 def _browse_page(ctx: ToolContext, url: str, output: str = "text",
                  wait_for: str = "", timeout: int = 30000,
@@ -1315,6 +1333,7 @@ async def _apply_viewport(page: Any, viewport: str) -> None:
         log.warning("Invalid viewport '%s', expected WxH (e.g. '375x812')", viewport)
 
 
+@_bound_browser_tool
 @_bound_browser_call
 def _browser_action(ctx: ToolContext, action: str, selector: str = "",
                     value: str = "", timeout: int = 5000,

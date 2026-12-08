@@ -1483,7 +1483,7 @@ class OnboardingPresetFailureResponse(TypedDict):
 # Human/test-visible contract index; routers own executable Route objects.
 from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, ServedUiState,
+    BrowserViewTicket, ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, ServedUiState,
     SettingsPolicyAxis, SettingsPolicyState,
 )
 

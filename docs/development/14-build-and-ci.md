@@ -61,6 +61,23 @@ Launcher and preflight scrub inherited provider/lane/run controls; only the laun
 
 `scripts/claudexor_lifecycle_smoke.py` and `scripts/claudexor_quit_witness.py --evidence-dir D [--handle-exe H]` (only Quit frees home and project; base `--expect hold`) run a real credential-free engine under `python -I -S scripts/safe_test.py -- <python> <script>`, stopping daemons and removing `cleanup.temp_root` only on clean pass (substituting only fake harnesses, witness stubs and Restart seams).
 
+### Windows acceptance for the live task browser
+
+From an ordinary source checkout, use an external virtual environment and test output folder. The acceptance starts a disposable server, a real task worker and headless Chromium. A local OpenAI-compatible stub scripts the ordinary browser tools against a loopback form. It proves that the visible card updates before any screenshot tool call, the expanded view receives real mouse and keyboard input, handback returns the same field to the agent, and unrelated or stale requests are refused.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $env:TEMP 'ouro-browser-view-venv'
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $env:TEMP 'ouro-browser-view-browsers'
+$browserViewPython = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts\python.exe'
+$browserViewEvidence = Join-Path $env:TEMP 'ouro-browser-view-evidence'
+uv sync --locked --extra browser --group dev --no-install-project
+python -I -S scripts/safe_test.py --evidence-dir $browserViewEvidence -- $browserViewPython -B -m ouroboros.chromium_runtime install
+$env:OUROBOROS_E2E_DEEP = 'mock'
+python -I -S scripts/safe_test.py --evidence-dir $browserViewEvidence --timeout 420 -- $browserViewPython -B -m pytest -o addopts= -q -m integration tests/system_e2e/test_browser_view_acceptance.py
+```
+
+The server runs a Git clone of the checkout's committed HEAD. The evidence directory includes the runner receipt, synthetic UI frames, the server log and scenario facts. The bundled browser and the owner Chrome profile are outside this run.
+
 ### Reading CI failure evidence
 
 `tests/ci_evidence.py` and `.github/actions/test-evidence` report producer exits separately from test counts (passing cases never mask nonzero exits; skips/missing creds stay explicit; never upload raw JUnit; diagnostic failures report `diagnostics_incomplete` without changing release eligibility). UI `safe_test` runs upload only `test_evidence.run_diagnostics` under `ci-raw/ui/<producer>` (`ci_retry` rounds in `retry-<k>`). `reconcile-shards` rejects missing/unreadable/red projections, misassignments, duplicates/unexecuted nodes and nonzero sessions using highest attempts (red sessions pass only via their pass's `FLAKY`/`ACCEPTED` `verdict.json`, whose rounds count as executed). Failed proof upload/export fails the attempt; step ceilings fail without cancelling the job; dead xdist workers report `crash` (timeouts come from callback records since thread banners die with stdout); UI shards stop cooperatively on `--session-timeout`.
