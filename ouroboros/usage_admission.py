@@ -1158,17 +1158,15 @@ def needs_paid_admission(work: Any, *, root: Any = None) -> bool:
 
 def start_gate_refuses(task: Mapping[str, Any], root: Any, settings: Any) -> bool:
     """The worker's start gate, which ``agent._prepare_task_start`` asks for a direct turn's fresh input only: whether
-    the spent total budget refuses the turn's opening call on its payer ``root``. The funded read comes first, and only
-    at a known reached limit the one question, its route resolved under ``settings`` (the snapshot the turn starts
-    with) and its tariff read on this thread. Both run in one wait of the unstarted preparation (``retry_presend``):
-    contention waits and the turn starts once, so only a route that needs paid admission reads as a spent budget."""
+    the spent total budget refuses the turn's opening call on its payer ``root``. It is the one question alone, its
+    route resolved under ``settings`` (the snapshot the turn starts with): its own first step is the funded read
+    (room: no tariff is read), and only at a reached limit its tariff is read on this thread. It runs in one wait of
+    the unstarted preparation (``retry_presend``): the store's typed contention waits and the turn starts once, so only
+    a route that needs paid admission reads as a spent budget."""
     from ouroboros._usage_wait import retry_presend
     from ouroboros.config import task_settings_scope
-    from supervisor.state import budget_remaining
 
     def refuses() -> bool:
-        if budget_remaining({}, strict=True, drive_root=pathlib.Path(root)) > 0:
-            return False
         with task_settings_scope(settings):
             return needs_paid_admission(task, root=root)
 

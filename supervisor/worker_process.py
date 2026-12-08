@@ -704,16 +704,19 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         except Exception as task_error:
             if on_failure is not None and on_failure(runner, task_error):
                 return
+            events = None
             if carrier_turn is not None and not task.get("_presence_run"):
                 # A conversation turn's failure is its own terminal, with the owner's keyed final (the old
-                # lane's words); a saved pause or unreadable evidence is left to recovery, as below.
+                # lane's words); a saved pause or unreadable evidence is left to recovery, as below. The spent
+                # budget's refusal before the body is returned like a carrier refusal: the slot stays alive.
                 from supervisor.worker_chat_lane import conversation_exception_terminal
 
-                conversation_exception_terminal(runner, task, task_error, task_queue, drive_root,
-                                                quiet=carrier_turn.quiet)
+                events = conversation_exception_terminal(runner, task, task_error, task_queue, drive_root,
+                                                         quiet=carrier_turn.quiet)
             else:
                 _record_task_exception(runner, task, task_error, drive_root)
-            raise
+            if events is None:
+                raise
         finally:
             runner._event_queue = pool_queue
             if carrier_turn is not None:

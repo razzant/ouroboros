@@ -862,14 +862,16 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
 
 
 def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseException, event_queue: Any,
-                                    pool_drive_root: Any, *, quiet: bool = False) -> None:
+                                    pool_drive_root: Any, *, quiet: bool = False) -> Optional[list]:
     """A conversation turn's exception is that turn's own terminal, recorded in its carrier before the
     exception unwinds (owner decision 1A): the stored result — typed for a before-start Stop or an
     exhausted budget (the closed class's words, the control's reason), the exception terminal otherwise —
     and the owner's keyed final as a ``send_message`` frame (``task_terminal_status``; a host operation's
     ``origin_message_ref``), as the old lane's ``_report_direct_chat_error`` wrote them. A saved exact pause of this attempt owns
     the id (``death_returns_to_pause``) and unreadable pause evidence is recovery's to judge: neither is
-    concluded over. ``quiet`` (a wake) records the terminal and sends no final. Never raises."""
+    concluded over. ``quiet`` (a wake) records the terminal and sends no final. Never raises. Returns the spent
+    budget's refusal before the body as the turn's own end (its ``task_done``, from the row it stored): the carrier
+    returns it like a refusal and stays alive; None when the exception unwinds (recovery's to settle)."""
     from ouroboros.budget_pause import budget_pause_row, death_returns_to_pause
 
     task_id = str(task.get("id") or "")
@@ -927,7 +929,7 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
                                      review_trigger="before_task_start")
             if own_stop:
                 axes = {**axes, "execution": {**axes["execution"], "status": "cancelled"}}
-            write_task_result(
+            stored = write_task_result(
                 agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
                 _field_projector=lambda now, new: (
                     None if now.get("status") in _TRULY_TERMINAL_STATUSES
@@ -947,8 +949,12 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     except Exception:
         log.warning("Terminal of turn %s was not recorded", task_id, exc_info=True)
         return
+    ended = [{"type": "task_done", "task_id": task_id, "task_type": str(task.get("type") or ""),
+              "chat_id": int(task.get("chat_id") or 0), "_is_direct_chat": bool(task.get("_is_direct_chat")),
+              "status": str(stored.get("status") or ""), "reason_code": str(stored.get("reason_code") or ""),
+              "outcome_axes": stored.get("outcome_axes") or {}}] if exhausted else None
     if quiet:  # a wake's failure is the clock's and the supervisor's to report, never a chat final
-        return
+        return ended
     progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
     if "origin_message_ref" in correlation:  # an explicit key: the outbound contract scan vouches for the set
         progress_meta["origin_message_ref"] = correlation["origin_message_ref"]
@@ -964,6 +970,7 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
                          "system_type": "task_not_started" if stopped or exhausted or held else "task_error"})
     except Exception:
         log.debug("keyed final of turn %s failed", task_id, exc_info=True)
+    return ended
 
 
 def refusal_terminal(agent: Any, task: Dict[str, Any], refusal: ConversationRefusal, event_queue: Any) -> list:

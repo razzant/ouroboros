@@ -986,17 +986,20 @@ class OuroborosAgent:
                                    worker_slot_held=in_worker_process()) as waiter:
             self._bind_turn(task)  # a turn that waits for storage stays the live target of its own controls
             try:
-                settings_snapshot, scope = self._prepare_task_start(task, start_settings)
+                prepared = self._prepare_task_start(task, start_settings)  # None: the spent budget refuses it
                 # A read can wait inside SQLite and succeed without unwinding through retry_presend: observe
-                # controls accepted during that read before starting the body; only this bounded probe may repeat.
+                # controls accepted during that read before starting the body or concluding the spent budget's
+                # refusal (an accepted Stop, Pause or deadline decides first); only this bounded probe may repeat.
                 from ouroboros._usage_wait import retry_presend
                 from ouroboros.model_wait import dispatch_control_reason
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                 from ouroboros.deployment_extensions import hold_reason  # a required extension not running HERE
                 reason = retry_presend(lambda: dispatch_control_reason(waiter, before_task_start=True),
-                                       check=False, before_task_start=True) or hold_reason()
+                                       check=False, before_task_start=True) or (
+                    "budget_exhausted" if prepared is None else hold_reason())
                 if reason:
                     raise PhysicalDispatchInterrupted(reason)
+                settings_snapshot, scope = prepared
             except Exception as exc:
                 exc.before_task_start = True  # this attempt's body never ran; a continuation it resumes still governs
                 exc.control_cause = getattr(waiter, "control_cause", "")  # a selected finalization's typed cause
@@ -1013,13 +1016,14 @@ class OuroborosAgent:
             with task_settings_scope(settings_snapshot), usage_scope(scope):
                 return self._handle_task_scoped(task)
 
-    def _prepare_task_start(self, task: Dict[str, Any], start_settings: Any) -> tuple:
+    def _prepare_task_start(self, task: Dict[str, Any], start_settings: Any) -> Optional[tuple]:
         """The task's room and billing binding: its unsent preparation, inside its own wait owner.
 
         Positive storage contention keeps the unstarted input waiting visibly under its controls and
         clocks, with no direct-turn idle window (owner 2026-10-21, A); only these reads repeat and the
         body runs once afterwards. The direct lane's money gate shares this owner and the payer root below; it
-        judges a fresh input only, since a continuation's loop or reservation parks it with its saved work."""
+        judges a fresh input only, since a continuation's loop or reservation parks it with its saved work. None:
+        the spent budget refuses this input before anything else is prepared; ``handle_task`` concludes it."""
         from ouroboros._usage_wait import retry_presend
         from ouroboros.config import task_settings_scope
         from ouroboros.owner_wait import fresh_input
@@ -1032,8 +1036,7 @@ class OuroborosAgent:
         if task.get("_is_direct_chat") and fresh_input(task) and not budget_asked_at_door(task):
             from ouroboros.usage_admission import start_gate_refuses
             if start_gate_refuses(task, budget_root, start_settings):  # a $0 route still answers at the limit
-                from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-                raise PhysicalDispatchInterrupted("budget_exhausted")
+                return None
         settings_snapshot = retry_presend(lambda: actor_settings_snapshot(
             start_settings, task, getattr(self.env, "budget_drive_root", None) or self.env.drive_root),
             check=False, before_task_start=True)

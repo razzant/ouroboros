@@ -129,8 +129,9 @@ def lane(tmp_path, monkeypatch):
     def carry(actor=None, body_task=None):
         """Run the turn the admission dispatched to the spare through the real worker body, here, as a
         worker process would (the carrier is one); the supervisor then consumes its frames. True when
-        the body and its hand-off completed, False when the body raised (the exception is the task's own
-        terminal, recorded by the carrier; the row is left to the supervisor's dead-carrier recovery)."""
+        the body and its hand-off completed, or when the carrier returned the turn's own end (the spent budget's
+        refusal before the body: its ``task_done`` releases the row); False when the body raised (the exception is
+        the task's own terminal, recorded by the carrier; the row is left to the supervisor's dead-carrier recovery)."""
         dispatched = dispatched_tasks(spare)
         assert len(dispatched) == 1, dispatched
         body_task = dispatched[0] if body_task is None else body_task
@@ -1010,13 +1011,15 @@ def test_outer_chat_entry_waits_on_global_money_and_runs_the_original_input_once
 
 @pytest.mark.parametrize("remaining", [0.0, 2.0])
 def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, remaining):
-    """The strict gate rereads settled usage after contention, before the waiting turn's body."""
-    from ouroboros import usage_accounting as ua
+    """The start gate's one question rereads settled usage after contention, before the waiting turn's body: at the
+    spent budget the turn is refused, the carrier returning its end (no raise) with the notice once."""
+    from ouroboros import usage_admission, usage_accounting as ua
     from supervisor import state
     from tests._usage_store_testing import fresh_tariff_reads
 
     fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 10.0)  # the live $10
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)  # the question's exact read's own
     usage_store.migrate_from_journal(lane.root)
     reservation = ua.reserve_attempt(ua.AttemptRequest(
         model="m", provider="openai", reservation_usd=10.0, global_limit_usd=10.0,
@@ -1031,7 +1034,7 @@ def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, 
         # it reads by settling another task, keeping the real strict gate throughout.
         ua.settle_attempt(reservation, cost_usd=10.0 - remaining, cost_final=True)
     lane.on_sleep = on_sleep
-    assert lane.run() is (remaining > 0)
+    assert lane.run() is True and lane.errors == [], "a refusal is the turn's returned end, never a raise"
     assert len(lane.sleeps) == 1 and lane.released == ["S"] and not lane.workers.PENDING
     assert lane.body == ([lane.task] if remaining > 0 else [])
     assert state.budget_remaining({}, strict=True) == pytest.approx(remaining)
@@ -1040,26 +1043,21 @@ def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, 
         from ouroboros.host_notice import STEPS
         from ouroboros.task_results import load_task_result
 
-        [error] = lane.errors
-        assert error.before_task_start is True and error.control_reason == "budget_exhausted"
+        [done] = [event for event in lane.events if event.get("type") == "task_done"]
+        assert done["reason_code"] == "budget_exhausted" and "S" not in lane.workers.RUNNING
         stored = load_task_result(lane.root, "S")  # the carrier's typed terminal is the turn's conclusion
         assert stored["status"] == "failed" and stored["reason_code"] == "budget_exhausted"
         step = STEPS["raise_total_budget"]
         assert step.strip()
         # The record keeps the phrase and the owner's step (DESIGN principle 7), not the old pictograph line.
         assert stored["result"] == f"The total budget is spent, so this turn did not start. {step}", stored["result"]
-    else:
-        assert lane.errors == []
 
 
 def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, monkeypatch):
     """A reached global limit refuses paid admission only: a direct turn whose Main is a $0
     subscription route starts its body; its paid sends would still meet their reservation."""
-    from supervisor import state
-
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
-    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
-    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # reached
     assert lane.run() is True
     assert lane.body == [lane.task] and lane.errors == []
 
@@ -1071,15 +1069,15 @@ def test_a_transient_money_hold_in_the_one_question_waits_inside_the_before_star
     """F4 (#5062): at the reached limit the inline gate asks the one question inside the turn's before-start retry
     owner. A real SQLite hold on the money store makes the question's exact read raise the store's own contention error,
     which reaches that owner unchanged: the unstarted turn waits as the rest of its preparation does, and once the hold
-    clears a subscription turn starts once with no budget notice while a paid route still ends ``budget_exhausted``."""
+    clears a subscription turn starts once with no budget notice while a paid route is still refused
+    (``budget_exhausted``), its carrier returning the turn's end."""
     from ouroboros import usage_admission
-    from supervisor import state
+    from ouroboros.task_results import load_task_result
     from tests._usage_store_testing import fresh_tariff_reads
 
     monkeypatch.setenv("OUROBOROS_MODEL", model)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
-    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
-    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # reached
     monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)  # its exact read's own deadline
     fresh_tariff_reads(monkeypatch)  # no catalog answers a tariff
     usage_store.migrate_from_journal(lane.root)
@@ -1090,14 +1088,11 @@ def test_a_transient_money_hold_in_the_one_question_waits_inside_the_before_star
         _release(lane)
 
     lane.on_sleep = on_sleep
-    assert lane.run() is starts
+    assert lane.run() is True and lane.errors == []
     assert len(lane.sleeps) == 1  # one wait inside the before-start owner, then one decision
     assert lane.body == ([lane.task] if starts else []) and lane.replies == []
-    if starts:
-        assert lane.errors == []
-    else:
-        [error] = lane.errors
-        assert error.before_task_start is True and error.control_reason == "budget_exhausted"
+    if not starts:
+        assert load_task_result(lane.root, "S")["reason_code"] == "budget_exhausted"
 
 
 @pytest.mark.parametrize("extra, gated", [
@@ -1122,24 +1117,18 @@ def test_at_the_reached_global_limit_the_strict_gate_judges_fresh_input_only(lan
     reservation parks it exactly at the spent limit."""
     import os
 
-    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-    from supervisor import state
-
     from tests._usage_store_testing import fresh_tariff_reads
 
     monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
-    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
-    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # reached
     fresh_tariff_reads(monkeypatch)  # no catalog answers its tariff: unknown, so paid
     task, start = {**lane.task, **extra}, task_settings_snapshot({}, os.environ)
     if not gated:
         _settings, scope = lane.host._prepare_task_start(task, start)
         assert scope.task_id == "S"
         return
-    with pytest.raises(PhysicalDispatchInterrupted) as refused:
-        lane.host._prepare_task_start(task, start)
-    assert refused.value.control_reason == "budget_exhausted"
+    assert lane.host._prepare_task_start(task, start) is None  # refused: handle_task concludes it after its controls
 
 
 def _spend(root, usd):
@@ -1153,18 +1142,22 @@ def _spend(root, usd):
     ua.settle_attempt(held, cost_usd=usd, cost_final=True)
 
 
-@pytest.mark.parametrize("main, refused", [("vendor/paid-model", True), ("vendor/free-model", False)],
-                         ids=["paid_route", "free_route"])
-def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_context(lane, monkeypatch, main, refused):
+@pytest.mark.parametrize("main, budget, refused", [("vendor/paid-model", "5", True), ("vendor/free-model", "5", False),
+                                                   ("vendor/paid-model", "7", False)],
+                         ids=["paid_route", "free_route", "funded"])
+def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_context(lane, monkeypatch, main, budget,
+                                                                                   refused):
     """No process holds a copy of the total budget, so the carrier's own actor, built as ``worker_main`` builds it,
-    reads the live limit and the ledger: at a spent budget a fresh turn on a paid route is refused before its context
-    is prepared, with the spent-budget notice and the step to raise it, and one on a $0 route starts. The route's
-    tariff is read on the worker's own thread."""
+    reads the live limit and the ledger, through the one question alone (never ``supervisor.state.budget_remaining``):
+    at a spent budget a fresh turn on a paid route is refused before its context is prepared, with the spent-budget
+    notice once and the step to raise it, and its carrier returns that end instead of raising (the slot stays alive);
+    one on a $0 route starts, its tariff read on the worker's own thread; a funded turn starts with no tariff read."""
     import threading
 
     from ouroboros.agent import OuroborosAgent
     from ouroboros.host_notice import STEPS
     from ouroboros.task_results import load_task_result
+    from supervisor import state
     from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
 
     class ContextPrepared(Exception):
@@ -1185,19 +1178,30 @@ def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_cont
                         lambda *_a, **_k: pytest.fail("no daemon is reached"))
     monkeypatch.setenv("OUROBOROS_MODEL", main)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
-    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
     tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
-    _spend(lane.root, 5.0)  # the $5 limit is spent
-    assert lane.run(_carrier_agent(lane, repo)) is False
-    [error] = lane.errors
-    assert [(model, thread) for model, thread, _q in tariffs.reads] == [(main, threading.current_thread().name)]
+    _spend(lane.root, 5.0)  # $5 known: the $5 limit is spent, the $7 one is not
+    asked, read = [], state.budget_remaining
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: asked.append(a) or read(*a, **k))
+    ran = lane.run(_carrier_agent(lane, repo))
+    assert asked == [], "the gate's one read is the question's own"
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == (
+        [] if budget == "7" else [(main, threading.current_thread().name)])
     if not refused:
-        assert isinstance(error, ContextPrepared) and contexts == ["S"]
+        [error] = lane.errors
+        assert ran is False and isinstance(error, ContextPrepared) and contexts == ["S"]
         return
-    assert contexts == [] and error.before_task_start is True and error.control_reason == "budget_exhausted"
+    assert ran is True and lane.errors == [] and contexts == [], "returned, never raised: the carrier stays alive"
     stored = load_task_result(lane.root, "S")
     assert stored["status"] == "failed" and stored["reason_code"] == "budget_exhausted"
     assert stored["result"] == f"The total budget is spent, so this turn did not start. {STEPS['raise_total_budget']}"
+    finals = [event for event in lane.events if event.get("type") == "send_message" and event.get("task_id") == "S"]
+    assert [(final["text"], final["system_type"], final["progress_meta"]["notice"]["step"]) for final in finals] == [
+        ("The total budget is spent, so this turn did not start.", "task_not_started", "raise_total_budget")]
+    [done] = [event for event in lane.events if event.get("type") == "task_done"]
+    assert (done["task_id"], done["status"], done["reason_code"], done["worker_id"]) == (
+        "S", "failed", "budget_exhausted", lane.spare.wid)
+    assert "S" not in lane.workers.RUNNING, "its own end released the row"
 
 
 def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts(lane, monkeypatch):
@@ -1206,7 +1210,6 @@ def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts
     spent-budget notice, keyed to the turn, and the step to raise the budget, like any fresh message."""
     from ouroboros import utils
     from ouroboros.host_notice import STEPS
-    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.task_results import load_task_result
     from supervisor import queue as supervisor_queue, worker_chat_lane
     from supervisor.queue_snapshot import _PENDING_FIELDS
@@ -1230,11 +1233,12 @@ def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts
     monkeypatch.setenv("TOTAL_BUDGET", "5")
     fresh_tariff_reads(monkeypatch)  # no catalog answers its tariff: unknown, so paid
     _spend(lane.root, 5.0)  # spent while the message waited for Restart
-    with monkeypatch.context() as carrier, pytest.raises(PhysicalDispatchInterrupted) as refused:
+    with monkeypatch.context() as carrier:
         carrier.setenv(utils.WORKER_PROCESS_ENV, "1")
         run_worker_task(lane.host, restored, wid=lane.spare.wid, out_q=lane.workers.get_event_q(),
-                        repo_dir=str(lane.workers.REPO_DIR), drive_root=str(lane.root))
-    assert refused.value.before_task_start is True and refused.value.control_reason == "budget_exhausted"
+                        repo_dir=str(lane.workers.REPO_DIR), drive_root=str(lane.root))  # returned, never raised
+    [done] = [event for event in lane.events if isinstance(event, dict) and event.get("type") == "task_done"]
+    assert done["task_id"] == "S" and done["reason_code"] == "budget_exhausted"
     assert lane.body == []
     stored = load_task_result(lane.root, "S")
     assert stored["status"] == "failed" and stored["reason_code"] == "budget_exhausted"
@@ -1254,7 +1258,6 @@ def test_the_start_gate_judges_a_turn_on_its_payer_roots_ledger(lane, monkeypatc
     import os
     import pathlib
 
-    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from supervisor import state
     from tests._usage_store_testing import fresh_tariff_reads
 
@@ -1272,9 +1275,7 @@ def test_the_start_gate_judges_a_turn_on_its_payer_roots_ledger(lane, monkeypatc
                             else {"metadata": {"budget_drive_root": str(payer)}})}
     start = task_settings_snapshot({}, os.environ)
     if spent == "payer":
-        with pytest.raises(PhysicalDispatchInterrupted) as refused:
-            lane.host._prepare_task_start(task, start)
-        assert refused.value.control_reason == "budget_exhausted"
+        assert lane.host._prepare_task_start(task, start) is None  # refused
         return
     _settings, scope = lane.host._prepare_task_start(task, start)
     assert scope.task_id == "S" and pathlib.Path(scope.drive_root) == payer
@@ -1282,11 +1283,10 @@ def test_the_start_gate_judges_a_turn_on_its_payer_roots_ledger(lane, monkeypatc
 
 @pytest.mark.parametrize("rollback_confirmed", [False, True])
 def test_contention_in_the_paid_question_waits_and_starts_the_turn_once(lane, monkeypatch, rollback_confirmed):
-    """At a reached limit the one question runs in the same before-start wait as the funded read: positive contention
-    there waits and the turn starts once when the question then finds its route free, never reading as a spent
-    budget; an outcome whose rollback is unconfirmed is not retried and ends as unknown, not as a spent budget."""
+    """The one question runs in the turn's before-start wait: positive contention there waits and the turn starts
+    once when the question then finds its route free, never reading as a spent budget; an outcome whose rollback is
+    unconfirmed is not retried and ends as unknown, not as a spent budget."""
     from ouroboros.usage_ledger import UsageLockUnavailable
-    from supervisor import state
 
     asked = []
 
@@ -1298,7 +1298,6 @@ def test_contention_in_the_paid_question_waits_and_starts_the_turn_once(lane, mo
             raise error
         return False
 
-    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
     monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", question)
     assert lane.run() is rollback_confirmed
     assert len(asked) == (2 if rollback_confirmed else 1) and len(lane.sleeps) == int(rollback_confirmed)
@@ -1311,17 +1310,16 @@ def test_contention_in_the_paid_question_waits_and_starts_the_turn_once(lane, mo
 @pytest.mark.parametrize("rollback_confirmed", [False, True])
 def test_unconfirmed_money_outcome_never_retries_prestart(lane, monkeypatch, rollback_confirmed):
     from ouroboros.usage_ledger import UsageLockUnavailable
-    from supervisor import state
 
     calls = []
-    def read(*_args, **_kwargs):
+    def read(*_args, **_kwargs):  # the gate's one money read: the question, whose own first step is the funded read
         calls.append(1)
         if len(calls) == 1:
             error = UsageLockUnavailable("held", reason="contention")
             error.rollback_confirmed = rollback_confirmed
             raise error
-        return 1.0
-    monkeypatch.setattr(state, "budget_remaining", read)
+        return False
+    monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", read)
     assert lane.run() is rollback_confirmed
     assert len(calls) == (2 if rollback_confirmed else 1)
     assert len(lane.sleeps) == int(rollback_confirmed)
@@ -1375,25 +1373,34 @@ def test_stop_after_accepted_prestart_pause_still_wins_while_storage_is_busy(lan
     assert load_task_result(lane.root, "S")["status"] == "cancelled"
 
 
+@pytest.mark.parametrize("money", ["funded", "spent"])
 @pytest.mark.parametrize("control", ["stop", "pause", "none"])
-def test_control_inside_successful_strict_budget_read_prevents_body(lane, monkeypatch, control):
+def test_control_inside_successful_strict_budget_read_prevents_body(lane, monkeypatch, control, money):
     """SQLite waits inside a successful read: no exception reaches retry_presend.
 
-    A real control door lands while the money file is locked. The read then succeeds
-    once, and the final preparation probe must still observe that accepted control.
+    A real control door lands while the money file is locked under the gate's one question. The read then succeeds
+    once, and the final preparation probe must still observe that accepted control: a funded turn never starts its
+    body, and at the spent budget on a paid route the accepted Pause keeps the input (``scheduled``, owner pause) and
+    the Stop ends it as a Stop, neither concluded as a spent budget; with no control the refusal stands.
     """
     import threading
     import time
 
-    from ouroboros import _usage_wait
+    from ouroboros import _usage_wait, usage_admission
     from ouroboros.gateway.task_pause import api_task_pause
     from ouroboros.gateway.tasks import api_task_cancel
     from ouroboros.task_results import load_task_result, write_task_result
     from ouroboros.usage_ledger import USAGE_LOCK_TIMEOUT_SEC
-    from supervisor import state
+    from tests._usage_store_testing import fresh_tariff_reads
 
     write_task_result(lane.root, "S", "requested", billing_group=BINDING, chat_id=7)
     usage_store.migrate_from_journal(lane.root)
+    if money == "spent":
+        monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+        monkeypatch.setenv("USE_LOCAL_MAIN", "")
+        monkeypatch.setenv("TOTAL_BUDGET", "5")
+        fresh_tariff_reads(monkeypatch)  # no catalog answers its tariff: unknown, so paid
+        _spend(lane.root, 5.0)
     # Leave time for the real HTTP consumer to accept the control inside SQLite's
     # bounded acquisition, without converting this into the already-covered retry:
     # the read keeps production's wait (``short_waits`` would end it first).
@@ -1402,16 +1409,16 @@ def test_control_inside_successful_strict_budget_read_prevents_body(lane, monkey
     monkeypatch.setenv("OUROBOROS_DIRECT_TURN_STOP_WAIT_SEC", "0.01")
     entered = threading.Event()
     reads, answers, failures = [], [], []
-    strict_read = state.budget_remaining
+    question = usage_admission.needs_paid_admission
 
     def read(*args, **kwargs):
         reads.append("entered")
         entered.set()
-        result = strict_read(*args, **kwargs)
+        result = question(*args, **kwargs)
         reads.append("returned")
         return result
 
-    monkeypatch.setattr(state, "budget_remaining", read)
+    monkeypatch.setattr(usage_admission, "needs_paid_admission", read)
     _hold(lane, lane.root / usage_store.STORE_REL)
 
     def control_then_unlock():
@@ -1441,20 +1448,27 @@ def test_control_inside_successful_strict_budget_read_prevents_body(lane, monkey
     assert not controller.is_alive() and not failures, failures
     assert all(answer.status_code in (200, 202) for answer in answers)
     assert reads == ["entered", "returned"] and not lane.sleeps
-    assert len(lane.body) == int(control == "none")
+    assert len(lane.body) == int(control == "none" and money == "funded")
+    notices = [event for event in lane.events if event.get("type") == "send_message" and event.get("task_id") == "S"]
     if control == "pause":
         assert result and lane.workers.PENDING[0]["text"] == lane.task["text"]
         assert lane.workers.PENDING[0]["_budget_pause"]["before_task_start"]
+        assert lane.workers.PENDING[0]["_budget_pause"]["cause"] == "owner_pause" and notices == []
+        assert load_task_result(lane.root, "S")["status"] != "failed", "the input is kept, never concluded"
     elif control == "stop":
         # An immediate Stop before the body: the carrier returns no terminal of its own; custody settles it.
-        assert result and lane.errors == [] and not lane.workers.PENDING
+        assert result and lane.errors == [] and not lane.workers.PENDING and notices == []
         assert load_task_result(lane.root, "S")["status"] == "requested"
     elif control == "deadline":
         assert not result and not lane.workers.PENDING
         assert lane.errors[0].before_task_start and lane.errors[0].control_reason == "deadline"
         assert load_task_result(lane.root, "S")["status"] == "failed", "the carrier's exception terminal"
-    else:
+    elif money == "funded":
         assert result and lane.body == [lane.task] and not lane.errors
+    else:  # no control: the spent budget's refusal, returned by the carrier with the notice once
+        assert result and not lane.errors and not lane.workers.PENDING
+        assert [notice["system_type"] for notice in notices] == ["task_not_started"]
+        assert load_task_result(lane.root, "S")["reason_code"] == "budget_exhausted"
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["resume", "restart_resume"])
