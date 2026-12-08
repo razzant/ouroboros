@@ -417,7 +417,7 @@ def json_dumps_utf8(value: Any, **kwargs: Any) -> str:
 
 
 def path_for_prose(path: str) -> str:
-    """Use an exact JSON string literal for POSIX byte names and names with a control character in UTF-8 prose.
+    """Use an exact JSON string literal for POSIX byte names and names with a C0 control character in UTF-8 prose.
 
     Reserve the opening quote for that literal, so a real name cannot mimic it; a tab, CR or LF stays one line.
     Ordinary paths keep their spelling; filesystem lookups use the original value.

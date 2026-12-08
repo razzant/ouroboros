@@ -180,8 +180,9 @@ def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: 
             return proc.communicate(timeout=part if stop is None or deadline is None
                                     else min(part, max(0.0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired as expired:
-            seen, last = _kept_streams(expired, seen), expired
+            seen = _kept_streams(expired, seen)
             if stop is None or (deadline is not None and time.monotonic() >= deadline):
+                last = expired  # only the wait that reaches the deadline keeps its exception: a poll leaves no cycle
                 break
         stopped = stop() is True
     confirmed = end()
@@ -194,7 +195,7 @@ def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: 
         output, stderr = seen
     exited = proc.poll() is not None  # reaps the killed child also when a detached descendant kept its pipe open
     if not stopped:  # the wait's own exception, re-raised as subprocess.run does, with what the read kept
-        last.timeout, last.output, last.stderr = timeout, output, stderr
+        last.args, last.timeout, last.output, last.stderr = (proc.args, timeout), timeout, output, stderr
         raise last
     raise CommandStopped(proc.args, _stream_text(output), _stream_text(stderr),
                          exit_observed=exited and confirmed is not False)

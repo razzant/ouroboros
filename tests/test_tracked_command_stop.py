@@ -489,3 +489,40 @@ def test_a_stopped_command_is_the_calling_tools_typed_failure_with_its_masked_ou
     assert "started ***" in result.text and "finished" not in result.text and secret not in result.text
     facts = consume_last_process_facts()
     assert facts["killed_by_host"] is True and "timed_out" not in facts and "exit_code" not in facts
+
+
+def test_a_poll_that_timed_out_before_the_command_ended_keeps_nothing_alive():
+    """Only the wait that reaches its deadline keeps its exception (to re-raise it whole): an earlier poll's timeout
+    leaves no cycle through the wait's frame, so a command that ends well is freed at once, with no garbage collection,
+    and a deadline still re-raises the wait's own exception with the requested timeout."""
+    import gc
+    import weakref
+
+    class Proc:
+        args = ["probe"]
+
+        def __init__(self, polls_before_end):
+            self.left = polls_before_end
+
+        def communicate(self, timeout=None):
+            if self.left:
+                self.left -= 1
+                raise subprocess.TimeoutExpired(self.args, timeout, output=b"partial")
+            return b"partial and the rest", b""
+
+        def poll(self):
+            return 0
+
+    proc = Proc(polls_before_end=1)
+    alive = weakref.ref(proc)
+    gc.disable()
+    try:
+        assert shell_process.communicate_or_stop(proc, 30, lambda: None, lambda: True) == (b"partial and the rest", b"")
+        del proc
+        assert alive() is None, "an earlier poll's timeout keeps the finished command alive"
+    finally:
+        gc.enable()
+
+    with pytest.raises(subprocess.TimeoutExpired) as ended:
+        shell_process.communicate_or_stop(Proc(polls_before_end=10**6), 0.05, lambda: None, lambda: True)
+    assert ended.value.timeout == 0.05 and ended.value.args == (["probe"], 0.05), repr(ended.value)
