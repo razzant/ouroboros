@@ -173,14 +173,14 @@ def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: 
     from ouroboros import config
 
     deadline = None if timeout is None else time.monotonic() + timeout
-    seen, stopped = (None, None), False  # per stream, the latest an expired wait carried (POSIX keeps what it read)
+    seen, stopped, last = (None, None), False, None  # per stream, the latest an expired wait carried (POSIX keeps what it read)
     while not stopped:
         part = timeout if stop is None else config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC
         try:
             return proc.communicate(timeout=part if stop is None or deadline is None
                                     else min(part, max(0.0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired as expired:
-            seen = _kept_streams(expired, seen)
+            seen, last = _kept_streams(expired, seen), expired
             if stop is None or (deadline is not None and time.monotonic() >= deadline):
                 break
         stopped = stop() is True
@@ -193,8 +193,9 @@ def communicate_or_stop(proc: subprocess.Popen, timeout: Optional[float], stop: 
         log.debug("No output read after the command's end", exc_info=True)
         output, stderr = seen
     exited = proc.poll() is not None  # reaps the killed child also when a detached descendant kept its pipe open
-    if not stopped:
-        raise subprocess.TimeoutExpired(proc.args, timeout, output=output, stderr=stderr)
+    if not stopped:  # the wait's own exception, re-raised as subprocess.run does, with what the read kept
+        last.timeout, last.output, last.stderr = timeout, output, stderr
+        raise last
     raise CommandStopped(proc.args, _stream_text(output), _stream_text(stderr),
                          exit_observed=exited and confirmed is not False)
 
@@ -911,9 +912,6 @@ def command_timeout_for_call(tool_name: str, args: Mapping[str, Any], ctx: ToolC
     if tool_name not in COMMAND_TIMEOUT_TOOLS:
         return None
     return _resolve_effective_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, ctx, override_sec=args.get("timeout_sec"))
-
-
-from ouroboros.tools.process_facts import describe_returncode as _describe_returncode  # noqa: E402, F401 — historical private spelling for call sites and tests
 
 
 def _format_process_output(stdout: str, stderr: str) -> str:

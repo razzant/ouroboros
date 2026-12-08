@@ -55,11 +55,11 @@ from ouroboros.tools.shell_audit import (
     _allowed_output_roots,  # noqa: F401
 )
 from ouroboros.tools.shell_audit import REGISTER_OUTPUT_ADVICE, undeclared_outputs_meta, undeclared_outputs_note  # used here, not re-exported
+from ouroboros.tools.process_facts import describe_returncode as _describe_returncode
 from ouroboros.tools.shell_process import (  # noqa: F401
     _RUN_SHELL_DEFAULT_TIMEOUT_SEC,
     CommandStopped,
     _active_subprocesses,
-    _describe_returncode,
     _executor_can_run_cwd,
     _format_process_output,
     _kill_process_group,

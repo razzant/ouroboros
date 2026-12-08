@@ -30,7 +30,6 @@ _LEAVES = (shell_process, shell_outputs, shell_effects)
 _MOVED_OWNERS = {
     "_RUN_SHELL_DEFAULT_TIMEOUT_SEC": shell_process,
     "_active_subprocesses": shell_process,
-    "_describe_returncode": shell_process,
     "_executor_can_run_cwd": shell_process,
     "_format_process_output": shell_process,
     "_kill_process_group": shell_process,
