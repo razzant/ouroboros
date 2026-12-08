@@ -16,6 +16,7 @@ import { READ_OK, STATUS_READ_LIFETIME_MS, accountRows, facetReadState } from '.
 import { humanizeResetAt, quotaSummary } from './harness_accounts.js';
 import { controlIcon, doorSignHtml } from './page_icons.js';
 import { spendGapsWords } from './route_editor_primitives.js';
+import { patchMarkupRows, patchRows, writeHtml, writeText as write } from './kept_rows.js';
 
 // The limits card is rows of settings_rows.js (their home is this tab), drawn and written by settings_controls.js: each
 // saves itself and says what happened. The consciousness allowance has its one editor here (owner, 10 Nov 2026: moved
@@ -299,6 +300,13 @@ function subscriptionDoorHtml({ path, name, meta, value, tone, harness }) {
         + `${doorSignHtml(true)}</span></button>`;
 }
 
+// A flat definition list keeps its grid: each fact's English label keys its own two direct cells, not the overlay's words.
+const factCell = {
+    key: ([tag, label]) => `${tag}:${label}`,
+    make: ([tag]) => document.createElement(tag),
+    write: (cell, [, , text]) => write(cell, text),
+};
+
 const tableCardHtml = ([id, title, column, , note]) => `<section class="ui-card costs-table-card" aria-labelledby="${id}-title">
         <h3 class="dashboard-card-title" id="${id}-title">${title}</h3>${note ? `<p class="costs-table-note">${note}</p>` : ''}
         <table class="cost-table" id="${id}"><thead><tr><th>${column}</th><th class="cost-cell-right">Calls</th><th class="cost-cell-right">Cost</th></tr></thead><tbody></tbody></table>
@@ -330,17 +338,17 @@ export function routePreferencesPresentation(rows) {
     });
 }
 
-const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-pref-route="${escapeHtmlAttr(item.route)}">
+const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-row-key="${escapeHtmlAttr(item.route)}" data-pref-route="${escapeHtmlAttr(item.route)}">
         <div class="costs-pref-body">
             <span class="costs-pref-route">${escapeHtmlAttr(item.route)}</span>
-            ${item.summary ? `<span class="costs-pref-summary">${escapeHtmlAttr(item.summary)}</span>` : ''}
-            ${item.meta ? `<span class="costs-pref-meta">${escapeHtmlAttr(item.meta)}</span>` : ''}
+            <span class="costs-pref-summary"${item.summary ? '' : ' hidden'}>${escapeHtmlAttr(item.summary)}</span>
+            <span class="costs-pref-meta">${escapeHtmlAttr(item.meta)}</span>
             <p class="costs-pref-error ui-status" data-tone="warn" role="alert" hidden></p>
         </div>
         <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">Clear</button>
     </li>`;
 
-export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null }) {
+export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null, onTabAnswer = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the known spend of the limit leads, the
     // budget it is set against follows as the tab's action row, then where the money went. Refresh reads the whole page
     // again, so the page's band holds it (setControls), as it holds Logs' Clear; a card keeps only its own door.
@@ -444,39 +452,43 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             end() { if (reads.get(kind) === control) reads.delete(kind); } };
     }
 
+    const rowCosts = new WeakMap();  // the raw cost the ledger orders a row by, which its cents may not show
+    const NO_ROWS = Symbol('no rows');
+
+    // A breakdown row is kept by its bucket; its raw cost changing is a change of it too, as it may move the row.
+    const breakdownRow = {
+        key: (row) => row.key,
+        make({ key }) {
+            const tr = document.createElement('tr');
+            for (const className of key === NO_ROWS ? ['cost-empty-cell'] : ['cost-cell-name', 'cost-cell-right', 'cost-cell-right']) {
+                tr.appendChild(document.createElement('td')).className = className;
+            }
+            if (key === NO_ROWS) tr.children[0].setAttribute('colspan', '3');
+            return tr;
+        },
+        write(tr, row) {
+            const [name, calls, cost] = tr.children;
+            const named = write(name, row.name);
+            if (row.key === NO_ROWS) return named;
+            if (named) name.setAttribute('title', row.name);
+            const moved = rowCosts.get(tr) !== row.raw;
+            rowCosts.set(tr, row.raw);
+            return [named, moved, write(calls, row.calls), writeHtml(cost, row.cost)].some(Boolean);
+        },
+    };
     function renderBreakdownTable(tableId, data, emptyLabel = 'No data') {
         const table = page.querySelector('#' + tableId);
-        const tbody = table.querySelector('tbody');
         const more = table.parentElement.querySelector('[data-costs-more]');
-        tbody.innerHTML = '';
-        const cell = (className, text) => {
-            const td = document.createElement('td');
-            td.className = className;
-            td.textContent = text;
-            return td;
-        };
         const rows = Object.entries(data || {});
-        for (const [name, info] of expanded.has(tableId) ? rows : rows.slice(0, TABLE_ROWS)) {
-            const tr = document.createElement('tr');
-            const shown = breakdownRowName(tableId, name);
-            const nameCell = cell('cost-cell-name', shown);
-            nameCell.setAttribute('title', shown);
+        const shown = (expanded.has(tableId) ? rows : rows.slice(0, TABLE_ROWS)).map(([key, info]) => {
             const cost = costBucketPresentation(info);
-            const costCell = cell('cost-cell-right', '');
-            costCell.innerHTML = `${escapeHtmlAttr(cost.text)}${cost.open ? statusMarkHtml('cost-open', { shape: 'ring', hue: 'ink' }) : ''}`
-                + (cost.detail ? `<span class="cost-cell-note">${escapeHtmlAttr(cost.detail)}</span>` : '');
-            tr.append(nameCell, cell('cost-cell-right', number(info?.calls)), costCell);
-            tbody.appendChild(tr);
-        }
-        if (rows.length === 0) {
-            const tr = document.createElement('tr');
-            const td = cell('cost-empty-cell', emptyLabel);
-            td.setAttribute('colspan', '3');
-            tr.appendChild(td);
-            tbody.appendChild(tr);
-        }
+            return { key, name: breakdownRowName(tableId, key), calls: number(info?.calls), raw: info?.cost,
+                cost: `${escapeHtmlAttr(cost.text)}${cost.open ? statusMarkHtml('cost-open', { shape: 'ring', hue: 'ink' }) : ''}`
+                    + (cost.detail ? `<span class="cost-cell-note">${escapeHtmlAttr(cost.detail)}</span>` : '') };
+        });
+        patchRows(table.querySelector('tbody'), rows.length ? shown : [{ key: NO_ROWS, name: emptyLabel }], breakdownRow);
         more.hidden = rows.length <= TABLE_ROWS;
-        more.textContent = expanded.has(tableId) ? 'Show fewer' : `Show all (${number(rows.length)})`;
+        write(more, expanded.has(tableId) ? 'Show fewer' : `Show all (${number(rows.length)})`);
         more.dataset.costsMore = tableId;
     }
 
@@ -491,17 +503,19 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const left = page.querySelector('#cost-left');
         const available = view.state === 'available';
         const open = page.querySelector('#cost-open');
-        page.querySelector('#cost-spent').textContent = available ? view.spent : view.state === 'loading' ? 'Reading…' : 'Unavailable';
-        page.querySelector('#cost-of').textContent = available ? view.of : '';
-        left.textContent = available ? view.left : '';
-        open.textContent = available ? view.open : '';
+        const headline = available ? view.spent : view.state === 'loading' ? 'Reading…' : 'Unavailable';
+        write(page.querySelector('#cost-spent'), headline);
+        write(page.querySelector('#cost-of'), available ? view.of : '');
+        write(left, available ? view.left : '');
+        write(open, available ? view.open : '');
         open.hidden = !(available && view.open);
         if (available && view.reached) left.dataset.tone = 'warn'; else delete left.dataset.tone;
         bar.hidden = !available || view.share === null;
         bar.dataset.reached = available && view.reached ? '1' : '0';
         bar.setAttribute('style', `--spend-share: ${available && view.share !== null ? view.share.toFixed(1) : 0}%`);
         details.hidden = !available;
-        facts.innerHTML = available ? view.facts.map(([label, value]) => `<dt>${escapeHtmlAttr(label)}</dt><dd>${escapeHtmlAttr(value)}</dd>`).join('') : '';
+        patchRows(facts, available ? view.facts.flatMap(([label, value]) => [['dt', label, label], ['dd', label, value]]) : [], factCell);
+        onTabAnswer?.({ text: available && view.of ? `${headline} ${view.of}` : headline });
     }
 
     // The allowance's facts under its field: the consciousness snapshot read when the tab is shown, refreshed and
@@ -518,22 +532,22 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const meter = view.meter;
         // The meter card of the 24 hours: the figure, its bar, what is left, what it leaves out.
         allowanceKnown = Boolean(meter.spent);
-        page.querySelector('#costs-allowance-spent').textContent = meter.spent || 'Unknown';
-        page.querySelector('#costs-allowance-of').textContent = meter.of;
+        write(page.querySelector('#costs-allowance-spent'), meter.spent || 'Unknown');
+        write(page.querySelector('#costs-allowance-of'), meter.of);
         const bar = page.querySelector('#costs-allowance-bar');
         bar.hidden = meter.share === null;
         bar.dataset.reached = meter.reached ? '1' : '0';
         bar.setAttribute('style', `--spend-share: ${meter.share !== null ? meter.share.toFixed(1) : 0}%`);
         const left = page.querySelector('#costs-allowance-left');
-        left.textContent = meter.left;
+        write(left, meter.left);
         if (meter.reached) left.dataset.tone = 'warn'; else delete left.dataset.tone;
         const note = page.querySelector('#costs-allowance-spend');
-        note.textContent = meter.spent ? meter.note : view.spend;  // unreadable or unknown: the sentence that says so
+        write(note, meter.spent ? meter.note : view.spend);  // unreadable or unknown: the sentence that says so
         note.hidden = !note.textContent;
         const lineHtml = (line) => `<p class="ui-status costs-allowance-line" data-tone="${line.tone}">${escapeHtmlAttr(line.text)}`
             + `${line.note ? ` <span class="costs-allowance-note">${escapeHtmlAttr(line.note)}</span>` : ''}`
             + `${line.wake ? ` ${taskReferenceHtml(line.wake)}` : ''}</p>`;
-        page.querySelector('#costs-allowance-state').innerHTML = view.lines.map(lineHtml).join('');
+        writeHtml(page.querySelector('#costs-allowance-state'), view.lines.map(lineHtml).join(''));
         // Its own wake held by the total budget is said under that budget's card, from this same snapshot. Its words are
         // one sentence, so the same wake said again keeps the line and its door (a reader's focus stays on it).
         const total = totalBudgetHoldLine(snapshot);
@@ -548,7 +562,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         // Both sums say the one waiting word while they are read, a retry included; an amount already known stays (as
         // the total's does, `loadCosts`), and the sentence of why the figure was unknown waits for the new answer.
         if (!allowanceKnown) {
-            page.querySelector('#costs-allowance-spent').textContent = 'Reading…';
+            write(page.querySelector('#costs-allowance-spent'), 'Reading…');
             page.querySelector('#costs-allowance-spend').hidden = true;
         }
         let snapshot = null;
@@ -565,7 +579,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (!card || !list) return;
         const items = routePreferencesPresentation(rows);
         card.hidden = items.length === 0;
-        list.innerHTML = items.map(routePreferenceRowHtml).join('');
+        patchMarkupRows(list, items.map(routePreferenceRowHtml));
     }
 
     async function loadCosts() {
@@ -705,9 +719,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences);
             else loadCosts();
         } catch (error) {
-            clearBtn.disabled = false;
             if (errEl) { errEl.textContent = String(error?.message || error || 'Could not clear preference.'); errEl.hidden = false; }
-        }
+        } finally { clearBtn.disabled = false; }
     });
 
     function refreshCostsPanel() {

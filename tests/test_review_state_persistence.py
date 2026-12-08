@@ -334,6 +334,27 @@ def test_marker_noop_keeps_first_editor_but_other_checkout_and_new_look_still_wr
     assert len(writes) == 3 and store.load_state(drive).last_stale_task_id == "new-look-editor"
 
 
+def test_a_changed_byte_name_still_marks_the_look_stale_and_an_ordinary_name_keeps_its_spelling(tmp_path, monkeypatch):
+    """Git's NUL-delimited status gives a POSIX byte name as a surrogate-escaped str. Its reason prose names it by its
+    exact JSON literal (``utils.path_for_prose``), so the strict UTF-8 save keeps the stale marker; an ordinary name,
+    Cyrillic included, keeps its own spelling."""
+    from ouroboros import review_ledger
+
+    repo, drive = tmp_path / "repo", tmp_path / "drive"
+    repo.mkdir()
+    look = {"subject": {"capture_started_at": "2026-10-09T08:00:00+00:00"}, "state": "settled",
+            "verdict": {"aggregate": "PASS"}}
+    monkeypatch.setattr(review_ledger, "latest_preflight_record", lambda *_a, **_kw: look)
+    monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T10:00:00+00:00")
+    byte_name = b"caf\xff.txt".decode("utf-8", errors="surrogateescape")
+
+    store.invalidate_advisory_after_mutation(drive, mutation_root=repo, changed_paths=[byte_name, "отчёт.txt"],
+                                             source_tool="run_command", mutating_task_id="byte-name-editor")
+    state = store.load_state(drive)
+    assert state.last_stale_task_id == "byte-name-editor"
+    assert state.last_stale_reason.endswith(' paths="caf\\udcff.txt", отчёт.txt')
+
+
 @pytest.mark.parametrize("tool", ["review_change", "commit_reviewed"])
 def test_expiration_callers_skip_reads_but_persist_real_expiration(tmp_path, monkeypatch, tool):
     from ouroboros.tools.commit_gate import _check_overlapping_review_attempt

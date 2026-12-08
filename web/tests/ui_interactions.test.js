@@ -370,6 +370,11 @@ test('a returnFocus function is read at close: an opener a repaint replaced is s
     current = node('button'); doc.body.append(current);
     dispose();
     assert.equal(doc.activeElement, current);
+    let asked = 0;
+    const away = bindDialogFocus(dialog, { initialFocus: input, returnFocus: () => { asked += 1; return current; } });
+    const elsewhere = node('button'); doc.body.append(elsewhere); elsewhere.focus();  // the owner went on outside it
+    away();
+    assert.deepEqual([asked, doc.activeElement === elsewhere], [0, true], 'a close that gives no focus back never asks for the opener');
 });
 
 function menuFixture() {

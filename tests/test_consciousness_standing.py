@@ -167,6 +167,13 @@ def test_a_held_live_or_finished_root_is_no_candidate(tmp_path, status):
     ("wrap_up", {"reason_code": "owner_requested_finalization"}),
     ("wrap_up_beneath_a_custody_stamp", {"reason_code": "delegated_custody_unreconciled", "outcome_axes": {
         "execution": {"status": "failed", "reason_code": "owner_requested_finalization"}}}),
+    ("wrap_up_ending_a_provider_wait", {"trace_refs": {"forced_finalization": {
+        "source": "provider_outcome_unknown_no_resend", "control_reason": "owner_requested_finalization"}}}),
+    ("wrap_up_registered_with_its_adopted_answer", {"reason_code": "finalization_incomplete", "finalization_recovery": {
+        "cause": "worker_crash", "answer": "owed", "attempt": 1, "ended_by": "owner_requested_finalization"}}),
+    ("stop_before_the_start", {"status": "cancelled", "reason_code": "cancelled", "outcome_axes": {
+        "execution": {"status": "infra_failed", "reason_code": "cancelled"},
+        "review": {"trigger": "before_task_start"}}}),
     ("another_focus_tool", {"status": "cancelled", "cancel_origin": {"source": "agent_tool"}}),
     ("own_clock_wake", {"metadata": {"initiator": "consciousness", "wake_cause": "own_clock"}}),
     ("focus_wake", {"metadata": {"initiator": "consciousness", "wake_cause": "focus"}}),
@@ -179,6 +186,33 @@ def test_exclusions_at_entry_each_against_the_same_row_without_it(tmp_path, excl
         assert _listed(tmp_path) == []
     plain = {"status": "failed", "reason_code": "provider_unavailable", "metadata": {}}
     assert standing.ended_without_success({**row, **{key: plain.get(key) for key in fields}})
+
+
+@pytest.mark.parametrize("origin", [{"source": "owner_restart"}, {"reason": "server_shutdown"}, None])
+def test_a_pools_cancel_stands_by_its_origin_whatever_its_code(tmp_path, origin):
+    """The pool's cancel records ``cancelled`` as its code (``worker_pool_lifecycle._write_failure_result``) and its
+    cause as its origin when one is known: a Restart's, a shutdown's or none is no decision of my human's, so the work
+    stands, as the wake's lines judge it (``task_finalization.ended_by``); only the pre-start lane's control, beside the
+    start its body never reached, is theirs (``stop_before_the_start`` above)."""
+    _root(tmp_path, "fell", ts=T0 - 1800, status="cancelled", ended=T0 - 600, reason_code="cancelled",
+          outcome_axes={"execution": {"status": "cancelled", "reason_code": "cancelled"},
+                        "review": {"trigger": "worker_terminal"}}, **({"cancel_origin": origin} if origin else {}))
+    assert _listed(tmp_path) == ["fell"]
+
+
+def test_a_pre_start_hosts_bound_names_its_typed_cause_on_its_standing_line(tmp_path):
+    """Fifth panel (Carbon): a direct room turn the host's deadline ended before its start records the shared
+    ``finalize_requested`` code with its typed cause beside it; the standing line, on any later wake, names that cause
+    as the wake's interruption line did (``task_finalization.typed_cause``)."""
+    from ouroboros.task_finalization import typed_cause
+
+    row = {"status": "cancelled", "reason_code": "finalize_requested", "outcome_axes": {
+        "execution": {"status": "infra_failed", "reason_code": "deadline"}, "review": {"trigger": "before_task_start"}}}
+    assert typed_cause(row) == "deadline" and typed_cause({**row, "outcome_axes": {
+        **row["outcome_axes"], "review": {"trigger": "worker_terminal"}}}) == "finalize_requested"
+    line = standing.fallen_line({"task_id": "fell", "title": "Synthetic report", **row}, project="Fixture project",
+                                now=T0, named_above=False)
+    assert "; cause deadline; " in line and "finalize_requested" not in line
 
 
 def test_work_a_wake_started_is_listed_it_is_not_the_wake(tmp_path):

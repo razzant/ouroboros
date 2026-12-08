@@ -22,6 +22,7 @@ import { showToast } from './toast.js';
 import { fmt, tx } from './i18n.js';
 import { normalizeConsciousness } from './consciousness_api.js';
 import { allowanceHold, heldWake, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
+import { verifiedRunTitle, workTitle } from './task_episodes.js';
 
 const GLYPH = QUESTION_ICON.replace('<svg ', '<svg class="chat-question-nav-glyph" ');
 const ARROW = fluentIcon('arrow-up', 12, 'regular').replace('<svg ', '<svg class="chat-question-nav-arrow" ');  // the set's vertical arrow; `.down` turns it when the question lies below
@@ -120,6 +121,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const heading = document.createElement('div');
         heading.className = 'model-wait-heading';
         const title = document.createElement('strong');
+        title.setAttribute('data-i18n-authored', '');
         const phaseEl = document.createElement('span');
         const reason = document.createElement('div');
         reason.className = 'owner-action-reason';
@@ -158,6 +160,15 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     const canResume = record => connected && record.available && records.get(record.groupId) === record
         && record.row.can_resume === true && record.row.pause_cause !== 'owner' && !record.expired;
 
+    function paintTitle(record, row) {
+        const projected = verifiedRunTitle(row, record.groupId, row.task_attempt);
+        const authored = String(row.title || '').trim();
+        const name = projected ? (projected.own_time_title === true && authored
+            ? authored : workTitle(projected.text, projected.own_time_title))
+            : row.suggested_name || row.task_name || row.title || row.project_name || tx('Task');
+        if (record.title.textContent !== name) record.title.textContent = name;
+    }
+
     function paint(record, row) {
         if (record.reference && record.row.project_id !== row.project_id) {
             record.reference.remove();
@@ -180,7 +191,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             record.controls.append(record.close);
         }
         if (record.close) record.close.disabled = !connected || !record.available;
-        record.title.textContent = row.suggested_name || row.task_name || row.title || row.project_name || tx('Task');
+        paintTitle(record, row);
         // What it needs, then its latest refused Resume as dated history in the door's words (never a second message).
         const attempt = resumeAttemptWords(row.last_resume);
         // A named stop explains the button. A plain Resume needs no second instruction.
@@ -356,6 +367,13 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         requestAnimationFrame(() => { queued = false; update(); });
     }, { passive: true });
 
+    const resayTitles = () => mutate(() => {
+        for (const record of records.values()) paintTitle(record, record.row);
+        return true;
+    });
+    const languageWindow = globalThis.window;
+    languageWindow?.addEventListener('ouro:language-changed', resayTitles);
+
     return {
         refresh: update,
         // One state snapshot feeds both halves: the decision owner's canonical questions first, then
@@ -432,6 +450,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         // Main's Panic notice keeps the room seam's rules (chat.js passes it to the history controls).
         notice: panic.notice,
         destroy() {
+            languageWindow?.removeEventListener('ouro:language-changed', resayTitles);
             panic.destroy();
             waits.destroy();
             for (const record of records.values()) { record.leaving?.(); record.bubble.remove(); }

@@ -77,6 +77,55 @@ def test_extract_video_frames_accepts_space_separated_timestamps(tmp_path, monke
     assert len(calls) == 2
     assert calls[0][5] == "0"
     assert calls[1][5] == "1.5"
+    import pathlib
+
+    # An author's frames are its own task's derived output: under artifact_store/video_frames, one folder per call.
+    assert {pathlib.Path(cmd[-1]).parent.parent for cmd in calls} == {(out_root / "video_frames").resolve()}
+
+
+def test_frames_go_to_a_native_review_episodes_own_scratch_and_nowhere_else(tmp_path, monkeypatch):
+    """K14: the frame cutter's destination is a fact of its context: a native review episode's own scratch
+    (``native_episode_scratch``, removed when the episode ends) when the context carries one, else the task's
+    artifact_store/video_frames, as for every author and child. A call that outlives its episode never re-creates the
+    removed scratch (a typed error, nothing written), and only a native seat's ffmpeg is limited to local protocols
+    for what a playlist input names; the author's store is created as before and its command is unchanged."""
+    import pathlib
+
+    from ouroboros.tools.registry import ToolContext
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake-video")
+    commands = []
+
+    def fake_run(cmd, **_kwargs):
+        commands.append(cmd)
+        pathlib.Path(cmd[-1]).write_bytes(b"jpg")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr(media, "_resolve_local_file", lambda c, p, **k: (video, ""))
+    monkeypatch.setattr("ouroboros.tool_access.resource_root_path", lambda ctx, root: tmp_path / "store")
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", fake_run)
+    scratch = tmp_path / "episode"
+    scratch.mkdir()  # an episode makes its scratch before its first tool call
+    reviewer = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t",
+                           task_metadata={"native_episode_scratch": str(scratch)})
+    author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t")
+    for ctx, root in ((reviewer, scratch), (author, tmp_path / "store")):
+        frame = pathlib.Path(media._extract_video_frames(ctx, "clip.mp4", timestamps="0").splitlines()[1])
+        assert frame.parent.parent == (root / "video_frames").resolve(), frame
+    native, authored = commands
+    limit = native.index("-protocol_whitelist")
+    assert native[limit + 1] == "file,crypto,data" and limit < native.index("-i"), native
+    assert "-protocol_whitelist" not in authored and authored[:7] == [
+        "/fake/ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", "0", "-i"], authored
+
+    ended = tmp_path / "ended-episode"  # removed by its episode before this late call created its folder
+    late = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t",
+                       task_metadata={"native_episode_scratch": str(ended)})
+    said = media._extract_video_frames(late, "clip.mp4", timestamps="0")
+    assert said.startswith("⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: the review episode this call belongs to has ended")
+    assert not ended.exists() and len(commands) == 2, "nothing re-created, ffmpeg never started"
 
 
 def test_extract_json_array_handles_nested():
@@ -262,6 +311,29 @@ def test_extract_video_frames_unavailable_hints_cv2_workaround(monkeypatch):
     out = media._extract_video_frames(None, "clip.mp4")
     assert "EXTRACT_VIDEO_FRAMES_UNAVAILABLE" in out
     assert "cv2" in out and "view_image" in out
+
+
+def test_no_ffmpeg_names_the_run_script_workaround_only_to_a_caller_that_holds_run_script(tmp_path, monkeypatch):
+    """K14: a read-only child holds extract_video_frames and no run_script, so its notice names no door; a caller
+    that holds run_script but not view_image is given the workaround without the viewer. The description every
+    caller receives names no viewer either (Astra r2): it says what the returned paths are."""
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.tools.registry import ToolContext
+
+    described = next(entry.schema["description"] for entry in media.get_tools() if entry.name == "extract_video_frames")
+    assert "view_image" not in described and "the paths of the JPEGs it could extract" in described, described
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: None)
+    author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author")
+    blind = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="blind",
+                        task_contract={"disabled_tools": ["view_image"]})
+    child = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="child",
+                        task_constraint=TaskConstraint(mode="local_readonly_subagent"))
+    said = media._extract_video_frames(author, "clip.mp4")
+    assert "cv2.VideoCapture" in said and said.endswith("via run_script, then inspect the saved frames with view_image.")
+    without_viewer = media._extract_video_frames(blind, "clip.mp4")
+    assert without_viewer.endswith("via run_script.") and "view_image" not in without_viewer, without_viewer
+    assert media._extract_video_frames(child, "clip.mp4") == (
+        "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, imageio-ffmpeg, or PATH).")
 
 
 def test_harbor_agent_prefix_installs_imageio_ffmpeg():

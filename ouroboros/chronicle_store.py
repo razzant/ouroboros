@@ -1004,7 +1004,9 @@ class ChronicleStore:
         run = self._unfolded(db, room, kinds.pop())
         places = sorted(run.index(i) for i in ids)
         if places != list(range(places[0], places[0] + len(places))):
-            return _refuse("invalid", "members are adjacent in their room's order of unfolded records")
+            between = [i for i in run[places[0]:places[-1] + 1] if i not in ids]  # the count and its ends, not the list
+            return _refuse("invalid", "members are adjacent in their room's order of unfolded records; "
+                           f"records of that kind between them: {len(between)}, from {between[0]} to {between[-1]}")
         return None
 
     def _rule_legacy(self, db, record):

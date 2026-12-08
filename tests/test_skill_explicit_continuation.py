@@ -120,14 +120,18 @@ def test_the_tool_and_the_skills_api_route_an_exact_choice_into_the_exact_path(t
     assert "continue_seats" in _REVIEW_SCHEMA["parameters"]["properties"]
 
 
+@pytest.mark.parametrize("row", ["kept", "gone"])
 @pytest.mark.parametrize(("failure", "expected_code"), [
     ("auth_required", "SKILL_REVIEW_AUTH_REQUIRED"),
     ("connection_unavailable", "SKILL_REVIEW_CONNECTION_UNAVAILABLE"),
 ])
-def test_rejoined_access_failure_keeps_its_typed_result_and_delivery(tmp_path, monkeypatch, failure, expected_code):
+def test_rejoined_access_failure_keeps_its_typed_result_and_delivery(tmp_path, monkeypatch, failure, expected_code, row):
+    """A repeated call joins the running wave through its attempt row; with the row gone it reads what the reviewers
+    saved. A reviewer refused its access is that typed refusal either way, never an ordinary read."""
     import os
 
     from ouroboros import review_ledger, skill_review_runner
+    from ouroboros.review_state import update_state
     from ouroboros.skill_review import read_skill_review
     from ouroboros.tool_access import build_resolved_resource_binding
     from ouroboros.tools import review_collection, tool_result
@@ -141,14 +145,27 @@ def test_rejoined_access_failure_keeps_its_typed_result_and_delivery(tmp_path, m
     monkeypatch.setattr(review_ledger, "load_record", lambda *_: record)
     monkeypatch.setattr(skill_review_runner, "read_review_job", lambda *a, **kw: {
         **ref, "pid": os.getpid(), "task_id": ctx.task_id, "skill": "alpha"})
-    monkeypatch.setattr(review_collection, "resolve_reference", lambda *_: (drive, None, record))
 
-    def finish(*args, **kwargs):
-        assert kwargs["read_only"]
+    def refuse_access():
         record.update(state="settled", verdict={"aggregate": "QUORUM_FAILED"})
         record["rows"][0].update(status="error", failure_code=failure)
+
+    def joined(_ctx, _root, attempt, _record, **kwargs):
+        assert row == "kept" and attempt.review_record_id == outcome.record_id and kwargs["read_only"]
+        refuse_access()
         return review_result(record, reused=True)
-    monkeypatch.setattr(review_collection, "collect_wave", finish)
+
+    def saved(_root, _record):
+        assert row == "gone"
+        refuse_access()
+        return record, ""
+    monkeypatch.setattr(review_collection, "collect_wave", joined)
+    monkeypatch.setattr(review_collection, "_recorded_producers", saved)
+    if row == "gone":
+        def evict(state):
+            [attempt] = [item for item in state.attempts if item.review_record_id == outcome.record_id]
+            state.attempts.remove(attempt)
+        update_state(drive, evict)
     binding = build_resolved_resource_binding(ctx, root="skill_payload", operation="review", path=".", skill_name="alpha")
     monkeypatch.setattr(ctx, tool_result._TOOL_RESULT_ATTR, None, raising=False)
     text = read_skill_review(ctx, "alpha", ref, binding=binding, rejoin=True)

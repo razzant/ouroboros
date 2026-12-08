@@ -8,8 +8,10 @@ step ``launcher._git_setup_notice`` gives for no Git and for one that did not an
 the device's appearance
 (``prefers-color-scheme`` emulation); storage the browser blocks (a ``localStorage`` getter that throws,
 as with blocked site data); Telegram's SDK (a stub reporting its colour scheme); the network between
-Telegram and the sidecar (routes answer with the sidecar's own responses); and the native window around a
-pre-server page (the page alone at that window's content size, its title bar taken as 28 px). The macOS
+Telegram and the sidecar (routes answer with the sidecar's own responses); a failed start's facts (an exit
+code and a traceback, worded by the launcher's own helper) and the absent pywebview bridge; and the native
+window around a pre-server page (the page alone at that window's content size, its title bar taken as
+28 px). The macOS
 window's first frame is native: tests/test_launcher_window_chrome.py pins its contract, and only a built
 app shows its pixels. ``OUROBOROS_UI_EVIDENCE_DIR`` keeps a screenshot of each screen in each theme.
 """
@@ -24,6 +26,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -413,6 +416,19 @@ FRAMES = {"Ouroboros": "already-running", GIT_WINDOW: "setup-required",
 PERSONAL_GIT = "/Users/example-owner/Library/Developer/CommandLineTools/usr/bin/git"  # a path only the log may carry
 
 
+def _failed_start():
+    """The Startup Failed window's facts as ``launcher.main`` builds them for a server that exited before it served:
+    its exit code, real log paths and a full excerpt of its own output (one traceback, a long last line)."""
+    from ouroboros.launcher_startup_failure import StartOutput, StartupFailure
+
+    trace = ["Traceback (most recent call last):", *(
+        f'  File "/Users/example/Ouroboros/repo/ouroboros/module_{index}.py", line {index * 7}, in load_{index}'
+        for index in range(37)), "ModuleNotFoundError: No module named 'a_dependency_this_install_does_not_have_yet'"]
+    start = StartOutput(SimpleNamespace(returncode=1), SimpleNamespace(join=lambda timeout: None),
+                        bytearray("\n".join(trace).encode() + b"\n"))
+    return StartupFailure.of(start, True, "5.12.0", pathlib.Path("/Users/example/Ouroboros/data/logs"))
+
+
 def _launcher_pages() -> list:
     """(frame, title, page, width, height, notice) of each pre-server window, as launcher.py builds it on macOS: its
     ``html=`` argument, evaluated at the window's own size. The Git window comes twice, with the heading, message and
@@ -425,9 +441,10 @@ def _launcher_pages() -> list:
     git = {"missing": launcher._git_setup_notice(None),
            "timeout": launcher._git_setup_notice(GitUnverified(PERSONAL_GIT))}
     # The names a window's expression reads besides the launcher's own helpers: the stdlib `html` it escapes with, the
-    # `line` its caller passes (`_already_running_window`: the sentence of launcher.py's own second-launch call) and
-    # the Git window's notice.
-    names = {"_window_page": launcher._window_page, "html": html_module, "line": "Only one instance can run at a time."}
+    # `line` its caller passes (`_already_running_window`: the sentence of launcher.py's own second-launch call), the
+    # failed start's facts and the Git window's notice.
+    names = {"_window_page": launcher._window_page, "html": html_module, "line": "Only one instance can run at a time.",
+             "failure": _failed_start()}
     pages = []
     for node in ast.walk(ast.parse((REPO / "launcher.py").read_text(encoding="utf-8"))):
         if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "create_window":
@@ -479,5 +496,17 @@ def test_windows_before_the_server_follow_the_device(engines, engine):
                     assert "Open Ouroboros again" in text and "launcher.log" in text, (frame, text)
                     assert git_install_hint() not in text, (frame, text)
             _shoot(page, f"window-{frame}-{engine}-{device}.png")
+            if frame == "startup-failed":  # the output scrolls in its own field, its end in view; both commands answer
+                field = page.evaluate("() => { const d = document.querySelector('.failure-details'); "
+                                      "return [d.scrollHeight > d.clientHeight, "
+                                      "d.scrollTop + d.clientHeight >= d.scrollHeight - 1]; }")
+                assert field == [True, True], (frame, device)
+                said = "() => document.getElementById('status').textContent"
+                page.click("#copy-details")
+                page.wait_for_function(f"({said})() !== ''")
+                copied = page.evaluate(said)
+                assert copied == "Details copied." or copied.startswith("Select and copy"), (frame, device, copied)
+                page.click("#open-logs")  # no pywebview bridge here: the page says so instead of failing silently
+                page.wait_for_function(f"({said})().startsWith('The logs folder did not open')")
             assert errors == [], (frame, device)
             context.close()

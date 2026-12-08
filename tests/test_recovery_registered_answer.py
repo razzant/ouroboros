@@ -1047,6 +1047,101 @@ def test_late_sender_binding_survives_a_retired_projection_and_receipt_eviction(
     assert sum(x.get("type") == "chat" and x.get("content") == event["text"] for x in frames) == 1
 
 
+@pytest.mark.parametrize("end", ["owner_requested_finalization", "http_single", None])
+def test_an_accepted_end_rides_the_exact_senders_receipt_while_its_source_is_unreadable(tmp_path, monkeypatch, end):
+    """The answer was sent; recovery cannot read the send's own source. The exact native sender's receipt (and its
+    binding debt) keeps that attempt's decided end (``terminal_outbox.exact_sender_fields``), so adoption keeps it
+    beside the still-selected source and the work reads as ended by my human. A technical end keeps the source alone,
+    another attempt opens neither, and binding the readable bytes later repeats the end. A receipt end its bytes do not
+    repeat proves no end, nor does one naming another attempt while the bytes are unreadable."""
+    from ouroboros import artifacts
+    from ouroboros.task_finalization import owner_ended
+    from ouroboros.terminal_outbox import InvalidAnswerSource, read_emitted_answer, registered_answer
+    from ouroboros.terminal_projection import bind_recovered_answer_delivery
+    from ouroboros.working_checkpoint import adopt_registered_answer
+
+    def offline(*_args, **_kwargs):
+        raise RuntimeError("synthetic: the source store is offline")
+
+    tid = "end-beside-its-receipt"
+    write_task_result(tmp_path, tid, "running", chat_id=1, task_attempt=2)
+    event = {**_event(tid), "task_attempt": 2, **({"ended_by": {"cause": end, "task_attempt": 2}} if end else {})}
+    did = event["delivery_id"]
+    assert td.register_pending_delivery(tmp_path, event)
+    assert td.register_delivery(tmp_path, did, emitted={**event, "resolved_chat_id": 1})
+    (receipt,) = td.terminal_answer_receipts(tmp_path, tid)["delivered"]
+    expected = {"cause": end, "task_attempt": 2} if end else None
+    registry = tmp_path / "state" / "terminal_deliveries.json"
+    index = json.loads(registry.read_text(encoding="utf-8"))
+    assert receipt.get("ended_by") == index["answer_bindings"][did].get("ended_by") == expected
+    assert read_emitted_answer(tmp_path, tid, receipt).get("ended_by") == expected
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(artifacts, "read_actor_source_bytes", offline)
+        current, older = (registered_answer(tmp_path, tid, attempt=n) for n in (2, 1))
+        adopted = adopt_registered_answer(tmp_path, _task(tid), tid, attempt=2, cause="worker_crash")
+    assert (current["basis"], current["text"], current.get("ended_by")) == ("delivered", "", end)
+    assert current["source_pending"]["ref"] == receipt["source_ref"]
+    assert "ended_by" not in older and "source_pending" not in older
+    recovery = adopted["finalization_recovery"]
+    assert (recovery.get("ended_by"), recovery["delivery_bound"]) == (end, False)
+    assert adopted["_recovered_answer_source"]["ref"] == receipt["source_ref"]
+    assert owner_ended(adopted) is (end is not None)
+    bound = bind_recovered_answer_delivery(tmp_path, adopted)
+    assert (bound["finalization_recovery"]["delivery_bound"], bound["finalization_recovery"].get("ended_by")) == (
+        True, end)
+    assert bound["result"] == event["text"] and "_recovered_answer_source" not in bound
+    if end:
+        other = "http_single" if end == "owner_requested_finalization" else "owner_requested_finalization"
+        for forged in ({"cause": other, "task_attempt": 2}, {"cause": end, "task_attempt": 1}):
+            for key in ("receipts", "answer_bindings"):
+                index[key][did] = {**index[key][did], "ended_by": forged}
+            registry.write_text(json.dumps(index), encoding="utf-8")
+            (receipt,) = td.terminal_answer_receipts(tmp_path, tid)["delivered"]
+            with pytest.raises(InvalidAnswerSource):
+                read_emitted_answer(tmp_path, tid, receipt)
+            assert "ended_by" not in registered_answer(tmp_path, tid, attempt=2)
+            if forged["task_attempt"] != 2:
+                with monkeypatch.context() as unreadable:
+                    unreadable.setattr(artifacts, "read_actor_source_bytes", offline)
+                    assert "ended_by" not in registered_answer(tmp_path, tid, attempt=2)
+
+
+@pytest.mark.parametrize(("registered", "named"), [
+    ({"cause": "owner_requested_finalization", "task_attempt": 2}, False),  # my human's Wrap up of this attempt
+    ({"cause": "owner_requested_finalization", "task_attempt": 1}, True),   # another attempt's end proves nothing
+    (None, True),                                                           # a technical end: the line stands
+])
+def test_an_answer_adopted_while_the_registry_was_unreadable_is_judged_by_its_attempts_registration(
+        tmp_path, monkeypatch, registered, named):
+    """Fifth panel (Astra): recovery adopted the answer while the delivery registry itself was unreadable, so the row
+    records ``answer`` unreadable and no decided end. The wake's transition reads this attempt's own registration
+    once (``consciousness_observation_views._registered_end``): my human's registered end hides the line, another
+    attempt's or none keeps it, and a registry still unreadable is a gap asked again, never an absence. Nothing is
+    bound, resent or continued."""
+    from ouroboros.consciousness_observation_views import TransitionUnreadable, _registered_end
+    from ouroboros.working_checkpoint import adopt_registered_answer
+
+    def offline(*_args, **_kwargs):
+        raise OSError("synthetic: the delivery registry is offline")
+
+    tid = "adopted-while-unreadable"
+    write_task_result(tmp_path, tid, "running", chat_id=1, task_attempt=2)
+    event = {**_event(tid), "task_attempt": 2, **({"ended_by": registered} if registered else {})}
+    assert td.register_pending_delivery(tmp_path, event)
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(td, "_read_registry", offline)
+        adopted = adopt_registered_answer(tmp_path, _task(tid), tid, attempt=2, cause="worker_crash")
+        assert (adopted["finalization_recovery"]["answer"], adopted["finalization_recovery"].get("ended_by")) == (
+            "unreadable", None)
+        with pytest.raises(TransitionUnreadable):
+            _registered_end(tmp_path, tid, adopted)
+    registry = (tmp_path / "state" / "terminal_deliveries.json").read_bytes()
+    assert _registered_end(tmp_path, tid, adopted) is not named
+    assert (tmp_path / "state" / "terminal_deliveries.json").read_bytes() == registry  # read only
+    assert _registered_end(tmp_path, tid, {**adopted, "finalization_recovery": {
+        **adopted["finalization_recovery"], "answer": "owed"}}) is False  # any other basis carries its own end
+
+
 def test_legacy_receipt_does_not_confirm_the_recovered_final(tmp_path):
     from ouroboros.project_dialogue import outcome_phase
     from ouroboros.terminal_projection import _project_row, current_answer_delivery
