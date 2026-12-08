@@ -659,8 +659,10 @@ def _window(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _origin_intent(template: Dict[str, Any], record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Recover a legacy follow-up only from positive producer workspace/intent facts.
+    """Recover a legacy follow-up only from positive producer workspace/intent facts of its origin's record
+    (``schedule_contract.recorded_resource_intent``, the reading the follow-up writer applies to its living author).
     A Main chat address alone says nothing about its selected resource."""
+    from ouroboros.schedule_contract import recorded_resource_intent
     from ouroboros.task_results import load_task_result
 
     origin = str((record.get("followup_origin") or {}).get("task_id") or
@@ -671,19 +673,8 @@ def _origin_intent(template: Dict[str, Any], record: Dict[str, Any]) -> Optional
         result = load_task_result(_queue().DRIVE_ROOT, origin, strict=True) or {}
     except Exception:
         return None
-    if not result:
-        return None
-    intent = result.get("resource_intent") or (result.get("metadata") or {}).get("resource_intent")
-    if isinstance(intent, dict) and intent.get("kind") in {"system_repo", "explicit_none", "explicit_resource", "room_default"}:
-        return {**copy.deepcopy(intent), "recovered_from": origin}
-    workspace = (result.get("task_contract") or {}).get("workspace") or {}
-    root = str(result.get("workspace_root") or (result.get("metadata") or {}).get("workspace_root")
-               or (workspace.get("root") if workspace.get("mode") == "external" else "") or "")
-    if root:
-        return {"kind": "explicit_resource", "root": root, "recovered_from": origin}
-    if workspace.get("mode") == "system_repo":
-        return {"kind": "system_repo", "recovered_from": origin}
-    return None  # Main addressing and missing workspace never establish resource intent.
+    intent = recorded_resource_intent(result) if result else None
+    return {**intent, "recovered_from": origin} if intent else None
 
 
 _MINTED_FOLLOWUP_ID = re.compile(r"followup-.+-[0-9a-f]{6}")  # the follow-up writer's only id: task id, 6 hex
@@ -745,8 +736,8 @@ def resolve_resource(task: Dict[str, Any], record: Dict[str, Any], *,
     intent = (dict(intent) if isinstance(intent, dict) and intent.get("kind")
               else _origin_intent(template, record) or _owner_door_intent(template, record))
     if intent is None:
-        return ("resource_intent_unknown", "this schedule does not record which folder it runs in; create it "
-                "again, or for a follow-up, ask its task to schedule it again"), None
+        return ("resource_intent_unknown", "this schedule does not record which folder it runs in; delete it, and "
+                "if the work is still wanted schedule it again from the room or folder it belongs to"), None
     meta["resource_intent"] = intent
     kind = str(intent.get("kind") or "")
     from ouroboros.projects_registry import project_admission_view, task_project_membership

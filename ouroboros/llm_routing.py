@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.request_wire_recovery import request_wire_scoped
 from ouroboros.model_wait import dispatch_deadline_remaining_sec
-from ouroboros.opencode_go import is_go_chat_route
+from ouroboros import opencode_go, qwencloud
 from ouroboros.openrouter_attribution import (
     OPENROUTER_APP_HEADERS, is_openrouter_endpoint, is_public_openrouter_api, openrouter_capability_base_url,
     openrouter_connection_base_url,
@@ -46,6 +46,7 @@ from ouroboros.provider_models import (
     resolve_zai_base_url,
     normalize_anthropic_model_id,
     normalize_model_identity,
+    ollama_keep_alive,
     claudexor_route,
     openai_api_surface,
     parse_claudexor_model,
@@ -57,7 +58,6 @@ from ouroboros.config import runtime_setting
 # Asks OpenRouter to report its upstream attempts, so a router's final status
 # cannot hide the cause an upstream returned (the attribution headers stay their own SSOT).
 OPENROUTER_METADATA_HEADERS = {"X-OpenRouter-Metadata": "enabled"}
-
 
 from ouroboros.openrouter_routing import OPENROUTER_PROVIDER_PRESETS as _OR_PROVIDER_PRESETS
 
@@ -316,7 +316,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                    else _ProviderRoutingMixin._qualified_model_name(provider, resolved_model))
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured),
-            "connection": route.connection}
+            "connection": route.connection, **qwencloud.target_profile(provider, get, route.connection)}
     if require_configured and not route.connection:
         require_connection_credential(route, configured, ())
     from ouroboros.provider_models import capability_base_url
@@ -424,7 +424,7 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
             raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free client for this single send")
         if target.get("provider") == "openrouter":
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenRouter")
-        if is_go_chat_route(target.get("provider"), target.get("base_url")):
+        if opencode_go.is_go_chat_route(target.get("provider"), target.get("base_url")):
             # Go requires the conversation headers, so the SDK's ordinary fallback
             # (which may follow redirects) cannot serve this route.
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenCode Go")
@@ -491,7 +491,8 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         }
     if provider == "openai-compatible":
         from ouroboros.llm_ollama_guard import consent_token
-        consent = consent_token(get("continue_unconfirmed", ""))  # the id of the address it covers, never its text
+        chosen = {"continue_unconfirmed": consent_token(get("continue_unconfirmed", "")),  # an address's id, never its text
+                  "ollama_keep_alive": ollama_keep_alive(get("ollama_keep_alive", ""))}  # one of its choices, or none
         if connection:
             api_key, base_url = str(get("api_key", "") or "").strip(), str(get("base_url", "") or "").strip()
             keyless = not api_key
@@ -509,11 +510,10 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # (``llm_ollama.limit_compatible_send``): a redirect is then an error, never a carrier of either elsewhere.
         from ouroboros.server_window import private_host
         attributed = is_openrouter_endpoint(base_url)
-        return {"api_key": api_key, "base_url": base_url, "keyless": keyless,
-                **({"continue_unconfirmed": consent} if consent else {}),
+        return {"api_key": api_key, "base_url": base_url, "keyless": keyless, **{k: v for k, v in chosen.items() if v},
                 "default_headers": dict(OPENROUTER_APP_HEADERS) if attributed else {},
                 **({"follow_redirects": False}
-                   if attributed or private_host(base_url) or is_go_chat_route(provider, base_url) else {}),
+                   if attributed or private_host(base_url) or opencode_go.is_go_chat_route(provider, base_url) else {}),
                 **_DIRECT_LANE}
     return {
         "api_key": get("api_key", ""),
@@ -890,17 +890,19 @@ class _ProviderRoutingMixin:
             kwargs["default_headers"] = headers
         return new_openai_client(target, **kwargs)
 
-    def _get_remote_client(self, target: Dict[str, Any]):
-        base_url = str(target.get("base_url") or "")
-        api_key = str(target.get("api_key") or "")
-        headers = tuple(sorted(
-            (str(k), str(v)) for k, v in dict(target.get("default_headers") or {}).items()
-        ))
+    @staticmethod
+    def _remote_client_key(target: Dict[str, Any]) -> tuple:
+        """What one cached SDK client (sync or async) is built from: a QwenCloud profile row's client (its own class
+        and redirect policy, ``qwencloud``) is never another row's at the same address and key, nor theirs its."""
         from ouroboros.net_transport import extra_ca_bundle
 
-        cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")), single_physical_send_active(),
-                     tuple(sorted((target.get("sdk_account") or {}).items())))
+        headers = tuple(sorted((str(k), str(v)) for k, v in dict(target.get("default_headers") or {}).items()))
+        return (str(target.get("provider") or ""), str(target.get("base_url") or ""), str(target.get("api_key") or ""),
+                headers, extra_ca_bundle(), bool(target.get("keyless")), single_physical_send_active(),
+                tuple(sorted((target.get("sdk_account") or {}).items())), qwencloud.is_qwencloud_target(target))
+
+    def _get_remote_client(self, target: Dict[str, Any]):
+        cache_key = self._remote_client_key(target)
         if cache_key not in self._remote_clients:
             self._remote_clients[cache_key] = self._new_remote_client(target)
         return self._remote_clients[cache_key]
@@ -947,16 +949,8 @@ class _ProviderRoutingMixin:
         return client
 
     def _get_async_remote_client(self, target: Dict[str, Any]):
-        base_url = str(target.get("base_url") or "")
-        api_key = str(target.get("api_key") or "")
-        headers_dict = dict(target.get("default_headers") or {})
-        headers = tuple(sorted((str(k), str(v)) for k, v in headers_dict.items()))
-        from ouroboros.net_transport import extra_ca_bundle
-
-        cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")), single_physical_send_active(),
-                     tuple(sorted((target.get("sdk_account") or {}).items())))
-
+        base_url, api_key = str(target.get("base_url") or ""), str(target.get("api_key") or "")
+        cache_key = self._remote_client_key(target)
         client = self._async_remote_clients.get(cache_key)
         if client is None:
             from ouroboros.net_transport import new_openai_client

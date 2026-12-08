@@ -3,7 +3,7 @@
 The measurement behind it (S18): on a local Qwen 3.5 9B the project-name call spent all 256 tokens reasoning,
 returned no name and held the model's one slot 6.2 s while the person waited. On a model of the person's own (the
 built-in one, or their own llama.cpp, vLLM, SGLang or Ollama server on a private or tailnet address) project naming,
-UI translation, semantic dedup and verdict extraction send effort ``none``; every other route keeps ``low``. The call
+UI translation and verdict extraction send effort ``none``; every other route keeps ``low``. The call
 sites ask for ``SERVICE_EFFORT`` and the client chooses on the route each attempt finally takes (a Light override, a
 retry after a model change). Safety and the memory draft are not changed here.
 
@@ -127,7 +127,7 @@ def test_one_address_is_one_server_and_the_built_in_model_is_its_own():
 
 
 # ---------------------------------------------------------------------------
-# The four service calls ask the service effort; the client chooses it on the route it sends on
+# The three service calls ask the service effort; the client chooses it on the route it sends on
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("kind", ["built-in", "own server", "cloud"])
@@ -148,20 +148,6 @@ def test_ui_translation_asks_the_service_effort(tmp_path, monkeypatch, kind):
     light = _Light('{"greeting": "Привет"}')
     ui_translation._call_light(tmp_path, [{"role": "user", "content": "Translate"}], client=light)
     assert [(call["use_local"], call["reasoning_effort"]) for call in light.calls] == [(use_local, SERVICE_EFFORT)]
-
-
-@pytest.mark.parametrize("kind", ["built-in", "own server", "cloud"])
-def test_semantic_dedup_defaults_to_the_service_effort_and_keeps_an_explicit_one(monkeypatch, kind):
-    import ouroboros.llm as llm_module
-    from ouroboros.semantic_dedup import find_semantic_duplicate_id
-
-    _main_on(monkeypatch, kind)
-    light = _Light('{"duplicate_id": null, "confidence": "high", "reason": "new"}', usage={})
-    monkeypatch.setattr(llm_module, "LLMClient", lambda: light)
-    candidates = [{"id": "obl-1", "text": "the old item"}]
-    find_semantic_duplicate_id("a new item", candidates, subject="items", call_type="dedup")
-    find_semantic_duplicate_id("a new item", candidates, subject="items", call_type="dedup", reasoning_effort="high")
-    assert [call["reasoning_effort"] for call in light.calls] == [SERVICE_EFFORT, "high"]
 
 
 @pytest.mark.parametrize("kind", ["built-in", "own server", "cloud"])

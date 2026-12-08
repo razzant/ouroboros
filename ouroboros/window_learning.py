@@ -50,7 +50,7 @@ class RouteSchemas:
 
 
 def fit_route_schemas(tools, messages, schemas, model, limit, *, loaded, history, refreshed_full=False, selectors=None):
-    from ouroboros.tool_policy import (fit_tool_schemas_to_limit, route_tool_limit_notice,
+    from ouroboros.tool_policy import (fit_tool_schemas_to_limit, omission_rows_in_view, route_tool_limit_notice,
                                        route_tool_omission_purposes, usable_selectors)
 
     fitted, left_out = fit_tool_schemas_to_limit(schemas, limit, keep=loaded, protect=history)
@@ -73,8 +73,8 @@ def fit_route_schemas(tools, messages, schemas, model, limit, *, loaded, history
         if omitted - earlier or any(remembered.get(name) != purpose for name, purpose in current.items()):
             usable = usable_selectors(tools, fitted) if selectors is None else selectors & {
                 row["function"]["name"] for row in fitted}
-            text = route_tool_limit_notice(model, limit, len(schemas), left_out, selectors=usable,
-                                           schemas=schemas, purposes=current)
+            text = route_tool_limit_notice(model, limit, len(schemas), left_out, selectors=usable, schemas=schemas,
+                                           purposes=current, in_view=omission_rows_in_view(left_out, current, messages))
             notice.append({"role": "user", "content": text})
             shown = current
     return RouteSchemas(fitted, notice, (*left_out, *sorted(pending)), shown)

@@ -4,6 +4,7 @@
 // What must never happen by itself is proved in both directions: showing the list reads no status, starts no daemon
 // and calls no provider, while a provider's page observes accounts/quota independently of full discovery and wake.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
@@ -11,6 +12,7 @@ import { accountGroups, destroyHarnessAccounts, familyAction, harnessFamilyMarku
 import { otherKeyRows, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
 import { editorLine, keyHeads, keyPath, keyTitle, parseKeyPath, referencesLine, setKeyEnabled } from '../modules/settings_connections.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { isQwenCloudUrl, qwenCloudDraftProblem } from '../modules/qwencloud_preset.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../modules/settings_provider_cards.js';
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
@@ -1219,17 +1221,70 @@ test('Default and named keys, fresh or saved, start without a consent and say no
     }
 });
 
-test('Remove on the built-in compatible key clears its address, key and consent; a consent the organization\'s checker reads stays', async (t) => {
-    const saved = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' };
-    for (const [checker, cleared] of [[null, Object.keys(saved)], [{ fields: ['OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'] }, Object.keys(saved).slice(0, 2)]]) {
+/** The document of `world` with its built-in compatible key saved, its server's `facts`, and what a managed deployment's checker reads. */
+function builtinCompatible(world, { facts, checker } = {}) {
+    const read = world.state.document;
+    world.state.document = () => {
+        const document = read();
+        Object.assign(document._meta.connections.find((row) => row.id === 'openai-compatible'), { configured: true, source: 'settings', ...(facts ? { unidentified: facts } : {}) });
+        if (checker) document._meta.policy_state = { deployment: { checker } };
+        return document;
+    };
+}
+
+test('how long Ollama keeps the model loaded is asked only of a key whose server is Ollama; the choice is tested as shown, saved and read back', async (t) => {
+    const OLLAMA = { type: 'ollama', version: '0.40.16', observed_at: '2026-11-19T10:00:00Z' };
+    const keep = (world) => world.find('[data-connection-field="ollama_keep_alive"]');
+    const offered = (world) => !keep(world).closest('.form-field').hidden;
+    // The key's own last check found Ollama, or none named a program and Ollama was seen at its address: its requests go
+    // to Ollama's own API or nowhere. Another program's, an unnamed and a public server's go elsewhere.
+    for (const [facts, shown] of [[{ checked: OLLAMA }, true], [{ ollama: OLLAMA }, true], [{ ollama: OLLAMA, checked: { type: 'unknown' } }, true],
+        [{ ollama: OLLAMA, checked: { type: 'llama.cpp' } }, false], [{ checked: { type: 'LM Studio' } }, false], [{ checked: { type: 'unknown' } }, false], [{}, false], [null, false]]) {
+        assert.equal(offered((await compatiblePage(t, { unidentified: facts })).world), shown, JSON.stringify(facts));
+    }
+
+    const { world, press, type } = await compatiblePage(t, { unidentified: { checked: OLLAMA } });
+    const stored = () => world.state.values.OUROBOROS_CONNECTIONS[0].ollama_keep_alive;
+    assert.deepEqual(keep(world).querySelectorAll('option').map((option) => option.getAttribute('value')), ['', '15m', '30m']);
+    assert.equal(keep(world).value, '', 'nothing is chosen for the owner');
+    await type('ollama_keep_alive', '30m');
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: { ollama_keep_alive: '30m' } });
+    assert.equal(stored(), undefined, 'a Test saves nothing of the form');
+    await press('[data-editor-save]');
+    assert.deepEqual([stored(), keep(world).value, offered(world)], ['30m', '30m', true]);
+    await type('ollama_keep_alive', '');
+    await press('[data-editor-save]');
+    assert.deepEqual([stored(), keep(world).value], [undefined, ''], 'given back to the server, and the row keeps no word of it');
+    await type('base_url', 'http://other.lan/v1');
+    assert.equal(offered(world), false, 'what was read at the saved address says nothing of another');
+
+    // A stored word that is none of the options shows as nothing chosen, which is how the send reads it.
+    const other = await compatiblePage(t, { unidentified: { checked: OLLAMA },
+        row: { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab', ollama_keep_alive: '45m' } });
+    assert.equal(keep(other.world).value, '');
+
+    // The built-in key writes its flat setting; one the organization's checker sends through shows it and changes nothing.
+    for (const checker of [null, { connections: ['openai-compatible'], fields: ['OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'] }]) {
+        const builtin = server(t, { values: { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '15m' } });
+        builtinCompatible(builtin, { facts: { checked: OLLAMA }, checker });
+        await builtin.mount(keyPath('openai-compatible'));
+        assert.deepEqual([offered(builtin), keep(builtin).value, Boolean(keep(builtin).disabled)], [true, '15m', Boolean(checker)]);
+        if (checker) continue;
+        keep(builtin).value = '30m';
+        await builtin.container.fire('input', { target: keep(builtin) });
+        await builtin.container.fire('click', { target: builtin.find('[data-editor-save]') });
+        await settle();
+        assert.deepEqual(builtin.posts(), [{ OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '30m' }]);
+    }
+});
+
+test('Remove on the built-in compatible key clears its address, key, loaded time and consent; a consent the organization\'s checker reads stays', async (t) => {
+    const saved = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '30m',
+        OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' };
+    for (const [checker, cleared] of [[null, Object.keys(saved)], [{ fields: ['OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'] }, Object.keys(saved).slice(0, 3)]]) {
         const world = server(t, { values: { ...saved } });
-        const read = world.state.document;
-        world.state.document = () => {  // the built-in key is saved; a managed deployment names what its checker reads
-            const document = read();
-            Object.assign(document._meta.connections.find((row) => row.id === 'openai-compatible'), { configured: true, source: 'settings' });
-            if (checker) document._meta.policy_state = { deployment: { checker } };
-            return document;
-        };
+        builtinCompatible(world, { checker });
         const page = await world.mount(keyPath('openai-compatible'));
         await world.container.fire('click', { target: world.find('[data-editor-remove]') });
         await settle();
@@ -1254,7 +1309,9 @@ test('a key\'s switch whose outcome is unknown is not called saved until a read 
 test('a new key needs its name; saved, it takes a stored name from it and the list says so', async (t) => {
     const world = server(t);
     const page = await world.mount('accounts/key/new');
-    assert.equal(world.find('[data-key-kind]').children.length, PROVIDER_CARDS.length, 'the provider is chosen first');
+    // Every provider kind, and QwenCloud right after OpenAI Compatible, the kind its key is saved as.
+    assert.deepEqual(world.find('[data-key-kind]').children.map((option) => option.attrs.value),
+        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud'] : [])]), 'the provider is chosen first');
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.equal(world.posts().length, 0);
@@ -1271,6 +1328,166 @@ test('a new key needs its name; saved, it takes a stored name from it and the li
     assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openrouter', name: 'night-batch', label: 'Night batch', api_key: 'sk-or-third' });
     assert.deepEqual(world.opened, ['accounts']);
     page.unmount();
+});
+
+test('QwenCloud on Add key fills an unsaved OpenAI Compatible draft, sends nothing until its region address and key are there, and saves one row with its profile', async (t) => {
+    const world = server(t);
+    const before = structuredClone(world.state.values);
+    const page = await world.mount('accounts/key/new');
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
+    const type = async (name, text) => { field(name).value = text; await world.container.fire('input', { target: field(name) }); };
+    Object.assign(world.find('[data-key-kind]'), { value: 'qwencloud' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    assert.equal(world.find('[data-key-kind]').querySelector('[selected]')?.attrs.value, 'qwencloud', 'the choice stays shown');
+    assert.deepEqual([world.find('[data-connection-label]').value, field('base_url').value, field('api_key').value],
+        ['QwenCloud', 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1', ''], 'the draft is filled, the key left to the owner');
+    for (const said of ['cn-beijing', 'us-east-1', 'same region', 'Token Plan', 'QwenCloud regions']) {
+        assert.ok(world.find('[data-qwencloud-note]').textContent.includes(said), said);
+    }
+    // One step about the model, beside Test; the regional note does not repeat it.
+    assert.match(world.container.textContent, /Before Test, save this key and enter its model ID, such as .*for a role in Settings › Models: QwenCloud publishes no model list/);
+    assert.doesNotMatch(world.find('[data-qwencloud-note]').textContent, /model/i);
+    assert.doesNotMatch(world.container.textContent, /OpenCode Go/, 'the generic compatible note gives way to QwenCloud\'s');
+    assert.equal(world.calls.filter((call) => call.method === 'POST').length, 0, 'choosing writes and sends nothing');
+    // No key: neither Test nor Save sends anything; QwenCloud has no keyless use.
+    await press('[data-connection-test]');
+    await press('[data-editor-save]');
+    assert.deepEqual([world.state.askedTests.length, world.posts().length], [0, 0]);
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved\. QwenCloud: enter the API key, created in the same region/);
+    assert.equal(field('api_key').attrs['aria-invalid'], 'true');
+    // A key with an address that is no listed pay-as-you-go region (Token Plan's, a plain HTTP one, another host) is refused too.
+    await type('api_key', 'sk-qwen-synthetic');
+    for (const url of ['https://token-plan.maas.qwencloudapi.com/compatible-mode/v1', 'http://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1',
+        'https://qwen.example/compatible-mode/v1', 'https://eu-central-1.maas.qwencloudapi.com/v1', 'not a url']) {
+        await type('base_url', url);
+        await press('[data-connection-test]');
+        assert.match(world.find('[data-editor-result]').textContent, /^Not tested\. QwenCloud: enter a pay-as-you-go Base URL/, url);
+    }
+    assert.deepEqual([world.state.askedTests.length, world.posts().length], [0, 0]);
+    // Another listed region, typed loosely: its Test goes as a QwenCloud draft, and a refused key gets the region hint.
+    await type('base_url', ' HTTPS://EU-CENTRAL-1.maas.qwencloudapi.com/compatible-mode/v1/ ');
+    world.state.testAnswer = () => ({ ok: false, error: 'Invalid key' });
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests, [{ provider_id: 'openai-compatible', connection: 'qwencloud',
+        overrides: { base_url: 'HTTPS://EU-CENTRAL-1.maas.qwencloudapi.com/compatible-mode/v1/', api_key: 'sk-qwen-synthetic', profile: 'qwencloud' } }]);
+    assert.equal(world.find('[data-editor-result]').textContent,
+        'Not ready — Invalid key. A QwenCloud key works only in the region it was created in: check that the Base URL names that region.');
+    await press('[data-editor-save]');
+    assert.deepEqual(world.posts().map(Object.keys), [['OUROBOROS_CONNECTIONS', 'if_unchanged']], 'one write of the list, nothing else');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS, [...before.OUROBOROS_CONNECTIONS, { kind: 'openai-compatible', name: 'qwencloud',
+        label: 'QwenCloud', base_url: 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1', api_key: 'sk-qwen-synthetic', profile: 'qwencloud' }],
+    'one row added, at its endpoint\'s one spelling (the server\'s canonical_row); the existing ones as they were');
+    const { OUROBOROS_CONNECTIONS: _rows, ...rest } = world.state.values;
+    const { OUROBOROS_CONNECTIONS: _old, ...restBefore } = before;
+    assert.deepEqual(rest, restBefore, 'no default, flat key or role changes');
+    assert.deepEqual(world.opened, ['accounts']);
+    page.unmount();
+    // The saved key's own page keeps QwenCloud's words because of its profile.
+    const saved = await world.mount(keyPath('openai-compatible', 'qwencloud'));
+    assert.equal(world.find('[data-key-kind]'), null);
+    assert.match(world.find('[data-qwencloud-note]').textContent, /same region/);
+    saved.unmount();
+    // A plain compatible key, a local keyless server included, is no QwenCloud: no profile, no QwenCloud check or words.
+    const local = await world.mount('accounts/key/new');
+    Object.assign(world.find('[data-key-kind]'), { value: 'openai-compatible' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    world.find('[data-connection-label]').value = 'Lab';
+    await type('base_url', 'http://127.0.0.1:8080/v1');
+    world.state.testAnswer = () => ({ ok: false, error: 'Invalid key' });
+    await press('[data-connection-test]');
+    assert.equal(world.find('[data-editor-result]').textContent, 'Not ready — Invalid key');
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await press('[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://127.0.0.1:8080/v1' });
+    local.unmount();
+    // QwenCloud's address typed into a plain compatible key marks nothing: it saves as typed, with no key, as before.
+    const typedHere = await world.mount('accounts/key/new');
+    Object.assign(world.find('[data-key-kind]'), { value: 'openai-compatible' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    world.find('[data-connection-label]').value = 'Typed';
+    await type('base_url', 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1');
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await press('[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1),
+        { kind: 'openai-compatible', name: 'typed', label: 'Typed', base_url: 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1' });
+    typedHere.unmount();
+});
+
+test('the page knows QwenCloud by the one exact spelling set the server does (fixtures/qwencloud_urls.json)', () => {
+    const cases = JSON.parse(readFileSync(new URL('./fixtures/qwencloud_urls.json', import.meta.url), 'utf8'));
+    assert.deepEqual(cases.accepted.filter((url) => !isQwenCloudUrl(url)), []);
+    assert.deepEqual(cases.rejected.filter((url) => isQwenCloudUrl(url)), []);
+    // A key without the profile is never held as QwenCloud's, whatever its address: it moves with its kept key.
+    for (const url of [...cases.accepted, ...cases.rejected]) {
+        assert.equal(qwenCloudDraftProblem({ kept: true, before: 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1', after: url }), null, url);
+    }
+    // One endpoint identity on both sides (qwencloud.qwencloud_key_moves): a QwenCloud key's kept key stays at its endpoint.
+    for (const [before, after, moves] of cases.key_moves) {
+        const apiKey = 'sk-q...saved';  // the masked stored key the field shows
+        assert.equal(qwenCloudDraftProblem({ profile: true, kept: true, before, after, apiKey }) !== null, moves, `${before} -> ${after}`);
+        assert.equal(qwenCloudDraftProblem({ profile: true, kept: false, before, after, apiKey: 'sk-qwen-typed' }), null, 'a fresh key goes where it is typed');
+    }
+});
+
+test('a saved QwenCloud key moves to another address only with its key typed again; a key without the profile moves as before', async (t) => {
+    const singapore = 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1';
+    const frankfurt = 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1';
+    const rows = [{ kind: 'openai-compatible', name: 'qwencloud', label: 'QwenCloud', base_url: singapore, api_key: 'sk-qwen-saved', profile: 'qwencloud' },
+        { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://127.0.0.1:8080/v1' },
+        { kind: 'openai-compatible', name: 'manual', label: 'Manual', base_url: singapore, api_key: 'sk-manual-saved' }];
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: rows } });
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
+    const type = async (name, text) => { field(name).value = text; await world.container.fire('input', { target: field(name) }); };
+    const page = await world.mount(keyPath('openai-compatible', 'qwencloud'));
+    // Another region with the saved key kept: the kept key would follow the address on Save, so nothing goes.
+    await type('base_url', frankfurt);
+    await press('[data-editor-save]');
+    assert.equal(world.posts().length, 0);
+    assert.equal(world.find('[data-editor-result]').textContent,
+        'Not saved. QwenCloud: a key works only in the region it was created in. Enter the key for the new Base URL.');
+    assert.equal(field('api_key').attrs['aria-invalid'], 'true');
+    await press('[data-connection-test]');
+    assert.deepEqual([world.state.askedTests.length, world.posts().length], [0, 0], 'Test of the moved draft is held as well');
+    // Another host is no address a QwenCloud key may have.
+    await type('base_url', 'https://elsewhere.example/v1');
+    await press('[data-editor-save]');
+    assert.equal(world.posts().length, 0);
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved\. QwenCloud: enter a pay-as-you-go Base URL/);
+    // The address as saved, or the new region with its own key typed: Save goes.
+    await type('base_url', frankfurt);
+    await type('api_key', 'sk-qwen-frankfurt');
+    await press('[data-editor-save]');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS, [{ ...rows[0], base_url: frankfurt, api_key: 'sk-qwen-frankfurt' }, rows[1], rows[2]]);
+    page.unmount();
+    // Without a chosen model the server sends nothing and says what to choose (gateway QWENCLOUD_NO_MODEL); no hint is added.
+    const again = await world.mount(keyPath('openai-compatible', 'qwencloud'));
+    const unchosen = 'No model chosen: QwenCloud publishes no model list. In Models, choose this key and enter a model ID such as qwen3.8-flash, then Test again';
+    world.state.testAnswer = () => ({ ok: false, error: unchosen });
+    await press('[data-connection-test]');
+    assert.equal(world.find('[data-editor-result]').textContent, `Not ready — ${unchosen}`);
+    again.unmount();
+    // Token Plan's host is another product: a key there is a plain compatible key, moving freely, with no QwenCloud words.
+    const plan = await world.mount(keyPath('openai-compatible', 'lab'));
+    await type('base_url', 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1');
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await press('[data-editor-save]');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').base_url, 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1');
+    plan.unmount();
+    // A key typed at QwenCloud's address without the profile moves with its kept key and says nothing of QwenCloud.
+    const manual = await world.mount(keyPath('openai-compatible', 'manual'));
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await type('base_url', frankfurt);
+    await press('[data-editor-save]');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS.at(-1), { ...rows[2], base_url: frankfurt });
+    manual.unmount();
+    // A key saved without one (a local server) changes its address as it always did.
+    const lab = await world.mount(keyPath('openai-compatible', 'lab'));
+    await type('base_url', 'http://127.0.0.1:9090/v1');
+    await press('[data-editor-save]');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab'), { ...rows[1], base_url: 'http://127.0.0.1:9090/v1' });
+    lab.unmount();
 });
 
 test('a stored key\'s row says only whether a value is saved: no echo, no "was", no Undo; Remove asks first', async (t) => {

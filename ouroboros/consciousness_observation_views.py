@@ -7,31 +7,49 @@ import re
 from collections import Counter
 
 from ouroboros.chat_chain import context_address
-
+from ouroboros.task_carrier import ADMITTED_OPENING_REF
 
 INTERRUPTED_PROJECT_TURN = "interrupted_project_turn"
+INTERRUPTED_MAIN_TURN = "interrupted_main_turn"
+# The one-time interruption kinds every wake form keeps whole: each one's heading and the start of each of its lines.
+INTERRUPTION_KINDS = ((INTERRUPTED_PROJECT_TURN, "Project work from conversations that ended technically",
+                       "- Interrupted project work "),
+                      (INTERRUPTED_MAIN_TURN, "My human's Main turns that ended technically", "- Interrupted Main turn "))
 
 
 def _record(value):
     return value if isinstance(value, dict) else {}
 
 
-class ProjectMoveUnreadable(Exception):
-    """A conversation root ended technically, but its project binding could not be read: a move is unknown."""
+class TransitionUnreadable(Exception):
+    """A conversation root ended technically, but a fact deciding its line cannot be read now (``fact``: its project
+    binding, whether a move took it; its opening row or the reservations deciding that row's rooms): unknown, never
+    absent, so the accepting wake asks that one transition again (``consciousness_wake.observe_wake``); no task is
+    retried."""
+
+    def __init__(self, fact, cause):
+        super().__init__(cause)
+        self.fact = fact
 
 
 def _technical_cause(result):
     """A recorded technical end, not an intentional finish or another actor's cancel. A completed row can still
-    end on an execution-limit rail or on a hard limit with an extracted best-effort answer."""
+    end on an execution-limit rail or on a hard limit with an extracted best-effort answer. An end my human's Stop or
+    Wrap up or a required extension's hold decided (``task_finalization.ended_by``: before the body, on a provider
+    wait their accepted Wrap up ended, or as an adopted answer's registration recorded it) is their decision or a
+    hold, whatever execution axis it carries."""
     from ouroboros.outcomes import (EXECUTION_BEST_EFFORT, EXECUTION_INFRA_FAILED,
                                     WARN_DELEGATED_CUSTODY_UNRECONCILED, normalize_outcome_axes, recorded_cause)
     from ouroboros.owner_continue import (EXECUTION_LIMIT_RAILS, HARD_LIMIT_REASON_CODES, TECHNICAL_CANCEL_SOURCES,
                                           TECHNICAL_REASON_CODES)
+    from ouroboros.task_finalization import ended_by
 
     origin = _record(result.get("cancel_origin"))
     source, shutdown = str(origin.get("source") or ""), origin.get("reason") == "server_shutdown"
     if source or shutdown:  # a cancel's cause is its origin: my human's or a peer's stop is no technical end
         return (source or "server_shutdown") if source in TECHNICAL_CANCEL_SOURCES or (shutdown and not source) else ""
+    if ended_by(result):
+        return ""
     reason = recorded_cause(result)
     typed = _record(_record(result.get("outcome_axes")).get("execution"))
     if result.get("status") == "completed":
@@ -42,21 +60,17 @@ def _technical_cause(result):
         return reason
     if _record(normalize_outcome_axes(result).get("execution")).get("status") == EXECUTION_INFRA_FAILED:
         code = str(typed.get("reason_code") or "")
+        if code and _record(_record(result.get("outcome_axes")).get("review")).get("trigger") == "before_task_start":
+            return code  # a pre-start control's typed cause: the host's ceiling or deadline names itself
         return reason or (code if code != WARN_DELEGATED_CUSTODY_UNRECONCILED else "") or "cause not recorded"
     return ""
 
 
-def interrupted_project_turn(root, task_id, result, projects, when):
-    """The technical end of a conversation's root, my human's turn or a Presence one (a place focus is one), that a
-    recorded move took into a project: its binding's ``placement_admission`` for that same project
-    (``project_placement``), which a room's own admission bind never writes. The placement decides, whatever carried
-    the attempt; never an own-clock wake, a live call or an unmoved turn. Raises ``ProjectMoveUnreadable`` only for
-    such an end whose binding cannot be read."""
+def _ended_root(result, task_id):
+    """The technical end (``_technical_cause``) of a conversation's own root, my human's turn or a Presence one (a place
+    focus is one); ``""`` for an own-clock wake, a child, a live call or any other end."""
     from ouroboros.consciousness_authority import is_own_clock_wake
-    from ouroboros.consciousness_standing import continue_offer_words
     from ouroboros.dialogue_provenance import is_presence_task
-    from ouroboros.owner_continue import offer_view
-    from ouroboros.projects_registry import project_binding_for_task, task_presentation_name
     from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, carrier_executor, conversation_origin
 
     meta = _record(result.get("metadata"))
@@ -68,42 +82,222 @@ def interrupted_project_turn(root, task_id, result, projects, when):
     if (result.get("parent_task_id") or str(result.get("root_task_id") or task_id) != task_id
             or meta.get("execution_transport") is not None or carrier_executor(result) == EXECUTOR_INLINE_CALL):
         return ""
-    cause = _technical_cause(result)
-    if not cause:
-        return ""
+    return _technical_cause(result)
+
+
+def _registered_end(root, task_id, result, registry=None):
+    """An answer adopted while the delivery registry itself was unreadable (``finalization_recovery.answer``
+    ``unreadable``) recorded no decided end: this attempt's own registration, in the wake's one read of the registry
+    (``registry``, a ``RegistryRead``), says whether my human's Stop or Wrap up or a hold ended it
+    (``terminal_outbox.registered_answer``, exact attempt only). Still unreadable is a gap the wake asks again;
+    nothing is bound, resent or continued."""
+    recovery = _record(result.get("finalization_recovery"))
+    if recovery.get("answer") != "unreadable" or recovery.get("ended_by") or type(recovery.get("attempt")) is not int:
+        return False
+    from ouroboros.terminal_outbox import registered_answer
+
     try:
-        binding = project_binding_for_task(root, task_id, strict=True) or {}
+        answer = registered_answer(root, task_id, attempt=recovery["attempt"], registry=registry or RegistryRead(root))
+    except Exception as exc:
+        raise TransitionUnreadable("delivery registry", type(exc).__name__) from exc
+    if answer.get("basis") == "unreadable":
+        raise TransitionUnreadable("delivery registry", "unreadable")
+    return bool(answer.get("ended_by"))
+
+
+def _binding(root, task_id):
+    from ouroboros.projects_registry import project_binding_for_task
+
+    try:
+        return project_binding_for_task(root, task_id, strict=True) or {}
     except Exception as exc:  # unreadable is not evidence either way: the caller names the gap and asks again
-        raise ProjectMoveUnreadable(type(exc).__name__) from exc
+        raise TransitionUnreadable("project binding", type(exc).__name__) from exc
+
+
+def _turn_facts(result, task_id):
+    """The work's name, JSON-quoted so it cannot break the host's one line, its Continue offer as the card offers it
+    (``offer_view``) and its author's already-saved summary."""
+    from ouroboros.consciousness_standing import continue_offer_words
+    from ouroboros.owner_continue import offer_view
+    from ouroboros.projects_registry import task_presentation_name
+
+    continuing = continue_offer_words(offer_view({**result, "metadata": _record(result.get("metadata"))}, task_id) or {})
+    title = json.dumps(str(task_presentation_name(result, fallback="name not recorded")), ensure_ascii=False)
+    summary = result.get("wake_summary")
+    authored = f"author's summary {json.dumps(summary, ensure_ascii=False)}; " if isinstance(summary, str) and summary else ""
+    return title, continuing, authored
+
+
+def interrupted_turn(root, task_id, result, projects, when, room_rule=None, registry=None):
+    """``(kind, line)`` for a conversation root's technical end, ``("", "")`` for anything else: its cause, judged once
+    on the observed turn (``_observed_turn`` only adds a direct turn's own facts), and its project binding, read once,
+    decide for both moved Project work (``interrupted_project_turn``) and my human's unmoved Main turn
+    (``interrupted_main_turn``), so a move between two reads never loses both lines; ``room_rule`` and ``registry``
+    are the wake's one ``RoomRuleRead`` and ``RegistryRead``. Raises ``TransitionUnreadable`` when a fact deciding the
+    line cannot be read now."""
+    if not (cause := _ended_root(_observed_turn(result), task_id)) or _registered_end(root, task_id, result, registry):
+        return "", ""
+    binding = _binding(root, task_id)
+    if line := interrupted_project_turn(root, task_id, result, projects, when, binding, cause):
+        return INTERRUPTED_PROJECT_TURN, line
+    if line := interrupted_main_turn(root, task_id, result, when, binding, cause, room_rule):
+        return INTERRUPTED_MAIN_TURN, line
+    return "", ""
+
+
+def interrupted_project_turn(root, task_id, result, projects, when, binding, cause):
+    """The technical end (``cause``) of a conversation's root that a recorded move took into a project: its
+    ``binding``'s ``placement_admission`` for that same project (``project_placement``), which a room's own admission
+    bind never writes. The placement decides, whatever carried the attempt; never an unmoved turn."""
     project, placement = binding.get("project_id"), _record(binding.get("placement_admission"))
     if not project or binding.get("origin_bound") or placement.get("project_id") != project:
         return ""
 
-    continuing = continue_offer_words(offer_view({**result, "metadata": meta}, task_id) or {})
+    title, continuing, authored = _turn_facts(result, task_id)
     place = _place_reply(root, result, task_id)
-    title = task_presentation_name(result, fallback="name not recorded")
-    # JSON quoting retains the title and project without letting either break the host's one line.
-    title, name = (json.dumps(str(text), ensure_ascii=False) for text in (title, projects.get(project, project)))
-    summary = result.get("wake_summary")
-    authored = f"author's summary {json.dumps(summary, ensure_ascii=False)}; " if isinstance(summary, str) and summary else ""
+    name = json.dumps(str(projects.get(project, project)), ensure_ascii=False)
     destination = binding.get("project_chat_id")
     admitted = _record(placement.get("project")).get("chat_id")
-    delivery = _answer_delivery(root, result, destination if admitted is None or admitted == destination else None)
+    # Never the task's original chat for a missing or damaged project address: only a project room is this answer's.
+    room = destination if type(destination) is int and destination > 1 and admitted in (None, destination) else None
+    delivery = _answer_delivery(root, result, room)
     return (f"- Interrupted project work {title} ({task_id}) in {name}, {when}: {cause}; "
             f"project room answer {delivery}; {place + '; ' if place else ''}{continuing}; "
             f"{authored}get_task_result(task_id={task_id!r})")
 
 
+def _observed_turn(result):
+    """The turn as its record states it, or, for a direct turn whose worker never recorded its room (no direct-turn
+    flag, or the flag with no chat: a refusal before its running row), the direct turn, room and opening identity its
+    admitting owner row gives (``ADMITTED_OPENING_REF``); this view is never stored."""
+    opening, flag = result.get(ADMITTED_OPENING_REF), result.get("_is_direct_chat")
+    if flag is not None and (flag is not True or result.get("chat_id") is not None) or not isinstance(opening, dict) \
+            or not opening:
+        return result
+    chat = result.get("chat_id")
+    return {**result, "_is_direct_chat": True, "chat_id": opening.get("chat_id") if chat is None else chat,
+            "origin_message_ref": result.get("origin_message_ref") or opening}
+
+
+def interrupted_main_turn(root, task_id, result, when, binding, cause, room_rule=None):
+    """The technical end (``cause``) of my human's own turn, never moved or bound to a project (``binding``): one
+    the owner door admitted (``run_origin``'s ``owner_ingress`` from the turn's own source, at its top level or in its
+    metadata, or its admitting row's ref ``_observed_turn`` reads: typed words, a late card answer or a card press
+    alike; never an agent's note, nor work its metadata names another's) in Main's own chat, or elsewhere only when the
+    row that opened it reads in Main by the room rule (``_opening_row``), as a Telegram bridge's owner rows and the host's
+    copies of late answers and presses there do, unless the host gave that row's turn a Project. Beside its answer's
+    delivery to that chat and its Continue offer, that row's exact reader and Main's onward one: a recorded end to
+    read, never a retry, a start, a notice, a request or authority to resume; whether anything remains is the reader's
+    judgment, even after a delivered final, whose recorded facts prove its send, never that the work was complete."""
+    from ouroboros.consciousness_authority import WORK_KIND_OWNER, work_kind
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.dialogue_provenance import run_origin
+    from ouroboros.project_dialogue import owner_message_ref_is_valid
+
+    turn = _observed_turn(result)
+    chat, meta = turn.get("chat_id"), _record(turn.get("metadata"))
+    ref = turn.get("origin_message_ref") or meta.get("origin_message_ref")  # as Continue reads it
+    ref = ref if owner_message_ref_is_valid(ref) and ref["chat_id"] == chat else None
+    if (not turn.get("_is_direct_chat") or type(chat) is not int or chat < 1 or binding.get("project_id")
+            or not run_origin(turn)["owner_ingress"] or (meta and work_kind(meta) != WORK_KIND_OWNER)
+            or (chat != WEB_UI_CHAT_ID and ref is None)):
+        return ""
+    address, shown = _opening_row(root, ref, room_rule or RoomRuleRead(root)) if ref else (None, False)
+    if chat != WEB_UI_CHAT_ID and not shown:
+        return ""  # outside Main's own chat, a turn is Main's only as its opening row reads there
+    if shown:
+        opening = (f"my human's opening row {address}: memory_read(rows=true, room_id='1', from={address!r}, "
+                   f"to={address!r}) reads that row; from={address!r} alone reads Main on from it, every turn's rows")
+    else:
+        opening = "opening row unavailable ({})".format("no complete Main identity recorded" if ref is None else
+                                                        "no single stored row has its identity" if address is None
+                                                        else "its row does not read in Main")
+    title, continuing, authored = _turn_facts(result, task_id)
+    return (f"- Interrupted Main turn {title} ({task_id}), {when}: {cause}, as recorded, neither a request nor "
+            f"authority to resume; Main answer {_answer_delivery(root, result, chat)}; {continuing}; {authored}"
+            f"{opening}; get_task_result(task_id={task_id!r})")
+
+
+class _WakeRead:
+    """One strict read a wake makes at its first row needing it, then shares with every other: never earlier, never
+    kept past the wake. A failed read stays this wake's answer for every row needing it, each of whose transitions the
+    next wake asks again."""
+
+    def __init__(self, root):
+        self.root, self._read = root, None
+
+    def __call__(self):
+        if self._read is None:
+            try:
+                self._read = self._load()
+            except Exception as exc:
+                self._read = exc
+        if isinstance(self._read, Exception):
+            raise self._read
+        return self._read
+
+
+class RoomRuleRead(_WakeRead):
+    """What the room rule decides opening rows by (``_opening_row``): the reservations
+    (``project_admission.reserved_rooms``) and one strict resolver over them."""
+
+    def _load(self):
+        from ouroboros.project_admission import reserved_rooms
+        from ouroboros.projects_registry import RoomResolver
+
+        reserved = reserved_rooms(self.root)
+        return ({room["chat_id"] for room in reserved},
+                RoomResolver(self.root, strict=True, reserved={room["id"]: room for room in reserved}))
+
+
+class RegistryRead(_WakeRead):
+    """The terminal delivery registry's document (``terminal_delivery.terminal_answer_receipts``), for the adopted
+    answers whose own registry read failed (``_registered_end``): read only, no binding, send or search."""
+
+    def _load(self):
+        from supervisor.terminal_delivery import _read_registry
+
+        return _read_registry(self.root)
+
+
+def _opening_row(root, ref, room_rule):
+    """``(address, shown)``: the content address of the stored row that opened my human's turn, found by the turn's
+    recorded identity alone (``ref``) through the indexed owner-source reader
+    (``project_dialogue.resolve_owner_message_source``), and whether the room rule Main's reader
+    ``memory_read(rows=true, room_id='1')`` admits by (``room_membership.row_rooms``, under ``room_rule``) puts that one
+    row in Main: the line names exactly the read it gives. A bundled bridge's Reply the host gave a Project
+    (``telegram_room_chat_id``) reads in Main too, but opened that Project's turn (``server_owner_routing``): never
+    Main's. ``(None, False)`` when no single stored inbound row has that identity. Raises ``TransitionUnreadable``
+    while the history, still importing included, or the reservations and bindings deciding the row's rooms cannot be
+    read (a registry lost beside its surviving evidence is one): unknown, never Main or absent."""
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.project_dialogue import resolve_owner_message_source
+    from ouroboros.room_membership import row_rooms
+
+    try:
+        row = resolve_owner_message_source(root, ref)
+        if row is None or row.get("direction") != "in":
+            return None, False
+        address, room = row_address(row), _record(row.get("reply_to")).get("telegram_room_chat_id")
+        if type(room) is int and room > 0:
+            return format_address(address), False
+        projects, rooms = room_rule()
+        return format_address(address), WEB_UI_CHAT_ID in row_rooms(address["chat_id"], row, projects, rooms)
+    except Exception as exc:
+        raise TransitionUnreadable("opening row", type(exc).__name__) from exc
+
+
 def _answer_delivery(root, result, destination):
-    """The final answer at its local destination, the project room the move bound (``current_answer_delivery``).
+    """The final answer at its local destination, the project room a move bound or Main (``current_answer_delivery``).
     Stop/host notices and generic tool effects are not this answer; given-up automatic attempts prove no absence."""
     from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL
     from ouroboros.terminal_projection import current_answer_delivery
 
     # Recovery preserves the producer stamp. A host salvage can have a delivered `final:` receipt too,
-    # but that is a System notice. Never substitute the task's original chat for a missing project address.
+    # but that is a System notice.
     words = result.get("result")
-    if (type(destination) is not int or destination <= 1 or result.get("wake_silent")
+    if (type(destination) is not int or destination < 1 or result.get("wake_silent")
             or result.get("terminal_origin") != TERMINAL_ORIGIN_MODEL_FINAL or not isinstance(words, str) or not words):
         return "unknown"
     # The projection also understands cancellation notices, which are not model answers.
