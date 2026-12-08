@@ -390,34 +390,33 @@ def _ledger(root: pathlib.Path, task_id: str) -> pathlib.Path:
 
 
 def retired_lines(root: pathlib.Path, task_id: str, *, strict: bool = False) -> list:
-    """The task's record lines, oldest first (torn UTF-8/JSON lines are skipped; non-object lines or
-    unreadable/symlink ledgers raise when ``strict=True``)."""
+    """The task's record lines, oldest first; none when there is no readable file.
+
+    A torn (non-UTF-8) line, a line that is not JSON, and a JSON value that is not an object with a ``name``
+    are skipped with a log line: a malformed line never fails the reader and never counts as a retirement.
+    ``strict`` is accepted for an existing caller and changes nothing.
+    """
     lines = []
     ledger = _ledger(pathlib.Path(root), task_id)
     try:
-        if strict:
-            from ouroboros.task_source_store import _is_link_or_junction
-
-            if _is_link_or_junction(ledger):
-                raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
         raw_bytes = ledger.read_bytes()
-    except FileNotFoundError:
-        return lines
     except (OSError, ValueError):
-        if strict:
-            raise
         return lines
+    skipped = 0
     for raw_b in raw_bytes.splitlines():
         if not raw_b.strip():
             continue
         try:
             line = json.loads(raw_b.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            skipped += 1
             continue
         if isinstance(line, dict) and line.get("name"):
             lines.append(line)
-        elif strict:
-            raise ValueError(f"invalid retired_copies ledger entry in {ledger}")
+        else:
+            skipped += 1
+    if skipped:
+        log.warning("Skipped %d malformed line(s) in %s", skipped, ledger)
     return lines
 
 

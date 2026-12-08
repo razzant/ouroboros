@@ -365,7 +365,10 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
         raise _ListingFailure(f"Path escapes root: {rel}") from None
     from ouroboros.task_source_views import virtual_entries_at
     if not work_domain.is_dir(target):  # allow listing virtual sources.sqlite / packed checkpoint handles
-        virtual = () if work or work_domain.exists(target) else virtual_entries_at(target)
+        try:
+            virtual = () if work or work_domain.exists(target) else virtual_entries_at(target)
+        except (OSError, ValueError) as exc:  # the source container could not be enumerated: say so, never "not found"
+            raise _ListingFailure(f"Source container entries unavailable for {rel}: {exc}") from exc
         if virtual:
             prefix = safe_relpath(rel).strip("/")
             head = "" if prefix in ("", ".") else f"{prefix}/"
@@ -376,9 +379,16 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {rel}")
     items = []
     kinds = dict(work_domain.entries(target)) if work else {}  # a work folder has no packed handles to read
+    # A hard iterdir/permission/race failure PROPAGATES: _list_files renders it
+    # as a first-class "⚠️ LIST_FILES_ERROR" tool error, never an ok-shaped JSON
+    # listing carrying an error string inside (v6.54.3, review round 3).
     entries = [target / name for name in kinds] if work else list(target.iterdir())  # packed/container handles beside loose
     present = {entry.name for entry in entries}
-    v_entries = () if work else virtual_entries_at(target)
+    v_gap = ""
+    try:
+        v_entries = () if work else virtual_entries_at(target)
+    except (OSError, ValueError) as exc:  # loose entries still list; the unread container is a named gap
+        v_entries, v_gap = (), f"...(source container entries unavailable: {exc})"
     v_dirs = {name for name, is_dir in v_entries if is_dir and name not in present}
     entries += [target / name for name, _is_dir in v_entries if name not in present]
     for entry in sorted(entries):
@@ -387,6 +397,8 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
             break
         is_d = kinds.get(entry.name) == "dir" if work else (entry.name in v_dirs or entry.is_dir())
         items.append(entry.relative_to(root).as_posix() + ("/" if is_d else ""))
+    if v_gap:
+        items.append(v_gap)
     return items
 
 
@@ -455,40 +467,51 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     if not work_domain.is_dir(target) and not (not work and tree_virtual_dir_entries(target)):
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {shown(target)}")
     hidden_by_policy = _runtime_data_read_check(ctx, listing=True, root=binding.root)
-    gaps, entries, (scanned, hidden, stop, cut, queue, folder) = {kind: [] for kind in _TREE_GAP_HINTS}, [], (0, 0, "", False, deque([(target, 1)]), target)
+    gaps: Dict[str, List[str]] = {kind: [] for kind in _TREE_GAP_HINTS}
+    entries: List[str] = []
+    scanned, hidden, stop, cut, queue, folder = 0, 0, "", False, deque([(target, 1)]), target
     while queue and not stop:
         if scanned >= max_scan:
-            stop = "scan_cap"
+            stop = "scan_cap"  # the queued directories stay unopened
             break
         folder, level = queue.popleft()
+        # Recheck queued paths after earlier iterations; directory snapshots are not atomic.
         if folder != target and not work and (folder.is_symlink() or not folder.resolve().is_relative_to(target.resolve())):
-            gaps["symlink_not_followed"].append(shown(folder)); continue
-        batch, kinds = [], {}
+            gaps["symlink_not_followed"].append(shown(folder))
+            continue
+        batch: List[pathlib.Path] = []
+        kinds: Dict[pathlib.Path, str] = {}
         try:
             with (contextlib.nullcontext(work_domain.entries(folder)) if work else os.scandir(folder)) as stream:
                 for item in stream:
                     if scanned + len(batch) >= max_scan:
-                        cut = True; break
-                    p = folder / item[0] if work else pathlib.Path(item.path)
-                    batch.append(p); kinds[p] = item[1] if work else ""
+                        cut = True  # the one look-ahead entry: the directory goes on; it is not examined
+                        break
+                    batch.append(folder / item[0] if work else pathlib.Path(item.path))
+                    kinds[batch[-1]] = item[1] if work else ""
         except FileNotFoundError:
             if not work:
                 cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
             if not batch:
-                if folder == target: raise
+                if folder == target:
+                    raise
                 continue
         except OSError as exc:
-            if folder == target: raise
-            gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})"); continue
+            if folder == target:
+                raise  # the requested directory itself: the first-class LIST_FILES_ERROR
+            gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
+            continue
         else:
-            if not work and not cut: cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+            if not work and not cut:
+                cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
         checkpoint = _checkpoint_path(folder)
         if checkpoint and len(checkpoint[2]) == 2:
             gaps["packed_index_not_scanned"].append(shown(folder))
         scanned += len(batch)
         for child in sorted(batch):
             if hidden_by_policy(child) or (user_files and user_files_path_block_reason(ctx, child, operation="list")):
-                hidden += 1; continue
+                hidden += 1
+                continue
             rel, link = shown(child), (kinds[child] == "link") if work else child.is_symlink()
             is_dir = not link and (kinds.get(child) == "dir" if work or kinds.get(child) in ("dir", "file") else child.is_dir())
             gap = ("symlink_not_followed" if link else "" if not is_dir else "depth_limit" if level >= depth
@@ -501,7 +524,8 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
             if (include and is_dir) or not matches_include(child.name, include):
                 continue
             if len(entries) >= max_entries:
-                stop = "entry_cap"; break
+                stop = "entry_cap"
+                break
             entries.append(rel + ("/" if is_dir else ""))
         stop = stop or ("scan_cap" if cut else "")
     rows: List[Dict[str, Any]] = [{"kind": stop, "detail": (
@@ -511,8 +535,10 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     rows += [{"kind": kind, "count": len(names), "paths": names[:_TREE_GAP_NAMES], "paths_omitted": max(0, len(names) - _TREE_GAP_NAMES), "detail": _TREE_GAP_HINTS[kind]}
              for kind, names in gaps.items() if names]
     rows += [{"kind": "policy_hidden", "count": hidden, "detail": "entries the list policy omits"}] if hidden else []
+    complete = not rows
     return json.dumps({"path": f"{binding.root}:{shown(target)}", "depth": depth, **({"include": include} if include else {}),
-                       "scanned": scanned, "max_scan": max_scan, "complete": not rows, "order": _TREE_ORDER, "entries": entries, "gaps": rows}, ensure_ascii=False, indent=2)
+                       "scanned": scanned, "max_scan": max_scan, "complete": complete, "order": _TREE_ORDER,
+                       "entries": entries, "gaps": rows}, ensure_ascii=False, indent=2)
 
 
 _MEMORY_AT_DRIVE_MEMORY = frozenset({
@@ -988,11 +1014,22 @@ def _list_files(
         items = _list_dir(binding.base_path, rel, max_entries)
         return json.dumps(items, ensure_ascii=False, indent=2)
     except _ListingMiss as exc:
-        # A miss is discovery, not a failed tool (matches DATA_NOT_YET_CREATED below).
-        return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=f"⚠️ LIST_FILES_NOT_FOUND: {exc}"))
+        # A miss is discovery, not a failed tool: the same warning severity the
+        # absent-memory-file read already uses (DATA_NOT_YET_CREATED below).
+        return _publish_tool_result(ctx, ToolResult(
+            status="ok", code="LEGACY_WARNING", text=f"⚠️ LIST_FILES_NOT_FOUND: {exc}",
+        ))
     except _ListingFailure as exc:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR: {exc}"))
+        return _publish_tool_result(ctx, ToolResult(
+            status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR: {exc}",
+        ))
     except UserFilesPathBlockedError as exc:
-        return _publish_tool_result(ctx, ToolResult(status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"))
+        # Typed POLICY refusal (see _read_file): policy denial, not tool_failure.
+        return _publish_tool_result(ctx, ToolResult(
+            status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"))
     except Exception as exc:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR ({type(exc).__name__}): {exc}"))
+        # A hard failure is a first-class tool error, never a JSON "listing" that
+        # reads as success with an error string inside (v6.54.3: that shape
+        # silently poisoned reasoning in 63% of TB2.1 trials).
+        return _publish_tool_result(ctx, ToolResult(
+            status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR ({type(exc).__name__}): {exc}"))

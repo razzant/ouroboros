@@ -232,26 +232,6 @@ def test_trusted_placement_selection_cannot_reopen_swapped_pack_directory(tmp_pa
     assert selected == [pack]
 
 
-def test_confined_container_refuses_symlink_directory(tmp_path):
-    from ouroboros import task_source_store as tss
-    from tests.test_task_download_confinement import _junction_or_link
-
-    root = tmp_path / "data"
-    raw = b"confined container payload"
-    ref = artifacts.store_actor_source_bytes(root, "wanted", category="context_checkpoints",
-                                             source_id="c1", data=raw, extension="json")
-    assert packs.handle_bytes(root, "wanted", ref["path"], anchor=root) == raw
-
-    outside = tmp_path / "outside"
-    (outside / "source_handles").mkdir(parents=True)
-    task_art = artifacts.task_artifact_dir_path(root, "wanted", create=False)
-    (outside / "source_handles" / "sources.sqlite").write_bytes(tss.container_path_for_task(root, "wanted").read_bytes())
-    task_art.rename(tmp_path / "real_task")
-    _junction_or_link(task_art, outside)
-    with pytest.raises(OSError):
-        packs.handle_bytes(root, "wanted", ref["path"], anchor=root)
-
-
 @pytest.mark.parametrize("placement", ["headless", "legacy"])
 def test_configured_alias_anchor_keeps_admitted_child_placement_authority(tmp_path, placement):
     """Canonical rows spell the child through the owner's linked data root; the reader

@@ -648,7 +648,7 @@ def test_registered_tree_does_not_materialize_packed_index(tmp_path, monkeypatch
     folder = ctx.drive_root / "task_results/artifacts/testtask/source_handles/context_checkpoints"
     folder.mkdir(parents=True)
     (folder / "loose.txt").write_text("visible", encoding="utf-8")
-    monkeypatch.setattr("ouroboros.evidence_packs.packed_handle_names_at", lambda *_a:
+    monkeypatch.setattr("ouroboros.evidence_packs.packed_handle_packs", lambda *_a, **_k:
                         (_ for _ in ()).throw(AssertionError("unbounded index was read")))
     registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
     result = registry.execute_result("list_files", {

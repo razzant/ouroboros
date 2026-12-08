@@ -1011,7 +1011,8 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     from ouroboros import work_domain
     from ouroboros.task_source_views import append_fallback_virtual_matches, has_virtual_source, merge_virtual_search
 
-    # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths.
+    # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths, so the
+    # ripgrep path is the service's own roots' and a link is named, never followed.
     work = work_domain.is_work(search_root)
     search_kind = work_domain.kind(search_root) if work else ""
     virtual = (not work) and has_virtual_source(search_root)
@@ -1072,17 +1073,27 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         logging.getLogger(__name__).debug("search_code: ripgrep unavailable, using fallback: %s", e)
 
     try:
+        # Degrade to the policy-aware Python scanner for rg absent/failed/timeout
+        # AND OSError (wrong-arch/non-executable bundled rg -> 'Exec format
+        # error'). MemoryError etc. still propagate rather than silently degrade.
         pattern = re.compile(query if regex else re.escape(query))
     except re.error as e:
         return f"⚠️ SEARCH_ERROR: invalid regex: {e}"
 
-    matches, files_searched = [], 0
-    search_drops.clear()
-    truncated = files_capped = deadline_hit = False
+    matches: List[str] = []
+    files_searched = 0
+    search_drops.clear()  # the fallback re-walks the tree; drop any partial rg counts
+    truncated = False
+    files_capped = False
+    deadline_hit = False
+    # search_code on a single FILE: os.walk yields nothing for a file path, which
+    # would make the search a silent no-op. Feed the scanner a one-file "walk".
     if (search_kind == "file") if work else search_root.is_file():
         _walker = [(str(search_root.parent), [], [search_root.name])]
     else:
         _walker = work_domain.walk(search_root) if work else os.walk(str(search_root))
+    # Bound TOTAL (rg attempt + this fallback walk) to one budget, but always grant
+    # the fallback a small floor so an rg that ate the budget still makes some progress.
     _search_deadline = max(_search_t0 + _search_wall_clock_sec(), _time.monotonic() + 5.0)
     for dirpath, dirnames, filenames in _walker:
         # Wall-clock cap: the file-count cap bounds memory but a walk over a very

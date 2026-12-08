@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import logging
 import os
 import pathlib
 import re
@@ -19,6 +20,8 @@ from ouroboros import task_source_store as tss
 from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
+log = logging.getLogger(__name__)
+_UNREADABLE_LOGGED: set = set()
 
 
 class ContainerEntryStat:
@@ -92,48 +95,18 @@ def try_container_lookup(fn: Any, *args: Any, **kwargs: Any) -> Tuple[Any, Optio
         return None, exc
 
 
-def _retired_ledger_path(root: Any, task_id: str) -> pathlib.Path:
-    return pathlib.Path(root) / "task_results" / "artifacts" / validate_task_id(task_id) / "source_handles" / "retired_copies.jsonl"
-
-
-def _parse_retired_keys(raw_bytes: bytes) -> set:
-    import json
-
-    out = set()
-    for raw_b in raw_bytes.splitlines():
-        if not raw_b.strip():
-            continue
-        try:
-            line = json.loads(raw_b.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if not isinstance(line, dict) or not line.get("name"):
-            raise ValueError("invalid retired_copies ledger entry")
-        out.add((str(line.get("folder") or ""), str(line.get("name") or ""), line.get("sha256")))
-    return out
-
-
-def _retired_keys_for_ledger(ledger: pathlib.Path) -> set:
-    if not os.path.lexists(ledger):
-        return set()
-    if tss._is_link_or_junction(ledger):
-        raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
-    from ouroboros import saved_state_retirement as ssr
-
-    if len(ledger.parts) >= 5 and ledger.parts[-5:-3] == ("task_results", "artifacts") and ledger.parts[-2] == "source_handles":
-        lines = ssr.retired_lines(ledger.parents[4], ledger.parents[1].name, strict=True)
-    else:
-        lines = []
-    return {(str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256")) for item in lines}
-
-
-def _retired_keys(root: Any, task_id: str) -> set:
+def retired_keys(root: Any, task_id: str) -> set:
+    """``(folder, name, sha256)`` keys the task's ``retired_copies.jsonl`` records (malformed lines skipped)."""
     if root is None:
         return set()
-    return _retired_keys_for_ledger(_retired_ledger_path(root, task_id))
+    from ouroboros import saved_state_retirement as ssr
+
+    return {(str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256"))
+            for item in ssr.retired_lines(pathlib.Path(root), validate_task_id(task_id))}
 
 
-def _row_retired(retired: set, rel_path: Any, sha256: Any) -> bool:
+def row_retired(retired: set, rel_path: Any, sha256: Any) -> bool:
+    """True when a container row at ``rel_path`` with ``sha256`` is a saved state the ledger records as retired."""
     if not retired:
         return False
     parts = pathlib.PurePosixPath(str(rel_path)).parts
@@ -147,7 +120,7 @@ def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Di
         info = tss.get_source_info(root, task_id, rel_path)
         if info is None:
             return None
-        if _row_retired(_retired_keys(root, task_id), rel_path, info["sha256"]):
+        if row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
             return None
         return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
     except (OSError, sqlite3.Error, ValueError) as exc:
@@ -157,7 +130,7 @@ def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Di
 def container_handle_bytes(root: Any, task_id: str, rel_path: str, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
     try:
         info = tss.get_source_info(root, task_id, rel_path)
-        if info is None or _row_retired(_retired_keys(root, task_id), rel_path, info["sha256"]):
+        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
             return None
         return tss.get_source_bytes(root, task_id, rel_path, max_bytes=max_bytes)
     except tss.SourceSizeExceeded:
@@ -186,95 +159,75 @@ def container_loose_checkpoints(
     db_path = tss.container_path_for_task(root, task_id)
     if not db_path.is_file():
         return []
-    retired = _retired_keys(root, task_id)
+    retired = retired_keys(root, task_id)
     out: List[Dict[str, Any]] = []
     for row in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY, container_path=db_path):
         parts = pathlib.PurePosixPath(row["path"]).parts
-        if len(parts) != 3 or _row_retired(retired, row["path"], row["sha256"]):
+        if len(parts) != 3 or row_retired(retired, row["path"], row["sha256"]):
             continue
         name = parts[2]
         if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
             continue
-        out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"], "source": db_path, "container": True})
+        out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"],
+                    "source": db_path, "container": True})
     return out
 
 
+def _log_unreadable_once(key: Any, exc: BaseException) -> None:
+    if str(key) not in _UNREADABLE_LOGGED:
+        _UNREADABLE_LOGGED.add(str(key))
+        log.warning("Source container %s is unreadable; the packer skips it until it reads: %s", key, exc)
+
+
 def container_has_packable_rows(root: Any, task_id: str) -> bool:
-    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending cleanup."""
+    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending cleanup.
+
+    An unreadable container is not packable (logged once per container per process); the next readable pass
+    picks it up.
+    """
     from ouroboros.saved_state_retirement import worked_copy
 
-    if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
-        return True
     db_path = tss.container_path_for_task(root, task_id)
     try:
+        if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
+            return True
         with tss._ro_conn(root, task_id, db_path) as (conn, _db, _rel):
             if conn is None:
                 return False
             return bool(conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone())
-    except (OSError, sqlite3.Error, ValueError):
-        return True
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _log_unreadable_once(db_path, exc)
+        return False
 
 
 def has_packable_container(task_dir: Any) -> bool:
-    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows or is unreadable."""
+    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows; False when it is unreadable."""
     try:
         parsed = _artifact_path_parts(pathlib.Path(task_dir))
         return tss.has_source_container(task_dir) if parsed is None else container_has_packable_rows(parsed[0], parsed[1])
-    except (OSError, sqlite3.Error, ValueError):
-        return True
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _log_unreadable_once(pathlib.Path(task_dir) / "source_handles" / tss.SOURCE_CONTAINER_NAME, exc)
+        return False
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
-    retired = _retired_keys(root, task_id)
+    retired = retired_keys(root, task_id)
     out: Dict[str, str] = {}
     for r in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY):
         parts = pathlib.PurePosixPath(r["path"]).parts
-        if len(parts) == 3 and not _row_retired(retired, r["path"], r["sha256"]):
+        if len(parts) == 3 and not row_retired(retired, r["path"], r["sha256"]):
             out[parts[2]] = tss.SOURCE_CONTAINER_NAME
     return out
-
-
-def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expected_sha: str, expected_size: int, fence: Callable[[], Any]) -> None:
-    from ouroboros import confined_files as cf
-
-    tid = validate_task_id(task_id)
-    root_p = pathlib.Path(drive_root)
-    parts = cf.relative_parts(str(rel_path).replace("\\", "/"))
-    if not parts or not root_p.is_dir():
-        return
-    with tss._container_lock(tss.container_path_for_task(root_p, tid), create_parent=False, anchor=root_p) as locked:
-        if not locked:
-            return
-        with contextlib.ExitStack() as stack:
-            try:
-                directory = stack.enter_context(cf.ConfinedDirectory(root_p))
-                for part in ("task_results", "artifacts", tid, *parts[:-1]):
-                    directory = stack.enter_context(directory.child(part))
-                fh, _st = directory.open(parts[-1])
-                with fh:
-                    file_id = directory.identity(held=fh)
-                    h, size = hashlib.sha256(), 0
-                    for chunk in iter(lambda: fh.read(1 << 20), b""):
-                        size += len(chunk)
-                        h.update(chunk)
-            except (FileNotFoundError, NotADirectoryError):
-                return
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    return
-                raise
-            if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(
-                drive_root, task_id, rel_path, expected_sha, int(expected_size),
-            ):
-                fence()
-                directory.unlink_if_same(parts[-1], file_id)
 
 
 def store_checkpoint_if_absent(
     drive_root: Any, task_id: str, rel_path: str, data: Optional[bytes] = None,
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
 ) -> None:
-    """Write checkpoint into ``sources.sqlite`` unless verified matching bytes already exist."""
+    """Write checkpoint into ``sources.sqlite`` unless a copy of these bytes is already in place.
+
+    A streamed file is hashed once here and read once more to chunk it; an existing container row is not read back.
+    """
     from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
 
@@ -307,23 +260,21 @@ def store_checkpoint_if_absent(
             except Exception:
                 pass
         else:
-            verified = False
-            with contextlib.suppress(ValueError, OSError, sqlite3.Error):
-                verified = bool(tss.verify_source_sha256(drive_root, task_id, rel_path, in_sha, in_size))
-            if verified:
-                _reconcile_corrupt_loose(drive_root, task_id, rel_path, in_sha, in_size, fence)
-                return
+            return  # the container row already holds these bytes; reads verify every piece
     fence()
     if file_path is not None:
-        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
+        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id,
+                            digest=in_sha, size=in_size)
     else:
-        tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
-    if (sinfo := tss.get_source_info(drive_root, task_id, rel_path)) is not None:
-        _reconcile_corrupt_loose(drive_root, task_id, rel_path, sinfo["sha256"], int(sinfo["size"]), fence)
+        tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id)
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
-    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and (optionally) ``.xz`` packs at ``directory``."""
+    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and (optionally) ``.xz`` packs at ``directory``.
+
+    A container that cannot be enumerated raises its typed ``EvidenceUnavailable``/``EvidenceCorrupt``: a listing
+    never presents a partial union as complete.
+    """
     parsed = _artifact_path_parts(directory)
     if not parsed:
         return []
@@ -338,15 +289,20 @@ def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -
         is_dir = len(parts) > len(prefix) + 1
         entries[name] = entries.get(name, False) or is_dir
 
-    with contextlib.suppress(OSError, sqlite3.Error, ValueError):
-        retired = _retired_keys(root, task_id)
+    failure: Optional[BaseException] = None
+    try:
+        retired = retired_keys(root, task_id)
         for row in tss.list_sources(root, task_id, include_retired=False):
-            if not _row_retired(retired, row["path"], row["sha256"]):
+            if not row_retired(retired, row["path"], row["sha256"]):
                 _add_rel(row["path"])
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        failure = _translate_container_error(exc, "listing")
     if include_packs:
         with contextlib.suppress(OSError, ValueError):
             for name in _packed_checkpoint_names(root, task_id):
                 _add_rel(f"source_handles/context_checkpoints/{name}")
+    if failure is not None:
+        raise failure
     return sorted(entries.items(), key=lambda item: item[0])
 
 
@@ -355,7 +311,9 @@ def tree_virtual_dir_entries(folder: pathlib.Path) -> Dict[str, str]:
     return {name: ("dir" if is_dir else "file") for name, is_dir in virtual_entries_at(folder, include_packs=False)}
 
 
-def merge_virtual_tree_entries(folder: pathlib.Path, kinds: Dict[pathlib.Path, str], batch: List[pathlib.Path], scanned: int, max_scan: int) -> bool:
+def merge_virtual_tree_entries(
+    folder: pathlib.Path, kinds: Dict[pathlib.Path, str], batch: List[pathlib.Path], scanned: int, max_scan: int,
+) -> bool:
     for vn, vk in tree_virtual_dir_entries(folder).items():
         vp = folder / vn
         if vp not in kinds:
@@ -374,11 +332,6 @@ def verify_parent_source_race(parent: Any, task_id: str, ref: Dict[str, Any], ra
         return bool(artifacts.read_actor_source_bytes(parent, task_id, ref, retained=False) == raw)
     except (OSError, sqlite3.Error, ValueError):
         return False
-
-
-def virtual_handle_names_at(directory: pathlib.Path) -> List[str]:
-    """Combined sorted virtual entry names at ``directory`` (compat helper)."""
-    return [name for name, _is_dir in virtual_entries_at(directory)]
 
 
 def verify_virtual_retained_handle(root: Any, owner: str, relative: str, digest: str, target: pathlib.Path) -> Optional[pathlib.Path]:
@@ -406,7 +359,7 @@ def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] 
     if not rest:
         return None
     rel = pathlib.PurePosixPath(*rest).as_posix()
-    raw = container_handle_bytes(root, task_id, rel, max_bytes=max_bytes)
+    raw, c_err = try_container_lookup(container_handle_bytes, root, task_id, rel, max_bytes=max_bytes)
     if raw is not None:
         return raw
     if len(rest) == 3 and rest[:2] == packs.CHECKPOINTS_REL.parts:
@@ -418,6 +371,8 @@ def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] 
                 if int(info["size"]) > max_bytes:
                     raise tss.SourceSizeExceeded(f"{rel}: {info['size']} > {max_bytes}")
             return packs.handle_bytes(root, task_id, rel)
+    if c_err is not None:
+        raise c_err
     return None
 
 
@@ -435,7 +390,34 @@ def _wal_identity_or_none(directory: Any, name: str) -> Any:
 def confined_container_handle(
     anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False,
 ) -> Any:
-    """Read/inspect ``rel_path`` in ``sources.sqlite`` via ``confined_files`` without dropping POSIX locks or copying torn WAL."""
+    """Read/inspect ``rel_path`` in the ``sources.sqlite`` of ``root``, which must lie inside ``anchor``.
+
+    The container is read in place through the ordinary read-only path: nothing is copied or written. Only when
+    that path is refused because the container's directory gives no writable lock (a read-only directory on a
+    lock-less volume) is a verified snapshot of the container read instead.
+    """
+    try:
+        pathlib.Path(root).resolve().relative_to(pathlib.Path(anchor).resolve())
+    except ValueError as exc:
+        raise PermissionError(f"root escapes anchor: {root}") from exc
+    try:
+        info = tss.get_source_info(root, task_id, rel_path)
+        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
+            return None
+        if info_only:
+            return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
+        return tss.get_source_bytes(root, task_id, rel_path)
+    except PermissionError as exc:
+        db_dir = tss.container_path_for_task(root, task_id).parent
+        if exc.errno != errno.EACCES or os.access(db_dir, os.W_OK | os.X_OK):
+            raise _translate_container_error(exc, rel_path) from exc
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, rel_path) from exc
+    return _confined_snapshot_handle(anchor, root, task_id, rel_path, info_only=info_only)
+
+
+def _confined_snapshot_handle(anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False) -> Any:
+    """Query a verified copy of a container whose directory cannot hold a lock, through ``confined_files``."""
     from ouroboros.confined_files import confined_directory
     from ouroboros.evidence_packs import EvidenceUnavailable
 
@@ -474,22 +456,16 @@ def confined_container_handle(
                             or (wal_before is not None and wal_after is not None and wal_live == directory.identity(held=wal_handle)
                                 and _fstat_key(wal_before) == _fstat_key(wal_after))
                         )
-                        if _wal_identity_or_none(directory, journal_name) is not None or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
+                        journal_live = _wal_identity_or_none(directory, journal_name) is not None
+                        if journal_live or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
                             if attempt == 5:
                                 raise EvidenceUnavailable(f"evidence_unavailable: container busy: {rel_path}", reason="busy")
                             time.sleep(0.01 * (attempt + 1))
                             continue
                         try:
-                            retired = set()
-                            try:
-                                rfh, _rst = directory.open_for_read("retired_copies.jsonl")
-                            except FileNotFoundError:
-                                rfh = None
-                            if rfh is not None:
-                                with rfh:
-                                    retired = _parse_retired_keys(rfh.read())
+                            retired = retired_keys(root, task_id)
                             info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
-                            if info is None or _row_retired(retired, rel_path, info["sha256"]):
+                            if info is None or row_retired(retired, rel_path, info["sha256"]):
                                 return None
                             if info_only:
                                 return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
@@ -510,7 +486,7 @@ def container_worked_copies(
     folder: pathlib.Path, worked_copy_fn: Callable[[str, str], Optional[str]], seen_names: set,
 ) -> List[Tuple[pathlib.Path, str, ContainerEntryStat]]:
     db_path = pathlib.Path(folder) / "source_handles" / tss.SOURCE_CONTAINER_NAME
-    if db_path.parent.is_symlink() or db_path.is_symlink():
+    if db_path.is_symlink():
         raise OSError(errno.ELOOP, f"unsafe source container symlink: {db_path}")
     if not db_path.is_file():
         return []
@@ -523,7 +499,8 @@ def container_worked_copies(
         kind = None if ("context_checkpoints", name) in seen_names else worked_copy_fn("context_checkpoints", name)
         if not kind:
             continue
-        info = ContainerEntryStat(size=int(row["size"]), mtime_ns=_parse_iso_ns(row["stored_at"]), rel_path=row["path"], sha256=row["sha256"], container_path=db_path)
+        info = ContainerEntryStat(size=int(row["size"]), mtime_ns=_parse_iso_ns(row["stored_at"]), rel_path=row["path"],
+                                  sha256=row["sha256"], container_path=db_path)
         out.append((pathlib.Path(folder) / pathlib.PurePosixPath(row["path"]), kind, info))
     return out
 
@@ -632,7 +609,8 @@ def _scan_virtual_bytes(virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pat
         if not found:
             continue
         shown = (line.rstrip() if len(line) <= MATCH_WINDOW_CHARS
-                 else match_window(line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)), read_line=lineno if decodable else 0))
+                 else match_window(line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)),
+                                   read_line=lineno if decodable else 0))
         matches.append(RgMatch(path=virtual_path, line=lineno, text=shown))
         if len(matches) >= max_results:
             return True
@@ -664,12 +642,13 @@ def search_container_sources(
             break
         task_dir = db_path.parent.parent
         try:
-            retired = _retired_keys_for_ledger(task_dir / "source_handles" / "retired_copies.jsonl")
+            retired = retired_keys(task_dir.parents[2], task_dir.name)
             rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
             rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
         except (OSError, sqlite3.Error, ValueError) as exc:
             if (
-                (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
+                (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
+                 or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
                 and deadline is not None and time.monotonic() + 0.005 >= deadline
             ):
                 deadline_hit = True
@@ -678,7 +657,7 @@ def search_container_sources(
                 dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
             continue
         for row in rows:
-            if _row_retired(retired, row["path"], row["sha256"]):
+            if row_retired(retired, row["path"], row["sha256"]):
                 continue
             if deadline is not None and time.monotonic() > deadline:
                 deadline_hit = True
@@ -693,26 +672,33 @@ def search_container_sources(
             virtual_path = task_dir / rel
             if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
                 continue
-            if seen_handles is not None:
-                seen_handles.add(str(virtual_path))
-            if skip_existing and virtual_path.exists():
-                continue
-            if not matches_include(virtual_path.name, include) or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0)):
+            if (skip_existing and virtual_path.exists()) or (
+                not matches_include(virtual_path.name, include)
+                or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
+            ):
+                if seen_handles is not None:  # an intentional skip: the pack copy is skipped too
+                    seen_handles.add(str(virtual_path))
                 continue
             if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
+                if seen_handles is not None:
+                    seen_handles.add(str(virtual_path))
                 if dropped is not None:
                     dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
             try:
                 rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
-                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES, lock_timeout_sec=rem)
+                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES,
+                                           lock_timeout_sec=rem)
             except tss.SourceSizeExceeded:
+                if seen_handles is not None:
+                    seen_handles.add(str(virtual_path))
                 if dropped is not None:
                     dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
             except (OSError, sqlite3.Error, ValueError) as exc:
                 if (
-                    (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
+                    (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
+                     or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
                     and deadline is not None and time.monotonic() + 0.005 >= deadline
                 ):
                     deadline_hit = True
@@ -722,6 +708,8 @@ def search_container_sources(
                 continue
             if raw is None:
                 continue
+            if seen_handles is not None:  # read: the pack copy of this path is not searched again
+                seen_handles.add(str(virtual_path))
             files_searched += 1
             if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
                 truncated = True
@@ -756,7 +744,10 @@ def _pack_search_targets(search_root: pathlib.Path, *, deadline: Optional[float]
     return targets
 
 
-def _search_pack_archives(search_root: pathlib.Path, pattern: "re.Pattern[str]", *, include: str, max_results: int, path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any], files_searched: int, seen_handles: set) -> Tuple[bool, bool, bool, int]:
+def _search_pack_archives(
+    search_root: pathlib.Path, pattern: "re.Pattern[str]", *, include: str, max_results: int, path_allowed: Any,
+    deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any], files_searched: int, seen_handles: set,
+) -> Tuple[bool, bool, bool, int]:
     from ouroboros import evidence_packs as packs
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, matches_include
 
@@ -805,11 +796,17 @@ def search_virtual_sources(
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Search virtual sources (``sources.sqlite`` + packed checkpoints) without extracting files to disk."""
     seen_handles: set = set()
-    matches, truncated, file_capped, deadline_hit, files_searched = search_container_sources(search_root, query, regex=regex, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=skip_existing, seen_handles=seen_handles)
+    matches, truncated, file_capped, deadline_hit, files_searched = search_container_sources(
+        search_root, query, regex=regex, include=include, max_results=max_results, path_allowed=path_allowed,
+        deadline=deadline, dropped=dropped, skip_existing=skip_existing, seen_handles=seen_handles,
+    )
     if truncated or file_capped or deadline_hit or len(matches) >= max_results:
         return matches, truncated, file_capped, deadline_hit, files_searched
     pattern = re.compile(query if regex else re.escape(query))
-    truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(search_root, pattern, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline, dropped=dropped, matches=matches, files_searched=files_searched, seen_handles=seen_handles)
+    truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(
+        search_root, pattern, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline,
+        dropped=dropped, matches=matches, files_searched=files_searched, seen_handles=seen_handles,
+    )
     return matches, truncated, file_capped, deadline_hit, files_searched
 
 
@@ -820,33 +817,54 @@ def has_virtual_source(path: pathlib.Path) -> bool:
         return False
     root, task_id, rest = parsed
     if not rest:
-        return bool(virtual_entries_at(path))
-    rel = pathlib.PurePosixPath(*rest).as_posix()
-    try:
-        if container_handle_info(root, task_id, rel) is not None:
+        try:
+            return bool(virtual_entries_at(path))
+        except (OSError, ValueError):
             return True
-    except (OSError, sqlite3.Error, ValueError):
-        return False
+    rel = pathlib.PurePosixPath(*rest).as_posix()
+    c_info, c_err = try_container_lookup(container_handle_info, root, task_id, rel)
+    if c_info is not None:
+        return True
     if rest[:2] == ("source_handles", "context_checkpoints") and len(rest) == 3:
-        return rest[2] in _packed_checkpoint_names(root, task_id)
-    return bool(virtual_entries_at(path))
+        with contextlib.suppress(OSError, ValueError):
+            if rest[2] in _packed_checkpoint_names(root, task_id):
+                return True
+        return c_err is not None  # an unreadable container may hold it: let the reader report what it could not read
+    try:
+        return bool(virtual_entries_at(path))
+    except (OSError, ValueError):
+        return True
 
 
-def merge_virtual_search(rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200, path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None) -> Any:
+def merge_virtual_search(
+    rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
+    path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
+) -> Any:
     """Append virtual source search hits into an ``RgSearchResult`` without disk extraction."""
     from ouroboros.code_search_rg import RgSearchResult
 
     if rg_result.truncated or len(rg_result.matches) >= max_results:
         return rg_result
     remaining = max(0, max_results - len(rg_result.matches))
-    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True)
+    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
+        search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed,
+        deadline=deadline, dropped=dropped, skip_existing=True,
+    )
     selected = (rg_result.files_selected or 0) + v_files if rg_result.files_selected is not None or v_files else None
-    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped, rg_result.deadline_hit or v_dead, selected)
+    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped,
+                          rg_result.deadline_hit or v_dead, selected, python_regex_files=v_files if regex else 0)
 
 
-def append_fallback_virtual_matches(matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str, *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]]) -> Tuple[int, bool, bool, bool]:
+def append_fallback_virtual_matches(
+    matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str,
+    *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float],
+    dropped: Optional[Dict[str, int]],
+) -> Tuple[int, bool, bool, bool]:
     """Append formatted virtual hits to fallback ``search_code`` output; return ``(files, trunc, capped, dead)``."""
-    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)), path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True)
+    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
+        search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)),
+        path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True,
+    )
     for m in v_matches:
         matches.append(f"{display_fn(m.path.relative_to(root_path).as_posix())}:{m.line}: {m.text}")
     return v_files, v_trunc, v_capped, v_dead
