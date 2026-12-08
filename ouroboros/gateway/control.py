@@ -967,20 +967,21 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
 
 
 def _assisted_update_pays() -> bool:
-    """Whether an assisted update needs paid admission, all a reached global limit refuses: its resolver (a root task,
-    opening on Main: the one question, ``usage_admission.needs_paid_admission``) or a seat of the commit-review wave it
-    asks for (``review_wave_admission``, the reservation's own rule), each tariff read on this request's thread; session
-    rows ride subscriptions. An unknown price pays, an unreadable ledger raises; every send meets its reservation."""
+    """Whether the reached global limit refuses an assisted update: an actor it starts needs paid admission. Each asks
+    the one question (``usage_admission``), its tariff read on this request's thread: the resolver (a root task opening
+    on Main), then each API seat of its commit-review wave, which has no packet yet: its route's size-free zero tariff
+    and its model's cash decide (the wave's numeric estimate only discloses); session rows ride subscriptions. An
+    unknown price pays, an unreadable ledger raises; every send meets its reservation."""
     from ouroboros.tools.review_admission import managed_update_wave_inputs
-    from ouroboros.usage_admission import needs_paid_admission, review_wave_admission
+    from ouroboros.usage_admission import global_limit_refusals, needs_paid_admission
     from supervisor import state
 
     if needs_paid_admission({"metadata": {}}, root=state.DRIVE_ROOT):
         return True
     wave = managed_update_wave_inputs()
-    return bool(wave["models"]) and review_wave_admission(
-        **wave, drive_root=state.DRIVE_ROOT, fetch_tariffs=True,
-        global_limit_usd=float(state.TOTAL_BUDGET_LIMIT or 0.0)).get("fits") is not True
+    seats = {slot: (model, local, tier, False) for slot, model, local, tier in zip(
+        wave["slot_ids"], wave["models"], wave["use_local"], wave["processing_preferences"])}
+    return bool(seats) and any(global_limit_refusals(seats, root=state.DRIVE_ROOT, read="fetch").values())
 
 
 def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:

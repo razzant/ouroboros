@@ -888,6 +888,92 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
         assert response.status_code == 409 and said in json.loads(response.body)["error"]
 
 
+def _cloudru_reviewer(monkeypatch, billable):
+    """One API reviewer seat on the public built-in Cloud.ru connection, whose provider-wide catalog the production
+    parser reads from an offline ``/models`` answer billing it as ``billable[0]`` says; returns each read's billing."""
+    import json
+    import requests
+    from unittest.mock import MagicMock
+    from ouroboros import pricing
+
+    for name in ("_cached_pricing", "_pricing_fetched_at", "_pricing_observed_at", "_pricing_retry_after"):
+        monkeypatch.setattr(pricing, name, {})
+    monkeypatch.setattr(pricing, "_pricing_fetch_in_progress", set())
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+    monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "cloudru::reviewer"}}]}))
+    reads = []
+
+    def get(url, **_kwargs):
+        assert url == "https://foundation-models.api.cloud.ru/v1/models", url
+        reads.append(billable[0])
+        response = MagicMock()
+        response.json.return_value = {"data": [{"id": "reviewer", "metadata": {
+            "is_billable": billable[0], "prompt_tokens_cost": 100, "generated_tokens_cost": 200}}]}
+        return response
+    monkeypatch.setattr(requests, "get", get)
+    return reads
+
+
+def _at_the_update_door(data_root, monkeypatch):
+    """The assisted update's money door at the reached $1 limit, its resolver opening on the subscription Main."""
+    import supervisor.state as state
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    _reach_global_limit(data_root)
+    monkeypatch.setattr(state, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setattr(state, "load_state", lambda: {})
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+
+
+@pytest.mark.parametrize("previous, current, expired, pays, reads", [
+    (True, False, True, False, 1),  # an expired catalog whose seat is now free: read once, admitted
+    (False, True, True, True, 1),  # ... whose seat is now paid: read once, refused
+    (True, True, False, True, 0),  # a fresh positive tariff: refused, nothing read
+    (False, False, False, False, 0),  # a fresh zero: admitted, nothing read
+], ids=["expired-now-free", "expired-now-paid", "fresh-paid", "fresh-zero"])
+def test_the_update_door_decides_each_seat_by_its_fresh_size_free_tariff(data_root, monkeypatch, previous, current,
+                                                                        expired, pays, reads):
+    """U + A (#5062): before any packet exists the update door asks each API seat the one question, so a provider-wide
+    catalog past its TTL decides nothing: read once on this request's thread, its current price decides."""
+    from ouroboros import pricing
+    from ouroboros.gateway import control
+
+    _at_the_update_door(data_root, monkeypatch)
+    billable = [previous]
+    catalog_reads = _cloudru_reviewer(monkeypatch, billable)
+    assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
+    if expired:
+        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+    billable[0] = current
+    assert control._assisted_update_pays() is pays
+    assert catalog_reads == [previous] + [current] * reads
+
+
+def test_the_update_door_refuses_a_seat_free_only_below_a_band_its_packet_may_reach(data_root, monkeypatch, tariffs):
+    """U (#5062): a tariff free up to 950,000 prompt tokens and paid past them is paid at the door, whatever the packet
+    will be; the numeric estimate at the wave's sample size still says $0 and only discloses."""
+    import json
+    from ouroboros.gateway import control
+    from ouroboros.pricing import PricingSchedule
+    from ouroboros.tools.review_admission import managed_update_wave_estimate, managed_update_wave_inputs
+
+    _at_the_update_door(data_root, monkeypatch)
+    band = PricingSchedule((0.0, None, None, 0.0), ((950_000, (1.0, None, None, 2.0)),),
+                           source={"endpoint_tag": "vendor", "service_tier": None, "processing": "standard"})
+    tariffs.lists["vendor/banded"] = {"vendor": band}
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "vendor/banded"}}]}))
+    assert managed_update_wave_inputs()["prompt_chars"] // 4 < 950_000  # the sample sits in the free band
+    assert control._assisted_update_pays() is True
+    assert managed_update_wave_estimate(0.0)["estimated_wave_usd"] == 0.0 and len(tariffs.reads) == 1
+
+
 @pytest.mark.parametrize("budget, model, admitted, reads", [
     ("1", "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
     ("1", "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused

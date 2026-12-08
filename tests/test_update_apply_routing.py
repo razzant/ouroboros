@@ -407,12 +407,15 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     import ouroboros.usage_admission as usage_admission
     import supervisor.git_ops as git_ops
     import supervisor.state as state
+    from tests._usage_store_testing import fresh_tariff_reads
 
     class ReachedRescue(Exception):
         pass
 
     monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: remaining)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: remaining)  # live, too
+    fresh_tariff_reads(monkeypatch)  # #5062: no catalog prices its actors, so at no room they pay
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     (tmp_path / "logs").mkdir()
@@ -471,6 +474,7 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
     monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", lambda *_a, **_k: False)
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
     monkeypatch.delenv("OUROBOROS_REVIEW_MAX_TOKENS", raising=False)
     slots = [ReviewSlot("session", "codex=fixture", route=ReviewRouteKind.AGENT_SESSION),
