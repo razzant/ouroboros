@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 
 from ouroboros import presence_admission
@@ -203,7 +204,9 @@ def allowance_attention(root: Path, task: Mapping | None = None) -> tuple[str, d
 
         try:
             spent = global_limit_reached(root)
-        except Exception:  # noqa: BLE001 - every unreadable ledger is the one typed retry
+        except Exception as exc:  # noqa: BLE001 - every unreadable ledger is the one typed retry
+            logging.getLogger(__name__).warning("The total budget could not be read at a place's door (%s: %s); "
+                                                "the event is asked for again", type(exc).__name__, exc)
             return "retry", {"reason": COST_ACCOUNTING_UNAVAILABLE, "retry_after": 60}
         if spent and needs_paid_admission(task):
             return "silent", {"reason": BUDGET_EXHAUSTED}
