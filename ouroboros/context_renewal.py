@@ -368,13 +368,15 @@ def _cut_tier(messages, group, superseded, listed=()):
     provenance cannot rule out human words: an untyped row, a typed row whose text no longer matches its binding (an
     older merge appended words to it), an address record or dispute body whose binding fails (CHECKLISTS item 18: the
     owner's words last; BIBLE P1: operative human guidance stays whole)."""
-    from ouroboros.context_budget import OWNER_ROW_KINDS, REPLY_CITATION_KIND, RETURN_FACTS_KIND, host_row_intact
+    from ouroboros.context_budget import (OWNER_ROW_KINDS, QUOTE_HANDLES_KIND, REPLY_CITATION_KIND, RETURN_FACTS_KIND,
+                                          host_row_intact)
     from ouroboros.context_compaction import _capsule_metadata, _review_source_ref
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
 
     rows = [messages[i] for i in group]
     kinds = {row.get(HOST_CONTEXT_KIND_KEY) for row in rows}
-    if kinds & (OWNER_ROW_KINDS | {REPLY_CITATION_KIND, RETURN_FACTS_KIND}):
+    # The held quote handles are how running work gets my human's words quoted (``tell_task``): shown once per change.
+    if kinds & (OWNER_ROW_KINDS | {REPLY_CITATION_KIND, RETURN_FACTS_KIND, QUOTE_HANDLES_KIND}):
         return 5
     if all(i in superseded for i in group):
         return 0
