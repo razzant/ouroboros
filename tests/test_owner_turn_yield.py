@@ -451,6 +451,9 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
         reply = asyncio.run(run())
     rows = attempt_rows_in_start_order(tmp_path)
     assert (rows[0]["state"], rows[0]["settle_reason"]) == ("settled", "yielded_to_owner_turn")
+    [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
+    assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
+    assert cut["duration_ms"] > 0 and rows[0]["duration_ms"] == cut["duration_ms"]
     if not cancelled:
         assert reply[0]["content"] == "served after the owner" and len(posts) == 2
         assert [row["state"] for row in rows] == ["settled", "settled"]
@@ -1019,5 +1022,6 @@ def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_an
     rows = attempt_rows_in_start_order(tmp_path)
     assert [row["state"] for row in rows] == ["settled"] * 3 and not any(row.get("physical_failure") for row in rows)
     assert [row.get("settle_reason") == "yielded_to_owner_turn" for row in rows] == [True, False, False]
-    assert [event["physical_attempt_id"] for event in _events(tmp_path) if event["type"] == "llm_call_yielded"] == [
-        rows[0]["attempt_id"]]
+    [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
+    assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
+    assert cut["duration_ms"] > 0 and rows[0]["duration_ms"] == cut["duration_ms"]

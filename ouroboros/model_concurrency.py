@@ -602,18 +602,23 @@ def _answered(error: Exception) -> bool:
     return type(status) is int or getattr(error, "stream_rejected", False) is True
 
 
-def _yielded(cut, error: Exception) -> Exception:
+def _yielded(cut, error: Exception, started: float | None = None) -> Exception:
     """The error of a send the cut reached as what it is (``YieldedToOwnerTurn``, raised ``from None``: the cut
     stream's own facts, a stream cut after its first token among them, would read through ``__cause__`` as an unknown
     outcome); any other error stays its own, and so does an answer the server gave, whenever the cut came
     (``_answered``). The cut send's error type stays on it for diagnostics, and the time its dispatch measured
-    (``_usage_response.stamp_physical_timing``) for its record."""
+    (``_usage_response.stamp_physical_timing``) for its record: its sender's own, else the time since ``started``, the
+    moment its send began (a sender that measures none: the built-in model's, native Ollama's)."""
     if cut is None or not cut.severed or isinstance(error, YieldedToOwnerTurn) or _answered(error):
         return error
     yielded = YieldedToOwnerTurn("Gave the model on this computer to a turn the owner awaits; this request goes again "
                                  "after it (sent, no answer)", cut_error=type(error).__name__)
     if (timing := getattr(error, "_physical_timing", None)) is not None:
         yielded._physical_timing = timing
+    elif started is not None:
+        from ouroboros._usage_response import stamp_physical_timing
+
+        stamp_physical_timing(yielded, started)
     return yielded
 
 
@@ -642,8 +647,8 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     def own_cut(cut):  # the send's own facts, read again at its slot: a route that is no local engine's now (a tag
         return cut if cut is not None and _local_engine(local, route) else None  # gone to a cloud model) is never cut
 
-    def yielded_or_own(cut, error):
-        yielded = _yielded(cut, error)
+    def yielded_or_own(cut, error, started):
+        yielded = _yielded(cut, error, started)
         if isinstance(yielded, YieldedToOwnerTurn):
             gave_way.append(True)
         return yielded
@@ -658,10 +663,11 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
                 check_queued_send()  # Pause may have arrived during the metadata read.
             require_physical_dispatch_window()
             with send_cut_scope(own_cut(cut)):
+                started = time.monotonic()
                 try:
                     return send()
                 except Exception as error:
-                    yielded = yielded_or_own(cut, error)
+                    yielded = yielded_or_own(cut, error, started)
                     if yielded is error:
                         raise
                     raise yielded from None
@@ -676,10 +682,11 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
                 check_queued_send()
             require_physical_dispatch_window()
             with send_cut_scope(own_cut(cut)):
+                started = time.monotonic()
                 try:
                     return await send()
                 except Exception as error:
-                    yielded = yielded_or_own(cut, error)
+                    yielded = yielded_or_own(cut, error, started)
                     if yielded is error:
                         raise
                     raise yielded from None
