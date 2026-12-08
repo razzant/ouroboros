@@ -540,6 +540,32 @@ def test_a_notice_not_owed_at_the_first_refusal_is_owed_once_main_moves_onto_thi
     assert [stand.events.get_nowait()["delivery_id"]] == [row["delivery_id"]] and stand.events.empty()
 
 
+def test_a_floor_exit_harvested_by_an_attach_to_a_live_engine_owes_no_row(monkeypatch, tmp_path):
+    """Astra B2: a start outlasts its caller's wait, its child is then refused on newer data while another engine
+    answers, and the next call attaches that live engine and harvests the exit in the same call. The exit stays a
+    diagnostic row and the latch is released by the attach; no episode opens and no Main row is owed, since this
+    call's outcome is a live engine. A refusal with nothing live still owes its one row (the test above)."""
+    from ouroboros.claudexor_served_engine import REFUSAL_FILE
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    stand = _floor_stand(monkeypatch, tmp_path)
+    stand.exit_code = None
+    with pytest.raises(ClaudexorUnavailable) as waiting:
+        stand.manager.ensure_running()
+    assert waiting.value.code == "daemon_starting" and stand.manager._proc is not None
+    stand.exit_code = 1  # refused on newer data meanwhile, with no one waiting
+    manager = stand.manager
+    manager._engine_version, manager._engine_build_sha = "3.11.0", "b" * 40
+    monkeypatch.setattr(manager, "_classify_liveness", lambda **_kw: (stand.endpoint, "running", ""))
+    assert manager.ensure_running() is stand.endpoint and manager._last_start_failure is None
+    rows = _rows(stand.data_dir)
+    assert [(row["type"], row.get("classification"), row.get("cleared_by")) for row in rows] == [
+        ("claudexor_daemon_start_failed", "engine_floor", None),
+        ("claudexor_daemon_start_latch_cleared", "engine_floor", "live_daemon_attached")]
+    assert _owed_floor_rows(stand.data_dir) == [] and stand.events.empty()
+    assert not (stand.config_dir / REFUSAL_FILE).exists(), "a live engine answers: no refusal stands"
+
+
 def test_a_refusal_first_met_in_a_worker_goes_out_on_the_workers_own_bus(monkeypatch, tmp_path, caplog):
     """Neon SHOULD-FIX 4: a carrier has no server bus; its refusal rides the queue that worker owns, at once, with
     no traceback, and the supervisor sends it as any owed row."""

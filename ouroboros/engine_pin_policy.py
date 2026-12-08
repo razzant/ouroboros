@@ -128,8 +128,8 @@ def main_on_owned_engine() -> bool | None:
 
 
 def say_floor_refusal(record: dict) -> str:
-    """This version's engine refused data a newer engine used (``record``: the classified start failure as it
-    was harvested): its durable episode opens or continues (``claudexor_served_engine.record_refusal``), and
+    """This version's engine refused data a newer engine used (``record``: the classified start failure, once the
+    call's outcome is known): its durable episode opens or continues (``claudexor_served_engine.record_refusal``), and
     the owner's one Main row is owed when no mind can speak: the Main chat positively runs on this engine (unknown or
     unreadable writes none; the mind's runtime facts still carry it). Once per episode: the episode's ``notice`` says
     whether its row was owed, so the latch's ten-minute retries, other processes and a delivered registry that forgot
