@@ -2087,10 +2087,10 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
                                        workspace_root=str(candidate), resource_intent=intent)
     assert pathlib.Path(named["local"]).read_bytes() == b"candidate\n" and named["root"] == "system_repo"
     # The child is told the place in its own words: its folder and the exact source, not ``system_repo:same.md``,
-    # which in the child's world is the serving file. A selection both readers spell alike keeps its label.
+    # which in the child's world is the serving file; a selection both readers spell alike is shown exactly too.
     assert named["read_as"] == "active_workspace" and selection_label(named) == f"active_workspace:{named['source']}"
-    assert pathlib.Path(named["source"]) == (candidate / "same.md").resolve() and "read_as" not in handed
-    assert selection_label(handed) == "active_workspace:same.md"
+    assert pathlib.Path(named["source"]) == (candidate / "same.md").resolve()
+    assert selection_label(handed) == f"active_workspace:{handed['source']}"
     # A child none of whose roots holds the candidate is still refused before anything is retained: a parent working
     # in a project folder hands its children that folder, not its candidate.
     project = tmp_path / "project"
@@ -2104,37 +2104,67 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
 
 
 def test_the_child_reads_the_label_it_is_shown_as_the_very_source_it_received(tmp_path, monkeypatch):
-    """Each reader resolves a root name over its own base: whatever spelling the parent used (an absolute path whose
-    root each infers, its own ``system_repo`` for its candidate, its own folder that the child only inherits), the
-    child's own resolution of the selection it is shown reaches the file whose bytes it holds, and so does the
-    retained ``inputs.json``. A spelling both readers resolve alike keeps the parent's words."""
+    """Each reader resolves a root name over its own base, so a scheduled child is shown its own root and the exact
+    address its own admission accepted: whatever spelling the parent used (an absolute path whose root each infers,
+    its own ``system_repo`` for its candidate, its own folder that the child only inherits, its task drive, a folder
+    both share), the child's own resolution of the selection it is shown reaches the file whose bytes it holds, and
+    the retained ``inputs.json`` says the same."""
     import json
 
     from ouroboros.delegate_readonly_inputs import receiving_reader, schedule_selected_inputs, selection_label
     from ouroboros.delegate_readonly_inputs import selected_read_binding, selection_entries
 
-    ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
+    ctx, _selected, drive = _scheduler(tmp_path, monkeypatch)
     serving, candidate, project = ctx.repo_dir, tmp_path / "candidate", tmp_path / "project"
     for root, content in ((candidate, "candidate"), (project, "project"), (serving, "serving")):
         root.mkdir(exist_ok=True)
         (root / "same.md").write_text(content + "\n", encoding="utf-8")
     ctx.serving_repo_dir, ctx.repo_dir, ctx.system_repo_dir = serving, candidate, candidate
     ctx.workspace_root, ctx.workspace_mode = project, "read_only"
-    child = receiving_reader(ctx, child_task_id="labels", workspace_root=str(candidate))
-    for name, entry, expected in (("inferred", {"path": str(candidate / "same.md")}, "candidate"),
-                                  ("explicit", {"root": "system_repo", "path": "same.md"}, "candidate"),
-                                  ("inherited", {"root": "active_workspace", "path": "same.md"}, "project")):
-        [row] = schedule_selected_inputs(ctx, selection_entries([entry]), name, workspace_root=str(candidate))
+    (drive / "brief.md").write_text("parent brief\n", encoding="utf-8")
+    for name, entry, folder, expected, own in (
+            ("inferred", {"path": str(candidate / "same.md")}, candidate, "candidate", "active_workspace"),
+            ("explicit", {"root": "system_repo", "path": "same.md"}, candidate, "candidate", "active_workspace"),
+            ("inherited", {"root": "active_workspace", "path": "same.md"}, candidate, "project", "active_workspace"),
+            ("drive", {"root": "task_drive", "path": "brief.md"}, candidate, "parent brief", "task_drive"),
+            ("shared", {"root": "active_workspace", "path": "same.md"}, project, "project", "active_workspace")):
+        child = receiving_reader(ctx, child_task_id=name, workspace_root=str(folder))
+        [row] = schedule_selected_inputs(ctx, selection_entries([entry]), name, workspace_root=str(folder))
         assert pathlib.Path(row["local"]).read_text(encoding="utf-8") == expected + "\n", name
+        assert row["read_as"] == own and row["root"] == entry.get("root", row["root"]), row
         shown_root, shown_path = selection_label(row).split(":", 1)
         reached = selected_read_binding(child, {"root": shown_root, "path": shown_path}).target_path
-        assert reached == pathlib.Path(row["source"]) and row["read_as"] == "active_workspace", (name, row)
+        assert reached == pathlib.Path(row["source"]) and pathlib.Path(shown_path).is_absolute(), (name, row)
         [manifest] = [item for item in json.loads((_retained_home(ctx) / f"scheduled-{name}" / "inputs.json").read_text(
             encoding="utf-8")) if item.get("source") == row["source"] and "local" in item]
-        assert manifest["root"] == row["root"] and manifest["read_as"] == "active_workspace", (name, manifest)
-    [kept] = schedule_selected_inputs(ctx, [{"root": "active_workspace", "path": "same.md"}], "same-place",
-                                      workspace_root=str(project))
-    assert "read_as" not in kept and selection_label(kept) == "active_workspace:same.md"
+        assert manifest["root"] == row["root"] and manifest["read_as"] == own, (name, manifest)
+
+
+def test_a_retry_address_is_shown_as_the_address_the_child_was_admitted_under(tmp_path, monkeypatch):
+    """A retrying task names its predecessor's retained checkpoint by its own artifact address, which the retry link
+    resolves to the predecessor's storage: the child is shown that very address (``read_path``), the one its own
+    admission accepted and its own resolution reopens; the receipt's ``source`` keeps the storage location."""
+    from ouroboros import artifacts
+    from ouroboros.delegate_readonly_inputs import admit_selected_source, receiving_reader, schedule_selected_inputs
+    from ouroboros.delegate_readonly_inputs import selected_read_binding, selection_label
+    from ouroboros.task_results import write_task_result
+
+    ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
+    root, predecessor = ctx.drive_root, "earlier-attempt"
+    write_task_result(root, predecessor, "interrupted", retry_task_id=ctx.task_id)
+    write_task_result(root, ctx.task_id, "running", timeout_retry_from=predecessor, original_task_id=predecessor)
+    data = b"A retained sample for review.\n"
+    ref = artifacts.store_actor_source_bytes(root, predecessor, category="context_checkpoints", source_id="sample",
+                                            data=data, extension="txt")
+    asked = artifacts.task_artifact_dir_path(root, ctx.task_id) / ref["path"]
+    stored = artifacts.task_artifact_dir_path(root, predecessor) / ref["path"]
+    [row] = schedule_selected_inputs(ctx, [{"root": "artifact_store", "path": str(asked)}], "retry-child")
+    assert row["source"] == str(stored) and pathlib.Path(row["local"]).read_bytes() == data
+    assert row["read_path"] == str(asked) and selection_label(row) == f"artifact_store:{asked}"
+    shown = selected_read_binding(receiving_reader(ctx, child_task_id="retry-child"),
+                                  {"root": "artifact_store", "path": str(asked)})
+    admit_selected_source(receiving_reader(ctx, child_task_id="retry-child"), shown)
+    assert shown.target_path == stored
 
 
 @pytest.mark.parametrize("child_folder", ["candidate", "inherited"])
