@@ -510,9 +510,9 @@ _ACCEPTED_LEAF = (
     "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise it by, and "
     "delegate_wait reads its state. The leaf has its assignment and its workspace to read for itself. What it "
     "reports is evidence to check. Waiting is your decision: call delegate_wait when you want its facts; a round you "
-    "take while it works re-reads your whole view, at the size your round facts record, and auxiliary children stay "
-    "yours to schedule. Never rebuild its work. Replay an unresolved start with retry_of; an explicit selector and new "
-    "prompt create an independent run. Every captured result still needs your disposition.")
+    "take while it works re-reads your whole view, at the size your round facts state where measured, and auxiliary "
+    "children stay yours to schedule. Never rebuild its work. Replay an unresolved start with retry_of; an explicit "
+    "selector and new prompt create an independent run. Every captured result still needs your disposition.")
 _ACCEPTED_RECEIPTS = {  # the leaf the host started for a nanny, and a run a crash successor adopted with no end known
     "fresh_start": {"status": "configured_session_started", "startup": {"status": "started", "run_id": "run-1"}},
     "adopted_run": {"status": "configured_session_started", "run_id": "run-1",

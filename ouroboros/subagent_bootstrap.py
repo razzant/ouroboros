@@ -901,7 +901,7 @@ def append_startup_receipt(
             "it by, and delegate_wait reads its state. The leaf has its assignment and its workspace to read for "
             "itself. What it reports is evidence to check. Waiting is your decision: call delegate_wait when you "
             "want its facts; a round you take while it works re-reads your whole view, at the size your round facts "
-            "record, and auxiliary children stay yours to schedule. Never rebuild its work. "
+            "state where measured, and auxiliary children stay yours to schedule. Never rebuild its work. "
             "Replay an unresolved start with retry_of; an explicit selector and new "
             "prompt create an independent run. Every captured result still needs your disposition."
         )
