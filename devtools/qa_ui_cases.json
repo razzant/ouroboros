@@ -1,0 +1,466 @@
+{
+  "baseline": "e1e8898fb672c960f955a2793a759e3f4b924def",
+  "candidate_tree": "b61b3d96d7813d1964dfe4c38cceb3ac05c9eb52",
+  "cases": [
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_chat_composer_reserve_browser.py::test_main_and_project_composer_clearance[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_chat_composer_reserve_browser.py::test_main_and_project_composer_clearance[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_floating_shell_browser.py::test_project_header_reserve_is_spent_once_in_each_flow_state[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_floating_shell_browser.py::test_project_header_reserve_is_spent_once_in_each_flow_state[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[chromium-main-508]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[chromium-main-250]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[chromium-project-508]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[chromium-project-250]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[chromium-telegram-project-508]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[chromium-telegram-project-250]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[webkit-main-508]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[webkit-main-250]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[webkit-project-508]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[webkit-project-250]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[webkit-telegram-project-508]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up[webkit-telegram-project-250]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_settings_home_browser.py::test_search_opens_a_row_where_it_lives_and_the_ask_line_leaves_a_draft[1087-740]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_settings_home_browser.py::test_search_opens_a_row_where_it_lives_and_the_ask_line_leaves_a_draft[320-640]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_ui_coherence_browser.py::test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_gap[390]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_ui_coherence_browser.py::test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_gap[1440]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_model_route_contribution_browser.py::test_response_maximum_preview_keeps_owner_draft[before_toggle]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_model_route_contribution_browser.py::test_response_maximum_preview_keeps_owner_draft[pending_preview]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_model_route_contribution_browser.py::test_response_maximum_preview_keeps_owner_draft[reopen]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_a_late_keyboard_short_viewport_after_a_rotation_leaves_an_unfocused_room_the_whole_window[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_a_late_keyboard_short_viewport_after_a_rotation_leaves_an_unfocused_room_the_whole_window[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft[chromium-main]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft[chromium-project]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft[webkit-main]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft[webkit-project]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_consciousness_clock_browser.py::test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words[390-ltr]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_consciousness_clock_browser.py::test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words[390-rtl]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_consciousness_clock_browser.py::test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words[1280-ltr]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_evolution_browser.py::test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line[False]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_evolution_browser.py::test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line[True]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_floating_shell_browser.py::test_hidden_main_reads_no_history_until_shown_and_tells_its_gap_at_its_head[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_floating_shell_browser.py::test_hidden_main_reads_no_history_until_shown_and_tells_its_gap_at_its_head[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_one_columns_arrow_keys_select_costs_without_any_of_its_reads_and_the_press_that_opens_it_reads_each_once[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_one_columns_arrow_keys_select_costs_without_any_of_its_reads_and_the_press_that_opens_it_reads_each_once[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_escape_in_a_composer_capsule_closes_only_the_capsule[chromium-1280-860]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_escape_in_a_composer_capsule_closes_only_the_capsule[chromium-390-844]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_escape_in_a_composer_capsule_closes_only_the_capsule[webkit-1280-860]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_escape_in_a_composer_capsule_closes_only_the_capsule[webkit-390-844]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_back_returns_a_narrow_files_page_from_its_file_to_the_list[chromium-history]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_back_returns_a_narrow_files_page_from_its_file_to_the_list[chromium-telegram]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_back_returns_a_narrow_files_page_from_its_file_to_the_list[webkit-history]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_back_returns_a_narrow_files_page_from_its_file_to_the_list[webkit-telegram]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_a_dialog_over_a_phone_project_stays_live_after_a_state_sync[chromium-confirm]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_a_dialog_over_a_phone_project_stays_live_after_a_state_sync[chromium-reader]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_a_dialog_over_a_phone_project_stays_live_after_a_state_sync[webkit-confirm]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_shell_interactions_browser.py::test_a_dialog_over_a_phone_project_stays_live_after_a_state_sync[webkit-reader]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_extensions_routes_browser.py::test_browse_widgets_closes_sheet_and_returns_to_its_origin[card]"
+    },
+    {
+      "engine": "environment",
+      "group": "wide",
+      "nodeid": "tests/test_extensions_routes_browser.py::test_browse_widgets_closes_sheet_and_returns_to_its_origin[read-more]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_result_review_cards_browser.py::test_result_review_cards_say_the_authors_acceptance_in_both_themes[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_result_review_cards_browser.py::test_result_review_cards_say_the_authors_acceptance_in_both_themes[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "wide",
+      "nodeid": "tests/test_room_work_review_browser.py::test_last_cardless_project_turn_returns_focus_to_its_own_trigger[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "wide",
+      "nodeid": "tests/test_room_work_review_browser.py::test_last_cardless_project_turn_returns_focus_to_its_own_trigger[webkit]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_history_continuity_browser.py::test_reply_keeps_the_reading_place_after_viewport_clamps[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_history_continuity_browser.py::test_reply_keeps_the_reading_place_after_viewport_clamps[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_a_line_read_near_the_feeds_end_is_back_in_place_when_the_keyboard_returns[webkit-main]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_a_line_read_near_the_feeds_end_is_back_in_place_when_the_keyboard_returns[webkit-project]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_a_line_read_near_the_feeds_end_is_back_in_place_when_the_keyboard_returns[chromium-main]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_phone_keyboard_recovery_browser.py::test_a_line_read_near_the_feeds_end_is_back_in_place_when_the_keyboard_returns[chromium-project]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_dashboard_rail_follows_panel_reads_without_visiting_settings[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_dashboard_rail_follows_panel_reads_without_visiting_settings[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_a_selected_model_name_outlives_a_read_that_moves_its_own_row_and_changes_its_cost[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_a_selected_model_name_outlives_a_read_that_moves_its_own_row_and_changes_its_cost[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_a_selection_in_the_period_card_outlives_refresh_in_its_cache_writes_and_its_models[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_a_selection_in_the_period_card_outlives_refresh_in_its_cache_writes_and_its_models[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_activity_keeps_an_unchanged_schedule_name_selected_after_a_delayed_return_read[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_activity_keeps_an_unchanged_schedule_name_selected_after_a_delayed_return_read[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_the_updates_row_takes_the_headers_newer_check_once_updates_is_left[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_the_updates_row_takes_the_headers_newer_check_once_updates_is_left[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_activity_outcomes_browser.py::test_a_refused_confirmation_returns_to_the_control_a_late_read_drew_again[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_activity_outcomes_browser.py::test_a_refused_confirmation_returns_to_the_control_a_late_read_drew_again[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_activity_outcomes_browser.py::test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_activity_outcomes_browser.py::test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_a_selection_in_an_unchanged_costs_row_outlives_reads_that_change_move_and_replace_other_rows[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "tests/test_dashboard_settings_browser.py::test_a_selection_in_an_unchanged_costs_row_outlives_reads_that_change_move_and_replace_other_rows[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_screen_extra.py::test_limit_fields[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_screen_extra.py::test_limit_fields[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_screen_extra.py::test_long_model[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_screen_extra.py::test_long_model[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_screen_extra.py::test_collapsed_failure[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_screen_extra.py::test_collapsed_failure[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_activity_stage.py::test_activity_keeps_the_readers_word_and_a_hold_detail_as_written_through_a_dictionary[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_activity_stage.py::test_activity_keeps_the_readers_word_and_a_hold_detail_as_written_through_a_dictionary[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "own",
+      "nodeid": "tests/test_history_continuity_browser.py::test_reply_after_width_only_clamp_uses_the_visible_place"
+    },
+    {
+      "engine": "webkit",
+      "group": "own",
+      "nodeid": "devtools/qa_extra/test_screen_extra.py::test_width_only[webkit]"
+    },
+    {
+      "engine": "chromium",
+      "group": "retry",
+      "nodeid": "tests/test_executor_card_browser.py::test_failed_child_retry_keeps_addressed_report[chromium]"
+    },
+    {
+      "engine": "chromium",
+      "group": "inert",
+      "nodeid": "devtools/qa_extra/test_inert.py::test_inert[chromium]"
+    },
+    {
+      "engine": "webkit",
+      "group": "retry",
+      "nodeid": "tests/test_executor_card_browser.py::test_failed_child_retry_keeps_addressed_report[webkit]"
+    },
+    {
+      "engine": "webkit",
+      "group": "inert",
+      "nodeid": "devtools/qa_extra/test_inert.py::test_inert[webkit]"
+    }
+  ]
+}

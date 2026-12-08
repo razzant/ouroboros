@@ -1,0 +1,94 @@
+name: Ordinary UI comparison (partial)
+on:
+  push:
+    branches: ['qa/ui-g42-b61b3d96d781']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: >-
+      github.repository == 'razzant/ouroboros' && github.event.created &&
+      !github.event.deleted && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 165
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin the two subjects and the ordinary scenarios
+        id: plan
+        run: |
+          test "$(uname -s):$(uname -m)" = Darwin:arm64
+          qa="$RUNNER_TEMP/ui-qa"
+          mkdir -m 700 "$qa"
+          mkdir -m 700 "$qa/qa_extra"
+          for f in devtools/qa_ui.py devtools/qa_ui_cases.json; do
+            test -f "$f" && test ! -L "$f" || exit 2
+            cp "$f" "$qa/"
+          done
+          for f in test_screen_extra.py test_activity_stage.py qa_room.py test_inert.py 2293-dom-inert.html; do
+            src="devtools/qa_extra/$f"
+            test -f "$src" && test ! -L "$src" || exit 2
+            cp "$src" "$qa/qa_extra/"
+          done
+          test "$(git cat-file -t 'HEAD^:web/tests/dashboard_reading_place.test.js')" = blob
+          python3 -I -B "$qa/qa_ui.py" plan
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$RUNNER_TEMP/qa-browsers" >> "$GITHUB_ENV"
+          printf 'PLAYWRIGHT_NODEJS_PATH=%s\n' "$RUNNER_TEMP/qa-node/bin/node" >> "$GITHUB_ENV"
+      - name: Select the pinned baseline
+        run: git switch --quiet --detach HEAD~2
+      - uses: ./.github/actions/setup-python-env
+        id: dependencies
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install the locked Playwright browsers once
+        id: engines
+        timeout-minutes: 35
+        run: |
+          python -I -S scripts/download_node_standalone.py --destination "$RUNNER_TEMP/qa-node"
+          "$PLAYWRIGHT_NODEJS_PATH" --version
+          python -m playwright install chromium webkit
+      - name: Compare named browser interactions, serially
+        timeout-minutes: 115
+        run: python -I -B "$RUNNER_TEMP/ui-qa/qa_ui.py" compare
+      - name: Require the selected synthetic frames
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' }}
+        run: python3 -I -B "$RUNNER_TEMP/ui-qa/qa_ui.py" frames
+      - name: Check the changed status, translation and delivery seams on the product
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        timeout-minutes: 18
+        run: |
+          git switch --quiet --detach "$GITHUB_SHA^"
+          py=$(command -v python)
+          failed=0
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 330 --evidence-dir "$RUNNER_TEMP/seam-node" -- "$PLAYWRIGHT_NODEJS_PATH" --test --test-concurrency=1 --test-reporter=tap web/tests/{consciousness_status,consciousness_dashboard,work_status,chat_headline_reconciliation,work_portal,terminal_delivery_card,reason_detail,task_continue,task_control_menu,dashboard_settings,dashboard_reading_place,kept_rows,activity_work_truth,room_work,main_waiting,task_episodes,chat_reading_position,cost_period,cost_presentation,cost_project_days,settings_rows,composer_owner_controls,ui_interactions,update_flow,update_verdict,dashboard_read_states,task_detail_read_sharing,activity_schedule_rows,activity_schedule_delete,chat_instance_dom,wire_contract,selection_lifecycle,update_progress,settings_home,update_description_continue,update_letter,update_read_order}.test.js || failed=1
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 230 --evidence-dir "$RUNNER_TEMP/seam-python" -- "$py" -B -m pytest -q -p no:xdist -o addopts='' tests/test_terminal_card_delivery_states.py tests/test_wake_title_attempts.py tests/test_consciousness_details.py tests/test_gateway_parity.py::test_gateway_contract_endpoint_index_matches_router_and_types tests/test_project_chat_continuity.py::test_active_chat_activity_contract_mirrors_direct_turn_shape tests/test_hot_facts_state.py::test_wake_run_title_uses_the_captured_attempt_and_the_record_that_named_it tests/test_main_decisions.py::test_resume_attention_follows_the_parked_rows_release_rule tests/test_continue_stable_name.py::test_continue_authored_name_replaces_the_clocks_title_proof tests/test_task_done_durable_vs_transport.py::test_failed_child_projects_its_usable_incident_live_and_on_reopen tests/test_task_done_durable_vs_transport.py::test_replay_keeps_the_terminal_notice_own_incident tests/test_task_done_durable_vs_transport.py::test_progress_replay_does_not_invent_or_import_an_incident tests/test_stream_timeout_repeat.py::test_child_hands_its_parent_the_decision_with_saved_work_and_no_tool_or_summary_call tests/test_stream_timeout_repeat.py::test_new_child_without_saved_work_fails_with_host_words_and_the_typed_notice tests/test_continue_stable_name.py::test_continue_keeps_a_coined_name_that_spells_the_clock_default tests/test_work_projection_web_fixture.py::test_the_browser_closed_hold_labels_match_the_server tests/test_deployment_policy.py::test_a_wait_row_from_another_generation_is_served_as_the_door_now_answers || failed=1
+          exit "$failed"
+      - name: Measure product size against its pinned base
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          git switch --quiet --detach "$GITHUB_SHA^"
+          export OURO_SIZE_RATCHET_BASE_REF=$(git rev-parse HEAD^)
+          py=$(command -v python)
+          failed=0
+          # The ordinary pairwise book tests intentionally skip pushes to this branch.
+          "$py" -I -B "$RUNNER_TEMP/ui-qa/qa_ui.py" book-size || failed=1
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 240 --evidence-dir "$RUNNER_TEMP/seam-size" -- "$py" -B -m pytest -q -p no:xdist -o addopts='' -m size_ratchet tests/test_{smoke,repo_health_smoke}.py tests/test_reference_book_budgets.py::test_every_book_chapter_fits_one_default_read || failed=1
+          exit "$failed"
+      - name: Keep case outcomes and selected synthetic frames
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ordinary-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ui-qa/report.json
+            ${{ runner.temp }}/ui-qa/frames/
+          retention-days: 7
+          if-no-files-found: error

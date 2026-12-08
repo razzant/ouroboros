@@ -1,0 +1,129 @@
+<!doctype html><html lang="en" class="ouro-ui" data-theme="light" data-layout="docked"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/settings.css"><link rel="stylesheet" href="/cards.css"><link rel="stylesheet" href="/room_work.css"><link rel="stylesheet" href="/consciousness.css"><style>body{display:block;margin:16px}#dashboard{height:620px;position:relative}#app{grid-template-columns:minmax(0,1fr);height:560px}#chat{height:100%;position:relative;min-width:0}.dashboard-body{height:100%}</style></head><body><main id="dashboard"></main><div id="app"><main id="chat"></main></div>
+<script type="module">
+import {applyPayload, flushMisses, setMissTransport} from '/modules/i18n.js';
+import {normalizeConsciousness} from '/modules/consciousness_api.js';
+import {initConsciousnessDashboard} from '/modules/consciousness_dashboard.js';
+import {createChatInstance} from '/modules/chat.js';
+const input = __INPUT__;
+window.missBatches = [];
+setMissTransport(p => { missBatches.push(...p.items); });
+applyPayload({language: 'ru', revision: 2, entries: input.entries});
+const realFetch = window.fetch.bind(window);
+const idle = {works: [], rooms: [], works_complete: true, active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true};
+const coverage = {v: 1, view: 'synthetic', upper: {chat: 3}, spans: {
+    chat: {chain: 'synthetic', from: 0, to: 3, gaps: []}, progress: null}};
+const reads = {dashboard: 0, fallback: 0, places: 0, history: 0};
+window.historyRows = [];
+window.fetch = (url, opts) => {
+    const path = String(url);
+    if (!path.startsWith('/api/')) return realFetch(url, opts);
+    const history = path.startsWith('/api/chat/history');
+    if (history) reads.history++;
+    return Promise.resolve(Response.json(history ? {messages: historyRows, window: {complete: true},
+        page_cursor: 'synthetic', next_cursor: null, has_more: false, coverage}
+        : path === '/api/state' ? idle : {}));
+};
+const DASH = document.querySelector('#dashboard');
+const dashState = {activePage: 'chat'};
+const appState = {activePage: 'chat', projectChatIds: new Set(), unreadCount: 0};
+const errors = [];
+window.addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
+let raw = input.dashboard.full;
+const dash = initConsciousnessDashboard({mount: DASH, state: dashState,
+    read: async () => {
+        reads.dashboard++;
+        if (raw === null) throw Object.assign(new Error('Legacy'), {status: 404});
+        return normalizeConsciousness(raw);
+    },
+    readFallback: async () => {
+        reads.fallback++;
+        return normalizeConsciousness({enabled:true, position:'Also on its own', status:'starting',detail:'Waits for Ouroboros to finish starting.'});
+    },
+    readPlacesFn: async () => { reads.places++; return {places: []}; }});
+window.dashboardVariant = async kind => { raw = input.dashboard[kind]; await dash.refresh(); await flushMisses(); };
+const handles = new Map(); let generation = 0;
+const chat = createChatInstance({mountEl: document.querySelector('#chat'), chatId: 1, state: appState,
+    ws: {on(k, f) {handles.set(k, f); return () => handles.delete(k);}, isConnected: () => true, send() {}},
+    stateSnapshots: {begin: () => ({generation: ++generation, requestedAt: Date.now()}),
+        gate() {return Promise.resolve(this.begin());}, isCurrent: () => true, apply() {}}});
+const say = m => handles.get('chat')({chat_id:1, ...m});
+window.loadCards = async (surface, language='ru') => {
+    applyPayload({language, revision: 3, entries: input.entries});
+    if (surface === 'history') historyRows = input.history;
+    await chat.refreshHistory({revision: ++generation});
+    if (surface === 'live') for (const [i,msg] of input.live.entries()) {
+        const nameFrame = input.frames[i];
+        handles.get('task_named')(nameFrame);
+        say(msg);
+    }
+    await flushMisses();
+};
+window.ownRename = () => handles.get('task_named')(input.rename);
+const dom = (q, el=document) => el.querySelector(q)?.textContent ?? null;
+const cardFor = id => document.querySelector(`#chat [data-task-id="${id}"]`);
+const titleOf = card => card?.querySelector('[data-live-title]');
+const visible = el => Boolean(el && el.getBoundingClientRect().width > 1 && el.getBoundingClientRect().height > 1);
+const headline = '.consciousness-headline-state', caption = '[data-cx-wake-coverage] p';
+window.readScreens = async () => {
+    await flushMisses();
+    const titles = Object.fromEntries(input.frames.map(({task_id}) => {
+        const card = cardFor(task_id), title = titleOf(card);
+        return [task_id, title ? {name: title.textContent, text: card.innerText, visible: visible(title)} : null];
+    }));
+    return {lang:document.documentElement.lang, summary:dom(headline, DASH),
+        caption:dom(caption, DASH), warning:dom('[data-cx-wake-notice] p'),
+        titles, misses: [...missBatches], errors:[...errors]};
+};
+window.lateDictionary = async () => {
+    // The mixed Dashboard and the live parent card are already mounted. Do not read them again.
+    Object.assign(dashState, {activePage: 'dashboard', dashboardActiveSubtab: 'consciousness'});
+    const parent = input.frames[0].task_id;
+    const ids = ['missing-role', 'literal-role'];
+    for (const id of ids) say({
+        role: 'system', system_type: 'subagent_started', is_progress: true,
+        content: `Subagent ${id} running.`, ts: input.live[0].ts, task_id: id, subagent_task_id: id,
+        subagent_event: 'running', parent_task_id: parent, root_task_id: parent, delegation_role: 'subagent',
+        ...(id === 'literal-role' ? {subagent_role: 'Subagent'} : {}),
+    });
+    const parentCard = cardFor(parent);
+    if (parentCard && parentCard.dataset.expanded !== '1') {
+        parentCard.querySelector(':scope > [data-live-summary-button] [data-live-disclosure]')?.click();
+    }
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const cards = ids.map(cardFor), titles = cards.map(titleOf);
+    const rowNow = () => DASH.querySelector('[data-cx-wake-group="places"] [data-wake]');
+    const row = rowNow(), labelNow = row => row?.querySelector('.consciousness-wake-where');
+    const label = labelNow(row), selected = label?.firstChild;
+    if (!selected) throw new Error('The mixed wake list has no mounted place label to select');
+    const positionNow = () => DASH.querySelector('.consciousness-headline');
+    const position = positionNow();
+    const literal = titles[1]?.firstChild;
+    await flushMisses();
+    const selection = window.getSelection(), range = document.createRange();
+    range.selectNodeContents(selected);
+    selection.removeAllRanges(); selection.addRange(range);
+    const measure = () => ({lang: document.documentElement.lang, reads: {...reads},
+        summary: dom(headline, DASH), caption: dom(caption, DASH),
+        dashboardVisible: [headline, caption].every(q => visible(DASH.querySelector(q))),
+        selected: selection.toString(), anchored: selection.rangeCount === 1
+            && selection.anchorNode === selected && selection.focusNode === selected,
+        row: rowNow()?.dataset.wake,
+        titles: ids.map(id => titleOf(cardFor(id))?.textContent ?? null),
+        childrenVisible: ids.every(id => visible(titleOf(cardFor(id)))),
+        parentIds: ids.map(id => cardFor(id)?.dataset.parentTaskId),
+    });
+    const before = measure();
+    let event = null;
+    window.addEventListener('ouro:language-changed', e => { event = e.detail; }, {once: true});
+    applyPayload({language: 'ru', revision: 4, entries: {...input.entries, ...input.lateEntries}});
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    await flushMisses();
+    return {before, after: measure(), event, errors: [...errors],
+        sameRow: rowNow() === row && labelNow(row) === label && label.firstChild === selected,
+        samePosition: Boolean(position && positionNow() === position),
+        sameCards: ids.every((id, i) => cardFor(id) === cards[i] && titleOf(cards[i]) === titles[i]),
+        sameLiteral: Boolean(literal && titles[1].firstChild === literal),
+    };
+};
+window.ready = true;
+</script></body></html>
