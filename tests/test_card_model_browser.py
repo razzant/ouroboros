@@ -323,7 +323,7 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
         ("gpt-6-astra", "BUTTON", "", "main"), cards["t-follow"]
     assert (cards["t-own"]["fact"], cards["t-own"]["why"], cards["t-own"]["basis"]) == \
         ("kimi-k3-thinking-preview", "you chose it", "own"), cards["t-own"]
-    assert cards["t-own"]["label"] == "kimi-k3-thinking-preview, OpenRouter, you chose it", cards["t-own"]
+    assert cards["t-own"]["label"] == "kimi-k3-thinking-preview, moonshotai/kimi-k3-thinking-preview, OpenRouter, you chose it, this work's model", cards["t-own"]
     assert cards["t-queued"]["tag"] == "BUTTON" and cards["t-queued"]["fact"] == "gpt-6-astra", cards["t-queued"]
     fell = cards["t-fallback"]
     assert fell["fact"].startswith("fallback from Settings · claude-opus-5.5 · since 02:14"), fell
@@ -552,6 +552,33 @@ def test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_
             page.wait_for_function(f"""() => document.querySelector('{_fact("t-own")}').closest('.card-model')
                 .querySelector('.card-model-why .card-model-words')?.innerText.includes('you chose it')""", timeout=10_000)
             assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), tag
+            # Remote Keep on a fallback opens the same confirmation dialog unobstructed in both Chromium and WebKit.
+            stand.leads["t-fallback"] = _lead(VPS, "fallback", role="fallback:0", primary=_lead(ASTRA, "main"),
+                                              since=stand.leads["t-fallback"]["since"], cause="subscription_window_exhausted")
+            page.evaluate("""() => {
+                // Force immediate state repaint on the next poll tick; wait below observes VPS on t-fallback.
+                window.dispatchEvent(new Event('focus'));
+            }""")
+            page.wait_for_function(f"""() => document.querySelector('{_fact("t-fallback")}')?.innerText?.includes('vps')""", timeout=10_000)
+            _show(page, "t-fallback")
+            page.click(_fact("t-fallback"))
+            page.wait_for_selector('.ui-popup.model-sheet .card-model-act[data-act="keep"]')
+            page.click('.ui-popup.model-sheet .card-model-act[data-act="keep"]')
+            page.wait_for_selector(".confirm-dialog [data-confirm-ok]")
+            page.wait_for_function(_GONE)
+            keep_dlg = page.evaluate("""() => {
+                const ok = document.querySelector('.confirm-dialog [data-confirm-ok]');
+                const cancel = document.querySelector('.confirm-dialog [data-confirm-cancel]');
+                const hit = (el) => {
+                    const r = el.getBoundingClientRect();
+                    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    return Boolean(top && (top === el || el.contains(top)));
+                };
+                return { ok: ok?.innerText?.trim(), okTop: hit(ok), cancelTop: hit(cancel) };
+            }""")
+            assert keep_dlg == {"ok": "Confirm and keep", "okTop": True, "cancelTop": True}, (engine, keep_dlg)
+            page.click(".confirm-dialog [data-confirm-cancel]")
+            page.wait_for_function("() => !document.querySelector('.confirm-dialog')")
         finally:
             browser.close()
 

@@ -1563,7 +1563,8 @@ test('fallback keeps required source prefix, same-source short collision uses fu
     assert.ok(!live.meta.innerHTML.includes('<b>hold</b>'), 'projectHoldDetail is escaped');
     assert.ok(live.meta.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'));
     assert.ok(live.meta.innerHTML.includes('<span class="chat-live-meta-text">&lt;b&gt;hold&lt;/b&gt;'));
-    // A confirmed act that hits a 503 after the sheet closed keeps its original requestId for Retry when reopened.
+    // A confirmed act that hits repeated 503s survives sheet dismissals with its original requestId,
+    // and a historical Retry receipt never overwrites newer published server state.
     const FP = 'f'.repeat(32);
     let attempt = 0;
     const retryCard = card({
@@ -1576,11 +1577,13 @@ test('fallback keeps required source prefix, same-source short collision uses fu
                 throw Object.assign(new Error('Not confirmed'), { status: 409,
                     body: { ok: false, reason_code: 'remote_recipient_unconfirmed', recipients: { needed: true, fingerprint: FP, recipients: [] } } });
             }
-            if (attempt === 2) {
-                assert.deepEqual(act.recipient_confirmation, { fingerprint: FP });
+            if (attempt === 2 || attempt === 3) {
+                if (attempt === 2) assert.deepEqual(act.recipient_confirmation, { fingerprint: FP });
                 throw Object.assign(new Error('Wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } });
             }
-            return { ok: true, task_id: 't1', applied: 'next_step', lead: lead(OPUS, 'owner') };
+            // Server replay returns the historical Keep receipt (still showing fallback OPUS with pending owner binding).
+            return { ok: true, task_id: 't1', applied: 'next_step',
+                lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner'), pending: route(OPUS) }) };
         },
     });
     retryCard.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner') }) });
@@ -1589,15 +1592,56 @@ test('fallback keeps required source prefix, same-source short collision uses fu
     await retryCard.pressAct('keep');
     await flush();
     assert.equal(retryCard.popup(), null, 'sheet closed when confirmation modal took focus');
-    // Reopen sheet: Retry button is visible and replays the exact original requestId.
+    // Reopen sheet: first Retry hits a second 503 while sheet is open; closing & reopening still preserves same-ID Retry.
     retryCard.fact().click();
     await flush();
-    const retryBtn = retryCard.popup().querySelector('.card-model-retry');
-    assert.equal(retryBtn.hidden, false, 'Retry survives sheet dismissal after remote confirmation 503');
-    retryBtn.click();
+    const retryBtn1 = retryCard.popup().querySelector('.card-model-retry');
+    assert.equal(retryBtn1.hidden, false, 'Retry survives sheet dismissal after remote confirmation 503');
+    retryBtn1.click();
     await flush();
-    assert.equal(retryCard.ids.length, 3);
+    closeCardModel();
+    // Meanwhile a newer authoritative census moves the card to GLM B before the second Retry runs.
+    retryCard.paint({ lead: lead(GLM, 'owner') });
+    assert.equal(retryCard.said('name'), 'glm-5.3');
+    retryCard.fact().click();
+    await flush();
+    const retryBtn2 = retryCard.popup().querySelector('.card-model-retry');
+    assert.equal(retryBtn2.hidden, false, 'Retry survives a second 503 followed by sheet dismissal and reopen');
+    retryBtn2.click();
+    await flush();
+    assert.equal(retryCard.ids.length, 4);
     assert.equal(retryCard.ids[1], retryCard.ids[0], 'confirmation retry reuses original requestId');
-    assert.equal(retryCard.ids[2], retryCard.ids[0], 'Retry after reopen reuses exact original requestId');
+    assert.equal(retryCard.ids[2], retryCard.ids[0], 'first Retry reuses exact original requestId');
+    assert.equal(retryCard.ids[3], retryCard.ids[0], 'second Retry after dismiss/reopen still reuses exact original requestId');
+    assert.equal(retryCard.said('name'), 'glm-5.3', 'historical Retry receipt never overwrites newer published server state');
+    assert.equal(retryCard.toasts.at(-1)[0], 'Stays on claude-opus-5.5: your choice from now on.', 'toast names original Keep model');
+    closeCardModel();
+    // Out-of-order late 409 from an earlier act cannot clear a newer act's saved 503, and a 503 arriving
+    // while the sheet is already reopened renders Retry live inside that open sheet.
+    let resolveFirst;
+    let calls = 0;
+    const raceCard = card({
+        confirm: async () => { closeCardModel(); return { fingerprint: FP }; },
+        answer: () => {
+            calls += 1;
+            if (calls === 1) return new Promise((_res, rej) => { resolveFirst = rej; });
+            throw Object.assign(new Error('Wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } });
+        },
+    });
+    raceCard.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner') }) });
+    raceCard.fact().click();
+    await flush();
+    const firstAct = raceCard.pressAct('keep');
+    await flush();
+    closeCardModel();
+    raceCard.fact().click();
+    await flush();
+    await raceCard.pressAct('return');
+    await flush();
+    // Late 409 from superseded first act must NOT wipe second act's saved 503 Retry.
+    resolveFirst(Object.assign(new Error('Stale'), { status: 409, body: { reason_code: 'model_action_state' } }));
+    await firstAct;
+    await flush();
+    assert.equal(raceCard.popup().querySelector('.card-model-retry').hidden, false, 'late 409 does not clear newer saved 503');
     closeCardModel();
 });

@@ -1250,11 +1250,20 @@ def test_real_census_preserves_lane_work_names_inline_degraded_controls_and_excl
     }
     deg_entry = DirectActivityEntry(activity_id="degraded-place", chat_id=2, kind="presence", phase="working", started_at=11.0)
     deg_entry.executor = "inline_degraded"
+    call_entry = DirectActivityEntry(activity_id="startup-call", chat_id=2, kind="presence", phase="working", started_at=11.5)
+    call_entry.executor = "inline_call"
+    write_task_result(root, "startup-call", "requested", metadata={})
+    q.RUNNING["startup-call"] = {
+        "task": {"id": "startup-call", "type": "presence", "chat_id": 2, "_presence_turn": True,
+                 "metadata": {"execution_transport": "live_call"}},
+        "worker_id": "inline:startup-call", "started_at": 11.5, "attempt": 1,
+    }
     reg_only = DirectActivityEntry(activity_id="registry-only", chat_id=1, kind="direct_chat", phase="working", started_at=12.0)
     direct_rows = [
         {"activity_id": "direct-named", "chat_id": 1, "kind": "direct_chat", "phase": "working", "started_at": 10.0,
          "executor": "worker", "lead": {"model": A, "use_local": False, "basis": "main"}},
         deg_entry.to_dict(),
+        call_entry.to_dict(),
         reg_only.to_dict(),
     ]
     assert deg_entry.to_dict()["executor"] == "inline_degraded"
@@ -1267,6 +1276,7 @@ def test_real_census_preserves_lane_work_names_inline_degraded_controls_and_excl
     assert works["degraded-place"]["name"] == "Reply in the garden chat"
     assert [c for c in works["degraded-place"]["controls"] if c["action"] == "model"] == [
         {"action": "model", "target": "degraded-place", "can_wait": False}]
+    assert [c for c in works["startup-call"]["controls"] if c["action"] == "model"] == []
     assert [c for c in works["registry-only"]["controls"] if c["action"] == "model"] == []
 
 

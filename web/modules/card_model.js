@@ -73,7 +73,7 @@ const REFUSAL_WORDS = Object.freeze({
     not_a_root_task: 'A subagent keeps the model and tier it started with; a change on its work\'s card reaches only that work\'s next steps and its new subagents.',
     model_control_unavailable: 'This work has no saved record yet, so its model cannot be changed.',
     cancel_pending: 'This work is stopping; its model stays as it is.',
-    model_action_state: 'The fallback route changed or ended before your choice landed. Check the current model and try again.',
+    model_action_state: 'This work\'s model or fallback changed before your choice landed. Check the current model and try again.',
     model_recents_pending: 'Your choice is saved, but the list of recent models could not be updated yet.',
     model_queue_publish_failed: 'Your choice is saved, but the queue could not be updated yet.',
     model_wake_failed: 'Your choice is saved, but the work could not be told yet.',
@@ -522,17 +522,26 @@ export function openCardModel(record) {
     let headKey = null;
     let unwatchHead = () => {};
     let sheet = null;
-    // Restore a saved 503 retry if a remote confirmation dialog closed the sheet while the act was in flight.
-    let again = state.pendingRetry && state.pendingRetry.target === state.view?.target
-        ? { action: state.pendingRetry.action, route: state.pendingRetry.route,
-            requestId: state.pendingRetry.requestId, tier: state.pendingRetry.tier } : null;
-    if (again) {
-        write(refusalText, state.pendingRetry.words);
-        retry.hidden = false;
-        refusal.hidden = false;
-    } else if (state.pendingRetry) {
-        state.pendingRetry = null;
+    // Unified saved-503 retry state on the owning card (`state.pendingRetry`), surviving focus dismissal,
+    // repeated 503s, and out-of-order completions (`state.actSeq`), and keeping the original press's view
+    // (`origin`) so a replayed historical receipt never overwrites newer published server state (`adoptAnswer`).
+    let transientRefusal = '';
+    function paintRefusal() {
+        if (state.pendingRetry && state.pendingRetry.target !== state.view?.target) state.pendingRetry = null;
+        if (state.pendingRetry) {
+            write(refusalText, state.pendingRetry.words);
+            retry.hidden = false;
+            refusal.hidden = false;
+        } else if (transientRefusal) {
+            write(refusalText, transientRefusal);
+            retry.hidden = true;
+            refusal.hidden = false;
+        } else {
+            retry.hidden = true;
+            refusal.hidden = true;
+        }
     }
+    paintRefusal();
     let unsubscribe = () => {};
     let detailAsked = null;  // the routed value whose own endpoints this sheet asked for
     const view = () => state.view;
@@ -547,47 +556,50 @@ export function openCardModel(record) {
     const follows = () => next().follows;
 
     async function run(action, route = null, requestId = globalThis.crypto?.randomUUID?.() || `card-model-${Date.now()}-${++serial}`,
-        tier = undefined) {
+        tier = undefined, retryOrigin = null) {
         if (busy || closed) return;
         busy = true;
-        again = null;
+        const mySeq = (state.actSeq = (state.actSeq || 0) + 1);
         state.pendingRetry = null;
+        transientRefusal = '';
         const say = modalNotice(sheet?.el, deps.toast);  // named at the press: a tier's answer stands in the sheet it leaves open
-        refusal.hidden = true;
+        paintRefusal();
         sheet?.el.setAttribute('aria-busy', 'true');
         sheet?.paint();
-        const before = view();
+        const origin = retryOrigin || view();
         try {
-            const reply = await sendAct(deps.act, before.target, requestId, { action,
+            const reply = await sendAct(deps.act, origin.target, requestId, { action,
                 ...(route ? { model: route.model, use_local: route.use_local } : {}),
                 ...(action === 'processing' ? { processing: tier } : {}) }, deps.confirm ? { ask: deps.confirm } : {});
-            const kept = before.said.said.short;
+            if (state.actSeq !== mySeq) return;
+            const kept = origin.said.said.short;
             if (action === 'processing') {
                 const words = tier ? fmt('{tier} for this work.', { tier: tierWord(tier) }) : tr('model.tier.default_work', 'Default tier for this work.');
                 say(`${words} ${APPLIED_WORDS[reply?.applied] || ''}`.trim(), 'ok');
                 // The answer's own tier stands on the card until the next state body says it again.
-                adoptAnswer(record, state, before, { processing: reply?.processing });
+                adoptAnswer(record, state, origin, { processing: reply?.processing });
                 return;
             }
-            deps.toast(action === 'wait' ? fmt('Waits for {model}: no paid calls until it answers.', { model: before.said.leftName || kept })
+            deps.toast(action === 'wait' ? fmt('Waits for {model}: no paid calls until it answers.', { model: origin.said.leftName || kept })
                 : action === 'keep' ? fmt('Stays on {model}: your choice from now on.', { model: kept })
                     : APPLIED_WORDS[reply?.applied] || 'The model was changed.', 'ok');
             // The answer's own fact stands on the card until the next state body says it again.
-            adoptAnswer(record, state, before, { lead: reply?.lead });
+            adoptAnswer(record, state, origin, { lead: reply?.lead });
             void store.readRecents();  // the server wrote this act into the recent models
             close({ focus: true });
         } catch (error) {
-            if (error?.declined) return;  // the owner declined what would go to a server engine: nothing changed
+            if (error?.declined || state.actSeq !== mySeq) return;  // declined or superseded: leave newer state untouched
             const said = refusalWords(error);
-            if (closed) {
-                state.pendingRetry = said.retry ? { target: before.target, action, route, requestId, tier, words: said.words } : null;
-                deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
-            } else {
-                again = said.retry ? { action, route, requestId, tier } : null;
-                write(refusalText, said.words);
-                retry.hidden = !again;
-                refusal.hidden = false;
+            state.pendingRetry = said.retry
+                ? { target: origin.target, action, route, requestId, tier, words: said.words, origin } : null;
+            if (!closed) {
+                transientRefusal = said.retry ? '' : said.words;
+                paintRefusal();
                 sheet?.reposition();
+            } else if (said.retry && openPopover?.record === record) {
+                openPopover.sync();  // sheet was already reopened while this saved 503 was in flight
+            } else {
+                deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
             }
         } finally {
             busy = false;
@@ -702,14 +714,21 @@ export function openCardModel(record) {
         return { choice: own, resolved: tier, busy, scope: `${stated} · ${scope}`, ...here };
     };
 
+    const keepFocus = (event) => { if (event.target?.closest?.('button')) event.preventDefault(); };
     const onActs = (event) => {
         const made = event.target?.closest?.('.card-model-act');
         if (made) run(made.dataset.act);
     };
-    const onRetry = () => { if (again) run(again.action, again.route, again.requestId, again.tier); };
+    const onRetry = () => {
+        const pending = state.pendingRetry;
+        if (pending && pending.target === state.view?.target) {
+            run(pending.action, pending.route, pending.requestId, pending.tier, pending.origin);
+        }
+    };
     function close({ focus = false } = {}) {
         if (closed) return;
         closed = true;
+        head.removeEventListener('mousedown', keepFocus);
         acts.removeEventListener('click', onActs);
         retry.removeEventListener('click', onRetry);
         unsubscribe();
@@ -729,7 +748,9 @@ export function openCardModel(record) {
             if (!state.view?.target || record.cardModel !== state) { close({ focus: false }); return; }
             readTierDetail();
             paintHead();
+            paintRefusal();
             sheet?.paint();
+            if (!refusal.hidden) sheet?.reposition();
         },
     };
     paintHead();
@@ -759,6 +780,7 @@ export function openCardModel(record) {
     void store.readRecents();
     unsubscribe = store.subscribe(() => { if (!closed) { readTierDetail(); paintHead(); sheet?.paint(); } });
     readTierDetail();
+    head.addEventListener('mousedown', keepFocus);
     acts.addEventListener('click', onActs);
     retry.addEventListener('click', onRetry);
     state.fact.setAttribute('aria-expanded', 'true');
