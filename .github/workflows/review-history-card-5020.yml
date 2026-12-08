@@ -1,0 +1,48 @@
+name: Review history card checks
+on:
+  push:
+    branches: ['qa/review-history-card-5020']
+permissions:
+  contents: read
+jobs:
+  cards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 97cd4dd594552fdd2f296f18b31f08889c3b0b0b
+          persist-credentials: false
+      - name: Check the product tree
+        run: test "$(git rev-parse HEAD^{tree})" = 56289085ed060d32495a05ee5d213ef37fd90a1a
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Prepare headless browsers
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Four exact card and room cases
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_BROWSER_EVIDENCE_OUT: ${{ runner.temp }}/review-shots
+        run: |
+          xvfb-run -a python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/test-keeper" --timeout 1200 -- python -m pytest -o addopts= -n 0 -p no:randomly -p no:cacheprovider -vv --tb=short --ci-evidence-dir="$RUNNER_TEMP/card-cases" \
+            'tests/test_result_review_cards_browser.py::test_one_screen_separates_the_authors_decision_from_whether_that_exact_answer_reached_its_room[typed-chromium]' \
+            'tests/test_result_review_cards_browser.py::test_one_screen_separates_the_authors_decision_from_whether_that_exact_answer_reached_its_room[typed-webkit]' \
+            'tests/test_ui_smoke_project_completion.py::test_finish_main_mirror_links_to_its_own_project_card[chromium-typed]' \
+            'tests/test_ui_smoke_project_completion.py::test_finish_main_mirror_links_to_its_own_project_card[webkit-typed]'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: review-history-four-cases
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/card-cases/events.jsonl
+            ${{ runner.temp }}/review-shots/*typed-continued-episode.png
+            ${{ runner.temp }}/review-shots/*typed-project-source.png
+            ${{ runner.temp }}/review-shots/*typed-main-mirror.png
