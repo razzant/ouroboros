@@ -584,7 +584,6 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
                 "PASS/FAIL answer; each seat's error is recorded in the attempt, and the skill stays pending."),
             "critical_findings": "Reviewers found critical issues. Repair or rebut (review_rebuttal) the findings listed, then re-run commit_reviewed.",
             "review_quorum": "Not enough reviewers answered; the recorded seat causes follow below.",
-            "parse_failure": "Review models could not produce parseable output. Retry the commit.",
             "infra_failure": "Infrastructure failure. Check block_details.",
             "scope_blocked": "Scope reviewer blocked the commit. Address scope review findings.",
             "preflight": "A deterministic preflight check failed (release metadata, syntax or staged companions). See block_details.",
