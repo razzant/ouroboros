@@ -5,8 +5,8 @@ baseline resolution (including the unborn-HEAD empty-tree case and the acting
 subagent `base_sha` binding), the bounded git process helpers the capture runs
 on, the declared-scratch and untracked eligibility filtering (git's binary
 verdict for a whole inventory in one process), the included untracked files'
-new-file diffs (every regular file's from one index diff, byte for byte what
-one ``git diff --no-index`` per file printed), the moved-HEAD
+new-file diffs (at the worktree's top every regular file's from one index diff,
+byte for byte what one ``git diff --no-index`` per file printed), the moved-HEAD
 tripwire for a private self worktree, and the empty manifest a failed
 finalization falls back to. The static eligibility rules live in
 ``workspace_patch_rules``; the task-drive, child-result and artifact
@@ -675,14 +675,15 @@ def _append_untracked_patches(root: pathlib.Path, rels: Sequence[str], fh: Binar
                               errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]]) -> int:
     """Append each untracked path's new-file diff in ``rels`` order, a separator before each once anything precedes
     it: the bytes ``git diff --no-index -- <null> <path>`` prints path by path. One index diff prints the regular
-    files (``_new_file_spans``); a path it did not print as a new file (a link, a folder such as an untracked nested
-    repository, a path gone since the listing) keeps that per-path command, whose meaning there an index diff does
-    not share: it follows a link to a folder and compares ``<folder>/null``, and prints nothing for a path it cannot
-    open. Returns the running total; after a recorded error nothing more is written (the capture publishes none)."""
+    files where it can (``_new_file_spans``); a path it did not print as a new file (a link, a folder such as an
+    untracked nested repository, a path gone since the listing, or every path where the batch cannot run) keeps that
+    per-path command, whose meaning there an index diff does not share: it follows a link to a folder and compares
+    ``<folder>/null``, and prints nothing for a path it cannot open. The batch's bytes wait beside the patch, on its
+    volume. Returns the running total; after a recorded error nothing more is written (the capture publishes none)."""
     regular = [rel for rel in rels if _regular_file(root / rel)]
-    with tempfile.TemporaryFile() as batch:
-        spans = (_new_file_spans(root, regular, batch, errors=errors, diagnostics=diagnostics)
-                 if regular and not errors else {})
+    name = getattr(fh, "name", None)
+    with tempfile.TemporaryFile(dir=os.path.dirname(name) if isinstance(name, str) and os.path.isabs(name) else None) as batch:
+        spans = _new_file_spans(root, regular, batch, diagnostics=diagnostics) if regular and not errors else {}
         for rel in rels:
             if errors:
                 break
@@ -703,51 +704,52 @@ def _regular_file(path: pathlib.Path) -> bool:
         return False
 
 
-def _new_file_spans(root: pathlib.Path, rels: Sequence[str], out: BinaryIO, *, errors: List[Dict[str, Any]],
+def _new_file_spans(root: pathlib.Path, rels: Sequence[str], out: BinaryIO, *,
                     diagnostics: List[Dict[str, Any]]) -> Dict[str, Tuple[int, int]]:
     """One ``git diff`` printing the regular files ``rels`` as new files into ``out``: each one's segment as
-    ``(offset, size)``. They are intent-to-add entries (``add -N`` reads no content) of a private index, and the
-    empty blob ``add -N`` writes goes to a private object store that reads the repository's own as its alternate:
-    nothing enters the project's store. ``core.filemode=true`` reads an executable's mode from the disk as the
-    per-path command does; sparse rules and a split index stay off the private index; the name prefixes are the
-    per-path command's, read from its own header for a stdin input (``diff.mnemonicPrefix`` prints ``1/``/``2/``
-    there, ``i/``/``w/`` in an index diff), and ``--relative`` names a path from the workspace, as that command does
-    where the workspace is a folder below the worktree's top. A batch that cannot run here (a managed domain naming
-    no staging root, a Git before 2.26, a file gone before ``add -N``) or whose output names a path it was not given
-    leaves every path to the per-path command, with an advisory note; a failed diff is an error, as a failed per-path
-    one was."""
+    ``(offset, size)``, byte for byte what the per-path command prints at the worktree's top. They are intent-to-add
+    entries of a private index (``add -N`` reads no content; it writes at most the empty blob into the repository's
+    store); ``core.filemode=true`` reads an executable's mode from the disk as the per-path command does; sparse rules
+    and a split index stay off the private index at both steps (Git crashes reading it as a sparse one); the name
+    prefixes are the per-path command's, read from its own header for a stdin input (``diff.mnemonicPrefix`` prints
+    ``1/``/``2/`` there, ``i/``/``w/`` in an index diff). Only at the top: below it the per-path command reads
+    attributes and abbreviates object names as if the workspace were the top, differently by Git version, so no batch
+    matches it there. Whatever keeps the batch from running or from matching (below the top, a managed domain naming no
+    staging root, a Git before 2.26, a file gone before ``add -N``, a failed diff, a header naming a path it was not
+    given, prefixes it cannot tell apart) leaves every path to the per-path command with an advisory note."""
     def unavailable(detail: str) -> Dict[str, Tuple[int, int]]:
+        out.seek(0)
+        out.truncate()
         diagnostics.append({"reason": "untracked_patch_batch_unavailable", "advisory": True, "detail": detail[:300]})
         return {}
 
+    setup: List[Dict[str, Any]] = []
+    if _git_bytes(["git", "rev-parse", "--show-prefix"], root, errors=setup).strip() or setup:
+        return unavailable(json.dumps(setup[:1]) if setup else "the workspace is a folder below its worktree's top")
+    prefixes = _diff_prefixes(_git_bytes(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, "-"], root,
+                                         allow_rc={0, 1}, errors=setup, data=b"\n"))
+    if setup or not prefixes:
+        return unavailable(json.dumps(setup[:1] or [{"prefixes": False}]))
     try:
         folder = work_domain.private_dir(root, "ouroboros-untracked-patch-")
     except (OSError, ValueError) as exc:
         return unavailable(f"{type(exc).__name__}: {exc}")
     try:
-        setup: List[Dict[str, Any]] = []
-        # The store's path from the workspace (after the flag a Git before 2.31 echoes), made whole here: Git reads a
-        # relative alternate from the worktree's top, and the workspace may be a folder below it.
-        lines = os.fsdecode(_git_bytes(["git", "rev-parse", "--path-format=relative", "--git-path", "objects"], root,
-                                       errors=setup)).splitlines()
-        store = os.path.join(str(root), lines[-1]) if lines else ""
-        prefixes = _diff_prefixes(_git_bytes(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, "-"],
-                                             root, allow_rc={0, 1}, errors=setup, data=b"\n"))
-        env = {"GIT_INDEX_FILE": str(folder / "index"), "GIT_OBJECT_DIRECTORY": str(folder), "GIT_LITERAL_PATHSPECS": "1",
-               "GIT_ALTERNATE_OBJECT_DIRECTORIES": store if os.pathsep not in store else json.dumps(store, ensure_ascii=False)}
+        env = {"GIT_INDEX_FILE": str(folder / "index"), "GIT_LITERAL_PATHSPECS": "1"}
         bound = 30.0 * len(rels)  # the 30 s each per-path command had, for the one call that replaces them
-        if not setup and store and prefixes:
-            _git_bytes(["git", "-c", "core.filemode=true", "-c", "core.sparseCheckout=false", "-c", "core.splitIndex=false",
-                        "add", "-f", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"], root, errors=setup, env=env,
-                       timeout=bound, data=b"".join(rel.encode("utf-8", "surrogateescape") + b"\0" for rel in rels))
-        if setup or not store or not prefixes:
-            return unavailable(json.dumps(setup[:1] or [{"store": store, "prefixes": bool(prefixes)}]))
+        private = ("-c", "core.filemode=true", "-c", "core.sparseCheckout=false", "-c", "core.splitIndex=false")
+        _git_bytes(["git", *private, "add", "-f", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"], root,
+                   errors=setup, env=env, timeout=bound,
+                   data=b"".join(rel.encode("utf-8", "surrogateescape") + b"\0" for rel in rels))
+        if setup:
+            return unavailable(json.dumps(setup[:1]))
         source, target = (os.fsdecode(prefix) for prefix in prefixes)
-        _append_git_output(["git", "-c", "core.filemode=true", "diff", "--ita-invisible-in-index", "--no-renames",
-                            "--relative", f"--src-prefix={source}", f"--dst-prefix={target}", *_NEW_FILE_DIFF], root,
-                           out, allow_rc={0}, errors=errors, diagnostics=diagnostics, env=env, timeout=bound)
-        if errors:
-            return {}
+        failed: List[Dict[str, Any]] = []
+        _append_git_output(["git", *private, "diff", "--ita-invisible-in-index", "--no-renames", f"--src-prefix={source}",
+                            f"--dst-prefix={target}", *_NEW_FILE_DIFF], root, out, allow_rc={0}, errors=failed,
+                           diagnostics=diagnostics, env=env, timeout=bound)
+        if failed:
+            return unavailable(json.dumps(failed[:1]))
         spans = _segment_spans(out, {rel.encode("utf-8", "surrogateescape"): rel for rel in rels}, prefixes)
         return spans if spans is not None else unavailable("a batched diff header named a path it was not given")
     finally:
@@ -782,10 +784,12 @@ def _segment_spans(out: BinaryIO, wanted: Dict[bytes, str],
 
 def _diff_prefixes(probe: bytes) -> Optional[Tuple[bytes, bytes]]:
     """The two name prefixes the per-path command prints, from its header for a stdin input (named ``-``); ``None``
-    for prefixes Git quotes, which leaves every path to that command."""
+    for prefixes Git quotes or one header splits two ways (a prefix holding ``- ``), which leaves every path to it."""
     line = probe.partition(b"\n")[0]
-    first, sep, second = line[len(b"diff --git "):].partition(b"- ")
-    usable = line.startswith(b"diff --git ") and sep and second.endswith(b"-") and b'"' not in line
+    rest = line[len(b"diff --git "):]
+    first, sep, second = rest.partition(b"- ")
+    usable = (line.startswith(b"diff --git ") and sep and second.endswith(b"-") and b'"' not in line
+              and rest.count(b"- ") == 1)
     return (first, second[:-1]) if usable else None
 
 

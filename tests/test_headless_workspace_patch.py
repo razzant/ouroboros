@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import time
@@ -1035,6 +1036,16 @@ def _loose_objects(repo):
     return {path.parent.name + path.name for path in (repo / ".git" / "objects").glob("??/*")}
 
 
+_EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"  # the one object ``add -N`` may write
+
+
+def _many_objects(repo, count=16400):
+    """A store large enough (16 384+ objects) that Git abbreviates object names to 8 hex digits, as the per-file
+    command does in an ordinary repository."""
+    stream = b"".join(b"blob\ndata %d\n%d\n\n" % (len(b"%d\n" % number), number) for number in range(count))
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=repo, input=stream, check=True, capture_output=True)
+
+
 def _untracked_shapes(root):
     """Every shape the batched diff must print as the per-file command did; returns the entries that command keeps
     (a link, a link to a folder, an untracked nested repository), which an index diff would read otherwise."""
@@ -1057,12 +1068,16 @@ def _untracked_shapes(root):
     return kept
 
 
-@pytest.mark.parametrize("setup", ["base", "unborn", "filemode_false", "mnemonic_prefix", "workspace_below_top"])
+@pytest.mark.parametrize("setup", ["base", "unborn", "filemode_false", "mnemonic_prefix", "sparse_index", "large_store",
+                                   "workspace_below_top"])
 def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, setup):
     """Text, empty, binary, executable, link, spaced/non-ASCII/newline names, CRLF under a text attribute, a clean
     filter, a nested folder: the bytes the per-file loop wrote, from one index diff, separators included, and no
-    content blob in the project's object store. Links, a link to a folder and a nested repository keep the per-file
-    command (it follows the folder link; it prints nothing for either folder)."""
+    content blob in the project's object store; in a sparse-index repository too (Git crashes reading the private
+    index as a sparse one) and with 8-hex object names. Links, a link to a folder and a nested repository keep the
+    per-file command (it follows the folder link; it prints nothing for either folder). Below the worktree's top,
+    where an attribute above the workspace and the store's size change what that command prints by Git version,
+    every path keeps it."""
     from ouroboros import workspace_patch_capture as capture
 
     repo = repository(tmp_path / "repo", unborn=setup == "unborn")
@@ -1071,6 +1086,13 @@ def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, set
         git(repo, "config", "core.filemode", "false")
     if setup == "mnemonic_prefix":  # the per-file command prints 1/ and 2/ here, an index diff i/ and w/
         git(repo, "config", "diff.mnemonicPrefix", "true")
+    if setup == "sparse_index":
+        git(repo, "sparse-checkout", "init", "--cone", "--sparse-index")
+        git(repo, "sparse-checkout", "set", "new")
+    if setup == "large_store":
+        _many_objects(repo)
+    if setup == "workspace_below_top":  # attributes above the workspace: what the per-file command reads differs by Git
+        (repo / ".gitattributes").write_bytes(b"* text=auto\n*.dat ident\n")
     root = repo / "work" if setup == "workspace_below_top" else repo
     root.mkdir(exist_ok=True)
     kept = _untracked_shapes(root)
@@ -1086,11 +1108,18 @@ def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, set
         written = patch.read()
     assert errors == [] and written == b"tracked" + expected and total == len(written)
     assert b"GIT binary patch" in expected and (b"new file mode 100755" in expected or os.name == "nt")
-    commands = [row.get("command", []) for row in diagnostics]
-    assert sorted(command[-1] for command in commands if "--no-index" in command) == sorted(kept)
-    assert len([command for command in commands if "--ita-invisible-in-index" in command]) == 1
-    assert len(commands) == 1 + len(kept), diagnostics
-    assert _loose_objects(repo) == stored
+    if setup == "large_store":
+        assert re.search(rb"\nindex 0{8}\.\.[0-9a-f]{8}", expected), "the row abbreviates to 8 hex digits"
+    commands = [row.get("command", []) for row in diagnostics if "command" in row]
+    per_file = sorted(command[-1] for command in commands if "--no-index" in command)
+    if setup == "workspace_below_top":
+        assert per_file == sorted(rels) and [row["reason"] for row in diagnostics if "reason" in row] == [
+            "untracked_patch_batch_unavailable"], diagnostics
+    else:
+        assert per_file == sorted(kept)
+        assert len([command for command in commands if "--ita-invisible-in-index" in command]) == 1
+        assert len(commands) == 1 + len(kept), diagnostics
+    assert _loose_objects(repo) - stored <= {_EMPTY_BLOB}
 
 
 def test_a_capture_diffs_its_untracked_files_in_one_git_call(tmp_path):
@@ -1142,22 +1171,48 @@ def test_a_file_deleted_after_its_intent_to_add_keeps_the_per_file_answer(tmp_pa
     assert [row["command"][-1] for row in diagnostics if "--no-index" in row.get("command", [])] == ["b.md"]
 
 
-def test_a_failed_batched_diff_fails_the_capture_as_a_failed_per_file_diff_did(tmp_path, monkeypatch):
-    """The error keeps the per-file loop's shape (``git_error`` with its command, code and stderr), the partial patch
-    is discarded, and no per-file command runs after it."""
+def test_a_failed_batched_diff_leaves_every_path_to_the_per_file_command(tmp_path, monkeypatch):
+    """A batched diff that fails (or crashes) is never a new failure: its partial output is dropped, an advisory row
+    names it, and every untracked path keeps the per-file command, so the capture publishes what the loop did."""
     from ouroboros import workspace_patch_capture as capture
 
     repo = repository(tmp_path / "repo")
     (repo / "a.md").write_text("a\n", encoding="utf-8")
+    (repo / "b.md").write_text("b\n", encoding="utf-8")
     append = capture._append_git_output
 
     def failing_batch(cmd, cwd, fh, **options):
-        return append([*cmd, "--no-such-option"] if "--ita-invisible-in-index" in cmd else cmd, cwd, fh, **options)
+        if "--ita-invisible-in-index" in cmd:
+            fh.write(b"diff --git a/a.md b/a.md\npartial")
+            return append([*cmd, "--no-such-option"], cwd, fh, **options)
+        return append(cmd, cwd, fh, **options)
 
     monkeypatch.setattr(capture, "_append_git_output", failing_batch)
     _, manifest = capture.write_workspace_patch_artifacts(repo, tmp_path / "out", task={})
-    assert manifest["status"] == ARTIFACT_STATUS_FAILED and manifest["patch_size"] == 0
-    [error] = manifest["errors"]
-    assert error["type"] == "git_error" and "--ita-invisible-in-index" in error["command"] and error["stderr"], error
-    assert not (tmp_path / "out" / "workspace.patch").exists()
-    assert not [row for row in manifest["diagnostics"] if "--no-index" in row.get("command", [])]
+    assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES and manifest["errors"] == [], manifest["errors"]
+    [advisory] = [row for row in manifest["diagnostics"] if row.get("reason") == "untracked_patch_batch_unavailable"]
+    assert advisory["advisory"] and "--ita-invisible-in-index" in advisory["detail"]
+    assert sorted(row["command"][-1] for row in manifest["diagnostics"] if "--no-index" in row.get("command", [])) == [
+        "a.md", "b.md"]
+    assert (tmp_path / "out" / "workspace.patch").read_bytes() == _per_file_patch(repo, ["a.md", "b.md"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="an 8.3 short name on Windows")
+def test_a_name_add_refuses_leaves_every_path_to_the_per_file_command(tmp_path):
+    """``add`` refuses a name Git protects (``git~1``) that the listing still shows: an advisory row, every path by
+    the per-file command, the same bytes, no error."""
+    from ouroboros import workspace_patch_capture as capture
+
+    root = repository(tmp_path / "repo")
+    for rel in ("a.md", "git~1", "z.md"):
+        (root / rel).write_text(f"{rel}\n", encoding="utf-8")
+    rels = capture._git_path_list(["git", "ls-files", "-z", "--others", "--exclude-standard"], root)
+    assert "git~1" in rels
+    errors, diagnostics = [], []
+    with tempfile.TemporaryFile() as patch:
+        capture._append_untracked_patches(root, rels, patch, 0, errors=errors, diagnostics=diagnostics)
+        patch.seek(0)
+        written = patch.read()
+    assert errors == [] and written == _per_file_patch(root, rels)
+    assert [row["reason"] for row in diagnostics if "reason" in row] == ["untracked_patch_batch_unavailable"]
+    assert sorted(row["command"][-1] for row in diagnostics if "--no-index" in row.get("command", [])) == sorted(rels)
