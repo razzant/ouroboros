@@ -28,6 +28,9 @@ test('a backward pin says the server sentence Restore says, and replacement uses
     assert.doesNotMatch(text, /keeps the serving engine running|cold start needs a body|restoring code does not downgrade/);
     assert.doesNotMatch(text, /end all its active runs/);
     assert.match(updateEffectsText(data, { replace: true }), /end all its active runs/);
+    // An older core's backward preflight carries no sentence: its versions still name the cold-start remedy.
+    const older = updateEffectsText(preflight({ action: 'keep', direction: 'backward', target: { version: '4.4.0' } }));
+    assert.match(older, /cold start needs a body pinning 4\.5\.0 or newer/);
     // An unchanged pin keeps its own short words; no lower-pin lines are borrowed.
     const kept = updateEffectsText(preflight({ action: 'keep', direction: 'unchanged', lines: said }));
     assert.match(kept, /This pin keeps the serving engine running\.[\s\S]*restoring code does not downgrade it/);
@@ -104,6 +107,12 @@ test('Restore says the server engine sentence before its press, never Apply line
     for (const apply of ['Running tasks stop', 'Python', 'SQLite', 'Currently active engine work']) {
         assert.ok(!(await engine({ supported: true, lines: [], engine: { lines: said } })).includes(apply), apply);
     }
+    // A core older than this page answers without the engine field: the paragraph says it was not checked, never
+    // silence, while a current core's checked-empty answer stays quiet (above).
+    const { ENGINE_IMPACT_UNCHECKED } = await import('../modules/update_effects.js');
+    assert.equal(await engine({ supported: true, lines: [] }), `\n\n${ENGINE_IMPACT_HEADING}\n${ENGINE_IMPACT_UNCHECKED}`);
+    assert.equal(await engine({ supported: false, lines: ['build-box: stops'] }),
+        `\n\n${ENGINE_IMPACT_HEADING}\n${ENGINE_IMPACT_UNCHECKED}\n\nConnected computers after this change\nbuild-box: stops`);
     // A failed read says both are unknown and returns at once: Restore anyway stays possible.
     assert.equal(await engine(new Error('HTTP 500')), `\n\n${ENGINE_IMPACT_UNREAD}.`);
 });

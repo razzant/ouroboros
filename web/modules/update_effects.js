@@ -34,7 +34,11 @@ export function updateEffectsText(preflight, { replace = false } = {}) {
     parts.push(active?.status === 'known'
         ? `Currently active engine work: ${active.model} model call(s), ${active.non_model} other job(s).`
         : 'Currently active engine work: unknown.');
-    if (!lower.length) parts.push('Engine data is forward-only; restoring code does not downgrade it.');
+    if (!lower.length) {  // an older core sends no server sentence: its versions still name the cold-start remedy
+        parts.push(engine.direction === 'backward'
+            ? `Engine data is forward-only. After this engine stops, cold start needs a body pinning ${version(engine.serving)} or newer.`
+            : 'Engine data is forward-only; restoring code does not downgrade it.');
+    }
     if (effects.provisional && !replace) parts.push('The final pin may change during reviewed resolution.');
     const runtime = effects.runtime || {};
     parts.push(`This install: Python ${runtime.installed?.python || 'unknown'}, SQLite ${runtime.installed?.sqlite || 'unknown'}.`);
@@ -48,6 +52,9 @@ export const REMOTE_IMPACT_HEADING = 'Connected computers after this change';
 export const ENGINE_IMPACT_HEADING = 'Claudexor on this computer after this change';
 export const REMOTE_IMPACT_UNREAD = 'Effect on connected computers could not be read';
 export const ENGINE_IMPACT_UNREAD = 'Effect on Claudexor and on connected computers could not be read';
+/** What Restore says when the server answered without an engine paragraph (a core older than this page). */
+export const ENGINE_IMPACT_UNCHECKED = 'The server did not check this computer\'s Claudexor for this change. Engine data is '
+    + 'forward-only: going back does not downgrade it, and an older engine may refuse data a newer one used.';
 
 /**
  * Restore's engine paragraph under its heading: the server's one sentence of what the target pin does to this
@@ -70,7 +77,8 @@ export function engineImpactText(engine) {
 export async function remoteImpactText(api, target = '', { engine = false } = {}) {
     let answer;
     try { answer = await api.updateRemoteImpact(target, { engine }); } catch { return `\n\n${engine ? ENGINE_IMPACT_UNREAD : REMOTE_IMPACT_UNREAD}.`; }
-    const said = engine ? engineImpactText(answer?.engine) : '';
+    const said = !engine ? '' : (answer && typeof answer === 'object' && 'engine' in answer
+        ? engineImpactText(answer.engine) : `\n\n${ENGINE_IMPACT_HEADING}\n${ENGINE_IMPACT_UNCHECKED}`);
     const lines = saidLines(answer?.lines);
     if (answer?.supported !== false || !lines.length) return said;
     return `${said}\n\n${REMOTE_IMPACT_HEADING}\n${lines.join('\n')}`;
