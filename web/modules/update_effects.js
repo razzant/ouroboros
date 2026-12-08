@@ -21,15 +21,17 @@ export function updateEffectsText(preflight, { replace = false } = {}) {
     const engine = (replace ? effects.replacement_engine : effects.engine) || {};
     const version = (pin) => pin?.version || 'unknown';
     const parts = [...TASK_EFFECTS, `Claudexor: ${version(engine.serving)} → ${version(engine.target)}.`];
-    // A lower pin: the server's one sentence (ouroboros/engine_pin_policy.py), the words Restore's dialog says too.
-    const lower = engine.direction === 'backward' ? saidLines(engine.lines) : [];
+    // A lower pin: the server's one sentence (ouroboros/engine_pin_policy.py), the words Restore's dialog says too,
+    // whenever the server sends it: for a stopped or recovering engine it stands on the record of what served the data.
+    const lower = saidLines(engine.lines);
     if (engine.action === 'replace') {
         parts.push('Restart will replace the shared engine and end all its active runs, including other work.');
-    } else if (engine.action === 'keep') {
-        parts.push(lower.length ? lower.join(' ') : 'This pin keeps the serving engine running.');
-    } else {
+    } else if (engine.action !== 'keep') {
         parts.push('The engine transition could not be confirmed; active runs may end.');
+    } else if (!lower.length) {
+        parts.push('This pin keeps the serving engine running.');
     }
+    if (lower.length) parts.push(lower.join(' '));
     const active = effects.active_work;
     parts.push(active?.status === 'known'
         ? `Currently active engine work: ${active.model} model call(s), ${active.non_model} other job(s).`

@@ -1844,8 +1844,11 @@ test('the server says where the engine stands after going back, in place of the 
     const serving = { daemon: { state: 'running', engine_version: '4.3.1', engine_standing: said,
         runtime: { state: 'newer_serving', target_version: '4.3.0' } }, reads };
     const line = daemonStatusLine(serving, {});
-    assert.match(line.text, /^Engine 4\.3\.1 keeps serving; this Ouroboros version pins older Claudexor 4\.3\.0\./);
-    assert.ok(line.text.includes(said) && !/may refuse data/.test(line.text), line.text);
+    // The sentence names both releases itself: beside it the line names only the engine it saw serve, once.
+    assert.equal(line.text, `Engine 4.3.1 keeps serving. ${said}`);
+    assert.equal(line.text.match(/4\.3\.0/g).length, 1, line.text);
+    const gap = daemonStatusLine({ ...serving, reads: { catalog: 'ok', accounts: 'failed', quota: 'ok' } }, {});
+    assert.ok(gap.pinNote === `Last observed engine 4.3.1. ${said}` && gap.text.endsWith(gap.pinNote), gap.text);
     // Stopped with the kept copy here, the server projects `ready` naming that build: Connect starts it.
     const stopped = { daemon: { state: 'stale', engine_standing: said,
         runtime: { state: 'ready', version: '4.3.1', target_version: '4.3.0' } } };
@@ -1857,6 +1860,30 @@ test('the server says where the engine stands after going back, in place of the 
     const plain = { daemon: { state: 'stale', runtime: { state: 'ready', version: '4.3.0' } } };
     assert.match(daemonStatusLine(plain, {}).text, /It starts automatically on the next login or delegated run\.$/);
     assert.equal(runtimeActionLabel({ daemon: { runtime: { state: 'update_available' } } }), 'Update & connect');
+});
+
+test('every stopped line says the server standing in place of its local guess, and keeps its words without one', () => {
+    // Astra rvd1 should-fix 3, Neon F4: a missing descriptor (a partial restore) and a failed lower-pin preparation
+    // still carry the standing; first-install copy and "Connect retries automatically" are said only without it.
+    const said = "Claudexor 4.3.1 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). This version "
+        + 'pins the older 4.3.0. Once the engine stops, 4.3.0 cannot start with the data 4.3.1 used and no copy of 4.3.1 '
+        + 'is on this computer: nothing runs on this engine until an update to a version that pins 4.3.1 or newer.';
+    const cases = [
+        { daemon: { state: 'stale', runtime: { state: 'error', last_error: 'runtime_download_failed: offline' } },
+            standing: `Claudexor needs repair: runtime_download_failed: offline. ${said}`,
+            plain: 'Claudexor needs repair: runtime_download_failed: offline. Connect retries automatically.' },
+        { daemon: { state: 'not_provisioned', runtime: { state: 'ready', version: '4.3.1' } },
+            standing: `Claudexor 4.3.1 is ready. ${said}`,
+            plain: 'Claudexor 4.3.1 is ready. Connect an account to start Ouroboros’s own agent daemon.' },
+        { daemon: { state: 'not_provisioned', runtime: { state: 'missing', version: '' } }, standing: said,
+            plain: 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon '
+                + 'automatically.' },
+    ];
+    const reads = { catalog: 'ok', accounts: 'ok', quota: 'ok' };
+    for (const { daemon, standing, plain } of cases) {
+        assert.equal(daemonStatusLine({ daemon: { ...daemon, engine_standing: said }, reads }, {}).text, standing);
+        assert.equal(daemonStatusLine({ daemon, reads }, {}).text, plain);
+    }
 });
 
 test('the displayed lower-pin banner keeps the warning beside failed facets', async () => {

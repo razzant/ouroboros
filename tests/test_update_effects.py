@@ -572,3 +572,42 @@ def test_an_unreadable_record_behind_a_silent_engine_is_unchecked_and_a_resoluti
     assert unresolved["lines"][0].startswith("The engine effect of this change could not be checked: the selected "
                                              "version could not be resolved.")
     assert "no commit named v9" in unresolved["error"]
+
+
+@pytest.mark.parametrize("engine", ["no descriptor", "silent", "recovery_only"])
+def test_apply_and_replace_stand_in_for_a_stopped_or_recovering_engine_as_restore_does(scene, monkeypatch, tmp_path,
+                                                                                        engine):
+    """Astra rvd1 should-fix 2: Apply and Replace say a lower target pin's cost from the one stand-in Restore uses: a
+    normal-mode handshake, else the record of what served this data (said as having served it), else this process's
+    pin, conditionally; a fresh home (no descriptor, no record) says nothing on any door."""
+    from ouroboros import config
+
+    repo, plan, _stops = scene  # the target pins 4.6.0
+
+    class Recovering(Gateway):
+        serving_mode = "recovery_only"
+
+    def attach(**_kw):
+        if engine == "recovery_only":
+            return Recovering(("4.7.0", "b" * 40))
+        raise RuntimeError("engine unreachable")
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda **_kw: engine != "no descriptor")
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", attach)
+    monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
+    record = _served_record(tmp_path / "data")  # 4.7.0 served this data
+    effects = update_impact.update_effects(plan)
+    restore = update_impact.engine_impact(repo, plan["target_sha"])
+    assert restore["lines"][0] == ("Claudexor 4.7.0 served this computer's engine data (recorded "
+                                   "2026-12-08T10:00:00+00:00). The selected version pins the older 4.6.0.")
+    assert effects["engine"]["lines"] == effects["replacement_engine"]["lines"] == restore["lines"]
+    record.unlink()
+    effects = update_impact.update_effects(plan)
+    restore = update_impact.engine_impact(repo, plan["target_sha"])
+    assert effects["engine"]["lines"] == effects["replacement_engine"]["lines"] == restore["lines"]
+    if engine == "no descriptor":
+        assert restore["lines"] == [], "a fresh home: no engine data here to be refused"
+    else:  # this process's pin, conditionally
+        said = restore["lines"][0]
+        assert said.startswith("Current code pins ") and "The selected version pins 4.6.0." in said, said

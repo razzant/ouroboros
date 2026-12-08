@@ -37,25 +37,45 @@ def _bundle_runtime(sha):
             "basis": "target_documentation", "source": f"{sha}:README.md"}
 
 
+def _said(pin, serving, record, current, *, main) -> list:
+    """The rule's lines for moving to ``pin``, from the one stand-in for what this data served that Apply, Replace and
+    Restore share: a normal-mode handshake (``serving``); else the record of the release that served it
+    (``claudexor_served_runtime``), said as having served it (recorded …), never as serving now; else this process's
+    pin (``current``; ``None`` for a fresh home), whose sentence is conditional."""
+    if serving is None and record is not None:
+        moved = engine_pin_transition(pin, (record["version"], record["build_sha"]))
+        return engine_pin_lines(moved, main=main, served_at=record["recorded_at"])
+    return engine_pin_lines(engine_pin_transition(pin, serving), current_pin=current, main=main)
+
+
 def update_effects(plan: dict) -> dict:
-    """One attach-only handshake/status observation for both merge and replacement choices."""
+    """One attach-only handshake/status observation for both merge and replacement choices. Each says a lower target
+    pin's cost in the rule's one sentence, the words Restore's dialog says (``_said``): an engine that does not answer,
+    or answers in recovery only, is stood in for by the record of what served this data, else this process's pin."""
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_exit_facts import runtime_facts
+    from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.claudexor_served_runtime import read_served
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
     from supervisor.git_ops import current_repo_dir
 
-    serving, active = None, None
+    serving, normal, active = None, None, None
     observation_error = ""
-    if owned_daemon_provisioned():
+    provisioned = owned_daemon_provisioned()
+    if provisioned:
         try:
             with read_owned_gateway() as gateway:
                 serving = (gateway.engine_version, gateway.engine_build_sha)
+                normal = None if getattr(gateway, "serving_mode", "") == "recovery_only" else serving
                 admission = runtime_facts(gateway.daemon_status(timeout_sec=SHORT_POLL_TIMEOUT_SEC))["admission"]
                 active = admission.get("active") if admission else None
         except Exception as exc:
             observation_error = str(exc)
     else:
         observation_error = "The owned engine is not provisioned."
+    record = read_served() if normal is None else None
+    current = get_runtime_manager().pin if normal is None and record is None and provisioned else None
+    main = main_on_owned_engine()
     known = active is not None and all(type(active.get(key)) is int for key in ("model", "non_model"))
     target = str(plan.get("target_sha") or "")
     merge = str(plan.get("merge_commit") or target)
@@ -66,10 +86,8 @@ def update_effects(plan: dict) -> dict:
             pin = _pin_at(current_repo_dir(), sha)
         except Exception as exc:
             pin, error = None, str(exc)
-        moved = engine_pin_transition(pin, serving)
-        # A lower pin is said in the rule's one sentence, the words Restore's dialog says too.
-        lines = engine_pin_lines(moved, main=main_on_owned_engine()) if moved["direction"] == "backward" else []
-        return {**moved, "source_sha": sha, "error": error or observation_error, "lines": lines}
+        return {**engine_pin_transition(pin, serving), "source_sha": sha, "error": error or observation_error,
+                "lines": _said(pin, normal, record, current, main=main)}
 
     return {
         "target_sha": target,
@@ -91,13 +109,12 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     (never a start; bounded like the Restart Claudexor preview's, so a dialog never waits on a wedged engine; none
     without a target pin to compare), and the lines it says (``engine_pin_lines``: none for a fresh home or an
     unchanged or forward pin). An engine that did not answer or answered in journal recovery (``recovery_only``: never
-    said to be serving) is stood in for by the record of the release that served this data
-    (``claudexor_served_runtime``), said as having served it, never as serving now (``serving`` stays the handshake's);
-    without a record, this process's pin answers. A home is fresh only with neither a descriptor nor a record. A read
-    that leaves the effect unknown (a home whose descriptor cannot be examined, a silent engine whose record cannot be
-    read, a target that could not be resolved, ``unresolved`` being why, or whose pin could not be read, this
-    process's pin behind a silent engine) is said as such (``unchecked_lines``); the Main chat's route says whether Main
-    goes silent with it. Never raises: what could not be read is ``error``."""
+    said to be serving) is stood in for as Apply's and Replace's are (``_said``; ``serving`` stays the handshake's). A
+    home is fresh only with neither a descriptor nor a record. A read that leaves the effect unknown (a home whose
+    descriptor cannot be examined, a silent engine whose record cannot be read, a target that could not be resolved,
+    ``unresolved`` being why, or whose pin could not be read, this process's pin behind a silent engine) is said as such
+    (``unchecked_lines``); the Main chat's route says whether Main goes silent with it. Never raises: what could not be
+    read is ``error``."""
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_runtime import get_runtime_manager
     from ouroboros.claudexor_served_runtime import read_served
@@ -142,8 +159,6 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     transition = {**engine_pin_transition(pin, serving), "source_sha": sha, "error": "; ".join(errors)}
     if provisioned is False and record is None and not unread:
         return {**transition, "lines": []}  # a fresh home: no engine data here to be refused
-    served = serving is None and record is not None  # the record stands in for a silent engine
-    said = engine_pin_transition(pin, (record["version"], record["build_sha"])) if served else transition
     main = main_on_owned_engine()
-    lines = engine_pin_lines(said, current_pin=current, main=main, served_at=record["recorded_at"] if served else "")
+    lines = _said(pin, serving, record, current, main=main)
     return {**transition, "lines": lines or (unchecked_lines(unknown, main=main) if unknown else [])}

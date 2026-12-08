@@ -214,6 +214,33 @@ def test_the_lower_pin_warning_says_what_the_restarts_start_runs_from_the_engine
     assert said in warning["message"]
 
 
+@pytest.mark.parametrize("record", [False, True], ids=["no record", "record"])
+def test_an_engine_answering_in_recovery_only_proves_no_floor_in_the_restart_warning(world, monkeypatch, record):
+    """Astra rvd1 should-fix 1: an engine that answers in recovery only may never have opened its store, so it proves no
+    floor. Without a record the warning keeps the conditional words ("may refuse"); with one it says the standing; a
+    normal-mode answer without a record proves the floor ("cannot start")."""
+    from ouroboros import engine_pin_policy
+    from tests.test_claudexor_served_runtime import _write_record
+
+    world.pin = SimpleNamespace(version="4.9.0", build_sha="c" * 40, protocol_major=3)
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: None)
+    if record:
+        (world.root / "claudexor").mkdir()
+        _write_record(world.root / "claudexor", version="5.0.1", build="b" * 40)
+    world.engine.serving_mode = "recovery_only"
+    [warning] = restart.restart_preview()["warnings"]
+    if record:
+        assert warning["message"].startswith("Claudexor 5.0.1 served this computer's engine data (recorded ")
+        assert "no copy of 5.0.1 is on this computer" in warning["message"]
+        return
+    assert warning["message"] == ("This Ouroboros version pins Claudexor 4.9.0, older than the serving 5.0.1. Engine "
+                                  "data only moves forward: after the restart 4.9.0 may refuse the data 5.0.1 wrote, "
+                                  "and then Claudexor does not start.")
+    world.engine.serving_mode = "normal"
+    [normal] = restart.restart_preview()["warnings"]
+    assert "after the restart 4.9.0 cannot start with the data 5.0.1 used, and nothing runs" in normal["message"]
+
+
 def test_an_engine_binary_override_starts_no_pinned_release_so_it_cannot_warn(world, monkeypatch):
     world.pin = SimpleNamespace(version="4.9.0", build_sha="b" * 40)
     assert restart.restart_preview()["warnings"], "the lower pin warns while it selects the next start"
