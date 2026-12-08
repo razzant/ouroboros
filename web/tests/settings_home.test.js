@@ -13,7 +13,9 @@ test('a door names its destination, without adding words to an internal row', ()
 });
 
 import { STATUS_READ_LIFETIME_MS, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
-import { getContributions } from '../modules/contributions.js';
+import { createContributionsStore, getContributions } from '../modules/contributions.js';
+import { createHolds } from '../modules/holds.js';
+import { createHostModules } from '../modules/host_modules.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { initSettings } from '../modules/settings.js';
@@ -320,6 +322,153 @@ test('a state read from before an outage never repaints the card: the page\'s on
     await shown;
     await settle();
     assert.equal(word(), 'Chat ready · starting executors', 'an older generation never paints over a newer one');
+});
+
+// A page module that stopped or is held in this page is a standing case (host_modules.js `pageModuleCases`): one entry
+// each on Ouroboros's card with its own action, and the count on Extensions' one door beside its present answer, whose
+// MCP sign-in keeps its own mark and entries.
+const moduleFacts = ({ held = [], faults = [], stopped = false } = {}) => ({ stopped,
+    held: held.map((key) => ({ key, revision: 'r1', skill: 'voice', skill_label: 'Voice', label: key.split(':')[1], reason: 'start' })),
+    faults: faults.map((key) => ({ key, revision: 'r1', skill: 'voice', skill_label: 'Voice', label: key.split(':')[1], reason: 'boom', current: true })) });
+
+test('each page-module case is an entry with its action, and the Extensions row counts cases beside MCP sign-in', () => {
+    const signIn = { enabled: true, servers: [{ id: 'slack', name: 'Slack', enabled: true, tool_count: 0, sign_in: { state: 'needed' } }] };
+    const skills = { skills: [{ name: 'voice' }] };
+    const door = (pageModules, tools = undefined) => homeAnswers({ skills, tools, pageModules })['page:skills'];
+    assert.deepEqual(door(moduleFacts()), { text: '1 skill', owner: false }, 'no case: the answer as it was');
+    assert.deepEqual(door(undefined), { text: '1 skill', owner: false });
+    assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'] })), { text: '1 skill · 1 needs you', owner: true });
+    assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] })), { text: '1 skill · 2 need you', owner: true },
+        'two modules of one skill are two cases');
+    assert.deepEqual(door(moduleFacts(), signIn), { text: '1 skill · 1 of 1 MCP server on', owner: true }, 'a sign-in keeps its own mark');
+    assert.deepEqual(door(moduleFacts({ held: ['voice:tts'] }), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs you', owner: true });
+    assert.deepEqual(homeAnswers({ pageModules: moduleFacts({ held: ['voice:tts'] }) })['page:skills'], { text: '1 needs you', owner: true },
+        'a case is known in this page before any read');
+
+    const rows = needRows({ tools: signIn, pageModules: moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }) });
+    assert.deepEqual(kinds(rows), ['tool-sign-in:slack', 'page-module:voice:stt@r1', 'page-module:voice:tts@r1'], 'sign-in keeps its entry');
+    assert.deepEqual(rows.slice(1).map((row) => [row.owner, row.text, row.note, row.action, row.skill, row.start?.key, row.start?.revision]), [
+        [true, 'stt (Voice) stopped working', 'boom', 'Open', 'voice', undefined, undefined],
+        [true, 'tts (Voice) did not start', 'Held back: the page stopped while this was starting last time.', 'Start it', undefined, 'voice:tts', 'r1'],
+    ]);
+    const stopped = needRows({ pageModules: moduleFacts({ held: ['voice:tts'], stopped: true }) });
+    assert.deepEqual(stopped.map((row) => [row.action, row.skill, row.start, row.note]),
+        [['Open', 'voice', undefined, 'Reload this page to restore it.']], 'after Panic no Start it is offered');
+    assert.deepEqual(needRows({ pageModules: moduleFacts() }), []);
+});
+
+test('the card and the Extensions row follow the page\'s module facts in place; Start it and Open act on their own case', async (t) => {
+    const { env, content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    let facts = moduleFacts();
+    const listeners = new Set();
+    const started = [];
+    const modules = { pageModuleFacts: () => facts, onFactsChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        startHeldModule(key, revision) { started.push([key, revision]); return true; } };
+    const tell = (next) => { facts = next; listeners.forEach((fn) => fn()); };
+    const home = mountSettingsHome(content, { open() {}, store, modules,
+        ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({ supervisor_ready: true }) } } });
+    await home.refresh();
+    await settle();
+    const card = content.querySelector('[data-settings-card]');
+    const entries = () => card.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
+    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    assert.deepEqual(entries(), []);
+    assert.equal(door(), '1 skill · No MCP servers');
+    // Facts that arrive while the home is on screen are painted there, without a reopen or a read.
+    const calls = env.calls.length;
+    tell(moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }));
+    assert.deepEqual(entries(), ['voice:stt@r1', 'voice:tts@r1']);
+    assert.equal(door(), '1 skill · No MCP servers · 2 need you');
+    assert.equal(card.querySelector('[data-being-count]').textContent, '2 things need you');
+    assert.equal(env.calls.length, calls, 'nothing is read for them');
+    const press = (id) => card.fire('click', { target: card.querySelector(`[data-need-id="${id}"]`).querySelector('[data-need-action]') });
+    const opened = [];
+    const onOpen = (event) => opened.push(event.detail);
+    env.window.addEventListener('ouro:open-skills', onOpen);
+    t.after(() => env.window.removeEventListener('ouro:open-skills', onOpen));
+    await press('voice:stt@r1');
+    assert.deepEqual(opened, [{ skill: 'voice' }], 'Open asks Extensions for that skill\'s card');
+    assert.deepEqual(started, []);
+    await press('voice:tts@r1');
+    assert.deepEqual(started, [['voice:tts', 'r1']], 'Start it starts that module, for the revision it was drawn for');
+    tell(moduleFacts({ faults: ['voice:stt'] }));
+    assert.deepEqual(entries(), ['voice:stt@r1'], 'the started case leaves, and only it');
+    assert.equal(door(), '1 skill · No MCP servers · 1 needs you');
+    assert.equal(card.querySelector('[data-being-count]').textContent, 'One thing needs you');
+    home.dispose();
+    assert.equal(listeners.size, 0, 'the home lets the runtime go');
+});
+
+test('the Extensions row keeps no count of a case that is gone, also before its skills and MCP reads settled', async (t) => {
+    const { content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    let facts = moduleFacts({ faults: ['voice:stt'] });
+    const listeners = new Set();
+    const modules = { pageModuleFacts: () => facts, onFactsChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+    // Mounted and not yet on screen: nothing is read, so the case alone answers the row.
+    const home = mountSettingsHome(content, { open() {}, store, modules, ctx: { ws: { isConnected: () => true } } });
+    t.after(() => home.dispose());
+    const row = content.querySelector('[data-settings-open="page:skills"]');
+    const said = () => [row.querySelector('[data-settings-answer]').textContent, row.querySelector('.settings-door-mark').dataset.hue || ''];
+    assert.deepEqual(said(), ['1 needs you', 'owner']);
+    facts = moduleFacts();
+    listeners.forEach((fn) => fn());
+    assert.deepEqual(said(), ['', 'ink'], 'the case cleared: the row says nothing of it and has no owner mark from it');
+    assert.equal(row.querySelector('.settings-door-mark').hidden, true);
+});
+
+test('a row whose fact is not read keeps what it shows: only Extensions drops a count that is gone', async (t) => {
+    const { content } = world(t);
+    // One account read through the real store; then the home's settings read is held while the next status read fails.
+    let ok = true, finish;
+    const payload = { daemon: { state: 'running' }, harnesses: [], quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
+        profiles: { profiles: [{ profile: { harness_id: 'codex', profile_id: 'fixture', enabled: true }, status: { verification: 'passed' }, identity: {} }] } };
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok, status: ok ? 200 : 503, json: async () => payload }) });
+    const home = mountSettingsHome(content, { open() {}, store, ctx: { readSettings: () => new Promise((resolve) => { finish = resolve; }) } });
+    t.after(() => { home.dispose(); store.dispose(); });
+    await store.refresh();
+    const answer = () => content.querySelector('[data-settings-open="accounts"]').querySelector('[data-settings-answer]').textContent;
+    const pending = home.refresh(['settings']);
+    assert.equal(answer(), '1 account');
+    ok = false;
+    await store.refresh();
+    assert.equal(answer(), '1 account', 'the read failed and settings are not read yet: the row keeps its last words');
+    finish({ _meta: { connections: [] } });
+    await pending;
+    assert.equal(answer(), '0 API keys', 'and says the new fact once one is read');
+});
+
+test('after this page\'s Panic a skill that leaves takes its case off the card and the Extensions row', async (t) => {
+    const { content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    // The page's real runtime over a real contributions store, holding everything on this load.
+    const held = { key: 'voice:tts', skill: 'voice', skill_label: 'Voice', label: 'Reading', revision: 'r1',
+        render: { kind: 'host', url: '/api/extensions/voice/ui/r1/ui/tts.js' } };
+    let payload = { contributions: [held] };
+    const contributions = createContributionsStore({ client: { uiContributions: async () => payload } });
+    await contributions.refresh();
+    const win = { location: { href: 'http://127.0.0.1:8765/?hold=all#chat' }, addEventListener() {}, removeEventListener() {} };
+    const modules = createHostModules({ store: contributions, win, holds: createHolds({ win }), notice: () => null }).start();
+    t.after(() => modules.destroy());
+    const home = mountSettingsHome(content, { open() {}, store, modules,
+        ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({ supervisor_ready: true }) } } });
+    t.after(() => home.dispose());
+    await home.refresh();
+    await settle();
+    const entries = () => content.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
+    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    assert.deepEqual(entries(), ['voice:tts@r1']);
+    assert.equal(door(), '1 skill · No MCP servers · 1 needs you');
+    modules.stop();  // this page's Panic
+    assert.deepEqual(entries(), ['voice:tts@r1'], 'the case stays, with Open');
+    payload = { contributions: [] };
+    await contributions.refresh();
+    assert.deepEqual(entries(), [], 'the skill left: no entry on the card');
+    assert.equal(door(), '1 skill · No MCP servers', 'and no count on the Extensions row');
 });
 
 test('showing the home reads only what is passive: no catalogue, no review pool, no wake, no refresh, no status poll', async (t) => {

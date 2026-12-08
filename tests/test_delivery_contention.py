@@ -134,6 +134,53 @@ def test_remembered_final_attests_only_the_first_send(tmp_path, monkeypatch, sen
     assert len(frames) == 1 and td.pending_deliveries(tmp_path) == [] and bus.empty()
 
 
+@pytest.mark.parametrize("origin", ["model_final", "host_notice", "host_salvage"])
+@pytest.mark.parametrize(("first_end", "end_attempt"), [
+    (None, None), ("owner_requested_finalization", 7), ("owner_requested_finalization", 8)])
+def test_a_remembered_duplicate_never_attests_its_own_end(tmp_path, monkeypatch, sender, origin, first_end,
+                                                          end_attempt):
+    """A copy suppressed by the in-process memory of the first send records the FIRST send's decided end or none
+    (``events_chat_delivery._RECOVERY_FACTS``), never the duplicate frame's, in the record and on the receipt. A host
+    notice's receipt (role system) keeps that end beside its origin without the attempt that binds model bytes, and an
+    end stamped for another attempt than the frame's producer is kept by neither the source nor the receipt
+    (``terminal_delivery._capture_emitted_answer``), so no adoption reads it as its own."""
+    from ouroboros import artifacts
+    from ouroboros.terminal_outbox import model_answer_receipt_identity, read_emitted_answer, registered_answer
+
+    seed(tmp_path, monkeypatch)
+    ctx, frames, bus = sender
+    event = {"type": "send_message", "chat_id": 1, "task_id": "remembered",
+             "text": "original final", "delivery_id": td.delivery_id_for("remembered", "original final"),
+             "terminal_origin": origin, "task_attempt": 7, **({"role": "system"} if origin != "model_final" else {}),
+             **({"system_type": "terminal_incident"} if origin == "host_salvage" else {}),
+             **({"ended_by": {"cause": first_end, "task_attempt": end_attempt}} if first_end else {})}
+    assert td.register_pending_delivery(tmp_path, event)
+    with store.name_lock(tmp_path, "terminal_deliveries.json.lock", timeout_sec=0):
+        assert not delivery._handle_send_message(event, ctx)
+    assert len(frames) == 1
+    claimed = {"cause": "http_single", "task_attempt": 7}
+    assert delivery._handle_send_message({**event, "ended_by": claimed}, ctx)
+    receipt, = td.terminal_answer_receipts(tmp_path, "remembered")["delivered"]
+    expected = {"cause": first_end, "task_attempt": 7} if end_attempt == 7 else None
+    assert receipt.get("ended_by") == read_emitted_answer(tmp_path, "remembered", receipt).get("ended_by") == expected
+    assert receipt.get("terminal_origin") == (origin if origin == "model_final" or expected else None)
+    assert receipt.get("task_attempt") == (7 if origin == "model_final" else None)
+    assert (model_answer_receipt_identity(receipt) is None) is (origin != "model_final")
+    assert registered_answer(tmp_path, "remembered", attempt=7).get("ended_by") == (expected or {}).get("cause")
+    assert "ended_by" not in registered_answer(tmp_path, "remembered", attempt=8)
+    assert len(frames) == 1 and td.pending_deliveries(tmp_path) == []
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("fixture: the retained source is unreadable")
+
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", unreadable)  # its end alone; a model final's retry
+    for adopting in (7, 8):
+        registered = registered_answer(tmp_path, "remembered", attempt=adopting)
+        assert (registered["text"], registered["delivery_id"]) == ("", event["delivery_id"])
+        assert registered.get("ended_by") == (expected["cause"] if expected and adopting == 7 else None)
+        assert ("source_pending" in registered) is (origin == "model_final" and adopting == 7)
+
+
 def test_capture_wait_uses_the_slice_and_a_restart_replays_only_its_receipt(tmp_path, monkeypatch, sender):
     from ouroboros import platform_layer
 

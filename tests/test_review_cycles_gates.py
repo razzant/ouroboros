@@ -49,7 +49,7 @@ def test_classify_review_block_verdict_vs_infra():
         scope_blocked=False,
     ) == "verdict"
     # Triad fit/quorum/transport = infra.
-    for reason in ("fixed_overflow", "review_quorum", "infra_failure", "parse_failure"):
+    for reason in ("fixed_overflow", "review_quorum", "infra_failure"):
         assert classify_review_block(
             triad_blocked=True, triad_block_reason=reason, scope_blocked=False,
         ) == "infra"

@@ -487,6 +487,67 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     return fields
 
 
+def typed_cause(row: Dict[str, Any]) -> str:
+    """A row's recorded cause, or in place of a pre-start control's generic one its typed cause (the host's ceiling or
+    deadline, ``worker_chat_lane.conversation_exception_terminal``), as every reader of that end names it."""
+    from ouroboros.outcomes import recorded_cause
+
+    cause, axes = recorded_cause(row), row.get("outcome_axes") if isinstance(row.get("outcome_axes"), dict) else {}
+    review, execution = (axes.get(key) if isinstance(axes.get(key), dict) else {} for key in ("review", "execution"))
+    if cause in ("cancelled", "finalize_requested") and review.get("trigger") == "before_task_start":
+        return str(execution.get("reason_code") or cause)
+    return cause
+
+
+def ended_by(row: Dict[str, Any]) -> str:
+    """What decided an attempt's end, as its terminal row (or the registration's view of one) records it, ``""`` for a
+    technical or any other end: my human's Wrap up (``owner_requested_finalization``, or a forced rail keeping that
+    control beside a provider's facts, ``loop_round_limits._handle_provider_unavailable``), their Stop or Wrap up
+    before the body (the control as its cause beside that start, ``worker_chat_lane.conversation_exception_terminal``,
+    unless its typed cause is a technical ceiling's; any other ``cancelled`` is a cancel whose cause is its origin), a
+    required extension's hold (``HOLD_REASON``, both writers), their Stop's origin (an immediate Stop's first), or, on an
+    adopted answer, what that answer's registration recorded (``finalization_recovery.ended_by``, ``ended_by_event``)."""
+    from ouroboros.deployment_extensions import HOLD_REASON
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, recorded_cause
+    from ouroboros.owner_continue import OWNER_STOP_SOURCES, TECHNICAL_CANCEL_SOURCES
+
+    def record(value: Any) -> Dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    cause, axes, origin = recorded_cause(row), record(row.get("outcome_axes")), record(row.get("cancel_origin"))
+    if origin.get("source") in TECHNICAL_CANCEL_SOURCES:
+        return ""  # the host's own stop (Restart, shutdown, a restore): an open Stop of my human's keeps its origin
+    # A pre-start control's typed cause: a technical ceiling or deadline the host sent keeps its own (``control_cause``).
+    if cause in ("cancelled", "finalize_requested") and typed_cause(row) == cause and record(
+            axes.get("review")).get("trigger") == "before_task_start":
+        return cause
+    # A forced rail's control is a model wait's own (``_handle_model_wait_control``: none below) or my human's Wrap up.
+    forced = record(record(row.get("trace_refs")).get("forced_finalization")).get("control_reason")
+    # Stop now and Wrap up share one loop reason; an immediate Stop's recorded source names it (``owner_stop_origin``).
+    for found in (origin.get("source") if origin.get("stop_policy") == "immediate" else None, cause, forced,
+                  origin.get("source"), record(row.get("finalization_recovery")).get("ended_by")):
+        if isinstance(found, str) and found in {REASON_OWNER_REQUESTED_FINALIZATION, HOLD_REASON} | OWNER_STOP_SOURCES:
+            return found
+    return ""
+
+
+def owner_ended(row: Dict[str, Any]) -> bool:
+    """My human's Stop or Wrap up ended it (``ended_by``, a hold apart): the one test the wake's interruption lines and
+    its standing list share."""
+    from ouroboros.deployment_extensions import HOLD_REASON
+
+    return ended_by(row) not in ("", HOLD_REASON)
+
+
+def ended_by_event(send_event: Dict[str, Any], reason_code: str, usage: Dict[str, Any], trace_refs: Any) -> dict:
+    """The registered answer's decided end (``ended_by`` over the facts its stored row will carry) with its producing
+    attempt, so adoption keeps it only for that exact attempt (``terminal_outbox.registered_answer``); local custody
+    beside the event, never chat metadata. ``{}`` without such an end or a known attempt."""
+    attempt, origin = send_event.get("task_attempt"), usage.get("cancel_origin")
+    cause = ended_by({"reason_code": reason_code, "cancel_origin": origin, "trace_refs": trace_refs})
+    return {"ended_by": {"cause": cause, "task_attempt": attempt}} if cause and type(attempt) is int else {}
+
+
 def deliver_final_message_live(
     event_queue: Any, pending_events: List[Dict[str, Any]], task_id: str,
     *, drive_root: Any = None, register: bool = True,
