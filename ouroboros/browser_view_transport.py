@@ -25,6 +25,7 @@ class WorkerView:
 
     def request(self, task, room, viewer, message):
         deadline = time.monotonic() + _REPLY_WAIT
+        started = False
         if not self.lock.acquire(timeout=_REPLY_WAIT):
             return {"state": "busy"}, b""
         try:
@@ -39,11 +40,12 @@ class WorkerView:
             self.pending = reply = Future()
             threading.Thread(target=self._exchange, args=(reply, task, room, viewer, message),
                              name="browser-view-reply", daemon=True).start()
+            started = True
             result = reply.result(timeout=remaining)
             self.pending = None
             return result
         except TimeoutError:
-            return {"state": "busy"}, b""
+            return {"state": "input_unknown" if started and message.get("op") == "input" else "busy"}, b""
         finally:
             self.lock.release()
 
@@ -55,7 +57,7 @@ class WorkerView:
             result.set_result((reply, frame))
         except (EOFError, OSError, ValueError, AttributeError):
             self.close()
-            result.set_result(({"state": "unavailable"}, b""))
+            result.set_result(({"state": "input_unknown" if message.get("op") == "input" else "unavailable"}, b""))
 
 
 def start_worker_view(pipe):

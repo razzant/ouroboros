@@ -246,6 +246,9 @@ async def operate(ctx, generation, owner, viewer, message):
             if not still_current():
                 return {"state": "stale"}, b""
             return {"state": "accepted" if accepted else "invalid"}, b""
+        except Exception as exc:
+            log.debug("Browser input acknowledgement failed (%s)", type(exc).__name__)
+            return {"state": "input_unknown"}, b""
         finally:
             with state.lock:
                 state.input_pending = False

@@ -39,6 +39,7 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
         let section = null, image = null, action = null, status = null;
         const layer = `task-browser:${chatId}:${record.groupId}`;
         let header = null, shown = null, blobUrl = '', lease = '', seq = 0, visible = false, disposed = false;
+        let inputUnknown = false;
 
         const body = () => shown && { generation: shown.generation, document: shown.document, navigation: shown.navigation };
         const mode = () => shown?.mode;
@@ -48,7 +49,7 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
         };
         function statusText(text = '') {
             if (!section) return;
-            const words = text || ({ owner: 'You control the browser', other: 'Another viewer controls the browser',
+            const words = inputUnknown ? 'The last input may have taken effect. Check the page.' : text || ({ owner: 'You control the browser', other: 'Another viewer controls the browser',
                 agent: 'Ouroboros controls the browser' }[mode()] ?? 'Waiting for the task browser');
             if (status.textContent !== words) status.textContent = words;
             const label = mode() === 'owner' ? 'Return control' : 'Take control';
@@ -117,6 +118,11 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
                         }
                         const operation = pending;
                         pending = '';
+                        if (reply.state === 'input_unknown') {
+                            inputUnknown = true;
+                            queue = [];
+                            forgetFrame();
+                        }
                         if (reply.state === 'unavailable' || reply.state === 'stale') {
                             queue = [];
                             forgetFrame();
@@ -176,6 +182,7 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
             }
         }
         function stopConnection({ keepThumbnail = false } = {}) {
+            if (pending === 'input') inputUnknown = true;
             generation += 1;
             clearTimeout(timer);
             timer = null;
@@ -206,6 +213,10 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
         }
         function input(event) {
             if (!lease || !body()) return;
+            if (inputUnknown) {
+                inputUnknown = false;
+                statusText();
+            }
             request({ op: 'input', ...body(), lease, seq: ++seq, event });
         }
         function point(event) {

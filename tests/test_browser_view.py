@@ -106,7 +106,8 @@ def test_gateway_has_no_ticket_for_foreign_or_uncredentialled_network_client(mon
         assert denied.value.code == 4403
 
 
-def test_worker_view_drains_a_late_jpeg_before_reusing_the_pipe(monkeypatch):
+@pytest.mark.parametrize("operation", ["frame", "input"])
+def test_worker_view_drains_a_late_reply_without_repeating_the_operation(monkeypatch, operation):
     client, worker = multiprocessing.Pipe()
     view = transport.WorkerView(client)
     header_sent = threading.Event()
@@ -127,12 +128,14 @@ def test_worker_view_drains_a_late_jpeg_before_reusing_the_pipe(monkeypatch):
     thread.start()
     try:
         monkeypatch.setattr(transport, "_REPLY_WAIT", .3)
-        assert view.request("task", 1, "viewer", {"op": "frame"}) == ({"state": "busy"}, b"")
+        expected = "input_unknown" if operation == "input" else "busy"
+        assert view.request("task", 1, "viewer", {"op": operation}) == ({"state": expected}, b"")
         assert header_sent.is_set()
+        assert view.request("task", 1, "viewer", {"op": "input"}) == ({"state": "busy"}, b"")
         release.set()
         monkeypatch.setattr(transport, "_REPLY_WAIT", 3)
         assert view.request("task", 1, "viewer", {"op": "return"}) == ({"state": "released"}, b"")
-        assert received == [{"op": "frame"}, {"op": "return"}]
+        assert received == [{"op": operation}, {"op": "return"}]
     finally:
         release.set()
         view.close()
