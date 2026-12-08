@@ -572,13 +572,13 @@ def _selection_receipt(root: Path, store: ChronicleStore, selection: Dict[str, A
     return ("counted from the chronicle as read after this write: teller relations only, never display or what this "
             "write displaced (a later choice by any account changes them; what my story and a room hold after it is "
             "read there: memory_read(story=true) lists my story's entries, memory_read(room_id=…) a room's records "
-            "with their words and teller); the account tells "
+            "with their words, each told one with its teller or the part it is folded into); the account tells "
             f"{len(now)} record{'' if len(now) == 1 else 's'}, {named} named "
             f"by this selection and {len(now) - named} through accounts it tells and parts' members (rooms: {where}); "
             f"{len(now) - len(facts['uncited'])} at a version its sources cite and {len(facts['uncited'])} at none, with my "
             f"{changes} signed change{'' if changes == 1 else 's'} to those beside it"
             + (f"; the account itself is told in my story by account {facts['teller']}" if facts["teller"] else "")
-            + (f". Each record with its words and teller: {readers}" if readers else "")
+            + (f". Each record with its words and its teller or part: {readers}" if readers else "")
             + f"; composition, source versions and selections: memory_read(node_id='{account}')"), back
 
 

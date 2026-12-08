@@ -61,12 +61,21 @@ def test_the_selection_answers_with_a_counted_receipt_of_what_it_tells_never_the
     assert chosen["receipt"] == (
         "counted from the chronicle as read after this write: teller relations only, never display or what this write "
         "displaced (a later choice by any account changes them; what my story and a room hold after it is read there: "
-        "memory_read(story=true) lists my story's entries, memory_read(room_id=…) a room's records with their words "
-        "and teller); the account tells 4 records, 2 named by this selection "
-        "and 2 through accounts it tells and "
+        "memory_read(story=true) lists my story's entries, memory_read(room_id=…) a room's records with their words, "
+        "each told one with its teller or the part it is folded into); the account tells 4 records, 2 named by this "
+        "selection and 2 through accounts it tells and "
         f"parts' members (rooms: {rooms_of(**{'1': 3, alpha: 1})}); 3 at a version its sources cite and 1 at none, "
-        f"with my 1 signed change to those beside it. Each record with its words and teller: {readers}; composition, "
-        f"source versions and selections: memory_read(node_id='{g}')")
+        f"with my 1 signed change to those beside it. Each record with its words and its teller or part: {readers}; "
+        f"composition, source versions and selections: memory_read(node_id='{g}')")
+    # Its readers keep that promise: the replaced page and part name their teller, the part's members (told through
+    # it) the part they are folded into, and every one is listed with its words.
+    listed = _memory_read(_ctx(tmp_path), room_id="1") + _memory_read(_ctx(tmp_path), room_id=alpha)
+    heads = {line.split(";")[0]: line for line in listed.splitlines() if line.startswith("[")}
+    assert all(f"told in my story by account {g}" in heads[head] for head in (f"[page {a1}", f"[part {part}"))
+    assert all(f"folded into {part}" in heads[f"[page {member}"] for member in (b1, p12))
+    assert all(words in listed for words in ("Alpha asked again and I counted.", "Main began and went on.",
+                                             "Main started and the owner asked me to go on.",
+                                             "Main heard a long reply."))
     assert "1 signed change of mine to records it tells whose version none of its sources cites" in _story(tmp_path)
     # A later account telling the first: nesting is counted, as what it tells now.
     g2 = _write(tmp_path, kind="account", text="A SHORTER SECOND TELLING", sources=[g])["node_id"]
@@ -197,6 +206,10 @@ def test_a_selection_replacing_a_note_the_room_still_shows_claims_no_record_leav
     assert "the account tells 1 record, 1 named by this selection" in receipt
     assert not re.search(r"\b(leave|leaves|return|returns)\b", receipt)
     assert "is read there" in receipt and "memory_read(story=true)" in receipt  # what shows is read where it shows
+    # The room's reader lists the note with its words and its teller, as the receipt says.
+    listed = _memory_read(_ctx(tmp_path), room_id="1")
+    head = next(line for line in listed.splitlines() if line.startswith(f"[note {note};"))
+    assert f"told in my story by account {g}" in head and "A NOTE OF MINE, STILL OPEN" in listed
 
 
 def test_withdrawing_one_teller_does_not_claim_a_page_hidden_by_another_returns(tmp_path):
