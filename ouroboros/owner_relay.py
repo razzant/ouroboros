@@ -1529,7 +1529,8 @@ def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: st
     """``carry_at_receipt`` of my human's quotable ``row`` (or a callable reading it) quoted as the work that received it
     will hold it (``retain_owner_message``: beside its source root), with a replied passage's source (``captured_selection``;
     ``reply``: the reference as delivery carried it, holding that source as acceptance captured it, so members name it
-    whole when history cannot be read). Unquotable or unreadable now: logged; the delivery stands, its drain carries it."""
+    whole when history cannot be read). An unquotable row carries nothing and logs nothing; a failure (the row's read,
+    its quote, a session's placement) is logged, the delivery stands and the work's drain carries."""
     try:
         row = row() if callable(row) else row
         if not quotable_owner_row(row, drive_root):
@@ -1538,10 +1539,9 @@ def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: st
         if selection := captured_selection(drive_root, row, reply):
             held["_owner_reply_target"] = selection
         quote = owner_quote(drive_root, held, address=owner_row_address(row))
+        return carry_at_receipt(drive_root, work_id, [quote], tree=tree)
     except Exception:
-        logging.getLogger(__name__).warning("Carriage at receipt: an owner row for %s unreadable", work_id, exc_info=True)
-        return None
-    return carry_at_receipt(drive_root, work_id, [quote], tree=tree)
+        logging.getLogger(__name__).warning("Carriage at receipt for %s failed; its drain carries", work_id, exc_info=True)
 
 
 def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_id: str, reply=None, *, source_ref=None) -> Any:

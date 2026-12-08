@@ -505,6 +505,48 @@ def test_a_reply_its_work_cannot_take_now_reaches_nothing_of_its_tree(world, mon
     assert not _mail(world, "helper") and stub.posts == [], "no copy, no wake and no frame down its tree"
 
 
+@pytest.mark.parametrize("fault", ["quote", "placement"])
+def test_a_carriage_that_fails_after_the_reply_is_delivered_breaks_nothing_of_the_delivery(
+        world, monkeypatch, custody, fault):
+    """The work's letter is written before its tree is carried. A carriage that fails there, the tree's quote of the row
+    or a session placement that cannot start, is logged and leaves the delivery whole: the work holds its one letter,
+    the other reading work its quiet copy, the room a delivered receipt. What the receipt did not carry, the work's
+    drain does (members are mailed before sessions are placed, so a failed placement leaves the helper its copy)."""
+    from ouroboros import delegate_interactions, server_owner_routing
+    from tests._delegate_start_shared import _Stub, _install, _open_run
+    from tests._helper_owner_words_shared import _drain
+
+    for tid in ("target", "observer"):
+        _running(world, _root(tid))
+        assert open_author_intake(world.root, tid, f"work:{tid}", attempt=1)
+    _member(world, "helper", "target", "target")
+    _open_run(world.root, "run-live", task_id="helper", root_task_id="target")
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
+    raised, receipts, quote, place = [], [], owner_relay.owner_quote, delegate_interactions.place_at_receipt
+
+    def fail(*_args, **_kwargs):
+        raised.append(fault)
+        raise OSError("simulated carriage fault")
+
+    if fault == "quote":  # the work's own letter is quoted first; the tree's quote of the row, after that letter, fails
+        monkeypatch.setattr(owner_relay, "owner_quote", lambda *a, **k: fail() if _mail(world, "target") else quote(*a, **k))
+    else:
+        monkeypatch.setattr(delegate_interactions, "place_at_receipt", fail)
+    monkeypatch.setattr(server_owner_routing, "_record_routing_receipt", lambda *_a, **kwargs: receipts.append(kwargs))
+    address = _door(world, monkeypatch, _reply_row(world, "target"))
+    assert raised == [fault], "the fault was met once, by the tree's carriage"
+    assert [entry.get("work_reply") for entry in _mail(world, "target")] == [True], "the work keeps its one letter"
+    assert [entry["host_carried"] for entry in _mail(world, "observer")] == [{"went_to": "target", "context_only": True}]
+    assert [(receipt["target"], receipt["status"]) for receipt in receipts] == [("target", "delivered")]
+    assert len(_mail(world, "helper")) == {"quote": 0, "placement": 1}[fault] and stub.posts == []
+    monkeypatch.setattr(owner_relay, "owner_quote", quote)
+    monkeypatch.setattr(delegate_interactions, "place_at_receipt", place)
+    target = _helper_ctx(world, "target", "", "target")
+    target.task_metadata = {"root_task_id": "target", "delegation_role": "root"}
+    _drain(target)
+    assert [entry["msg_id"] for entry in _mail(world, "helper")] == [f"relay:carry:{address}:helper"], "its drain carries"
+
+
 def test_a_retrys_reply_reaches_the_helpers_and_sessions_under_both_of_its_attempts(world, monkeypatch, custody):
     """A hard-timeout retry (saved by an older version) answers under its logical root: the door carries the Reply to
     the helpers born under either attempt and frames every open session of the logical tree, the retry's own included.

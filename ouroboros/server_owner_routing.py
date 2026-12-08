@@ -1126,7 +1126,7 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
             # the logical root a retry's helpers and their sessions record. No other work is woken.
             from ouroboros.owner_relay import carry_held_at_receipt
 
-            carry_held_at_receipt(ctx.DRIVE_ROOT, delivery.target, delivery.quote["owner_row"], reply=reply,
+            carry_held_at_receipt(ctx.DRIVE_ROOT, delivery.target, lambda: delivery.quote["owner_row"], reply=reply,
                                   tree=delivery.logical)
         if work_fallback:
             task_metadata["work_reply_fallback"] = work_reply_fallback(delivery)
