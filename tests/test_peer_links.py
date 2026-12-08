@@ -448,7 +448,7 @@ def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassif
     from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 
     data = tmp_path / "data"
-    key = data / "state" / "plain" / "token.json"
+    key = data / "state" / "token.json"  # a peer state file's name counts directly in state only
     key.parent.mkdir(parents=True)
     key.write_text('{"token": "fictional-key"}', encoding="utf-8")
     (key.parent / "folder").mkdir()
@@ -473,7 +473,7 @@ def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassif
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(tmp_path))
     with TestClient(Starlette(routes=files.file_browser_routes())) as client:
-        answer = client.get("/api/files/list", params={"path": "data/state/plain"})
+        answer = client.get("/api/files/list", params={"path": "data/state"})
     assert answer.status_code == 200, answer.text
     listed = answer.json()
     assert [(row["name"], row["type"]) for row in listed["entries"]] == [

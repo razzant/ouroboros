@@ -206,7 +206,7 @@ def test_files_creates_no_peer_state(tmp_path, monkeypatch):
 def test_peer_state_is_recognised_by_both_predicates(tmp_path):
     """``may_be_secret_file`` (names only) marks every protected item a candidate and ``is_secret_file`` confirms it,
     existing or not, in any case, by a link, a hard link, or a ``state`` or protected folder that is itself a link;
-    the same names outside ``state`` and ordinary state are not protected."""
+    the same names outside ``state`` or deeper in it than its own files, and ordinary state, are not protected."""
     from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 
     data = tmp_path / "data"
@@ -214,13 +214,18 @@ def test_peer_state_is_recognised_by_both_predicates(tmp_path):
     for path in made.values():
         assert may_be_secret_file(path) and is_secret_file(path, data), path
     for name in ("peer_links", "peer_tls", "peer", "PEER_TLS", "PEER_LINKS.JSON", ".Server_Port.Bindings.JSON.tmp.1",
-                 "door.pem.lock", f".c-{LINK}.json.uploading", "token.json", "somewhere/door.pem"):
+                 "door.pem.lock", f".c-{LINK}.json.uploading", "token.json", "door.pem", ".peer_links.json.tmp.1",
+                 "peer_links.json.lock", f"peer_links/{LINK}/token.json", "peer_tls/door.pem"):
         assert may_be_secret_file(state / name) and is_secret_file(state / name, data), name
     for folder in ("peer_links", "peer_tls", "peer"):
         assert is_secret_file(state / folder / "new" / "deeper.txt", data), folder
     for ordinary in (state / "other.json", state / "notes.txt", state / "peer_links.json.bak", data / "peer_links.json",
                      data / "notes" / "peer_links.json", data / "notes" / "peer" / "x.txt", data / "notes"):
         assert not is_secret_file(ordinary, data), ordinary
+    for deeper in ("skills/x/token.json", "somewhere/door.pem", f"projects/p/c-{LINK}.json",
+                   "skills/x/.token.json.tmp.1", "somewhere/peer_links.json",
+                   "somewhere/server_port.bindings.json.lock", "skills/peer_tls/door.pem"):
+        assert not is_secret_file(state / deeper, data), f"a file of that name below state is not peer state: {deeper}"
     assert not may_be_secret_file(state / "other.json") and not may_be_secret_file(data / "notes" / "plain.txt")
     assert may_be_secret_file(data / "notes" / "plain.txt", state / "peer_links" / LINK), "listed through a link"
     os.link(made["registry"], data / "notes" / "registry-copy")
@@ -243,6 +248,30 @@ def test_peer_state_is_recognised_by_both_predicates(tmp_path):
         assert is_secret_file(real / "state" / "peer_links" / LINK / "note.txt", relocated)
         assert is_secret_file(real / "links" / LINK / "note.txt", moved), "a protected folder that is a link"
         assert not is_secret_file(real / "notes.txt", moved)
+
+
+def test_files_serves_a_file_below_state_named_like_peer_state(tmp_path, monkeypatch):
+    """Peer state file names count directly in ``state`` only: a skill's or a project's own file of such a name deeper
+    in it is listed, read and written like any file, while the peer state beside it stays refused."""
+    data = tmp_path / "data"
+    _peer_state(data)
+    names = sorted(("token.json", "door.pem", f"c-{LINK}.json", "peer_links.json"))
+    for folder in ("skills/x", "projects/p"):
+        (data / "state" / folder).mkdir(parents=True)
+        for name in names:
+            (data / "state" / folder / name).write_text("ordinary", encoding="utf-8")
+    with _files(tmp_path, data, monkeypatch) as client:
+        for folder in ("skills/x", "projects/p"):
+            listed = client.get("/api/files/list", params={"path": f"data/state/{folder}"}).json()
+            assert sorted(row["name"] for row in listed["entries"]) == names, folder
+            for name in names:
+                rel = f"data/state/{folder}/{name}"
+                read = client.get("/api/files/read", params={"path": rel})
+                assert read.status_code == 200 and "ordinary" in read.text, (rel, read.status_code)
+                assert client.post("/api/files/write", json={"path": rel, "content": "changed"}).status_code == 200
+        for rel in ("data/state/peer_links.json", "data/state/peer_tls/door.pem",
+                    f"data/state/peer_links/{LINK}/token.json"):
+            assert client.get("/api/files/read", params={"path": rel}).status_code == 403, rel
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes; the Windows DACL is checked live below")

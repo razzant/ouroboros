@@ -178,8 +178,9 @@ def _read_secret(root: Any, link_id: str) -> str:
 
 
 # Peer state below ``<data_root>/state``: these folders with everything in them, files of these names or ``c-*.json``
-# anywhere below it, and the siblings their writers stage beside such a file: ``.<name>.tmp.*`` (the atomic writers
+# directly in it, and the siblings their writers stage beside such a file: ``.<name>.tmp.*`` (the atomic writers
 # in ``utils``), ``<name>.lock`` (``utils.json_update_lock``), ``.<name>.editing`` and ``.<name>.uploading`` (Files).
+# A file of such a name deeper in ``state`` (a skill's, a project's) is no peer state.
 _PEER_FOLDERS = ("peer_links", "peer_tls", "peer")
 _PEER_FILES = ("peer_links.json", "server_port.bindings.json", "token.json", "door.pem")
 _STAGED = re.compile(r"\.?(.*?)(?:\.tmp\..+|\.lock|\.editing|\.uploading)?")
@@ -206,9 +207,9 @@ def may_be_secret_file(entry: Any, folder: Any = None) -> bool:
 def is_secret_file(path: Any, data_root: Any) -> bool:
     """Whether ``path`` is peer state of the installation at ``data_root``, existing or not: what Files never lists,
     reads, serves or writes (``_PEER_FOLDERS`` and what they hold, ``_PEER_FILES``, ``c-*.json`` and their staging
-    siblings below ``state``). ``path`` is judged as given and resolved; on each, ``state`` is found by name without
-    case or by identity and a peer state folder by identity, so a link, another case on a case-insensitive disk and
-    a hard link of the registry or the bindings record name peer state too."""
+    siblings directly in ``state``). ``path`` is judged as given and resolved; on each, ``state`` is found by name
+    without case or by identity and a peer state folder by identity, so a link, another case on a case-insensitive
+    disk and a hard link of the registry or the bindings record name peer state too."""
     state, marks = pathlib.Path(data_root).resolve(strict=False) / "state", {}
     for name in ("", *_PEER_FOLDERS, *_PEER_FILES[:2]):  # what each existing one is, by (device, inode)
         with contextlib.suppress(OSError):
@@ -221,7 +222,7 @@ def is_secret_file(path: Any, data_root: Any) -> bool:
 def _below_peer_state(path: pathlib.Path, state: pathlib.Path, marks: dict) -> bool:
     """``is_secret_file`` for one spelling of a path: its folders from the deepest up, until one is ``state`` (by
     name or identity), a peer state folder (by identity), or the path itself is the registry or the bindings record
-    (by identity)."""
+    (by identity). Below ``state`` the file names count for its own entries only."""
     parts, home = path.parts, [part.lower() for part in state.parts]
     for depth in range(len(parts), 0, -1):
         if [part.lower() for part in parts[:depth]] == home:
@@ -233,7 +234,8 @@ def _below_peer_state(path: pathlib.Path, state: pathlib.Path, marks: dict) -> b
                 continue
             mark = marks.get((found.st_dev, found.st_ino))
         if mark == "state":
-            return depth < len(parts) and (parts[depth].lower() in _PEER_FOLDERS or _peer_state_named(parts[-1]))
+            return depth < len(parts) and (parts[depth].lower() in _PEER_FOLDERS
+                                           or (depth + 1 == len(parts) and _peer_state_named(parts[-1])))
         if mark in _PEER_FOLDERS or (mark and depth == len(parts)):
             return True
     return False
