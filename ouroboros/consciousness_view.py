@@ -10,6 +10,8 @@ import time
 from typing import Any
 
 from ouroboros.consciousness_hold import held_sentence
+from ouroboros.deadline_utils import parse_deadline_ts, utc_offset_text
+from ouroboros.host_notice import phrase
 from ouroboros.usage_origin import cause_label
 from ouroboros.text_sentences import first_sentence
 
@@ -35,16 +37,12 @@ def _reading(store_name: str):
 def _zone_suffix(moment: datetime) -> str:
     """`` (UTC+03:00)``: the zone the instant is printed in; the offset belongs to that moment
     (a DST switch or a half-hour zone moves it), so it is read once, at the event."""
-    from ouroboros.deadline_utils import utc_offset_text
-
     return f" ({utc_offset_text(moment)})"
 
 
 def _clock_of(iso_value: Any) -> str:
     """Server-local clock, with a short date unless today, and the zone it is printed in
     (``?`` when absent): a reader in another zone must not read it as their own."""
-    from ouroboros.deadline_utils import parse_deadline_ts
-
     parsed = parse_deadline_ts(str(iso_value or ""))
     if parsed is None:
         return "?"
@@ -62,8 +60,6 @@ def clock_at(epoch: float) -> str:
 
 def _when(iso_value: Any) -> str:
     """«at HH:MM» for a coming instant, «due since HH:MM» for a passed one: no line names a past time as next."""
-    from ouroboros.deadline_utils import parse_deadline_ts
-
     parsed = parse_deadline_ts(str(iso_value or ""))
     return ("due since " if parsed is not None and parsed.timestamp() <= time.time() else "at ") + _clock_of(iso_value)
 
@@ -74,13 +70,16 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
     The appointment is the scheduled time; the next attempt is where skips and refusals moved it.
     Without a clock the server says why (``supervisor_failed``): a supervisor that failed to start
     cannot wake it until a restart; otherwise Ouroboros is still starting (or waits for a provider)."""
-    from ouroboros.deadline_utils import parse_deadline_ts
-
     saved_on_only = requested_enabled is True and (not snapshot or snapshot.get("enabled") is False)
     outcome = str(snapshot.get("last_wake_outcome") or "")
     note = ""  # what follows from the state, said beneath it (``detail_note``); only a held own wake has one
-    next_at = _when(snapshot.get("next_wake_at"))
-    deadline = parse_deadline_ts(str(snapshot.get("next_wake_at") or ""))
+    detail_copy = {}
+    wake_at = snapshot.get("next_wake_at")
+    deadline = parse_deadline_ts(str(wake_at or ""))
+    due = deadline is not None and deadline.timestamp() <= time.time()
+    when = "due since" if due else "at"
+    clock = _clock_of(wake_at)
+    next_at = f"{when} {clock}"
     wake = snapshot.get("live_wake_task_id")
     if requested_enabled is not False and snapshot.get("stop_held_here"):
         detail = STOPPED_HERE if requested_enabled is True else STOPPED_HERE_UNKNOWN
@@ -91,17 +90,24 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
     elif not requested_enabled:  # the places it already read (a Paused one does not hear either); unread, as Stop says
         heard = heard_sentence(snapshot.get("places_brief"))
         status, detail = "disabled", (f"Panic turned it off. {heard}" if snapshot.get("stop_source") == "panic" else heard)
-    elif saved_on_only and supervisor_failed:
-        status, detail = "stopped", NOT_STARTED
     elif saved_on_only:
-        status, detail = "starting", STARTING
+        status, detail = ("stopped", NOT_STARTED) if supervisor_failed else ("starting", STARTING)
     elif wake and snapshot.get("live_wake_held"):
         status, (detail, note) = "wake_paused", held_sentence(snapshot.get("live_wake_hold"))
     elif wake:
         status, detail = "thinking", f"Wake-up {wake} is running."
-    elif outcome == "skipped:owner_chat_unknown":  # unknown, never empty: a known empty slot wakes in Main
-        why = snapshot.get("last_error") or "unknown error"
-        status, detail = "owner_chat_unknown", f"The owner chat could not be read ({why}); retry {next_at}."
+    elif outcome in {"skipped:owner_chat_unknown", "skipped:allowance_unknown", "failed"}:
+        # An unread owner slot is unknown, never empty: a known empty slot wakes in Main.
+        status = "wake_failed" if outcome == "failed" else outcome.removeprefix("skipped:")
+        reason = snapshot.get("last_error")
+        fallback = "runner error" if status == "wake_failed" else "unknown error"
+        slot = "{reason}" if reason else fallback  # a reader's error is a value, never translation input
+        template = {
+            "owner_chat_unknown": f"The owner chat could not be read ({slot}); retry {when} {{time}}.",
+            "allowance_unknown": f"The usage ledger could not be read ({slot}); retry {when} {{time}}.",
+            "wake_failed": f"The last wake-up failed ({slot}); next attempt {when} {{time}}, backing off.",
+        }[status]
+        detail, detail_copy = phrase(status, template, time=clock, **({"reason": reason} if reason else {}))
     elif outcome == "skipped:allowance_exhausted":
         spent, daily = snapshot.get("spent_24h_usd"), snapshot.get("daily_usd")
         status = "allowance_exhausted"
@@ -115,10 +121,10 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
         counted = (f"({at_least}${float(spent):.2f} of ${float(daily or 0):.2f} in the last 24 h{degraded})"
                    if type(spent) in (int, float) else "at its last check; what it spent in the last 24 h is unknown now")
         detail = f"Daily allowance spent {counted}; next check {check}."
-    elif outcome == "skipped:allowance_unknown":
-        status, detail = "allowance_unknown", f"The usage ledger could not be read ({snapshot.get('last_error') or 'unknown error'}); retry {next_at}."
     elif outcome.startswith("rejected:"):
-        status, detail = "wake_rejected", f"The last wake-up was refused ({outcome.split(':', 1)[1]}); next attempt {next_at}."
+        status = "wake_rejected"
+        detail, detail_copy = phrase(status, f"The last wake-up was refused ({{reason}}); next attempt {when} {{time}}.",
+                                     reason=outcome.split(":", 1)[1], time=clock)
     elif outcome in {"paused", "pausing"}:
         status = "wake_paused"
         detail = (f"The last wake-up returned while {outcome}; its task card shows the current state. "
@@ -128,24 +134,22 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
     elif outcome == "stopped:budget":
         if snapshot.get("allowance_status") == "exhausted":
             status, detail = "allowance_exhausted", f"Last wake-up stopped at its spending limit; next check {next_at}."
-        elif deadline is not None and deadline.timestamp() <= time.time():
+        elif due:
             status, detail = "due", f"Last wake-up stopped at a spending limit; due {next_at}."
         else:
             status, detail = "sleeping", f"Last wake-up stopped at a spending limit; next check {next_at}."
-    elif outcome == "failed":
-        status, detail = "wake_failed", f"The last wake-up failed ({snapshot.get('last_error') or 'runner error'}); next attempt {next_at}, backing off."
-    elif deadline is not None and deadline.timestamp() <= time.time():
+    elif due:
         # Only the scheduled time says since when; a legacy state's retry time cannot.
         since = f" since {_clock_of(snapshot['appointment_at'])}" if snapshot.get("appointment_at") else ""
         status, detail = "due", f"Due{since}; the wake-up has not started yet."
     else:
-        wake_at = snapshot.get("next_wake_at")
-        status, detail = "sleeping", f"Sleeping until {_clock_of(wake_at)}."
+        status, detail = "sleeping", f"Sleeping until {clock}."
     unconfirmed_on = saved_on_only and requested_enabled is True
     effective = None if unconfirmed_on else requested_enabled
-    drop = ("detail_note",) if effective is True else ("detail_note", "panic_choice_available")
+    drop = ("detail_note", "detail_notice") if effective is True else ("detail_note", "detail_notice", "panic_choice_available")
     return {**{key: value for key, value in snapshot.items() if key not in drop},
             "enabled": effective, "status": status, "detail": detail, **({"detail_note": note} if note else {}),
+            **({"detail_notice": detail_copy["notice"]} if detail_copy else {}),
             **({"saved_enabled": True} if unconfirmed_on else {}),
             "position": SAVED_ON if unconfirmed_on else position_words(effective, snapshot.get("places_brief")),
             "position_short": SAVED_ON if unconfirmed_on else position_words(effective, snapshot.get("places_brief"), short=True),
@@ -649,8 +653,8 @@ def detailed_consciousness_state(drive_root, snapshot: dict, requested_enabled: 
     from ouroboros.usage_store import UsageLockUnavailable
 
     snapshot = describe_consciousness_state(snapshot, requested_enabled)
-    # The lists' caption, a sentence of its own: what they hold, or how far a full window reaches.
-    coverage = "Wakes that reached a model call in the last 48 h"
+    # The lists' caption names their coverage or the read that could not stand.
+    template, values = "Wakes that reached a model call in the last 48 h", {}
     try:
         ids = wake_ids(drive_root, time.time())
         wakes = recent_wakes(drive_root, snapshot.get("places_brief"),
@@ -658,15 +662,21 @@ def detailed_consciousness_state(drive_root, snapshot: dict, requested_enabled: 
         if len(ids) == RECENT_WAKE_LIMIT:
             places = sum(wake.get("cause") == "focus" for wake in wakes)
             own = len(wakes) - places
-            coverage = (f"The latest {own} of its own wakes and {places} wakes in places "
-                        "that reached a model call in the last 48 h" if own and places
-                        else f"The latest {RECENT_WAKE_LIMIT} wakes that reached a model call in the last 48 h")
+            if own and places:
+                template = ("The latest {own} of its own wakes and {places} wakes in places "
+                            "that reached a model call in the last 48 h")
+                values = {"own": own, "places": places}
+            else:
+                template = "The latest {count} wakes that reached a model call in the last 48 h"
+                values = {"count": RECENT_WAKE_LIMIT}
     except UsageLockUnavailable:
-        wakes, coverage = None, "Recent wakes could not be read: usage ledger busy."
-    except StoreBusy as exc:  # the read that met it names the store (consciousness_view._reading)
-        store = getattr(exc, "store_name", "") or "data"  # unnamed stays unknown, never the task store
-        wakes, coverage = None, f"Recent wakes could not be read: {store} store busy."
-    return {**snapshot, "recent_wakes": wakes, "recent_wakes_coverage": coverage}
+        wakes, template = None, "Recent wakes could not be read: usage ledger busy."
+    except StoreBusy as exc:
+        store = getattr(exc, "store_name", "") or "data"
+        wakes, template, values = None, "Recent wakes could not be read: {store} store busy.", {"store": store}
+    coverage, copy = phrase("recent_wakes_coverage", template, **values)
+    return {**snapshot, "recent_wakes": wakes, "recent_wakes_coverage": coverage,
+            "recent_wakes_coverage_notice": copy["notice"]}
 
 
 def describe_consciousness(clock, *, supervisor_failed: bool = False) -> dict:
@@ -864,8 +874,6 @@ def first_reply_at(drive_root, task_id: str) -> str | None:
     and task summaries prove neither. Read pages, never a global log.
     """
     from ouroboros import dialogue_store
-    from ouroboros.deadline_utils import parse_deadline_ts
-
     first = None
     with _reading("dialogue"):  # the lazy iterator reads at its first step and at every page
         for stored in dialogue_store.iter_probes(drive_root, "chat", [("task_id", task_id)]):

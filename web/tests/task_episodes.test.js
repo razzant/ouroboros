@@ -7,6 +7,7 @@ import { episodeHead, admittedSuccessor, createTaskEpisodes, episodeSpan, namedF
 import { acceptLiveFrame, closingLine, replayedTerminalRecords, selectCardAttempt, syncClosingSentence } from '../modules/settled_card.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { applyPayload, setMissTransport } from '../modules/i18n.js';
 
 // The browser's text serializer, as utils.escapeHtmlText reads it back.
 let priorDocument;
@@ -253,6 +254,81 @@ test('the successor\'s card takes the work\'s first place and name; the predeces
             'the successor keeps its own physical name separately from the work heading');
         assert.equal(episodes.sync({ groupId: 'other', isSubagent: false, root: { dataset: {} } }), false, 'not in a chain');
     }
+});
+
+test('Continue inherits a clock title with its stamp, never translates the same author title', () => {
+    const { prior } = installDom();
+    setMissTransport(() => Promise.resolve(null));
+    try {
+        applyPayload({ language: 'ru', english: false, entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
+        const first = card('clock-origin', 1000, '');
+        const next = card('clock-next', 5000, '');
+        next.episodeHistoryEl = document.createElement('div');
+        const records = new Map([[first.groupId, first], [next.groupId, next]]);
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        episodes.note(first, { suggested_name: 'Own time', own_time_title: true,
+            continued_by: { state: 'admitted', successor_task_id: next.groupId } });
+        episodes.rename(next, 'Own time');  // author of this episode chose the same words
+        assert.equal(next.titleEl.textContent, 'Своё время');
+        assert.equal(next.ownTimeTitle, true);
+        assert.equal(next.episode.ownTimeTitle, false);
+        assert.match(first.episodeDisclosure.firstElementChild.textContent, /Своё время/);
+        assert.match(next.episodesEl.innerHTML, /Своё время.*Own time/s);
+        episodes.rename(first, 'Own time');  // the authored replacement changes provenance, not bytes
+        assert.equal(next.titleEl.textContent, 'Own time');
+        assert.equal(next.ownTimeTitle, false);
+        assert.doesNotMatch(next.episodesEl.innerHTML, /Своё время/);
+    } finally { applyPayload({ language: '', english: true, entries: {} }); restoreDom(prior); }
+});
+
+test('held terminal names lend a stamp only when they lend the selected name', () => {
+    const id = 'clock-frozen';
+    const frozen = { task_id: id, suggested_name: 'Own time', own_time_title: true, task_attempt: 1, status: 'completed' };
+    const row = { task_id: id, system_type: 'task_summary', role: 'assistant', task_attempt: 1,
+        task_terminal_status: 'completed', outcome_final: true, ts: '2026-11-29T12:00:00Z' };
+    const replay = (name) => replayedTerminalRecords([{ ...row, ...name }], new Map(), new Map([[id, frozen]])).get(id).detail;
+    const kept = replay({});
+    assert.equal(kept.suggested_name, 'Own time');
+    assert.equal(kept.own_time_title, true);
+    const authored = replay({ current_outcome: { status: 'completed', task_attempt: 1, suggested_name: 'Own time' } });
+    assert.equal(authored.suggested_name, 'Own time');
+    assert.notEqual(authored.own_time_title, true);
+});
+
+test('one name contract: the host stamp rides only its own name through the early buffer, an adoption, a replay and a portal', () => {
+    const { prior } = installDom();
+    setMissTransport(() => Promise.resolve(null));
+    try {
+        applyPayload({ language: 'ru', english: false, entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
+        // chat.js's early buffer folds a stamped task_named; a Continue's author then adopts the same words.
+        const early = namedFacts(undefined, 'Own time', undefined, false, { own_time_title: true });
+        assert.equal(episodeHead(early), 'Своё время');
+        const adopted = namedFacts(early, 'Own time', 'Own time');
+        assert.deepEqual([adopted.name, adopted.adopted, adopted.ownTimeTitle], ['Own time', 'Own time', false]);
+        assert.equal(episodeHead(adopted), 'Own time', 'identical authored words are never translated');
+        assert.equal(namedFacts(adopted, 'Own time', undefined, false, { own_time_title: true }).ownTimeTitle, false,
+            'a later stamped announcement takes back neither the adoption nor its provenance');
+        assert.deepEqual(namedFacts(early, 'Weekly totals'), { name: 'Weekly totals', ownTimeTitle: false }, 'a new value takes no old stamp');
+        // A replayed row: a new attempt keeps the stamp with its name; the same words without the stamp retire it.
+        const held = noteEpisodeFacts({}, { suggested_name: 'Own time', own_time_title: true, task_attempt: 1 });
+        assert.equal(noteEpisodeFacts(held, { task_attempt: 2 }).ownTimeTitle, true);
+        assert.equal(noteEpisodeFacts(held, { suggested_name: 'Own time', task_attempt: 1 }).ownTimeTitle, undefined);
+        // A portal's head and a card's head read the stamp the same way; a lone card hears it even where words match.
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const portal = card('p', 1000, '');
+        portal.root.dataset.portal = '1';
+        records.set(portal.groupId, portal);
+        episodes.rename(portal, 'Own time', undefined, { own_time_title: true });
+        assert.deepEqual([portal.titleEl.textContent, portal.ownTimeTitle], ['Своё время', true]);
+        applyPayload({ language: '', english: true, entries: {} });
+        const lone = card('lone', 1000, '');
+        records.set(lone.groupId, lone);
+        episodes.rename(lone, 'Own time', undefined, { own_time_title: true });
+        assert.deepEqual([lone.titleEl.textContent, lone.ownTimeTitle], ['Own time', true], 'English says the same words, still stamped');
+        episodes.rename(lone, 'Own time');
+        assert.equal(lone.ownTimeTitle, false);
+    } finally { applyPayload({ language: '', english: true, entries: {} }); restoreDom(prior); }
 });
 
 test('an unnamed successor never takes the work\'s borrowed heading as its own episode name', () => {
@@ -538,13 +614,13 @@ test('a coined announcement keeps its own head instead of the equal clipped comp
         const episodes = createTaskEpisodes({ records: new Map([[record.groupId, record]]), reanchor: () => false,
             activity: () => null });
         if (early) {
-            record.episode = namedFacts(undefined, name, undefined, false, true);
+            record.episode = namedFacts(undefined, name, undefined, false, { model_coined: true });
             record.suggestedName = record.titleEl.textContent = record.episode.name;
         }
         episodes.note(record, terminal);
-        if (!early) episodes.rename(record, name, undefined, true);
+        if (!early) episodes.rename(record, name, undefined, { model_coined: true });
         episodes.rename(record, name); // a plain reannouncement must not discard the coined provenance
-        episodes.rename(record, name, undefined, true); // duplicate frame
+        episodes.rename(record, name, undefined, { model_coined: true }); // duplicate frame
         assert.deepEqual([record.titleEl.textContent, record.episode.line], [name, line], `early=${early}`);
     }
 });

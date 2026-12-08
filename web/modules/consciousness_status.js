@@ -16,7 +16,7 @@
  * list material and gestures (room_work.js): it hangs under the bar's capsules; an outside press, Escape or focus leaving
  * it close it. The facts are the `/api/state` snapshot the room already reads.
  */
-import { headlineView } from './consciousness_dashboard.js';
+import { coverageText, headlineView, wakeGroupEmpty, wakeGroupTitle, wakeOutcomeDetail } from './consciousness_dashboard.js';
 import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
 import { failureText, normalizeConsciousness, readConsciousness, readPlaces } from './consciousness_api.js';
 import { allowanceText, clockText, consciousnessMark, costsMove, deadlineWords, splitWakes, wakePhaseText } from './consciousness_words.js';
@@ -24,6 +24,7 @@ import { createHeldWake, heldWakeView } from './consciousness_held_wake.js';
 import { openTask } from './task_reference.js';
 import { fmt, tr } from './i18n.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { whenLabel } from './storage_format.js';
 import { autonomyOf } from './consciousness_autonomy.js';
 import { openPlaceSheet } from './place_sheet.js';
@@ -55,11 +56,11 @@ export function chipView(data = {}) {
     const evolving = data.evolution_enabled === true;
     const off = snapshot.enabled === false;
     const unknown = snapshot.enabled === null;
-    const word = evolving ? 'Evolving' : off ? 'Off' : headline.moving || unknown ? '' : deadlineWords(snapshot);
+    const word = evolving ? fmt('Evolving') : off ? fmt('Off') : headline.moving || unknown ? '' : deadlineWords(snapshot);
     const mark = consciousnessMark(snapshot,
         { owner: evolving && CAMPAIGN_OWNER_MOVE.has(String(data.evolution_state?.status || '')) });
-    const said = [`Consciousness: ${headline.position ? `${headline.position}. ${headline.text}` : headline.text}`,
-        evolving ? 'evolution campaign running' : '', mark.hue === 'owner' ? 'waits for you' : '']
+    const said = [fmt('Consciousness: {state}', { state: [headline.position, headline.text].filter(Boolean).join('. ') }),
+        evolving ? fmt('evolution campaign running') : '', mark.hue === 'owner' ? fmt('waits for you') : '']
         .filter(Boolean).join(' · ');
     return { word, mark, off, evolving, said, headline, snapshot };
 }
@@ -70,12 +71,17 @@ export function activityConsciousnessHtml(data, { canTurn = false, canOpen = fal
     const bg = normalizeConsciousness(data?.bg_consciousness_state, { enabled: data?.bg_consciousness_enabled });
     const on = bg.enabled;
     const position = bg.position || (on === null ? 'Consciousness state unavailable' : on ? 'enabled' : 'disabled');
-    const facts = [position, bg.detail.replace(/\.$/, ''), on && bg.level ? autonomyOf(bg.level)?.label || bg.level : '',
-        bg.lastWakeAt ? `last wake ${whenLabel(bg.lastWakeAt)}${bg.lastWakeOutcome ? ` (${bg.lastWakeOutcome})` : ''}` : '',
-        allowanceText(bg),
-        bg.maxTasks !== null ? fmt('own tasks {running}/{max}', { running: bg.tasksRunning ?? '—', max: bg.maxTasks }) : '',
-    ].filter(Boolean).map(esc).join(' · ');
-    return `<div class="ui-row activity-row">
+    const outcome = wakeOutcomeDetail(bg);
+    const detail = (outcome?.text ?? bg.detail).replace(/\.$/, '');
+    const inert = (value) => `<span data-i18n-skip>${esc(value)}</span>`;
+    const label = (value) => value ? `<span>${esc(value)}</span>` : '';
+    const facts = [label(position), detail ? (outcome ? inert(detail) : label(detail)) : '',
+        on && bg.level ? label(autonomyOf(bg.level)?.label || bg.level) : '',
+        bg.lastWakeAt ? inert(`${fmt('last wake {time}', { time: whenLabel(bg.lastWakeAt) })}${bg.lastWakeOutcome ? ` (${bg.lastWakeOutcome})` : ''}`) : '',
+        label(allowanceText(bg)),
+        bg.maxTasks !== null ? inert(fmt('own tasks {running}/{max}', { running: bg.tasksRunning ?? '—', max: bg.maxTasks })) : '',
+    ].filter(Boolean).join(' · ');
+    return `<div class="ui-row activity-row" data-row-key="consciousness">
         <span class="ui-row-title activity-name">Consciousness</span>
         <span class="ui-row-meta activity-sub">${facts}</span>
         <div class="ui-row-actions activity-row-actions">
@@ -94,9 +100,10 @@ export function wakeRows(wakes, projectChatIds = null) {
         || (Number.isSafeInteger(chat) && chat > 1 && Array.isArray(projectChatIds) && !projectChatIds.includes(chat));
     return (Array.isArray(wakes) ? wakes : []).slice(0, WAKES_SHOWN).map((wake) => ({
         time: clockText(wake.startedAt) || '—',
-        text: wake.summary || (wake.cause === 'focus' ? wake.placeLabel || 'A place' : 'Own time'),
+        text: wake.summary || (wake.cause === 'focus' ? wake.placeLabel || tr('consciousness.wake.place', 'A place')
+            : tr('task.title.own_time', 'Own time')),
         outcome: wakePhaseText(wake),
-        ...(wake.cause === 'focus' && wake.placeId ? { placeId: wake.placeId, place: wake.placeLabel || 'A place' } : {}),
+        ...(wake.cause === 'focus' && wake.placeId ? { placeId: wake.placeId, place: wake.placeLabel || tr('consciousness.wake.place', 'A place') } : {}),
         ...(wake.cause !== 'focus' && wake.taskId && inMain(wake.chatId) ? { taskId: wake.taskId } : {}),
     }));
 }
@@ -126,6 +133,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     chip.setAttribute('aria-haspopup', 'dialog');
     chip.setAttribute('aria-expanded', 'false');
     chip.setAttribute('aria-controls', `${uid}-shade`);
+    chip.setAttribute('data-i18n-authored', '');  // the producer translates its word, label and composed attributes
     const glyph = element('span', 'cx-chip-glyph');
     glyph.setAttribute('aria-hidden', 'true');
     glyph.innerHTML = controlIcon('brain', 18);
@@ -166,18 +174,17 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     headActions.append(panicChoice, toggle);
     head.append(headWords, headActions);
     const coverageNote = element('p', 'cx-wakes-coverage');
-    const groups = [
-        ['own', tr('consciousness.own_wakes', 'Its own wakes'),
-            tr('consciousness.no_own_wakes', 'No own wakes with a recorded model call in the last 48 h.')],
-        ['places', tr('consciousness.place_wakes', 'Wakes in places'),
-            tr('consciousness.no_place_wakes', 'No wakes in places in the last 48 h.')],
-    ].map(([key, title, empty]) => {
+    // This producer says every version of the line, keeping a place's diagnostic a literal value.
+    coverageNote.setAttribute('data-i18n-authored', '');
+    const groups = ['own', 'places'].map((key) => {
+        const title = wakeGroupTitle(key);
         const heading = element('p', 'cx-wakes-title', title);
         const wakes = element('ol', 'cx-wakes');
+        const note = element('p', 'cx-wakes-note');
         wakes.dataset.wakes = key;
         wakes.setAttribute('aria-label', title);
-        wakes.setAttribute('data-i18n-authored', '');  // its own words, never the overlay's
-        return { key, empty, heading, wakes, note: element('p', 'cx-wakes-note') };
+        for (const node of [heading, wakes, note]) node.setAttribute('data-i18n-authored', '');
+        return { key, heading, wakes, note };
     });
     // The held own wake's block, right under the switch's header (owner 27.11, «Блок с кнопками»).
     const held = createHeldWake(doc, {
@@ -206,11 +213,16 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     const disposeShadeFade = bindScrollFade(scroll);
 
     let view = null;
+    let lastFacts = null;
     let lastData = null;  // the newest `/api/state` answer: its work projection holds the held wake's controls
     let standing = true;  // whether the newest state read stands; a failed one leaves the last controls, disabled
     let open = false;
     let destroyed = false;
     let readSeq = 0;
+    let wakeCoverageSource = undefined;  // a resolved read, or undefined while reading
+    let placeNotice = null;  // words and literal value of the place result, until a new read lands
+    // A language change uses the Project chats that made these rows doors when drawn, not a newer state read.
+    let drawn = { list: null, chats: null };
     // The command sent and when: its button waits for the first state answer read after it (a readback, never a guess).
     let pending = '';
     let pendingAt = 0;
@@ -226,7 +238,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         chip.dataset.evolving = view.evolving ? 'true' : 'false';
         paintStatusMark(mark, view.mark);
         chip.setAttribute('aria-label', view.said);
-        chip.title = view.said;
+        chip.setAttribute('title', view.said);
     }
 
     function paintShade() {
@@ -235,13 +247,19 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         const heldView = heldWakeView(snapshot, lastData);
         // Its position by meaning, then the host's state line and what follows from it (owner 15.11, 5A); a held own
         // wake's state is its block's, said there once.
-        stateLine.textContent = headline.position || headline.text;
-        stateNote.textContent = heldView && headline.position ? ''
-            : [headline.position ? headline.text : '', headline.note].filter(Boolean).join(' ');
+        const [composed, other] = headline.position ? [stateNote, stateLine] : [stateLine, stateNote];
+        if (headline.composed) composed.setAttribute('data-i18n-skip', '');
+        else composed.removeAttribute('data-i18n-skip');
+        other.removeAttribute('data-i18n-skip');
+        // A repaint keeps the reading place: the same words are not written again, and changed ones are written into
+        // the same text, a selected literal reason or amount keeping its words.
+        writeTextInPlace(stateLine, headline.position || headline.text);
+        writeTextInPlace(stateNote, heldView && headline.position ? ''
+            : [headline.position ? headline.text : '', headline.note].filter(Boolean).join(' '));
         stateNote.hidden = !stateNote.textContent;
         held.paint(heldView);
         const allowance = allowanceText(snapshot);
-        money.textContent = allowance;
+        writeTextInPlace(money, allowance);
         money.hidden = !allowance;
         const on = snapshot.enabled === true;
         const offerPanic = on && snapshot.panicChoiceAvailable === true;
@@ -258,15 +276,26 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         evolutionDoor.hidden = !view.evolving;
     }
 
-    function paintWakes(list, coverage = '', failed = false) {
-        coverageNote.textContent = coverage || (failed ? 'Recent wakes could not be read.'
-            : !Array.isArray(list) ? 'Reading recent wakes…' : '');
-        if (coverage) coverageNote.setAttribute('data-i18n-authored', '');  // the host's words; the client's are translated
-        else coverageNote.removeAttribute('data-i18n-authored');
-        coverageNote.hidden = !coverageNote.textContent;
+    function paintCoverage() {
+        const list = wakeCoverageSource?.recentWakes;
+        const words = placeNotice ? placeNotice() : coverageText(wakeCoverageSource) || (Array.isArray(list) ? ''
+            : fmt(wakeCoverageSource === undefined ? 'Reading recent wakes…' : 'Recent wakes could not be read.'));
+        if (coverageNote.textContent !== words) coverageNote.textContent = words;
+        coverageNote.hidden = !words;
+    }
+
+    const doorName = (row) => (row.taskId
+        ? fmt('Open in Main: {facts}', { facts: [row.time, row.text, row.outcome].filter(Boolean).join(' · ') })
+        : fmt('Open {place}: {facts}', { place: row.place,
+            facts: [row.time, row.text === row.place ? '' : row.text, row.outcome].filter(Boolean).join(' · ') }));
+    const emptyNote = (group, list, rows) => (Array.isArray(list) && !rows.length ? wakeGroupEmpty(group.key) : '');
+
+    function paintWakes(list) {
+        paintCoverage();
+        drawn = { list, chats: lastData?.project_chat_ids };
         const split = splitWakes(list);
         for (const group of groups) {
-            const rows = wakeRows(split[group.key], lastData?.project_chat_ids);
+            const rows = wakeRows(split[group.key], drawn.chats);
             group.wakes.replaceChildren(...rows.map((row) => {
                 const item = element('li', row.placeId || row.taskId ? 'cx-wake-item' : 'cx-wake');
                 const time = element('span', 'cx-wake-time', row.time);
@@ -277,8 +306,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
                     // An own wake is a door to its card in Main, as a place's wake is to its sheet.
                     const door = element('button', 'cx-wake cx-wake-door');
                     door.type = 'button';
-                    door.setAttribute('aria-label', fmt('Open in Main: {facts}', {
-                        facts: [row.time, row.text, row.outcome].filter(Boolean).join(' · ') }));
+                    door.setAttribute('aria-label', doorName(row));
                     door.append(time, text, outcome);
                     door.addEventListener('click', () => { close({ restoreFocus: false }); openTask(row.taskId); });
                     item.append(door);
@@ -291,28 +319,56 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
                 // A wake in a place is a door to that place's sheet; the row keeps its words, and its name says them.
                 const door = element('button', 'cx-wake cx-wake-door');
                 door.type = 'button';
-                door.setAttribute('aria-label', fmt('Open {place}: {facts}', { place: row.place,
-                    facts: [row.time, row.text === row.place ? '' : row.text, row.outcome].filter(Boolean).join(' · ') }));
+                door.setAttribute('aria-label', doorName(row));
                 door.append(time, text, outcome);
                 door.addEventListener('click', () => { void openPlace(door, row.placeId); });
                 item.append(door);
                 return item;
             }));
             group.wakes.hidden = !rows.length;
-            const note = Array.isArray(list) && !rows.length ? group.empty : '';
+            const note = emptyNote(group, list, rows);
             group.note.textContent = note;
             group.note.hidden = !note;
         }
     }
 
+    function sayWakesAgain() {
+        const split = splitWakes(drawn.list);
+        for (const group of groups) {
+            const title = wakeGroupTitle(group.key);
+            if (group.heading.textContent !== title) group.heading.textContent = title;
+            if (group.wakes.getAttribute('aria-label') !== title) group.wakes.setAttribute('aria-label', title);
+            const rows = wakeRows(split[group.key], drawn.chats);
+            const note = emptyNote(group, drawn.list, rows);
+            if (group.note.textContent !== note) group.note.textContent = note;
+            group.note.hidden = !note;
+            rows.forEach((row, at) => {
+                const item = group.wakes.children[at];
+                if (!item) return;
+                for (const [name, value] of [['time', row.time], ['text', row.text], ['outcome', row.outcome]]) {
+                    const span = item.querySelector(`.cx-wake-${name}`);
+                    if (span && span.textContent !== value) span.textContent = value;
+                    if (span && name === 'outcome') span.hidden = !value;
+                }
+                const door = item.querySelector('.cx-wake-door');
+                if (door) {
+                    const name = doorName(row);
+                    if (door.getAttribute('aria-label') !== name) door.setAttribute('aria-label', name);
+                }
+            });
+        }
+    }
+
     async function readWakes() {
         const seq = ++readSeq;
+        wakeCoverageSource = undefined;
+        placeNotice = null;  // this new read now owns the notice, including its Reading state
         paintWakes(null);
         let snapshot = null;
         try { snapshot = await read(); } catch { snapshot = null; }
         if (destroyed || seq !== readSeq || !open) return;
-        if (!snapshot || !Array.isArray(snapshot.recentWakes)) paintWakes(null, snapshot?.coverage, true);
-        else paintWakes(snapshot.recentWakes, snapshot.coverage);
+        wakeCoverageSource = snapshot ?? null;
+        paintWakes(snapshot?.recentWakes);
     }
 
     // A place wake's door reads the places at the press (the place as it stands now), one press at a time. A failed
@@ -320,21 +376,26 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     async function openPlace(door, placeId) {
         if (door.dataset.pending) return;
         door.dataset.pending = '1';
-        let place = null, failed = '';
+        const seq = readSeq;
+        let place = null, reason = null;
         try { place = (await readPlacesFn()).places.find((entry) => entry.id === placeId) || null; }
-        catch (error) { failed = fmt('Places could not be read: {reason}', { reason: failureText(error) }); }
+        catch (error) { reason = failureText(error); }
         finally { delete door.dataset.pending; }
-        if (destroyed || !open) return;
+        if (destroyed || seq !== readSeq || !open) return;
         if (place) {
             close({ restoreFocus: false });
             openSheet(place, { returnFocus: returnTarget() });
             return;
         }
-        if (!failed && doc.activeElement === door) { coverageNote.tabIndex = -1; coverageNote.focus(); }
-        door.disabled = !failed;
-        coverageNote.textContent = failed || tr('places.disconnected', 'This place is disconnected.');
-        coverageNote.removeAttribute('data-i18n-authored');
-        coverageNote.hidden = false;
+        const disconnected = reason === null;
+        placeNotice = disconnected ? () => tr('places.disconnected', 'This place is disconnected.')
+            : () => fmt('Places could not be read: {reason}', { reason });
+        paintCoverage();
+        if (disconnected && doc.activeElement === door) {
+            if (coverageNote.hidden) scroll.focus();
+            else { coverageNote.tabIndex = -1; coverageNote.focus(); }
+        }
+        door.disabled = disconnected;
     }
 
     function foldAway() {
@@ -395,6 +456,10 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     // The row's name is translated here, so a language change says it again.
     if (globalThis.window) listen(globalThis.window, 'ouro:language-changed', () => {
         label.textContent = tr('consciousness.row', 'Consciousness');
+        if (view) { view = chipView(lastFacts); paintChip(); }
+        if (open && view) paintShade();
+        if (open) paintCoverage();
+        sayWakesAgain();
     });
     // A click with detail 0 is Enter or Space on the focused chip: a keyboard open lands in the Shade.
     listen(chip, 'click', (event) => (open ? close() : openShade(event.detail === 0)));
@@ -462,7 +527,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
             const facts = carriesFacts(data);
             standing = facts || Array.isArray(data?.works);
             if (!standing) { if (open && view) paintShade(); return; }
-            if (facts) view = chipView(data);
+            if (facts) view = chipView(lastFacts = data);
             lastData = data;
             if (!view) return;
             if (pending && Date.now() - pendingAt >= COMMAND_SETTLE_MS) pending = '';
