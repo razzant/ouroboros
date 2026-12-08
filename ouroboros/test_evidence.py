@@ -332,41 +332,27 @@ def _record_or_none(path):
     return value if isinstance(value, dict) else None
 
 
-def _case_counts(run: Path):
-    """Passed and failed test cases the run's pytest sessions exported (``pytest/<session>/results.json``,
-    ``tests/ci_evidence.py``); ``None`` when no session exported or one cannot be read: unknown, never zero."""
-    counts, sessions = {"passed": 0, "failed": 0}, sorted((run / "pytest").glob("*/results.json"))
-    for path in sessions:
-        reports = (_record_or_none(path) or {}).get("reports")
-        if not isinstance(reports, list):
-            return None
-        cases = {}
-        for row in (row for row in reports if isinstance(row, dict)):
-            if row.get("outcome") == "failed":
-                cases[row.get("nodeid")] = "failed"
-            elif row.get("outcome") == "passed" and row.get("phase") == "call":
-                cases.setdefault(row.get("nodeid"), "passed")
-        for outcome in counts:
-            counts[outcome] += sum(value == outcome for value in cases.values())
-    return counts if sessions else None
-
-
 def _run_facts(run: Path, command: list, result) -> dict:
-    """What one run's ``result.json`` says (``None``: still running or unreadable), each fact only when recorded."""
+    """What one run's ``result.json`` states (``None``: still running or unreadable), each fact only when recorded:
+    whether the command started (``execution`` ``not_run`` or a launch error: it did not, and has no exit), its
+    exit, a stop, process containment and duration."""
     if result is None:
         return {"run": run, "command": command, "outcome": "no_terminal"}
     stopped, launch = str(result.get("stopped") or ""), str(result.get("launch_error") or "")
-    return {"run": run, "command": command, "outcome": "not_started" if launch else "stopped" if stopped else "exited",
-            **({"exit": result["returncode"]} if type(result.get("returncode")) is int else {}),
-            **({"stopped_by": stopped} if stopped else {}), **({"launch_error": launch} if launch else {}),
-            "containment": str(result.get("containment_error") or "") or "clean", "scratch": result.get("scratch"),
+    started = not launch and result.get("execution") != "not_run"
+    return {"run": run, "command": command, "outcome": "stopped" if started and stopped else "exited" if started
+            else "not_started", **({"exit": result["returncode"]} if started and type(result.get("returncode")) is int
+                                   else {}),
+            **({"stopped_by": stopped} if started and stopped else {}), **({"launch_error": launch} if launch else {}),
+            **({"containment": str(result["containment_error"] or "") or "clean"} if "containment_error" in result
+               else {}), "scratch": result.get("scratch"),
             **({"seconds": result["elapsed_seconds"]} if type(result.get("elapsed_seconds")) in (int, float) else {})}
 
 
 def recorded_runs(parent) -> list[dict]:
     """The command runs ``scripts/safe_test.py`` recorded directly beneath ``parent`` (one task's evidence), in
-    the order they started: each run's folder, command and terminal facts (``_run_facts``), case counts
-    (``cases``, absent when not recorded) and ``source/source.json`` (``None`` when unreadable). Runs of other
+    the order they started: each run's folder, command and terminal facts (``_run_facts``) and
+    ``source/source.json`` (``None`` when unreadable). Runs of other
     owners (the hermetic gate's record a verdict, not a command) and runs nested inside a run are not read.
     A parent that cannot be listed raises ``OSError``."""
     try:
@@ -381,8 +367,7 @@ def recorded_runs(parent) -> list[dict]:
                 started = (run / "owner.json").stat().st_mtime
             except OSError:
                 started = 0.0
-            cases = _case_counts(run)
-            runs.append((started, run.name, {**_run_facts(run, command, result), **({"cases": cases} if cases else {}),
+            runs.append((started, run.name, {**_run_facts(run, command, result),
                                               "source": _record_or_none(run / "source" / "source.json")}))
     return [found for _started, _name, found in sorted(runs, key=lambda item: item[:2])]
 
@@ -390,24 +375,23 @@ def recorded_runs(parent) -> list[dict]:
 def run_relation(source, head: str, tree: str) -> dict:
     """How a run's recorded source relates to a candidate: ``head`` and its staged ``tree``.
 
-    ``other_bytes`` names each recorded difference (HEAD; the tested working tree; any untracked input, which a
-    staged candidate cannot hold; the run's index beside them). ``same_bytes`` needs a complete record whose
-    tested working tree is the staged tree over the same HEAD. Anything else is ``unverified``, with why.
-    ``tested`` (HEAD, working tree, index) comes with a complete record that names its working tree."""
+    The working copy's tree recorded before the command started (``worktree.tree``) decides: equal to the staged
+    tree over the same HEAD is ``same_bytes``; a different HEAD or tree is ``other_bytes``, naming which. The run's
+    index and untracked inputs are details of that tree, never a difference by themselves. No recorded tree (an
+    older record, a failed capture) or an incomplete record is ``unverified``, with why. ``tested`` (HEAD, working
+    tree, index) comes with every related record."""
     if not isinstance(source, dict) or not source.get("head"):
         return {"relation": "unverified", "why": "no readable source record"}
-    worktree, index = (source.get("worktree") or {}).get("tree"), (source.get("index") or {}).get("tree")
-    complete = source.get("source_snapshot") == "complete" and not source.get("gaps")
-    tested = {"tested": {"head": source["head"], "tree": worktree, "index_tree": index}} if complete and worktree else {}
-    differs = [name for name, differ in (("head", source["head"] != head),
-                                         ("working tree", bool(worktree) and worktree != tree),
-                                         ("untracked", bool(source.get("untracked")))) if differ]
-    if differs:
-        return {"relation": "other_bytes", "differs": differs + (["index"] if index != tree else []), **tested}
-    if not tested:
-        return {"relation": "unverified", "why": "the recorded source is incomplete" if not complete
-                else "the record names no tested working tree"}
-    return {"relation": "same_bytes", **tested}
+    recorded = source.get("worktree") or {}
+    worktree, index = recorded.get("tree"), (source.get("index") or {}).get("tree")
+    if source.get("source_snapshot") != "complete" or source.get("gaps"):
+        return {"relation": "unverified", "why": "the recorded source is incomplete"}
+    if not worktree:
+        return {"relation": "unverified", "why": f"the working tree could not be recorded ({recorded['error']})"
+                if recorded.get("error") else "the record names no tested working tree"}
+    tested = {"tested": {"head": source["head"], "tree": worktree, "index_tree": index}}
+    differs = [name for name, differ in (("head", source["head"] != head), ("working tree", worktree != tree)) if differ]
+    return {"relation": "other_bytes", "differs": differs, **tested} if differs else {"relation": "same_bytes", **tested}
 
 
 # Inside one producer folder of a test owner's destination: that producer declared the folder's output for

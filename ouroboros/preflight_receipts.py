@@ -693,9 +693,10 @@ def _host_runs(ctx: Any, staged: Optional[tuple]) -> list:
     gate's ``staged`` candidate, its HEAD and tree (``test_evidence.run_relation``): observations, never proof.
     They are read from the test evidence of every task a run of this work records under: the task and, when it
     differs, the bound copy's owner (``body_candidate``: its record's task, the root task); a run is shown once.
-    Without ``staged`` (no commit gate) nothing is read. The command and diagnoses are credential-redacted with the
-    run's locations as markers; the evidence is addressed under the data root. A lookup that fails is one named
-    gap, never "no runs"."""
+    A run on this candidate's bytes is one entry, its command and diagnoses credential-redacted with the run's
+    locations as markers and its evidence addressed under the data root; every other run is counted in one
+    ``host_test_runs`` entry: how many, how many exited non-zero, how many could not be related. Without
+    ``staged`` (no commit gate) nothing is read. A lookup that fails is one named gap, never "no runs"."""
     from ouroboros import body_candidate, test_evidence
     from ouroboros.task_custody import canonical_owner_root
 
@@ -712,18 +713,25 @@ def _host_runs(ctx: Any, staged: Optional[tuple]) -> list:
                 runs.setdefault(found["run"].resolve(), found)
     except Exception as exc:
         return [{"source": "host_test_runs", "outcome": "unreadable", "why": type(exc).__name__}]
-    observed = []
+    observed, others = [], {"runs": 0, "nonzero_exit": 0, "unrelated": 0}
     for found in runs.values():
         facts, source = dict(found), found.get("source") or {}
+        relation = test_evidence.run_relation(source, *staged)
+        if relation["relation"] != "same_bytes":
+            others["runs"] += 1
+            others["nonzero_exit"] += found.get("exit", 0) != 0
+            others["unrelated"] += relation["relation"] == "unverified"
+            continue
         mask, used = _masker([(found["run"], "<test evidence>"), (source.get("repository"), "<repository>"),
                               (found.get("scratch"), "<test scratch>")])
         facts.update({key: _redacted(mask(str(facts[key]))) for key in ("launch_error", "containment") if key in facts},
                      command=_redacted(mask(" ".join(map(str, found["command"])))))
-        relation = test_evidence.run_relation(source, *staged)
         observed.append({**{key: value for key, value in facts.items() if key not in ("run", "scratch", "source")},
                          "source": "host_test_run", "runner": "scripts/safe_test.py", **relation,
                          "evidence": found["run"].relative_to(canonical_owner_root(drive)).as_posix(),
                          **({"masked_locations": [marker for marker in _PRIVATE if marker in used]} if used else {})})
+    if others["runs"]:
+        observed.append({"source": "host_test_runs", "outcome": "counted", **others})
     return observed
 
 
@@ -811,20 +819,18 @@ def _quoted(text: Any) -> list:
 
 
 def _host_run_lines(entry: dict) -> list:
-    """One run of this work's own (``_host_runs``): what it recorded and how its bytes relate to this candidate."""
-    outcome, cases, tested = str(entry.get("outcome")), entry.get("cases"), entry.get("tested") or {}
+    """One run of this work's own on this candidate's bytes (``_host_runs``), by what its record states."""
+    outcome, tested = str(entry.get("outcome")), entry.get("tested") or {}
     facts = [{"no_terminal": "no terminal record (still running, or its result could not be read)",
-              "not_started": f"the command could not start ({entry.get('launch_error')})",
+              "not_started": f"the command did not start ({entry.get('launch_error') or 'no launch error recorded'})",
               "stopped": f"stopped by {entry.get('stopped_by')}"}.get(outcome, "")]
-    facts += [f"exit {entry['exit']}" if "exit" in entry else "",
-              f"{cases['passed']} test cases passed, {cases['failed']} failed" if isinstance(cases, dict)
-              else "test case counts not recorded",
-              f"{entry['seconds']:g} s" if "seconds" in entry else "duration not recorded",
+    facts += [f"exit {entry['exit']}" if "exit" in entry else "exit status not recorded" if outcome != "not_started"
+              else "", f"{entry['seconds']:g} s" if "seconds" in entry else "duration not recorded",
               "" if "containment" not in entry else "process containment clean" if entry["containment"] == "clean"
               else f"containment error: {entry['containment']}"]
-    where = {"same_bytes": "on the bytes of this candidate (same HEAD; the tested working tree is its staged tree)",
-             "other_bytes": f"on OTHER bytes (differs: {', '.join(entry.get('differs') or ()) or 'unnamed'})"}.get(
-        str(entry.get("relation")), f"its relation to this candidate is unverified ({entry.get('why') or 'not compared'})")
+    where = ("on the bytes of this candidate (same HEAD; the working copy's tree recorded before the command started "
+             "equals the staged tree)" if entry.get("relation") == "same_bytes" else
+             f"not on this candidate's bytes ({entry.get('relation') or 'not compared'})")
     lines = [f"- A run of this work's own ({entry.get('runner')}): " + "; ".join(fact for fact in facts if fact)
              + f"; {where}. Command: {json.dumps(entry.get('command'))}. Evidence: {entry.get('evidence')} (under the "
              "data root)." + (f" Tested HEAD {tested.get('head')}, working tree {tested.get('tree')}, index "
@@ -837,9 +843,17 @@ def _host_run_lines(entry: dict) -> list:
     return lines
 
 
+def _count(entry: dict, key: str) -> str:
+    return str(entry[key]) if type(entry.get(key)) is int else "an unknown number"
+
+
 def _observation_lines(entry: dict) -> list:
     if entry.get("source") == "host_test_run":
         return _host_run_lines(entry)
+    if entry.get("source") == "host_test_runs" and entry.get("outcome") == "counted":
+        return [f"- Other recorded runs of this work's own (scripts/safe_test.py), not on this candidate's bytes or not "
+                f"related to them, so not listed: {_count(entry, 'runs')} in all; {_count(entry, 'nonzero_exit')} of "
+                f"them exited non-zero; {_count(entry, 'unrelated')} could not be related to this candidate."]
     if entry.get("source") == "host_test_runs":
         return [f"- This work's own recorded test runs could not be read ({entry.get('why') or 'unknown'}): none is "
                 "shown, which does not mean none ran."]
@@ -1034,13 +1048,13 @@ def execution_material() -> list:
                                                    ("unavailable", "inventory", list(_PRIVATE)), ("not_recorded", "inventory", []),
                                                    ("⟨coverage⟩", "⟨source⟩", []))),
                 *({"source": "host_test_run", "runner": "⟨runner⟩", "outcome": outcome, "exit": 1, "stopped_by": "⟨stop⟩",
-                   "launch_error": "⟨error⟩", "containment": containment, "seconds": 1, "cases": cases, "relation": relation,
-                   "command": "⟨command⟩", "evidence": "⟨address⟩", "differs": ["⟨field⟩"], "why": "⟨why⟩", "tested": tested,
-                   "masked_locations": list(_PRIVATE)}
+                   "launch_error": "⟨error⟩", "containment": containment, "seconds": 1, "relation": relation,
+                   "command": "⟨command⟩", "evidence": "⟨address⟩", "tested": tested, "masked_locations": list(_PRIVATE)}
                   for outcome in ("exited", "stopped", "not_started", "no_terminal", "⟨other⟩")
-                  for relation in ("same_bytes", "other_bytes", "⟨other⟩")
-                  for containment, cases in (("clean", {"passed": 1, "failed": 1}), ("⟨error⟩", None))),
-                {"source": "host_test_run"}, {"source": "host_test_runs", "why": "⟨why⟩"}]
+                  for relation in ("same_bytes", "⟨other⟩") for containment in ("clean", "⟨error⟩")),
+                {"source": "host_test_run"}, {"source": "host_test_run", "outcome": "not_started"},
+                {"source": "host_test_runs", "outcome": "counted", "runs": 1, "nonzero_exit": 1, "unrelated": 1},
+                {"source": "host_test_runs", "outcome": "counted"}, {"source": "host_test_runs", "why": "⟨why⟩"}]
     passed = [{"status": "passed", "evidence": evidence, "tested": tested, "receipt": "⟨receipt⟩",
                "receipt_origin": {"⟨key⟩": "⟨value⟩"}, "lanes": lanes, "empty_lanes": ["⟨lane⟩"], "tier": "selected",
                "files": ["⟨file⟩"], "omitted_files": 1, "rule": "⟨rule⟩"}
