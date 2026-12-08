@@ -34,6 +34,7 @@ from ouroboros.reference_books import (
     BODY_MAP_TEXT, BOOK_ENTRYPOINTS, RULED_TEXTS, UnmeasuredText, body_map_sizes, chapters_over_one_read,
     revision_body_map_sizes, ruled_text_sizes, text_name,
 )
+from tests._first_request_budget import first_request_bytes
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 BASE_REF_ENV = "OURO_SIZE_RATCHET_BASE_REF"
@@ -147,6 +148,22 @@ def test_a_change_does_not_grow_bible_or_the_prompts(capsys):
     _assert_no_unapproved_growth(capsys, [
         (text_id, path, lambda ref, text_id=text_id: ruled_text_bytes(REPO, text_id, ref))
         for text_id, path in RULED_TEXTS.items()])
+
+
+@pytest.mark.size_ratchet
+def test_a_change_does_not_grow_first_request_low_max(capsys):
+    """Pairwise tip <= base non-growth check over the full assembled Low/Max first request (messages + tools[])."""
+    _assert_no_unapproved_growth(capsys, [
+        ("first_request_low_max", "ouroboros/context.py",
+         lambda ref: first_request_bytes(REPO, "first_request_low_max", ref))])
+
+
+@pytest.mark.size_ratchet
+def test_a_change_does_not_grow_first_request_nano(capsys):
+    """Pairwise tip <= base non-growth check over the full assembled Nano first request (messages + tools[])."""
+    _assert_no_unapproved_growth(capsys, [
+        ("first_request_nano", "ouroboros/context.py",
+         lambda ref: first_request_bytes(REPO, "first_request_nano", ref))])
 
 
 # ---------------------------------------------------------------- the decision, unmarked
@@ -625,3 +642,11 @@ def test_the_verdict_names_bible_and_the_prompts():
         True, "Prompts grows by 5 bytes; the repository owner approved it (book-growth label).")
     passes, said = book_growth_verdict("constitution", 10, 11, "block")
     assert not passes and said.startswith("BIBLE.md grew by 1 bytes (10 -> 11)") and "same text" in said
+    for req_id, label in (
+        ("first_request_low_max", "Assembled first request (Low/Max)"),
+        ("first_request_nano", "Assembled first request (Nano)"),
+    ):
+        ok, msg = book_growth_verdict(req_id, 1000, 1001, "block")
+        assert not ok and msg.startswith(f"{label} grew by 1 bytes (1000 -> 1001)")
+        assert book_growth_verdict(req_id, 1000, 1001, "approved")[0] is True
+        assert book_growth_verdict(req_id, 1000, 1000, "block") == (True, "")
