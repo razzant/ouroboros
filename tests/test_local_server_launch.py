@@ -118,6 +118,39 @@ def test_the_managed_launch_adds_the_logits_default_and_keeps_every_explicit_cho
             assert env["PYTHONPATH"].split(os.pathsep)[0] == _REPO  # the child still imports this tree's server
 
 
+@pytest.mark.parametrize("environ, added", [
+    ({}, True),
+    ({"PATH": "/usr/bin"}, True),
+    ({"INTERRUPT_REQUESTS": "true"}, False),  # an operator who wants the vendor's interruption keeps it
+    ({"interrupt_requests": "1"}, False),  # in any letter case
+    ({"INTERRUPT_REQUESTS": ""}, False),  # an explicit value, malformed or not, is the vendor's to judge
+    ({"CONFIG_FILE": "/etc/llama.json"}, False),  # the file owns every server setting
+    ({"CONFIG_FILE": ""}, True),
+    ({"LOGITS_ALL": "true", "DRAFT_MODEL": "prompt-lookup-decoding"}, True),  # the logits rules are the logits' own
+])
+def test_only_an_environment_that_configures_no_interruption_gets_whole_streams(environ, added):
+    given = dict(environ)
+    result = local_model_server.with_whole_streams(environ)
+    assert environ == given and result is not environ
+    assert result == ({**given, "INTERRUPT_REQUESTS": "false"} if added else given)
+
+
+def test_the_managed_launch_never_cuts_a_stream_for_a_waiting_request_unless_configured(monkeypatch):
+    """The child reads ``INTERRUPT_REQUESTS=false`` (llama-cpp-python 0.3.38 otherwise ends a stream mid-reply when
+    another request waits); an operator's value or a ``CONFIG_FILE`` reaches it unchanged, and no flag outranks it."""
+    for operator, child in (({}, "false"), ({"INTERRUPT_REQUESTS": "true"}, "true"),
+                            ({"CONFIG_FILE": "/etc/llama.json"}, None)):
+        with monkeypatch.context() as patch:
+            _clear_logits_settings(patch)
+            for key in [key for key in os.environ if key.lower() == "interrupt_requests"]:
+                patch.delenv(key)
+            for key, value in operator.items():
+                patch.setenv(key, value)
+            _manager, [launch], _probes = _launch(patch)
+            assert launch["env"].get("INTERRUPT_REQUESTS") == child
+            assert not [argument for argument in launch["cmd"] if argument.startswith("--interrupt")]
+
+
 def test_the_managed_launch_names_the_saved_state_memory_limit(monkeypatch):
     """The child reads how much memory its model's saved states may take (``local_model_checkpoints``): 160 MiB
     unless the operator's environment names another whole number; 0 turns the reuse off. No vendor ``--cache``."""
@@ -631,6 +664,15 @@ def test_the_vendor_still_names_the_settings_the_launch_environment_relies_on():
     fields = settings.ModelSettings.model_fields
     assert {"logits_all", "draft_model"} <= set(fields)
     assert fields["logits_all"].default is True  # the vendor default the launch environment turns off
+
+
+def test_the_vendor_reads_the_stream_interruption_from_the_environment(monkeypatch):
+    """``with_whole_streams`` relies on it: ``INTERRUPT_REQUESTS`` in the child's environment is the server's own
+    setting, true by default. Skips where the vendor package is absent; recheck on a vendor upgrade."""
+    settings = pytest.importorskip("llama_cpp.server.settings")
+    assert settings.ServerSettings.model_fields["interrupt_requests"].default is True
+    monkeypatch.setenv("INTERRUPT_REQUESTS", "false")
+    assert settings.ServerSettings().interrupt_requests is False
 
 
 def test_the_runtime_probe_needs_only_the_import_and_the_gpu_probe_reports_offload(monkeypatch, tmp_path):

@@ -337,15 +337,18 @@ def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch, asy
     assert calls == [first, redirected, first, first, redirected]
 
 
-def test_local_sdk_stops_at_first_ordinary_redirect_for_one_send(monkeypatch):
+def test_the_local_sdk_follows_an_ordinary_redirect_stops_one_strict_send_and_records_its_connections(monkeypatch):
+    """The built-in server's client follows a redirect on an ordinary send, as the SDK's own client always did, and one
+    strict send (``single_physical_send``) stops at the first one: a received redirect does not authorize a second
+    model POST. The two are cached apart, per port, and both record their connections where they open
+    (``net_transport.local_http_client``), so a send that must give the model to a turn the owner awaits can be cut.
+    An SDK that cannot build the strict client sends nothing under one strict send (review r6, Astra)."""
     from contextlib import ExitStack
 
     from openai import APIStatusError, OpenAI
 
     from ouroboros import local_model
-    from ouroboros.transport_custody import (
-        ProviderNotDispatched, single_physical_send, single_physical_send_active,
-    )
+    from ouroboros.transport_custody import ProviderNotDispatched, single_physical_send
 
     _clear_proxy_env(monkeypatch)
     for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"):
@@ -373,7 +376,8 @@ def test_local_sdk_stops_at_first_ordinary_redirect_for_one_send(monkeypatch):
     with ExitStack() as clients:
         def build_sdk(**kwargs):
             assert kwargs["max_retries"] == 0
-            assert ("http_client" in kwargs) is single_physical_send_active()
+            backend = kwargs["http_client"]._transport._pool._network_backend
+            assert isinstance(backend, net_transport._RecordingBackend)
             sdk = OpenAI(**kwargs)
             clients.callback(sdk.close)
             return sdk
@@ -388,21 +392,61 @@ def test_local_sdk_stops_at_first_ordinary_redirect_for_one_send(monkeypatch):
             with pytest.raises(APIStatusError) as caught:
                 submit(strict)
             assert caught.value.status_code == 307
-
         assert get() is ordinary and submit(get()).id == "fixture"
-        for port in (8346, 8345):
-            current = get()
-            assert current is not ordinary and current.base_url.port == port
-            with single_physical_send(lambda _reservation: None):
-                current = get()
-                assert current is not strict and current.base_url.port == port
+        port = 8346
+        moved = get()
+        assert moved is not ordinary and moved.base_url.port == 8346
+        port = 8345
+        assert get() is ordinary
 
         with monkeypatch.context() as unavailable:
-            unavailable.setattr(net_transport, "keepalive_http_client", lambda **_kwargs: None)
+            unavailable.setattr(net_transport, "local_http_client", lambda *_args, **_kwargs: None)
             with single_physical_send(lambda _reservation: None), pytest.raises(ProviderNotDispatched):
                 LLMClient(api_key="fixture-key")._get_local_client()
 
     assert calls == [first, redirected, first, first, redirected]
+
+
+def test_the_router_gives_an_own_compatible_server_a_client_whose_sends_can_be_cut(monkeypatch):
+    """Review r6 (Fable Н3, mutation M10): the router's own SDK clients for a compatible connection to the person's own
+    server (llama.cpp, vLLM, LM Studio: ``LLMClient._get_remote_client`` and ``_get_async_remote_client`` through
+    ``llm_routing._remote_http_client``) record every connection they open (``net_transport.local_http_client``), so a
+    background send there can give the engine to a turn the owner awaits: at a loopback address always, and at a LAN
+    or tailnet address while no proxy is configured. The disclosed limit: with a proxy configured, a LAN server gets
+    the plain client, whose environment proxy mount reaches it, and its sends are not cut."""
+    import asyncio
+
+    from ouroboros import llm_routing
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setattr(net_transport, "extra_ca_bundle", lambda: None)
+
+    def transports(base_url):  # what the router's sync and async SDK clients for this server send it through
+        settings = {"OUROBOROS_MODEL": "openai-compatible::mock-model", "OPENAI_COMPATIBLE_BASE_URL": base_url,
+                    "OPENAI_COMPATIBLE_API_KEY": "test-only"}
+        route = llm_routing.resolve_target(settings["OUROBOROS_MODEL"], settings=settings)
+        router = LLMClient(api_key="fixture-key")
+        sync, asynchronous = router._get_remote_client(route), router._get_async_remote_client(route)
+        try:
+            return [sdk._client._transport_for_url(httpx.URL(base_url)) for sdk in (sync, asynchronous)]
+        finally:
+            sync.close()
+            asyncio.run(asynchronous.close())
+
+    def backends(base_url):
+        return [type(transport._pool._network_backend) for transport in transports(base_url)]
+
+    recording = [net_transport._RecordingBackend, net_transport._RecordingAsyncBackend]
+    loopback, lan, tailnet = "http://127.0.0.1:8080/v1", "http://192.168.1.50:8080/v1", "http://100.64.0.7:8080/v1"
+    for base_url in (loopback, lan, tailnet):
+        assert backends(base_url) == recording, base_url
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:9900")  # the proxy httpx mounts from the environment
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"http": "http://proxy.invalid:9900"})
+    assert backends(loopback) == recording
+    proxied = transports(lan)
+    assert [type(transport._pool).__name__ for transport in proxied] == ["HTTPProxy", "AsyncHTTPProxy"]
+    assert not any(isinstance(transport._pool._network_backend, net_transport._RecordingBackend)
+                   for transport in proxied)
 
 
 def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):

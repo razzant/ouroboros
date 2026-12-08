@@ -92,6 +92,20 @@ class ProcessingNotStarted(RuntimeError):
                 setattr(self, name, getattr(error, name))
 
 
+class YieldedToOwnerTurn(RuntimeError):
+    """The host closed this send's connection itself, to give a local engine to a turn the owner awaits
+    (``model_concurrency``): sent, its work stopped at the model's next batch, no answer. A known outcome, never a
+    provider failure, an unknown outcome or a control stop; the same prepared request goes again behind that turn.
+    Raised without a cause: the cut send's own error (a stream cut after output among them) is not this outcome's
+    fact, only its type name stays for diagnostics (``cut_error``)."""
+
+    code = "yielded_to_owner_turn"
+
+    def __init__(self, message: str = "", *, cut_error: str = ""):
+        super().__init__(message)
+        self.cut_error = cut_error
+
+
 def is_processing_refusal(error: Any) -> bool:
     """Only the tier retry may handle these refusals, and only with proof of no work."""
     return isinstance(error, ProcessingNotStarted) or getattr(error, "processing_refusal_conflict", False)
