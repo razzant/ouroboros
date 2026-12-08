@@ -489,21 +489,25 @@ def omitted_purpose_rows(names: Sequence[str], purposes: Mapping[str, str]) -> l
 
 
 def _dialogue_texts(message: Any) -> list[str]:
-    """The text a message carries in the dialogue a model reads back. The system row is projected anew for each
-    request (its map may not be the one that goes out) and private reasoning blocks are never sent: neither counts."""
-    if not isinstance(message, Mapping) or message.get("role") == "system":
+    """The text an earlier notice or loader receipt stands in: a user or tool row's own text. The system row and a
+    host context row (program history) are projected anew for each request, and an assistant row's parts can be its
+    route's alone (a thought): none of those is sure to go out, so none counts."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+
+    if (not isinstance(message, Mapping) or message.get("role") not in ("user", "tool")
+            or message.get(HOST_CONTEXT_KIND_KEY)):
         return []
     content = message.get("content")
     if isinstance(content, list):
         return [str(part.get("text") or "") for part in content
-                if isinstance(part, Mapping) and part.get("type", "text") in ("text", "input_text", "output_text")]
+                if isinstance(part, Mapping) and part.get("type", "text") in ("text", "input_text")]
     return [content] if isinstance(content, str) else []
 
 
 def omission_rows_in_view(left_out: Sequence[str], purposes: Mapping[str, str], messages: Sequence[Any]) -> set[str]:
-    """The displaced tools whose row, as a notice renders it now, already stands whole inside one dialogue text of this
-    work (an earlier notice or loader receipt): a description is not delivered again while one copy is in view. A row
-    the work folded away, was shown only in part, or that only the system message held, is described again."""
+    """The displaced tools whose row, as a notice renders it now, already stands whole inside one earlier notice or
+    loader receipt of this work: a description is not delivered again while one copy is in view. A row the work folded
+    away, was shown only in part, or that only a projected or route-private text held, is described again."""
     rows = {name: row for name, row in zip(left_out, omitted_purpose_rows(left_out, purposes)) if purposes.get(name)}
     texts = [f"\n{text}\n" for message in messages or () for text in _dialogue_texts(message)] if rows else []
     return {name for name, row in rows.items() if any(f"\n{row}\n" in text for text in texts)}

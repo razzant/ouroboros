@@ -392,6 +392,7 @@ def test_a_displaced_tool_keeps_its_authors_whole_description(tmp_path):
     assert fit_tool_schemas_to_limit(catalog, None) == (catalog, ())
     # A description is not delivered twice while one copy stands whole in the work's messages: one more tool left out
     # is described and the rest are named; a folded or partly shown notice leaves its rows to be described again.
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, PROGRAM_HISTORY_KIND
     from ouroboros.tool_policy import omission_rows_in_view, route_tool_omission_purposes
 
     more = [*catalog, {"type": "function", "function": {"name": "cold_builtin_probe_2", "parameters": {"type": "object"},
@@ -412,7 +413,9 @@ def test_a_displaced_tool_keeps_its_authors_whole_description(tmp_path):
     cut = notice.index("Never use it")
     for view in ((), ("A capsule the mind wrote.",), (notice[:cut],), (notice[:cut], notice[cut:]),
                  ({"role": "system", "content": notice},),  # projected anew per request: its map may not go out
-                 ({"role": "assistant", "content": [{"type": "thinking", "text": notice}]},)):  # never sent back
+                 ({"role": "user", "content": notice, HOST_CONTEXT_KIND_KEY: PROGRAM_HISTORY_KIND},),  # bound anew too
+                 ({"role": "assistant", "content": [{"type": "thinking", "text": notice}]},),  # never sent back
+                 ({"role": "assistant", "content": [{"thought": True, "text": notice}]},)):  # a route's own thought
         assert "\n    Never use it to delete cards.\n" in notice_after(*view), view
 
 
