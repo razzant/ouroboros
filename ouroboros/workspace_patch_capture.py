@@ -713,8 +713,9 @@ def _new_file_spans(root: pathlib.Path, rels: Sequence[str], out: BinaryIO, *,
     and a split index stay off the private index at both steps (Git crashes reading it as a sparse one); the name
     prefixes are the per-path command's, read from its own header for a stdin input (``diff.mnemonicPrefix`` prints
     ``1/``/``2/`` there, ``i/``/``w/`` in an index diff). Only at the top: below it the per-path command reads
-    attributes and abbreviates object names as if the workspace were the top, differently by Git version, so no batch
-    matches it there. Whatever keeps the batch from running or from matching (below the top, a managed domain naming no
+    attributes and abbreviates object names differently by Git version (2.53 as if the workspace were the top), so no
+    batch matches it there. One file differs on purpose: a file named ``-``, which the per-path command read from its
+    standard input and the batch prints as the file. Whatever keeps the batch from running or from matching (below the top, a managed domain naming no
     staging root, a Git before 2.26, a file gone before ``add -N``, a failed diff, a header naming a path it was not
     given, prefixes it cannot tell apart) leaves every path to the per-path command with an advisory note."""
     def unavailable(detail: str) -> Dict[str, Tuple[int, int]]:

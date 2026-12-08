@@ -243,7 +243,7 @@ def test_a_workspace_at_the_mapping_root_lists_reads_searches_and_captures(env, 
 
 @pytest.mark.parametrize("staging", [True, False], ids=["staging_root", "no_staging_root"])
 def test_a_work_capture_diffs_untracked_files_in_one_container_call(env, monkeypatch, staging):
-    """#3747 in the work domain: the batched diff's private index and object store live under ``staging_root``
+    """#3747 in the work domain: the batched diff's private index lives under ``staging_root``
     and it runs in the container; a domain naming no staging root keeps the per-file command there, with an
     advisory note. Either way the patch holds that command's bytes and the service opens nothing in the tree by
     its own pathname."""

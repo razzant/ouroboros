@@ -1069,7 +1069,7 @@ def _untracked_shapes(root):
 
 
 @pytest.mark.parametrize("setup", ["base", "unborn", "filemode_false", "mnemonic_prefix", "sparse_index", "large_store",
-                                   "workspace_below_top"])
+                                   "workspace_below_top", "ambiguous_prefixes"])
 def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, setup):
     """Text, empty, binary, executable, link, spaced/non-ASCII/newline names, CRLF under a text attribute, a clean
     filter, a nested folder: the bytes the per-file loop wrote, from one index diff, separators included, and no
@@ -1093,9 +1093,14 @@ def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, set
         _many_objects(repo)
     if setup == "workspace_below_top":  # attributes above the workspace: what the per-file command reads differs by Git
         (repo / ".gitattributes").write_bytes(b"* text=auto\n*.dat ident\n")
+    if setup == "ambiguous_prefixes":  # a header that splits two ways ("x- " and "y- ") cannot name its paths
+        git(repo, "config", "diff.srcPrefix", "x- ")
+        git(repo, "config", "diff.dstPrefix", "y- ")
     root = repo / "work" if setup == "workspace_below_top" else repo
     root.mkdir(exist_ok=True)
     kept = _untracked_shapes(root)
+    if setup == "workspace_below_top":  # a CRLF file no workspace-level rule covers: batched, the top's text=auto shows
+        (root / "win.md").write_bytes(b"a\r\nb\r\n")
     rels = capture._git_path_list(["git", "ls-files", "-z", "--others", "--exclude-standard"], root)
     stored = _loose_objects(repo)
     expected = _per_file_patch(root, rels, before=len(b"tracked"))
@@ -1112,7 +1117,7 @@ def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, set
         assert re.search(rb"\nindex 0{8}\.\.[0-9a-f]{8}", expected), "the row abbreviates to 8 hex digits"
     commands = [row.get("command", []) for row in diagnostics if "command" in row]
     per_file = sorted(command[-1] for command in commands if "--no-index" in command)
-    if setup == "workspace_below_top":
+    if setup in ("workspace_below_top", "ambiguous_prefixes"):
         assert per_file == sorted(rels) and [row["reason"] for row in diagnostics if "reason" in row] == [
             "untracked_patch_batch_unavailable"], diagnostics
     else:
