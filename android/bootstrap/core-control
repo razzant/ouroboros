@@ -30,9 +30,9 @@ panic_pending() {
   if [ -f "$base/rootfs/opt/ouroboros/repo/ouroboros/installation_stop.py" ]; then
     code=0
     verdict=$(unshare -m sh "$entry" python3 /opt/ouroboros/repo/ouroboros/installation_stop.py \
-      /opt/ouroboros/data --answer) || code=$?
+      /opt/ouroboros/data --answer 2>/dev/null) || code=$?
     # Only the reader's own no-Panic answer supersedes the old input: the entry exits 1 too when it fails
-    # before the reader runs (#5015).
+    # before the reader runs (#5015). Its complaints stay out of the one word the app compares.
     case "$code:$verdict" in 0:*) return 0;; 1:no-panic) return 1;; esac
   fi
   # The raw read, by the reader's own rules (#5015): no entry is no Panic, one it cannot read is Panic (fail

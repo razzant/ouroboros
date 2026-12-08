@@ -191,8 +191,17 @@ def test_only_the_launchers_observed_panic_exit_requests_installation_completion
     assert calls[0] in list(ast.walk(sweep_branch))
     exits = [node for node in ast.walk(launcher) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Name) and node.func.id == "_panic_exit"]
+    # One more caller: a stop that reaped an exit 99 with no lifecycle thread left to take it (r5 N1). It sweeps as
+    # the loop would for that observed exit, and only for it.
+    retire = next(node for node in ast.walk(launcher)
+                  if isinstance(node, ast.FunctionDef) and node.name == "_retire_agent")
+    lone = [node for node in ast.walk(retire) if node in exits]
+    assert [ast.unparse(node) for node in lone] == ["_panic_exit(True)"]
+    assert [ast.unparse(node.test) for node in ast.walk(retire) if isinstance(node, ast.If)][:2] == [
+        "(panic := (panic or getattr(proc, 'returncode', None) == PANIC_EXIT_CODE))",
+        "panic and (lifecycle := _quit.lifecycle) is not None and (not lifecycle.is_alive())"]
     assert exits and all(not node.keywords and [ast.unparse(arg) for arg in node.args] == ["standing == 'panic'"]
-                         for node in exits), [ast.unparse(node) for node in exits]
+                         for node in exits if node not in lone), [ast.unparse(node) for node in exits]
     assert any(ast.unparse(node) == "standing = 'panic' if exit_code == PANIC_EXIT_CODE "
                "else standing_panic(DATA_DIR, carried, log, stopping)"
                for node in ast.walk(launcher) if isinstance(node, ast.Assign))

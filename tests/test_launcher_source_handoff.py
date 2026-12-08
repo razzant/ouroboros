@@ -446,9 +446,10 @@ def test_a_mark_counts_only_beside_its_handoff_marker():
 
 @pytest.mark.parametrize("marker", [None, "1"])
 def test_launcher_takes_the_mark_off_the_environment_before_its_module_code(tmp_path, marker):
-    """#5015 X5, r4 F5: the mark leaves the environment in launcher.py's prologue, before the imports and the module
-    code below it, whose helpers may start children before ``main()``; beside its marker it is there only for the
-    package's first import, which an armed code switch may replace this process in (``tests/test_body_adoption.py``)."""
+    """#5015 X5, r4 F5, r5 A-R5-6: the mark leaves the environment in launcher.py's prologue, before the imports and
+    the module code below it, whose helpers may start children before ``main()``; beside its marker it is kept for the
+    package's first import only process-locally, for the successor an armed code switch may replace this process with
+    (``tests/test_body_adoption.py``), never in any environment a child inherits."""
     probe = ("import multiprocessing, os, runpy, sys\n"
              "def seen():\n"
              "    print([os.environ.get(name) for name in ('OUROBOROS_LAUNCHER_HANDOFF', 'OUROBOROS_PANIC_CARRIED')],\n"

@@ -1083,6 +1083,84 @@ def test_a_pre_main_window_never_decides_over_a_panic_exit(close_body, monkeypat
     assert [step[0] for step in events] == ["wait"]
 
 
+@pytest.mark.parametrize("owner", ["this launcher's Panic", "the lifecycle's Panic exit"])
+def test_a_startup_close_with_no_server_to_stop_still_looks_for_panic_before_the_engine(close_body, monkeypatch,
+                                                                                       owner):
+    """#5015 r5 Neon N5-2(1): a startup close with no published server (none yet, or its generation already retired)
+    stops nothing, yet looks once more before Quit's engine stop: a Panic that took the exit right after its first
+    look (this launcher's own press, or the lifecycle's Panic exit for a server that ended with 99) owns it, so the
+    close starts no engine stop or setup end over it: it returns to the press's owner, or waits for that exit."""
+    import launcher
+
+    background, events = close_body
+    looks, look = [], background.panic_owns_exit
+
+    def first_look_then_panic():
+        owns = look()
+        looks.append(owns)
+        if len(looks) == 1:  # the Panic lands right after the body's first look
+            (background.panic if owner == "this launcher's Panic" else launcher._panic_exiting).set()
+        return owns
+
+    def wait(seconds):
+        events.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(background, "panic_owns_exit", first_look_then_panic)
+    monkeypatch.setattr(launcher, "_webview_window", None)  # startup: _agent_proc and _agent_start stay None
+    monkeypatch.setattr(sys.modules["webview"], "windows", [], raising=False)
+    monkeypatch.setattr(background, "end_setup", lambda *a: events.append("end setup"))
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    background.owner_exit.set()  # an owner's Quit: an ordinary startup close would stop the engine
+    parked = False
+    try:
+        background._close()
+    except _Parked:
+        parked = True
+    local = owner == "this launcher's Panic"
+    assert [step if isinstance(step, str) else step[0] for step in events] == ([] if local else ["wait"])
+    assert looks == ([False, True] if local else [False]) and parked is not local
+
+
+@pytest.mark.parametrize("owner", ["this launcher's Panic", "the lifecycle's Panic exit"])
+def test_a_startup_failure_shows_no_window_beside_a_panic_that_took_the_exit(close_body, monkeypatch, owner):
+    """#5015 r5 Neon N5-2(2): the server never became ready, and while main stops it (or joins the lifecycle thread)
+    a Panic takes the exit: this launcher's own press, or the lifecycle's Panic exit for a server that ended with 99.
+    main paints no Startup Failed window and runs no window loop or Quit decision beside it: it returns to the press's
+    owner, or waits for that exit, bounded."""
+    import launcher
+
+    _first, events = close_body
+    owners, real = [], launcher.Background
+
+    def stop_agent():
+        events.append("stop agent")
+        (owners[-1].panic if owner == "this launcher's Panic" else launcher._panic_exiting).set()
+        return True
+
+    def wait(seconds):
+        events.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(launcher.threading, "Thread", lambda **kw: SimpleNamespace(
+        start=lambda: None, join=lambda **kw: None, is_alive=lambda: False))
+    for name, value in (("_await_server_ready", lambda *a: (False, 1)), ("stop_agent", stop_agent),
+                        ("paint_room", lambda window: events.append("paint")),
+                        ("Background", lambda *a, **kw: owners.append(real(*a, **kw)) or owners[-1])):
+        monkeypatch.setattr(launcher, name, value)
+    monkeypatch.setattr(sys.modules["webview"], "create_window",
+                        lambda title, **kw: events.append(("window", title)) or SimpleNamespace(), raising=False)
+    monkeypatch.setattr(sys.modules["webview"], "start", lambda **kw: events.append("window loop"), raising=False)
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    if owner == "this launcher's Panic":
+        assert launcher.main([]) is None
+        assert events == ["stop agent"]
+    else:
+        with pytest.raises(_Parked):
+            launcher.main([])
+        assert [step if isinstance(step, str) else step[0] for step in events] == ["stop agent", "wait"]
+
+
 def test_a_lost_window_or_indicator_exits_without_an_engine_quit(close_body):
     """``exit_launcher(owner=False)``: the indicator went away or the window could not be shown again."""
     background, events = close_body

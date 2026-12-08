@@ -170,7 +170,7 @@ def import_legacy_restart(root: Any) -> None:
     try:
         content, identity = read_input(panic_input_path(root))  # bytes, never waiting: as every reader of that file
         old_byte = identity if content == _LEGACY_RESTART_BYTE.encode() else {}
-    except FileNotFoundError:
+    except OSError:  # absent, or unreadable (no file, a folder, a FIFO): no legacy restart; the door reads it (#5015)
         old_byte = {}
     if old_flag.exists() or old_byte:
         if row.get("door") != "owner_restart" or row.get("door_applied_at"):

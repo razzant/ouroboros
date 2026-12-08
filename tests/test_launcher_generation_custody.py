@@ -22,6 +22,9 @@ import time
 
 import pytest
 
+from ouroboros.launcher_server_reaper import PANIC_EXIT_WAIT_SEC as WAIT
+from tests.test_launcher_handoff_stop import native_guard as native_guard
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups and birth tokens")
 
@@ -459,9 +462,10 @@ def _end(procs):
         proc.wait(timeout=10)
 
 
-def _companion_close(launcher, monkeypatch, procs, ports):
+def _companion_close(launcher, monkeypatch, procs, ports, pinned=True):
     """``_kill_orphaned_children`` as the limited (``ports=False``) or the ordinary close runs it; only this test's
-    processes are ever signalled. Returns the PIDs and ports it asked to end."""
+    processes are ever signalled. Returns the PIDs and ports it asked to end: a PID (``force_kill_pid``) or
+    ``("pinned", pid)``, a target pinned before the stop (r5 A-R5-1). ``pinned=False`` leaves that request as it is."""
     import multiprocessing
 
     from ouroboros import platform_layer
@@ -474,7 +478,16 @@ def _companion_close(launcher, monkeypatch, procs, ports):
         if pid in ours:
             real(pid)
 
+    def request(target, **_kwargs):  # this test's own child, not yet reaped: its PID is still its own
+        assert isinstance(target, dict) and "handle" in target, "only a pinned target"
+        signalled.append(("pinned", target["pid"]))
+        if target["pid"] in ours:
+            real(target["pid"])
+        return {"pid": target["pid"], "requested": True, "scope": "process"}
+
     monkeypatch.setattr(platform_layer, "force_kill_pid", kill)
+    if pinned:
+        monkeypatch.setattr(platform_layer, "request_process_tree_kill", request)
     monkeypatch.setattr(platform_layer, "kill_process_on_port", swept.append)
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: [])
     monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
@@ -490,13 +503,16 @@ def _settled(procs, gone):
     return sorted(name for name, proc in procs.items() if proc.poll() is None)
 
 
+_LEFT = "left running, not stopped as this installation's own"  # the limited close's one line (r5 A-R5-1)
+
+
 @pytest.mark.parametrize("ports", [False, True])
 def test_the_limited_close_signals_only_companions_their_custody_row_proves(launcher_root, monkeypatch, caplog, ports):
-    """#5015 r4 F1(a): ``extension_companions.json`` names a PID and no birth (as at 07c90605). The limited close
-    (``ports=False``: an input or receipt it cannot read) signals a companion only while the custody ledger's row of
-    its start, the same PID and purpose, still matches its measured birth and command. One with no row, another birth
-    or another companion's row is named in one log line and left running. The ordinary close is unchanged: every
-    recorded PID and port (control)."""
+    """#5015 r4 F1(a), r5 A-R5-1: ``extension_companions.json`` names a PID and no birth (as at 07c90605). The limited
+    close (``ports=False``: an input or receipt it cannot read) signals a companion only while the custody ledger's row
+    of its start, the same PID and purpose, still matches its measured birth and command, and only through the target
+    it pinned between two such proofs, never by its PID. One with no row, another birth or another companion's row is
+    named in one log line and left running. The ordinary close is unchanged: every recorded PID and port (control)."""
     import logging
 
     from ouroboros.process_custody import ledger_path, process_fingerprint
@@ -520,11 +536,11 @@ def test_the_limited_close_signals_only_companions_their_custody_row_proves(laun
             assert signalled == [proc.pid for proc in procs.values()] and swept == [45000, 45001, 45002, 45003]
             assert _settled(procs, gone=procs) == []
             return
-        assert signalled == [procs["proven"].pid], "no unproven companion PID is signalled"
+        assert signalled == [("pinned", procs["proven"].pid)], "no unproven companion, and no PID, is signalled"
         assert swept == [] and _settled(procs, gone={"proven"}) == ["no_row", "other_row", "wrong_birth"]
-        named = [record.getMessage() for record in caplog.records if "not confirmed" in record.getMessage()]
-        assert len(named) == 1 and all(f"companion:skill:{name} pid={procs[name].pid}" in named[0]
-                                       for name in ("no_row", "wrong_birth", "other_row")), named
+        named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
+        assert len(named) == 1 and all(f"companion:skill:{name} pid={procs[name].pid} (no matching custody row)"
+                                       in named[0] for name in ("no_row", "wrong_birth", "other_row")), named
     finally:
         _end(procs)
 
@@ -551,8 +567,134 @@ def test_the_limited_close_signals_no_companion_whose_proof_it_cannot_read(launc
         signalled, _ = _companion_close(launcher, monkeypatch, {"bridge": sentinel}, False)
     time.sleep(0.3)
     assert signalled == [] and sentinel.poll() is None
-    said = "not confirmed as this installation's own" if unreadable == "ledger" else "cannot be read"
+    said = f"{_LEFT}: companion:skill:bridge pid={sentinel.pid} (process ledger not read: " if unreadable == "ledger" \
+        else "cannot be read"
     assert len([record for record in caplog.records if said in record.getMessage()]) == 1, caplog.text
+
+
+def _companion_rows(launcher_root, procs, proving=("proven",)):
+    """The companions record names each of this test's processes; the custody ledger proves those in ``proving``."""
+    from ouroboros.process_custody import ledger_path, process_fingerprint
+
+    _, data = launcher_root
+    companions = {name: {"skill_name": "skill", "name": name, "pid": proc.pid} for name, proc in procs.items()}
+    (data / "state/extension_companions.json").write_text(json.dumps(companions), encoding="utf-8")
+    ledger_path(data).write_text("".join(json.dumps({
+        "pid": procs[name].pid, "purpose": f"companion:skill:{name}", "scope": "daemon",
+        "fingerprint": process_fingerprint(procs[name].pid, procs[name].args)}) + "\n" for name in proving),
+        encoding="utf-8")
+
+
+def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pid(launcher_root, monkeypatch, caplog,
+                                                                                sentinel):
+    """#5015 r5 A-R5-1, real native targets: a companion its custody row proves is pinned
+    (``capture_process_stop_target``) and only that pin is signalled, never its PID. Linux: its pidfd ends that one
+    process. macOS: a kqueue exit watch is no signalable identity, so it is named in the one line and left running."""
+    import logging
+
+    launcher, _ = launcher_root
+    _companion_rows(launcher_root, {"proven": sentinel})
+    with caplog.at_level(logging.WARNING):
+        signalled, _ = _companion_close(launcher, monkeypatch, {"proven": sentinel}, False, pinned=False)
+    assert signalled == [], "no companion PID is ever signalled"
+    named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
+    if sys.platform == "darwin":
+        time.sleep(0.3)
+        assert sentinel.poll() is None and len(named) == 1, caplog.text
+        assert f"companion:skill:proven pid={sentinel.pid} (its pin cannot be signalled: RuntimeError" in named[0]
+    else:
+        sentinel.wait(timeout=10)
+        assert named == [], caplog.text
+
+
+@pytest.mark.parametrize("fault", ["identity", "pin", "unsignalable"])
+def test_the_limited_close_leaves_a_companion_whose_pin_is_not_proven_and_signalled(launcher_root, monkeypatch,
+                                                                                  caplog, sentinel, fault):
+    """#5015 r5 A-R5-1: proof, then the pin, then the same proof again, and only then a stop through the pin. Another
+    identity once pinned, a pin that fails or one that cannot be signalled: nothing is signalled, by pin or by PID;
+    the companion is named in the one line with its reason and left running."""
+    import logging
+
+    from ouroboros import platform_layer, process_custody
+
+    launcher, _ = launcher_root
+    _companion_rows(launcher_root, {"proven": sentinel})
+    requested, answers = [], iter([True, False])
+    if fault == "identity":  # the same row proves the process before its pin, not after
+        monkeypatch.setattr(process_custody, "process_fingerprint_matches", lambda row, **kw: next(answers))
+    if fault == "pin":
+        monkeypatch.setattr(platform_layer, "capture_process_stop_target",
+                            lambda pid: (_ for _ in ()).throw(OSError(5, "no pin")))
+    monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda target, **kw: requested.append(
+        target["pid"]) or {"pid": target["pid"], "requested": False, "error": "RuntimeError: no signal"})
+    with caplog.at_level(logging.WARNING):
+        signalled, _ = _companion_close(launcher, monkeypatch, {"proven": sentinel}, False, pinned=False)
+    time.sleep(0.3)
+    assert signalled == [] and sentinel.poll() is None
+    assert requested == ([sentinel.pid] if fault == "unsignalable" else [])
+    why = {"identity": "another identity once pinned", "pin": "its pin failed: OSError",
+           "unsignalable": "its pin cannot be signalled: RuntimeError: no signal"}[fault]
+    named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
+    assert len(named) == 1 and f"companion:skill:proven pid={sentinel.pid} ({why})" in named[0], caplog.text
+
+
+def test_the_limited_close_without_companions_never_opens_the_ledger(launcher_root, monkeypatch, caplog):
+    """#5015 r5 A-R5-3: no recorded companion, nothing to prove: the custody ledger is not even looked up."""
+    import logging
+
+    from ouroboros import process_custody
+
+    launcher, data = launcher_root
+    (data / "state/extension_companions.json").write_text("{}", encoding="utf-8")
+    looked = []
+    monkeypatch.setattr(process_custody, "ledger_path", lambda root: looked.append(root) or root / "nowhere")
+    with caplog.at_level(logging.WARNING):
+        signalled, _ = _companion_close(launcher, monkeypatch, {}, False)
+    assert signalled == [] and looked == [] and _LEFT not in caplog.text
+
+
+@pytest.mark.parametrize("ledger", ["fifo", "oversize"])
+def test_the_limited_close_reads_the_ledger_without_waiting_and_within_its_cap(launcher_root, monkeypatch, caplog,
+                                                                              sentinel, ledger):
+    """#5015 r5 A-R5-3: a handed launcher can enter the limited close before its lifecycle thread (and its bounded
+    fallback) exists. A FIFO at the ledger's name with no writer is refused at once, not waited on; a ledger larger
+    than its stated cap is not read, even one whose row would prove the companion. Either way the companion is
+    unconfirmed: named in the one line, nothing signalled, and the close finishes."""
+    import logging
+
+    from ouroboros import process_custody
+
+    launcher, data = launcher_root
+    _companion_rows(launcher_root, {"proven": sentinel})
+    path = process_custody.ledger_path(data)
+    if ledger == "fifo":
+        path.unlink()
+        os.mkfifo(path)
+    else:
+        monkeypatch.setattr(process_custody, "LIMITED_LEDGER_CAP", 64, raising=False)
+    done, result = threading.Event(), []
+
+    def close():
+        try:
+            result.append(_companion_close(launcher, monkeypatch, {"proven": sentinel}, False))
+        finally:
+            done.set()
+
+    with caplog.at_level(logging.WARNING):
+        threading.Thread(target=close, name="limited-close", daemon=True).start()
+        finished = done.wait(10)
+        if not finished:  # a reader waiting for a writer: give it one, so this test leaves no thread behind
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            done.wait(10)
+    assert finished, "the limited close waited on the ledger"
+    time.sleep(0.3)
+    assert result and result[0][0] == [] and sentinel.poll() is None
+    named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
+    assert len(named) == 1 and f"companion:skill:proven pid={sentinel.pid} (process ledger not read: OSError" \
+        in named[0], caplog.text
 
 
 class _Parked(BaseException):
@@ -672,6 +814,182 @@ def test_a_panic_its_own_start_stop_met_takes_the_whole_panic_exit(launcher_root
         launcher.agent_lifecycle_loop(1)
     assert exited.value.code == 0
     assert events == ["cleanup", "start", "stop agent", ("retire", True), *_PANIC_EXIT]
+
+
+@pytest.mark.parametrize("lifecycle", ["finished", "running"])
+def test_a_stop_that_reaps_an_exit_99_with_no_lifecycle_thread_left_takes_the_panic_exit(launcher_root, monkeypatch,
+                                                                                         lifecycle):
+    """#5015 r5 Opus N1: a stop's retirement of a generation that exited 99 latches ``_panic_exiting``, which hands the
+    exit to the lifecycle thread's ``_panic_exit`` and parks every other end. With that thread already gone (its loop
+    ended at a Quit's latch before this server's Panic), no one would take it and the launcher would hang. The stop's
+    caller then takes the whole Panic exit itself; with the thread still running it leaves the exit to that thread."""
+    launcher, _data = launcher_root
+    events, release = [], threading.Event()
+
+    class Generation:
+        pid, stdin, returncode = 4242, None, None
+
+        def terminate(self):
+            events.append("terminate")
+
+        def wait(self, timeout=None):
+            self.returncode = launcher.PANIC_EXIT_CODE  # a door's Panic ended it first
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    loop = threading.Thread(target=release.wait, name="lifecycle stand-in", daemon=True)
+    loop.start()
+    if lifecycle == "finished":
+        release.set()
+        loop.join(5)
+    for name, value in (("_agent_proc", Generation()), ("_agent_job", None), ("_agent_start", None),
+                        ("_agent_stopping", None), ("_shutdown_event", threading.Event()),
+                        ("_cleanup_recorded_server_group_for_pid", lambda *a: True),
+                        ("request_tray_cleanup", lambda: events.append("tray")),
+                        ("_kill_orphaned_children", lambda **kw: events.append(("orphans", kw["reason"]))),
+                        ("stop_tray_before_exit", lambda release, **kw: events.append("lock"))):
+        monkeypatch.setattr(launcher, name, value)
+    monkeypatch.setattr(launcher._quit, "lifecycle", loop)
+    monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
+    monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    try:
+        if lifecycle == "finished":
+            with pytest.raises(SystemExit) as exited:
+                launcher.stop_agent()
+            assert exited.value.code == 0 and events == ["terminate", *_PANIC_EXIT]
+        else:
+            assert launcher.stop_agent() is True and events == ["terminate"], "the running loop takes that exit"
+    finally:
+        release.set()
+        loop.join(5)
+    assert launcher._panic_exiting.is_set()
+
+
+def _desktop_panic(launcher, monkeypatch, events, coordinator):
+    """main()'s desktop ``Background`` with its real tray/window Panic acceptance; ``coordinator`` stands in for the
+    coordinator it starts (``execute_panic_stop``), and the press's other steps are recorded or inert."""
+    from ouroboros import launcher_background, server_control
+
+    monkeypatch.setattr(launcher_background, "indicator_class", lambda: None)
+    monkeypatch.setattr(launcher_background, "request_tray_cleanup", lambda: None)
+    monkeypatch.setattr(server_control, "pin_panic_root", lambda *a, **kw: None)
+    monkeypatch.setattr(server_control, "publish_panic_input", lambda *a, **kw: events.append("input saving"))
+    monkeypatch.setattr(server_control, "execute_panic_stop", coordinator)
+    monkeypatch.setattr("ouroboros.panic_source.record_source", lambda *a, **kw: None)
+    monkeypatch.setattr("ouroboros.launcher_bootstrap.stop_bootstrap_commands", lambda **kw: [])
+    monkeypatch.setattr(launcher, "_shutdown_event", threading.Event())
+    background = launcher_background.Background(lambda: events.append("ordinary close"), lambda: 1,
+                                                launcher._shutdown_event, panic_exiting=launcher._panic_exiting)
+    monkeypatch.setattr(launcher, "_background", background, raising=False)  # what main() publishes (none on 3efc708e)
+    monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: events.append("tray"))
+    monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: events.append("lock"))
+    monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
+    return background
+
+
+def _join_panic_owners():
+    """The press's non-daemon coordinator threads: none outlives its test."""
+    for thread in threading.enumerate():
+        if thread.name == "ouroboros-indicator-panic":
+            thread.join(10)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("sweep", [False, True])
+def test_a_press_during_the_launchers_panic_exit_owns_the_exit_and_is_never_cut(native_guard, launcher_root,
+                                                                                monkeypatch, sweep):
+    """#5015 r5 A-R5-2: a tray or window Panic accepted while the launcher's own Panic exit runs (the limited close for
+    an input it cannot read, or the whole exit) starts the full coordinator. That exit's terminal decision is one with
+    the acceptance: it hands the process over and waits, so the coordinator requests every owned stop and ends the
+    process itself (99). It never exits 0 first, and holds no lock while it waits."""
+    launcher, _data = launcher_root
+    events, parked = [], threading.Event()
+
+    def coordinator(*_args, **kwargs):  # held until the exit made its decision: it must not be cut before its stops
+        parked.wait(5)
+        events.append("owned stops requested")
+        events.append(("exit", kwargs["panic_exit_code"]))  # the real coordinator ends the process here
+
+    background = _desktop_panic(launcher, monkeypatch, events, coordinator)
+
+    def sleep(seconds):  # the wait for the Panic owner's exit; here it ends this thread
+        events.append(("wait", seconds))
+        assert not background._terminal.locked(), "a later press or close is never held behind this wait"
+        parked.set()
+        raise _Parked("waiting for the Panic owner")
+
+    def exit_(code):
+        events.append(("exit", code))
+        raise _Parked(code)
+
+    monkeypatch.setattr(launcher, "_kill_orphaned_children",
+                        lambda **kw: events.append("orphans") or background.request_panic())  # the press, mid-close
+    monkeypatch.setattr(launcher.time, "sleep", sleep)
+    monkeypatch.setattr(launcher.os, "_exit", exit_)
+    try:
+        with pytest.raises(_Parked):
+            launcher._panic_exit(sweep)
+    finally:
+        _join_panic_owners()
+    assert background.panic.is_set()
+    assert events == ["tray", *(["scope"] if sweep else []), "orphans", "input saving", "lock",
+                      ("wait", WAIT), "owned stops requested", ("exit", 99)]
+
+
+def test_a_press_after_the_panic_exits_decision_is_never_accepted(native_guard, launcher_root, monkeypatch):
+    """#5015 r5 A-R5-2, the other order: the limited close decided its exit first (no Panic accepted). A press that
+    arrives while that exit is under way takes the same decision lock, so it is not accepted before the process ends:
+    no coordinator starts that the exit would cut, and the press is never reported accepted."""
+    launcher, _data = launcher_root
+    events, presses = [], []
+    background = _desktop_panic(launcher, monkeypatch, events, lambda *a, **kw: events.append("coordinator"))
+
+    def exit_(code):  # the real exit never returns, so the press below would wait for ever
+        presses.append(threading.Thread(target=background.request_panic, name="press during the exit"))
+        presses[0].start()
+        presses[0].join(0.5)
+        events.append(("exit", code, "accepted" if background.panic.is_set() else "not accepted"))
+        raise _Parked(code)
+
+    monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda **kw: events.append("orphans"))
+    monkeypatch.setattr(launcher.os, "_exit", exit_)
+    try:
+        with pytest.raises(_Parked):
+            launcher._panic_exit(False)
+    finally:  # here the exit returned: the press goes on
+        for thread in presses:
+            thread.join(10)
+        _join_panic_owners()
+    assert events[:4] == ["tray", "orphans", "lock", ("exit", 0, "not accepted")]
+
+
+def test_a_panic_exit_wait_never_ends_the_process_before_an_accepted_presss_stops(native_guard, launcher_root,
+                                                                                  monkeypatch):
+    """#5015 r5 A-R5-2: the lifecycle's Panic exit owns the process and hangs (a disk); this launcher's own Panic was
+    accepted too, and its coordinator stalls before requesting its stops. Every other end waits for the first exit,
+    bounded, then ends the process only by the same decision: with that press accepted it keeps waiting, so the
+    fallback never exits 0 before the press's owned stops are requested and its own exit ends the process."""
+    launcher, _data = launcher_root
+    events, release = [], threading.Event()
+
+    def coordinator(*_args, **_kwargs):  # stalled before its first stop request
+        release.wait(10)
+        events.append("owned stops requested")
+
+    background = _desktop_panic(launcher, monkeypatch, events, coordinator)
+    background.request_panic()
+    launcher._panic_exiting.set()  # the lifecycle's Panic exit, hung in its cleanup
+    _bounded_wait(monkeypatch, launcher, events)
+    try:
+        with pytest.raises(_Parked):
+            background.panic_owns_exit()  # what every close, startup end and finalizer asks first
+    finally:
+        release.set()
+        _join_panic_owners()
+    assert events == ["input saving", ("sleep", WAIT), ("sleep", WAIT),
+                      "owned stops requested"], "waits on: no exit 0 over the stalled coordinator"
 
 
 def test_an_owners_quit_reads_no_panic_input(launcher_root, monkeypatch):

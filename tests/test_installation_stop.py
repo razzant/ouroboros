@@ -84,6 +84,7 @@ def test_emptying_never_touches_a_newer_input(tmp_path, monkeypatch, newer):
     writer, on its own thread, is refused while the emptying's descriptor is open (a sharing violation), and its
     bounded retry lands once that descriptor closed, after the answer."""
     import threading
+
     from ouroboros import installation_stop, utils
     from ouroboros.utils import write_bytes_atomic
 
@@ -438,17 +439,23 @@ def test_a_receipt_a_recovered_state_has_not_confirmed_names_no_input(tmp_path, 
     assert installation_stop.door_input(tmp_path) == {} and launcher_bootstrap.standing_panic(tmp_path, {}, log) == ""
 
 
-_UNKNOWN_MARKS = [True, False, 0, "", "backup", [], [PANIC_RECEIPT], *({"unconfirmed": shape} for shape in (
-    True, False, 0, 7, "", PANIC_RECEIPT, {}, {PANIC_RECEIPT: True}, [7], [[PANIC_RECEIPT]], ["owner_chat_id", None]))]
-_KNOWN_MARKS = [None, {}, {"unconfirmed": None}, {"unconfirmed": []}, {"unconfirmed": ["owner_chat_id"]}]
+_NO_RECORD = object()  # an older state, written before any recovery: no ``_recovery`` key at all
+_UNKNOWN_MARKS = [None, {}, {"source": "backup"}, True, False, 0, "", "backup", [], [PANIC_RECEIPT],
+                  *({"unconfirmed": shape} for shape in (None, True, False, 0, 7, "", PANIC_RECEIPT, {},
+                                                         {PANIC_RECEIPT: True}, [7], [[PANIC_RECEIPT]],
+                                                         ["owner_chat_id", None]))]
+_KNOWN_MARKS = [_NO_RECORD, {"unconfirmed": []}, {"unconfirmed": ["owner_chat_id"]}]
 
 
-@pytest.mark.parametrize("mark", _UNKNOWN_MARKS + _KNOWN_MARKS, ids=lambda mark: json.dumps(mark))
+@pytest.mark.parametrize("mark", _UNKNOWN_MARKS + _KNOWN_MARKS,
+                         ids=lambda mark: "no-record" if mark is _NO_RECORD else json.dumps(mark))
 def test_a_recovery_mark_of_any_unexpected_shape_leaves_the_receipt_unknown(tmp_path, monkeypatch, mark):
-    """#5015 F2 (Astra): the store's recovery writes an object whose ``unconfirmed`` is a list of names. Any other shape
-    proves nothing about the receipt beside it, so it is unknown in every reader, and none raises anything but its own
+    """#5015 F2 (Astra, rounds 4 and 5): the store's recovery writes an object whose ``unconfirmed`` is a list of
+    names. A present mark of any other shape (null, an object without that list, an item that is no name) proves
+    nothing about the receipt beside it, so it is unknown in every reader, and none raises anything but its own
     refusal: the gates and the boot door keep the input as Panic, the strict readers raise ``ValueError``, the launcher
-    takes its limited close. No mark, or a list that does not name the receipt, leaves the receipt known."""
+    takes its limited close. No mark at all (an older state), or a list that does not name the receipt, leaves the
+    receipt known."""
     import logging
 
     from ouroboros import installation_stop, launcher_bootstrap
@@ -457,9 +464,9 @@ def test_a_recovery_mark_of_any_unexpected_shape_leaves_the_receipt_unknown(tmp_
     (tmp_path / "state/panic_stop.flag").write_bytes(b"panic")
     identity, log = panic_input(tmp_path), logging.getLogger(__name__)
     monkeypatch.setattr(launcher_bootstrap.time, "sleep", lambda _seconds: None)
-    state = {PANIC_RECEIPT: identity, "_recovery": mark}
+    state = {PANIC_RECEIPT: identity, **({} if mark is _NO_RECORD else {"_recovery": mark})}
     (tmp_path / "state/state.json").write_text(json.dumps(state), encoding="utf-8")
-    known = mark in _KNOWN_MARKS
+    known = any(mark is shape or mark == shape for shape in _KNOWN_MARKS)
     assert installation_stop.panic_received(tmp_path, identity) is known
     assert installation_panic(tmp_path) is not known
     assert installation_stop.door_input(tmp_path) == ({} if known else identity)
@@ -502,6 +509,7 @@ def test_the_name_holds_panic_before_its_flush(tmp_path, monkeypatch):
     """What the next start reads is in place before the slow flush an acknowledgement waits for (#5015)."""
     import os
     import threading
+
     from ouroboros import installation_stop
 
     entered, release, placed, errors = threading.Event(), threading.Event(), threading.Event(), []
@@ -625,6 +633,40 @@ def test_old_build_inputs_become_a_boot_door_never_panic(tmp_path, kind):
     assert installation_panic(tmp_path) is (kind == "panic_and_restart")
     assert dr.pending_owner_restart(tmp_path)["door"] == "owner_restart"
     assert not (state / "owner_restart_no_resume.flag").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shapes: a mode-000 file and a FIFO")
+@pytest.mark.parametrize("shape", ["mode000", "folder", "fifo"])
+def test_an_unreadable_input_at_boot_is_panic_and_its_restore_holds_the_work(tmp_path, monkeypatch, shape):
+    """#5015 C-R5-1 (Carbon), N5-3 (Neon), round 5: an input the boot cannot read (no permission, a folder, a FIFO
+    without a writer) is no legacy restart and no reason to abort the boot door. The door answers ``panic``, and the
+    queue restore holds the saved work under Panic instead of failing and leaving it unrestored."""
+    from tests.test_model_sleep import _cold_park
+    from tests.test_state_authority import _prior
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
+    assert q.persist_queue_snapshot(reason="before_panic")
+    flag = tmp_path / "state/panic_stop.flag"
+    if shape == "folder":
+        flag.mkdir()
+    elif shape == "fifo":
+        os.mkfifo(flag)
+    else:
+        flag.write_bytes(b"panic")
+        flag.chmod(0)
+    try:
+        if shape == "mode000" and os.access(flag, os.R_OK):
+            pytest.skip("this account reads a mode-000 file")
+        assert dr.boot_door(tmp_path) == "panic"
+        workers.PENDING.clear()
+        assert q.restore_pending_from_snapshot() == 1
+        assert current_stop(workers.PENDING[0])["release"] == "owner"
+    finally:
+        if shape == "mode000":
+            flag.chmod(0o600)
 
 
 def test_failed_skeleton_publication_restores_the_previous_pointer(tmp_path, monkeypatch):
@@ -794,7 +836,8 @@ def test_one_byte_rule_and_only_a_read_error_keeps_the_installation_veto(tmp_pat
 def test_an_input_that_is_no_regular_file_is_refused_before_it_is_read(tmp_path, reader, entry):
     """#5015 F6 (Astra): the type is checked before a byte is read, and nothing waits: a FIFO (no writer ever comes) or
     a device at the name, or behind a link there, is an input nobody can read. The gates keep it as Panic, as the shell
-    beside them does; the readers that name the input raise. Each read runs on its own thread, so one that waits fails
+    beside them does; the readers that name the input raise, except the boot's legacy-restart import, which finds no
+    old restart in it and leaves it to the door (r5 C-R5-1). Each read runs on its own thread, so one that waits fails
     this test instead of hanging it."""
     import threading
 
@@ -826,7 +869,8 @@ def test_an_input_that_is_no_regular_file_is_refused_before_it_is_read(tmp_path,
         os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
         looking.join(5)
     assert not waited and not looking.is_alive()
-    assert answers == [{"installation_panic": True, "door_input": None}.get(reader, OSError)]
+    expected = {"installation_panic": True, "door_input": None, "import_legacy_restart": None}.get(reader, OSError)
+    assert answers == [expected]
 
 
 @pytest.mark.parametrize("entry", [

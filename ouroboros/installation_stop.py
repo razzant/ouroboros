@@ -122,14 +122,14 @@ def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
 
 def _receipt_unknown(state) -> bool:
     """Whether a recovered state leaves its receipt unknown: named in ``_recovery.unconfirmed`` as
-    ``supervisor.state.control_value`` reads it, or a mark of a shape its writer never makes, which proves nothing."""
-    recovery = state.get("_recovery") if isinstance(state, dict) else None
-    if not isinstance(recovery, dict):
-        return recovery is not None
-    unconfirmed = recovery.get("unconfirmed")
-    if not isinstance(unconfirmed, list):
-        return unconfirmed is not None
-    return PANIC_RECEIPT in unconfirmed or not all(isinstance(key, str) for key in unconfirmed)
+    ``supervisor.state.control_value`` reads it, or a present mark that is not an object with a list of names there
+    (null, no list, another item: shapes its writers never make), which proves nothing. No mark: an older state."""
+    if not isinstance(state, dict) or "_recovery" not in state:
+        return False
+    recovery = state["_recovery"]
+    unconfirmed = recovery.get("unconfirmed") if isinstance(recovery, dict) else None
+    return (not isinstance(unconfirmed, list) or PANIC_RECEIPT in unconfirmed
+            or not all(isinstance(key, str) for key in unconfirmed))
 
 
 def receipt_names(root, identity: dict) -> bool:

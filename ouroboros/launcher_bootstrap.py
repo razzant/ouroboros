@@ -43,22 +43,38 @@ class _SourceHandoff:
     The lock covers only publication and the terminal decision, never Popen, exec or
     stopping a child. Panic never waits for spawn: a compatible successor observes
     the inherited parent handle before startup, even before Popen returns here.
+    A POSIX exec is decided once (``commit``), one step with Panic's claim: a claim before it keeps this process for
+    Panic's owner; a claim after it is refused, never accepted, until a failed exec returns the decision (#5015).
     """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.stopped = False
+        self.committed = False  # a POSIX exec is decided: no stop claim is accepted until it fails
         self.successor = None
 
-    def claim_stop(self):
+    def claim_stop(self) -> bool:
+        """Panic's claim, under its acceptance lock; False: a decided exec won, so no Panic is accepted here, even
+        after a close's own ``stop`` (which never takes the decision back)."""
         with self.lock:
-            self.stopped = True
+            self.stopped = self.stopped or not self.committed
+            return not self.committed
 
     def begin(self, cancelled):
         with self.lock:
             if self.stopped or cancelled():
                 return False
             return True
+
+    def commit(self, cancelled) -> bool:
+        """The exec's terminal decision: True hands this process over, and a later claim is refused."""
+        with self.lock:
+            self.committed = not (self.stopped or cancelled())
+            return self.committed
+
+    def uncommit(self) -> None:  # the exec failed: this process stays, so a Panic is accepted again
+        with self.lock:
+            self.committed = False
 
     def stop(self):
         from ouroboros.platform_layer import request_process_tree_kill
@@ -917,6 +933,8 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     teardown, right before the exec or the spawn, one last look within ``HANDOFF_PANIC_LOOK_SEC`` (``final``): a Panic
     then is returned too, under the retaken lock; a look that does not finish in time hands nothing over. Admission is
     asked after that look, the last step before the exec or the spawn: a Quit or Panic accepted during it wins (#5015).
+    On POSIX that admission and the exec are one decision with Panic's claim (``_SourceHandoff.commit``): a press
+    after it is not accepted, so an accepted Panic always keeps this process for its owner.
     """
     from ouroboros.platform_layer import IS_WINDOWS, inherited_console_kwargs
 
@@ -970,8 +988,11 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
                 before_release()
                 release_lock()
                 released = True
-                if not (standing := final()) and source_handoff.begin(cancelled):
-                    os.execve(command[0], command, env)  # returns only by raising
+                if not (standing := final()) and source_handoff.commit(cancelled):  # one decision with Panic's claim
+                    try:
+                        os.execve(command[0], command, env)  # returns only by raising
+                    finally:
+                        source_handoff.uncommit()
 
         if standing := check():
             return standing

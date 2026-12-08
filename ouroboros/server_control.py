@@ -658,6 +658,8 @@ def execute_panic_stop(
     global _restart_stop_requested
     _restart_stop_requested = True  # claim termination before any import, stop callback or I/O
     requests, settlements = {}, {}
+    with contextlib.suppress(Exception):  # every door's spelling: the folder pinned at admission, a look (#5015)
+        data_dir = pathlib.Path(panic_root(data_dir))
     try:  # an ingress already started it; a direct door starts it here, beside the stop (#5015)
         publish_panic_input(data_dir)
     except Exception:

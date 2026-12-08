@@ -221,10 +221,16 @@ def test_both_reads_apply_one_rule_to_the_bytes(phone, reader):
 
 @_READERS
 def test_an_automatic_start_says_its_own_word_only(phone, reader):
-    """#5015: the app compares the whole output, so nothing the reader says may reach it."""
+    """#5015: the app compares the whole output, stderr merged into it (``RuntimeClient``), so nothing the reader or
+    the Linux entry says may reach it: here the entry complains on stderr first, as its OOM reset does when it fails
+    (round 5, Neon N5-1). Panic still answers ``stopped``."""
     state, status = phone
     _reader(state, reader)
     base = state.parents[4]
+    entry = base / "bin/enter-linux"
+    if entry.exists():
+        entry.write_text(entry.read_text(encoding="utf-8").replace(
+            "#!/bin/sh\n", "#!/bin/sh\necho 'enter-linux: cannot reset the OOM score' >&2\n", 1), encoding="utf-8")
     for name in ("setsid", "unshare"):  # nothing is started; the entry still runs for the reader
         tool = base / "fake-bin" / name
         tool.parent.mkdir(exist_ok=True)
@@ -233,6 +239,8 @@ def test_an_automatic_start_says_its_own_word_only(phone, reader):
     payload = base / "rootfs/opt/ouroboros/launcher/current/launcher.py"
     payload.parent.mkdir(parents=True)
     payload.touch()
-    assert status("start", "automatic").stdout == "starting\n"
+    started = status("start", "automatic")
+    assert (started.stdout, started.stderr) == ("starting\n", "")
     (state / "panic_stop.flag").write_bytes(b"panic")
-    assert status("start", "automatic").stdout == "stopped\n"
+    stopped = status("start", "automatic")
+    assert (stopped.stdout, stopped.stderr) == ("stopped\n", "")

@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import pathlib
+import stat
 import subprocess
 import time
 import uuid
@@ -52,6 +53,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 log = logging.getLogger(__name__)
 
 LEDGER_FILENAME = "process_ledger.jsonl"
+LIMITED_LEDGER_CAP = 8 * 1024 * 1024  # the most of the ledger the launcher's limited close reads (#5015)
 # One ledger generation per server process; recorded into every entry so the
 # reaper can tell "mine" from "previous generation" without guessing.
 _SESSION_ID = uuid.uuid4().hex
@@ -509,30 +511,58 @@ def _read_ledger(drive_root: pathlib.Path) -> List[Dict[str, Any]]:
     return _read_ledger_records(drive_root, strict=False)[1]
 
 
-def proven_companions(drive_root: pathlib.Path, companions: dict, log) -> list:
-    """The launcher's recorded companions (``extension_companions.json``) whose live process is measurably the one this
-    installation started: what its limited close may signal (``launcher_server_reaper.kill_runtime_orphans``, #5015).
-
-    That record names a PID and no birth: a later process may hold it. This ledger's own row of that start (same PID
-    and purpose, as ``record_process`` writes it) carries the measured start time and command, so it alone is proof,
-    while both still match. Any other live PID, with no row, another identity or a ledger nobody can read, is named in
-    one line of ``log`` and left running."""
-    rows = {(int(row["pid"]), str(row.get("purpose") or "")): row for row in _read_ledger(drive_root)}
-    proven, unconfirmed = [], []
+def stop_proven_companions(drive_root: pathlib.Path, companions: dict, log) -> list:
+    """The launcher's limited close of its recorded companions (``kill_runtime_orphans``, #5015). Their record names
+    a PID, no birth; this ledger's row of that start (same PID and purpose) proves it by measured birth and command,
+    before and after its pin; the stop goes to that pin, never the PID. Others alive: one ``log`` line, left running."""
+    from ouroboros.platform_layer import capture_process_stop_target, request_process_tree_kill
+    try:  # with no companion the ledger is not opened
+        rows, unread = (_limited_ledger_rows(drive_root) if companions else {}), ""
+    except Exception as exc:  # a FIFO, a folder, an oversize or unreadable ledger proves nothing
+        rows, unread = {}, f"process ledger not read: {type(exc).__name__}: {exc}"
+    requests, unconfirmed = [], []
     for item in companions.values():
+        pid, purpose, why = 0, str(item)[:200], unread or "no matching custody row"
         try:
             pid, purpose = int(item.get("pid") or 0), f"companion:{item.get('skill_name')}:{item.get('name')}"
             row = rows.get((pid, purpose[:200]))  # as ``record_process`` writes it
-            if row is not None and _fingerprint_matches(row, require_measured=True):
-                proven.append(item)
-            elif pid_is_alive(pid):
-                unconfirmed.append(f"{purpose} pid={pid}")
-        except Exception:  # a malformed row or a failed measurement: unconfirmed, and the others are still looked at
-            unconfirmed.append(str(item)[:200])
+            if row is not None and process_fingerprint_matches(row, require_measured=True):
+                why = "its pin failed"
+                target = capture_process_stop_target(pid)
+                if not process_fingerprint_matches(row, require_measured=True):
+                    why = "another identity once pinned"
+                elif (request := request_process_tree_kill(target)).get("requested"):
+                    requests.append(request)
+                    continue
+                else:
+                    why = f"its pin cannot be signalled: {request.get('error', '')}"
+        except Exception as exc:  # a malformed item or a failed measurement: unconfirmed; the others still looked at
+            why = f"{why}: {type(exc).__name__}"
+        try:
+            named = pid <= 0 or pid_is_alive(pid)
+        except Exception:
+            named = True
+        if named:
+            unconfirmed.append(f"{purpose} pid={pid} ({why})")
     if unconfirmed:
-        log.warning("Recorded companions not confirmed as this installation's own are left running: %s",
+        log.warning("Recorded companions left running, not stopped as this installation's own: %s",
                     "; ".join(unconfirmed))
-    return proven
+    return requests
+
+
+def _limited_ledger_rows(drive_root: pathlib.Path) -> dict:
+    """``(pid, purpose)``: the latest row; read without waiting, one regular file of ``LIMITED_LEDGER_CAP`` at most."""
+    try:
+        with open(ledger_path(drive_root), "rb", opener=lambda name, flags: os.open(
+                name, flags | getattr(os, "O_NONBLOCK", 0))) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise OSError("the process ledger is not a regular file")
+            if len(snapshot := file.read(LIMITED_LEDGER_CAP + 1)) > LIMITED_LEDGER_CAP:
+                raise OSError(f"the process ledger exceeds {LIMITED_LEDGER_CAP} bytes")
+    except FileNotFoundError:
+        return {}
+    latest = {key: row for row, key in map(_ledger_line, snapshot.splitlines()) if key}
+    return {(int(row["pid"]), str(row.get("purpose") or "")): row for row in latest.values()}
 
 
 def _rewrite_ledger(

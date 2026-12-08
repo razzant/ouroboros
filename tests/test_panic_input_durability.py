@@ -4,11 +4,13 @@ Every write here is a real one in the test's own data folder; no stop runs and n
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
 import stat
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -563,6 +565,95 @@ def test_the_servers_doors_and_their_stop_keep_one_data_folder(tmp_path, monkeyp
     consciousness = {folder.name: json.loads((folder / "state/state.json").read_text(encoding="utf-8"))[
         "bg_consciousness_enabled"] for folder in (started, built, custom)}
     assert consciousness == {"started": True, "built": True, "custom": False}
+
+
+@pytest.mark.parametrize("door", ["bridge", "startup"])
+def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(tmp_path, monkeypatch, door):
+    """A-R5-4 (Astra, round 5): the server pins its data folder's real path at admission. A link spelling of it,
+    repointed afterwards, moves nothing of the stop. The server's door, its own folder unnamed (the default branch),
+    gives the real coordinator that spelling; the coordinator's custody calls, its controls write, its disclosure, its
+    source evidence and its input all land in the pinned folder, and the folder the link names now is never touched.
+    Every owner is a recorder and the hard exit returns: no stop runs and no process is signalled."""
+    import pathlib
+
+    import server
+    from supervisor import events, message_bus
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests.test_state_authority import _prior
+
+    pinned, other, link, folders, exits = tmp_path / "pinned", tmp_path / "other", tmp_path / "data", [], []
+    _queue, state, _workers = _install_queue(tmp_path / "process", monkeypatch)  # the process's queue: a third folder
+    state.save_state(_prior())
+    for folder in (pinned, other):
+        (folder / "state").mkdir(parents=True)
+        (folder / "state/state.json").write_text(json.dumps(_prior()), encoding="utf-8")
+    try:
+        link.symlink_to(pinned, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot create a symbolic link")
+    server_control.pin_panic_root(link)  # the server's admission (``server_entrypoint.admit_data_root``)
+    link.unlink()
+    link.symlink_to(other, target_is_directory=True)  # repointed after admission, before the press
+    untouched = {path: path.read_bytes() for path in other.rglob("*") if path.is_file()}
+
+    def owner(name):
+        return lambda *args, **_kwargs: folders.extend((name, pathlib.Path(arg)) for arg in args[:1]) or []
+
+    for target, name in (("ouroboros.workspace_executor.kill_all_foreground", "executors"),
+                         ("ouroboros.tools.services.kill_all_services", "services"),
+                         ("ouroboros.launch_custody.panic_stop_kept", "kept"),
+                         ("ouroboros.process_scope.panic_scope_census", "census"),
+                         ("ouroboros.process_custody.stop_ledgered_processes", "retained-daemon"),
+                         ("ouroboros.peer_ssh.panic_stop_peer_ssh", "peer-ssh"),
+                         ("ouroboros.tools.shell.kill_all_tracked_subprocesses", "commands"),
+                         ("ouroboros.extension_companion.panic_kill_all", "companions")):
+        monkeypatch.setattr(target, owner(name))
+    monkeypatch.setattr(server_control, "_remote_panic_step", owner("remote"))
+    for target in ("ouroboros.startup_historical_audit.audit.stop", "ouroboros.maintenance.child.stop",
+                   "ouroboros.storage_free.free.stop"):
+        monkeypatch.setattr(target, lambda: None)
+    monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)  # its settlement fails
+    monkeypatch.setattr("ouroboros.execution_domain.panic_scope", lambda: None)
+    monkeypatch.setattr("multiprocessing.active_children", lambda: [])
+    monkeypatch.setattr(server_control.os, "_exit", exits.append)
+    monkeypatch.setattr(server, "DATA_DIR", link)
+    monkeypatch.setattr(server, "_consciousness", None)
+    monkeypatch.setattr(server, "_dialogue_bridge", None)
+    monkeypatch.setattr(server, "BOOT", SimpleNamespace(dialogue_ready=lambda: None))
+    monkeypatch.setattr(server, "_initialize_runtime_state", lambda *_a, **_k: None)
+    monkeypatch.setattr(message_bus, "LocalChatBridge", lambda _settings: SimpleNamespace())
+    monkeypatch.setattr(message_bus, "init", lambda **_kw: None)
+    monkeypatch.setattr(message_bus, "try_get_bridge", lambda: None)
+    monkeypatch.setattr(utils, "set_log_sink", lambda _sink: None)
+    monkeypatch.setattr(events, "make_server_log_sink", lambda *_a: None)
+    before = set(threading.enumerate())
+    try:
+        if door == "bridge":
+            accepted = server_control.request_panic(server._open_dialogue({}), "/panic")
+        else:
+            accepted = server_control.request_panic(None, "/panic", data_dir=link,
+                                                    startup_owner_command=server._startup_owner_command)
+        assert accepted is True
+    finally:
+        for _round in range(2):  # the door's threads, then those its coordinator started
+            for thread in set(threading.enumerate()) - before:
+                if thread.name.startswith("panic-"):
+                    for _attempt in range(500):  # enumerate() also lists a thread whose start() has not returned:
+                        with contextlib.suppress(RuntimeError):  # join() refuses it until it runs
+                            thread.join(10)
+                            break
+                        time.sleep(0.02)
+                    assert not thread.is_alive(), thread.name
+    real = pathlib.Path(os.path.realpath(pinned))
+    assert exits == [server.PANIC_EXIT_CODE]
+    assert {name for name, _folder in folders} >= {"executors", "services", "kept", "census", "retained-daemon",
+                                                   "peer-ssh", "remote"}, folders
+    assert {folder for _name, folder in folders} == {real}, folders
+    assert json.loads((pinned / "state/state.json").read_text(encoding="utf-8"))["bg_consciousness_enabled"] is False
+    assert "process_stop_unconfirmed" in (pinned / "logs/supervisor.jsonl").read_text(encoding="utf-8")
+    assert _flag(pinned).read_bytes() == b"panic"
+    assert {path: path.read_bytes() for path in other.rglob("*") if path.is_file()} == untouched
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows resolves '..' lexically: link\\.. is the link's own folder")

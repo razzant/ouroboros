@@ -2,7 +2,8 @@
 
 ``kill_runtime_orphans`` is the close/Panic finalizer for recorded server and
 companions; ``QuitEngineStop`` then ends the owned engine on an explicit Quit only;
-``yield_to_panic_exit`` keeps every other end of the launcher from running beside a Panic exit.
+``yield_to_panic_exit`` keeps every other end of the launcher from running beside a Panic exit;
+``end_process`` is the terminal exit, decided with the launcher's own Panic acceptance.
 The discovery sweep described below runs only at startup.
 
 A launcher that holds the single-instance pid lock is, by that lock, the only actor entitled to run
@@ -67,14 +68,30 @@ _CONFIRM_DEADLINE_SEC = 1.0
 PANIC_EXIT_WAIT_SEC = 30.0  # another exit's longest wait for the Panic exit that owns the process
 
 
-def yield_to_panic_exit(exiting: threading.Event) -> None:
+def end_process(code: int, local=None) -> None:
+    """The launcher's terminal exit, one decision with its own Panic's acceptance (``local``: the desktop
+    ``Background``, whose ``request_panic`` accepts under ``_terminal``; None headless, where nothing accepts one).
+    A press accepted before it owns the exit: its coordinator requests its stops, then ends the process within its own
+    bounds (``execute_panic_stop``), so this thread waits for that exit and never cuts it. A press after it waits on
+    the lock until the exit: never accepted. The lock is held for that look and the exit only (#5015)."""
+    if local is not None:
+        with local._terminal:
+            if not local.panic.is_set():
+                os._exit(code)
+        while True:
+            time.sleep(PANIC_EXIT_WAIT_SEC)
+    os._exit(code)
+
+
+def yield_to_panic_exit(exiting: threading.Event, local=None) -> None:
     """What every other end of the launcher asks before its teardown, and again after a stop that waited: once the
-    lifecycle's Panic exit owns the process (``launcher._panic_exit``), this thread only waits for its ``os._exit``.
+    lifecycle's Panic exit owns the process (``launcher._panic_exit``), this thread only waits for its exit.
     No cleanup runs beside it, and no return ends its daemon thread early. An exit that never gets there (a disk that
-    hangs) is ended here after ``PANIC_EXIT_WAIT_SEC`` (#5015)."""
+    hangs) is ended here after ``PANIC_EXIT_WAIT_SEC``, by the same decision (``end_process``, ``local`` as there): a
+    Panic this launcher accepted meanwhile is never cut before its own exit (#5015)."""
     if exiting.is_set():
         time.sleep(PANIC_EXIT_WAIT_SEC)
-        os._exit(0)
+        end_process(0, local)
 
 
 def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, ports: bool = True,
@@ -85,10 +102,10 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log,
     Main/Host Service listeners die with their server; companion PIDs/ports remain
     the disclosed legacy exception. Boot-time Quit never calls this cleanup.
     ``ports=False`` (the launcher's close over a Panic input or receipt it cannot read, no
-    evidence of a Panic): the limited close. It signals only what is proven this
-    installation's own: the companions ``proven`` returns (the launcher passes the custody
-    ledger's proof by measured identity; none without it), and no listener on a recorded
-    port (#5015).
+    evidence of a Panic): the limited close. It stops only what is proven this
+    installation's own: the companions ``proven`` stops (the launcher passes
+    ``stop_proven_companions``: pinned between two proofs by measured identity, never a PID;
+    none without it), and no listener on a recorded port (#5015).
     """
     log.info("Tearing down runtime orphans (%s)", reason)
     try:  # an unreadable record raises exactly when reads under state/ fail: the rest of the cleanup still runs (#5015)
@@ -98,15 +115,18 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log,
                   exc_info=True)
     try:
         companions = json.loads((data_dir / "state" / "extension_companions.json").read_text(encoding="utf-8"))
-        if isinstance(companions, dict):
-            for item in companions.values() if ports else (proven(data_dir, companions, log) if proven else []):
+        if isinstance(companions, dict) and not ports:
+            if proven is not None:
+                proven(data_dir, companions, log)
+        elif isinstance(companions, dict):
+            for item in companions.values():
                 if not isinstance(item, dict):
                     continue
                 try:
                     _pl.force_kill_pid(int(item.get("pid") or 0))
                 except (TypeError, ValueError, ProcessLookupError, PermissionError, OSError):
                     pass
-                for companion_port in (item.get("ports") or []) if ports else []:
+                for companion_port in item.get("ports") or []:
                     try:
                         _pl.kill_process_on_port(int(companion_port))
                     except (TypeError, ValueError, OSError):

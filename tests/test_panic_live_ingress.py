@@ -384,6 +384,7 @@ def test_the_hard_exit_looks_at_the_name_within_the_old_bound(tmp_path, monkeypa
     import os
     import threading
     import time
+
     from ouroboros import installation_stop, server_control
 
     release, second, calls = threading.Event(), threading.Event(), []
@@ -434,6 +435,7 @@ def test_an_acknowledgement_waits_for_the_flush_the_exit_does_not(tmp_path, monk
     import os
     import threading
     import time
+
     from ouroboros import installation_stop, server_control
 
     entered, release = threading.Event(), threading.Event()
@@ -480,6 +482,7 @@ def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, mon
     ``flush_held`` no byte is written before the door waits for it, so a door that answers before its save answers
     with nothing saved. A killed child's stop is held at its start, so nothing its exit writes races the barrier."""
     import threading
+
     from ouroboros.control_actor import mind_control
     from ouroboros.installation_stop import PANIC_RECEIPT, installation_panic, panic_input
     from ouroboros.presence_admission import assignment_hold

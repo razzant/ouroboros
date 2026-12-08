@@ -642,7 +642,7 @@ class Background:
         """True once this launcher's own Panic was accepted: its non-daemon coordinator persists and exits, so the
         caller returns. The lifecycle's Panic exit owns the process too: this thread never returns over it
         (``yield_to_panic_exit``)."""
-        yield_to_panic_exit(self.panic_exiting)
+        yield_to_panic_exit(self.panic_exiting, self)
         return self.panic.is_set()
 
     def leave(self, release_lock, code: int = 0, *, decide=lambda: None) -> None:
@@ -673,7 +673,7 @@ class Background:
         with self._terminal:
             if not (self.panic.is_set() or self.panic_exiting.is_set()):
                 os._exit(code)
-        yield_to_panic_exit(self.panic_exiting)  # no wait under the lock Panic's acceptance takes
+        yield_to_panic_exit(self.panic_exiting, self)  # no wait under the lock Panic's acceptance takes
         with self._closer_lock:  # Panic owns the exit: this one did not leave, so admission is no longer closed
             self._sealed = False
 
@@ -682,7 +682,7 @@ class Background:
         a Quit by ``closing``'s rule without close hooks (unless keep-running is saved), then ``decide`` (Quit's engine
         stop). An admitted exit's body decided already; an accepted Panic owns the exit, so nothing waits here, and
         the lifecycle's Panic exit is never returned over."""
-        yield_to_panic_exit(self.panic_exiting)
+        yield_to_panic_exit(self.panic_exiting, self)
         owner = keep_running_choice() != "true"
         with self._closer_lock:
             if self._admitted or self.panic.is_set():
@@ -716,15 +716,15 @@ class Background:
 
         No callback registration, server port, HTTP request or reconnect is needed.
         The upstream emergency coordinator owns installation custody and hard exit.
-        Accepted under the terminal lock: an ordinary exit either already committed or never will.
+        Accepted under the terminal lock, the one every exit decides under (``leave``, ``end_process``), and refused
+        once a POSIX handoff's exec was decided (``_SourceHandoff.commit``): an accepted Panic is never cut or replaced.
         The saved input starts right at the latch, ahead of any process walk, log or other slow step (#5015).
         """
         from ouroboros.launcher_bootstrap import source_handoff
 
-        with self._terminal:
-            if self.panic.is_set():
+        with self._terminal:  # the handoff's claim: never with Popen; refused once an exec of the checkout's launcher
+            if self.panic.is_set() or not source_handoff.claim_stop():  # was decided: that launcher's Panic stops it
                 return
-            source_handoff.claim_stop()  # serialize with normal handoff exit, never with Popen
             self.panic.set()
         self.shutdown.set()
         self.quit.set()

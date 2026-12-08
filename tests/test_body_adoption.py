@@ -189,10 +189,11 @@ def test_source_launcher_cold_start_switches_inside_the_launcher_process(scene):
 
 @pytest.mark.parametrize("handed_off", [True, False])
 def test_a_switch_hands_the_launcher_it_starts_the_panic_mark_of_the_handoff(tmp_path, monkeypatch, handed_off):
-    """#5015 r4 F5: launcher.py's REAL prologue over the real hook. A source handoff's successor that meets an armed
-    switch in its first package import is replaced before ``main()``: the launcher started in its place is handed the
-    predecessor's Panic mark beside the marker it counts by, as this one was, so its starts stay automatic and a newer
-    Panic stops them. A mark without its marker is not handed on, and the new launcher's children see neither."""
+    """#5015 r4 F5, r5 A-R5-6: launcher.py's REAL prologue over the real hook. A source handoff's successor that meets
+    an armed switch in its first package import is replaced before ``main()``: the launcher started in its place is
+    handed the predecessor's Panic mark beside the marker it counts by, as this one was, so its starts stay automatic
+    and a newer Panic stops them. Both are the successor's alone: a child the switch itself starts (its dependency
+    install) sees neither. A mark without its marker is not handed on, and the new launcher's children see neither."""
     from ouroboros.launcher_bootstrap import LAUNCHER_HANDOFF_ENV, PANIC_CARRIED_ENV, handed_panic_input
     from tests import body_candidate_support
 
@@ -208,13 +209,18 @@ with open(os.environ["TOY_REPORT"], "a", encoding="utf-8") as fh:
 """)
     scene, mark = Scene(tmp_path, monkeypatch), {"dev": 1, "inode": 2, "mtime_ns": 3, "ctime_ns": 4, "size": 6}
     scene.commit()
-    scene.authorize()
+    handoff, seen = scene.authorize(), tmp_path / "switch-child-saw.json"
+    handoff["deps_command"] = [sys.executable, "-c", "import json, os, sys; open(sys.argv[1], 'w').write(json.dumps("
+                               "[name for name in sys.argv[2:] if name in os.environ]))",
+                               str(seen), LAUNCHER_HANDOFF_ENV, PANIC_CARRIED_ENV]
+    body_switch.write_handoff(str(body_adoption.helper_dir(scene.data)), handoff)
     scene.arm()
 
     booted = scene.boot("--no-ui", entry="launcher.py", **{PANIC_CARRIED_ENV: json.dumps(mark)},
                         **({LAUNCHER_HANDOFF_ENV: "1"} if handed_off else {}))
 
     assert booted.returncode == 0, booted.stderr
+    assert json.loads(seen.read_text(encoding="utf-8")) == [], "the switch's own child sees neither name"
     assert [(row["gen"], row["left"]) for row in scene.reports()] == [("GEN_CAND", [])], "one launcher, past the switch"
     told = scene.reports()[0]
     assert handed_panic_input(told["mark"], told["handed_off"]) == (mark if handed_off else None)
