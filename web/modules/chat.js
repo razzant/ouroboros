@@ -26,7 +26,7 @@ import { createOwnerSendReceipts } from './chat_send_receipts.js';
 import { createChatDecision } from './chat_decision.js';
 import { createRoomWork } from './room_work.js';
 import { SERVER_ANSWERS_EVENT } from './ws.js';
-import { disposeCardModel, followCardCatalogue } from './card_model.js';
+import { disposeCardModel, followCardCatalogue, paintCardModel } from './card_model.js';
 import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, ownStopPress, promoteChildCard, reconcileWorkState, roomStatusView, syncCardControls } from './work_status.js';
 import { statusMarkHtml } from './status_mark.js';
 import { createMainWaiting } from './main_waiting.js';
@@ -1687,6 +1687,7 @@ export function createChatInstance({
         cancelableTaskIds.delete(record.groupId);
         missingManagedTaskIds.delete(record.groupId);
         syncCancelRunButton(record);
+        paintCardModel(record, null);
         modelWaits.finish(record.groupId);
         // A lost task_done is healed only by refetching; a block nobody sees
         // owes no refetch.

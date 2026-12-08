@@ -3380,9 +3380,13 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     font-variant-numeric: tabular-nums;
 }
 
-.chat-live-meta-error {
+.chat-live-meta-text.chat-live-meta-error {
     color: var(--status-error-fg);
     font-weight: 500;
+}
+.chat-live-meta-text.chat-live-meta-error > .chat-live-meta-sep {
+    color: var(--text-secondary);
+    font-weight: 400;
 }
 
 .chat-live-card:not([data-expanded="1"]) > .chat-live-foot > .chat-live-meta {
@@ -6499,7 +6503,6 @@ button.card-model-fact {
     font-weight: 600;
 }
 .card-model[data-basis="fallback"] button.card-model-fact {
-    min-height: var(--control-h-sm);
     --control-h: auto;
     --control-pad-y: var(--space-1);
     --control-radius: var(--radius-inner);
@@ -6519,8 +6522,13 @@ button.card-model-fact {
 .card-model-computer { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
 .card-model-computer .computer-mark { min-width: 0; }
 .card-model[data-basis="fallback"] .card-model-computer { color: currentColor; }
-/* A fallback's line is read whole: it wraps instead of giving way. */
-.card-model[data-basis="fallback"] .card-model-name { flex-wrap: wrap; }
+/* A fallback's line is read whole: it wraps instead of giving way, keeping 28px height on 1 line. */
+.card-model[data-basis="fallback"] .card-model-name {
+    flex-wrap: wrap;
+    min-height: calc(var(--control-h-sm) - 2 * var(--space-1) - 2px);
+    align-items: center;
+}
+.card-model[data-basis="fallback"] .card-model-id { white-space: normal; overflow-wrap: anywhere; }
 .card-model-caret { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
 .card-model[data-basis="fallback"] .card-model-caret { color: currentColor; }
 .card-model-why { color: var(--text-secondary); }

@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords } from '../modules/card_model.js';
 import { cardFaceSourcePrefix, describeRoute, buildModelIndex } from '../modules/chat_model_routes.js';
+import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { applyCardWorkViews, emptyWorkState, reconcileWorkState, workModelControl } from '../modules/work_status.js';
@@ -466,12 +467,12 @@ test('the fact is a button where the server offers the model control and plain t
     assert.equal(c.fact().tagName, 'BUTTON');
     assert.ok(c.fact().classList.contains('btn') && c.fact().classList.contains('btn-sm') && c.fact().classList.contains('btn-default'));
     assert.equal(c.fact().getAttribute('aria-haspopup'), 'dialog');
-    assert.equal(c.fact().getAttribute('aria-label'), 'glm-5.3, OpenRouter, you chose it');
+    assert.equal(c.fact().getAttribute('aria-label'), 'glm-5.3, z-ai/glm-5.3, OpenRouter, you chose it, this work\'s model');
     assert.equal(c.said('why'), 'you chose it');
     assert.equal(c.part().dataset.basis, 'own');
     // A room's model nobody chose there is said as its initial one, to a screen reader as on the line.
     c.paint({ lead: lead(GLM, 'room', { copied: true }) });
-    assert.equal(c.fact().getAttribute('aria-label'), 'glm-5.3, OpenRouter, this room\'s initial model');
+    assert.equal(c.fact().getAttribute('aria-label'), 'glm-5.3, z-ai/glm-5.3, OpenRouter, this room\'s initial model, this work\'s model');
     assert.equal(c.said('why'), 'this room\'s initial model');
     c.paint({ lead: lead(GLM, 'owner') });
     c.paint({ lead: lead(GLM, 'owner'), target: '' });
@@ -853,7 +854,7 @@ test('non-fallback cards show compact tier inside the pill and served-receipt wo
     const c = card();
     const tierFact = (view) => { c.paint(view); return [c.said('pillTier'), c.said('tier')]; };
     assert.deepEqual(tierFact({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' } }), ['· Fast', ''], 'a follower takes Main\'s tier inside the pill');
-    assert.equal(c.fact().getAttribute('aria-label'), 'gpt-6-astra · Fast, Codex, follows Main', 'WCAG 2.5.3 Label in Name includes visible pill tier');
+    assert.equal(c.fact().getAttribute('aria-label'), 'gpt-6-astra · Fast, Codex, follows Main, this work\'s model', 'WCAG 2.5.3 Label in Name includes visible pill tier');
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), tiers: { main: 'fast', default: 'standard' } }), ['', ''], 'its own model runs as a lead on the default tier');
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), tiers: { main: '', default: 'economy' } }), ['· Flex', '']);
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'fast', source: 'owner' }, tiers: STANDARD }), ['· Fast', ''], 'its own tier first');
@@ -1458,7 +1459,7 @@ test('remote server engine cards render the computer glyph, expose full Details 
     assert.match(comp.innerHTML, /data-computer="vps"/);
     assert.equal(c.record.leadModelDetail, 'Codex · gpt-6-astra · on vps · this room\'s model');
     // Without the remote engine's catalog descriptor, ownSourceMark is null (generic mark), so source text stays on face.
-    assert.equal(c.fact().getAttribute('aria-label'), 'Codex · gpt-6-astra · vps, this room\'s model');
+    assert.equal(c.fact().getAttribute('aria-label'), 'Codex · gpt-6-astra · vps, this room\'s model, this work\'s model');
     // With the connected remote engine descriptor supplying the Codex mark, the redundant source prefix drops cleanly.
     const remoteIndex = buildModelIndex({
         catalog: CATALOG,
@@ -1500,4 +1501,66 @@ test('can_wait: false omits Wait from fallback exits while keeping Return and Ke
         { store: c.store, rerender() {}, toast() {}, coarse: () => false, place: () => ({ reposition() {}, destroy() {} }), act: async () => ({}) }), true);
     assert.ok(metaOnly.metaEl === live.meta, 'metaEl-only caller is never wrapped or reassigned');
     assert.equal(paintCardModel(metaOnly, null), false);
+});
+
+test('fallback keeps required source prefix, same-source short collision uses full id, and finished cards drop model row', async (t) => {
+    const connections = [
+        { id: 'openrouter', kind: 'openrouter', enabled: true, configured: true },
+        { id: 'anthropic', kind: 'anthropic', enabled: true, configured: true },
+    ];
+    const index = buildModelIndex({ catalog: CATALOG, connections });
+    // Local fallback preserves 'Local' source prefix beside fallback origin.
+    const localFb = leadView(lead('qwen3-8b', 'fallback', { use_local: true, role: 'fallback:0', primary: lead(OPUS, 'owner') }), { index });
+    assert.equal(localFb.name, 'fallback from Settings · Local · qwen3-8b');
+    // Two distinct slugs sharing a short name on the same connection distinguish using full model ids.
+    const sameSrc = leadView(lead('openrouter::a/shared-model', 'owner',
+        { pending: route('openrouter::b/shared-model') }), { index });
+    assert.equal(sameSrc.name, 'OpenRouter · a/shared-model');
+    assert.equal(sameSrc.pending, '→ OpenRouter · b/shared-model at the next step');
+    // Non-Place Light captured turn displays distinct basis without claiming live follow.
+    assert.equal(leadView(lead(GLM, 'presence'), { index }).why, 'started on Light');
+    // followCardCatalogue repaints when remoteEngines or connections update even if catalog reference is unchanged.
+    const listeners = new Set();
+    let remote = [];
+    let conns = connections;
+    const store = {
+        catalog: () => CATALOG,
+        remoteEngines: () => remote,
+        connections: () => conns,
+        index: () => buildModelIndex({ catalog: CATALOG, connections: conns, remoteEngines: remote }),
+        status: () => ({ read: true, reading: false, failed: false }),
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        adoptTiers: () => {},
+        read: () => Promise.resolve(),
+        readRecents: () => Promise.resolve(),
+    };
+    const live = liveCard(t);
+    const rec = live.record;
+    const noopDeps = { store, rerender() {}, toast() {}, coarse: () => false,
+        place: () => ({ reposition() {}, destroy() {} }), act: async () => ({}) };
+    paintCardModel(rec, { lead: lead('claudexor@vps::codex=gpt-6-astra', 'room'), target: 't1', main: route(ASTRA) }, noopDeps);
+    assert.equal(rec.cardModel.view.said.name, 'Codex · gpt-6-astra');
+    const records = new Map([['t1', rec]]);
+    const stop = followCardCatalogue({ store, records });
+    remote = [{ name: 'vps', label: 'VPS', state: 'connected', sources: [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }] }];
+    listeners.forEach((fn) => fn());
+    assert.equal(rec.cardModel.view.said.name, 'gpt-6-astra', 'remote engine descriptor arrival repaints mounted card');
+    conns = [...connections, { id: 'openai', kind: 'openai', enabled: true, configured: true }];
+    listeners.forEach((fn) => fn());
+    assert.equal(rec.cardModel.view.said.name, 'Codex · gpt-6-astra', 'connection adoption collision repaints mounted card');
+    stop();
+    // Finished root withdraws model row under applyCardWorkViews even on incomplete census.
+    rec.finished = true;
+    applyCardWorkViews(new Map([['t1', rec]]), { complete: false, episodes: new Map(), leads: new Map() });
+    assert.equal(rec.cardModel, null);
+    assert.equal(rec.modelEl.hidden, true);
+    // Non-portal renderLiveCardMeta escapes HTML in reviewGateLine and projectHoldDetail and wraps in .chat-live-meta-text.
+    rec.finished = false;
+    rec.reviewGateLine = 'advisory override: <img src=x onerror=alert(1)>';
+    rec.projectHoldDetail = '<b>hold</b>';
+    renderLiveCardMeta(rec);
+    assert.ok(!live.meta.innerHTML.includes('<img'), 'reviewGateLine is escaped');
+    assert.ok(!live.meta.innerHTML.includes('<b>hold</b>'), 'projectHoldDetail is escaped');
+    assert.ok(live.meta.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(live.meta.innerHTML.includes('<span class="chat-live-meta-text">&lt;b&gt;hold&lt;/b&gt;'));
 });

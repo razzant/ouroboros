@@ -22,14 +22,15 @@ class ModelActRefused(ValueError):
         self.code, self.status = code, status
 
 
-_MIRRORED_METADATA = ("lead", "model_role", route_choice.PROCESSING_KEY, "started_recipient")
+_MODEL_METADATA_KEYS = ("lead", "started_recipient")
+_PROCESSING_METADATA_KEYS = (route_choice.PROCESSING_KEY,)
 
 
-def _mirror_route_metadata(task: dict, stored: Mapping) -> None:
-    """The queue row learns only its document's route decisions, never prompt blobs or park flags."""
+def _mirror_route_metadata(task: dict, stored: Mapping, keys: tuple[str, ...] = _MODEL_METADATA_KEYS) -> None:
+    """The queue row learns only the route decisions owned by this act, never prompt blobs or unrelated keys."""
     held = dict(task.get("metadata") or {})
     decided = stored.get("metadata") or {}
-    for key in _MIRRORED_METADATA:
+    for key in keys:
         if key in decided:
             held[key] = copy.deepcopy(decided[key])
         else:
@@ -79,8 +80,8 @@ def recorded_primary(row: Mapping) -> dict:
     return {"model": model, "use_local": local, "role": role}
 
 
-def has_saved_receipt(task_id: str, request_id: str, *, root: Any = None, processing: bool = False) -> bool:
-    """Whether ``request_id`` already has a durable receipt on the live task (replay skips fresh recipient preview)."""
+def has_saved_receipt(task_id: str, request_id: str, *, root: Any = None) -> bool:
+    """Whether ``request_id`` already has a durable model receipt on the live task (skips fresh recipient preview)."""
     from ouroboros.task_results import load_task_result
     from supervisor import queue as q
 
@@ -92,8 +93,8 @@ def has_saved_receipt(task_id: str, request_id: str, *, root: Any = None, proces
         if not isinstance(task, dict):
             return False
         drive = task.get("budget_drive_root") or task.get("drive_root") or root or q.DRIVE_ROOT
-        existing = load_task_result(drive, task_id, strict=True) or {}
-    bucket = existing.get("owner_processing" if processing else "owner_model") or {}
+    existing = load_task_result(drive, task_id, strict=True) or {}
+    bucket = existing.get("owner_model") or {}
     return request_id in (bucket.get("receipts") or {})
 
 
@@ -131,7 +132,7 @@ def admit_processing(task_id: str, body: Mapping) -> tuple[dict, dict]:
 
     The decision and its receipt live with the task (``owner_processing``) beside the primary's; a
     repeated request answers its original receipt. Nothing else of the route, its fallback or its wait moves."""
-    from ouroboros.lead_fact import processing_fields
+    from ouroboros.lead_fact import processing_fields, project_lead
     from ouroboros.route_choice import DEFAULT_PROCESSING, PROCESSING_KEY
     from ouroboros.task_store import patch_document
     from supervisor import queue as q
@@ -150,14 +151,15 @@ def admit_processing(task_id: str, body: Mapping) -> tuple[dict, dict]:
             metadata = dict(row.get("metadata") or {})
             # Default is a decision too: it is recorded, so nothing later re-reads the room's tier for this work.
             metadata[PROCESSING_KEY] = {"source": "owner", "tier": tier} if tier else dict(DEFAULT_PROCESSING)
+            task_view = {**row, "metadata": metadata, "_lead_request_id": (_meta or {}).get("_lead_request_id")}
+            projected = project_lead((_meta or {}).get("lead"), task_view, queued=not running)
             receipt = {"ok": True, "task_id": task_id, "applied": "next_step" if running else "at_start",
-                       **processing_fields({**row, "metadata": metadata,
-                           "_lead_request_id": (_meta or {}).get("_lead_request_id")}, (_meta or {}).get("lead"))}
+                       **processing_fields(task_view, projected or (_meta or {}).get("lead"))}
             return {**row, "metadata": metadata,
                     "owner_processing": {"request_id": request_id, "receipts": {**receipts, request_id: receipt}}}
 
         stored = patch_document(root, task_id, mutate)
-        _mirror_route_metadata(task, stored)
+        _mirror_route_metadata(task, stored, _PROCESSING_METADATA_KEYS)
         task["owner_processing"] = copy.deepcopy(stored["owner_processing"])
         result = copy.deepcopy(stored["owner_processing"]["receipts"][request_id])
         current = copy.deepcopy(task)
@@ -198,12 +200,12 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             carrier = route_choice.lead_snapshot(raw_lead)
             category = str(row.get("usage_category") or (row.get("metadata") or {}).get("usage_category") or "")
             kept = False  # set or keep: the start stamp names the very recipient the new lead reaches
-            if action in {"return", "wait", "keep"} and (not running or fact.get("basis") != "fallback"):
-                raise ModelActRefused("model_action_state")
             if action == "wait":
                 from ouroboros.task_carrier import owner_wait_surface
                 if not owner_wait_surface(task, row):
                     raise ModelActRefused("wait_model_unsupported", message="This turn cannot wait for a model.")
+            if action in {"return", "wait", "keep"} and (not running or fact.get("basis") != "fallback"):
+                raise ModelActRefused("model_action_state")
             if action in {"return", "wait"}:
                 verified = recipients.verify_work_recipient(raw_lead)  # raises on unreadable settings: never mints
                 primary = recorded_primary(row)
@@ -217,10 +219,14 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                 main_model, main_local = route_choice.following_route("main")
                 if refusal := recipients.work_choice_refusal(
                         root, task_id, main_model, main_local, category,
-                        own=False, role="main", task=row, durable=True):
+                        own=False, role="main", task=row, durable=True, owner_facing=True):
                     raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
                 carrier = {"source": "main"}
             elif action in {"set", "keep"}:
+                if action == "keep" and "_expected_keep" in body:
+                    exp_model, exp_local = body["_expected_keep"]
+                    if (str(fact.get("model") or ""), bool(fact.get("use_local", False))) != (exp_model, exp_local):
+                        raise ModelActRefused("model_action_state")
                 chosen = body if action == "set" else fact
                 carrier = {"source": source, "model": chosen["model"], "use_local": chosen.get("use_local", False)}
                 cited = source in route_choice.CITED_LEAD_SOURCES

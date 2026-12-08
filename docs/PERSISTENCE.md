@@ -445,7 +445,7 @@ or expiry drops idempotency. Existing task-document retention/archiving owns the
 under 80 B) and its own `owner_processing` `{request_id, receipts}` beside it, never `owner_model`; admission stamps
 the carrier once, Continue copies it (work admitted before tiers continues on Default), moved Presence `saved_turn_record`
 / `adopt_saved_records` (`presence_carrier.py`) and terminal merges keep both carriers and explicit resets across stale copies.
-An older reader ignores both; rolling back loses only the tiers chosen since.
+An older reader ignores `owner_processing` / `metadata.processing` (rolling back loses only the tiers chosen since); for a role-named root (such as a Consciousness wake) switched via `action: "follow"` (`lead: {source: "main"}` with preserved `model_role`), an older server that does not honor explicit Main leads before `model_role` falls back to `model_role` on Continue — set an explicit route before rolling back if that turn must stay pinned to Main's model.
 
 `KIND_OWNER_MODEL` (`owner_model`) adds a typed mailbox wake with the internal text `owner_model`, no route value
 or owner prose. Each append is normally under 300 bytes, plus its acknowledgement; exact retries may append the

@@ -55,7 +55,9 @@ async def api_task_model(request: Request) -> JSONResponse:
         if (body["action"] in {"set", "keep"}
                 and not await asyncio.to_thread(has_saved_receipt, task_id, body["request_id"], root=request_drive_root(request))
                 and (found := await asyncio.to_thread(_confirmed, request, task_id, body, answer))):
-            body = {**body, "recipient": found}  # the act carries the recipient the owner confirmed for this work
+            recipient, expected = found
+            # The act carries the recipient confirmed for this work; keep also pins the confirmed fallback route.
+            body = {**body, "recipient": recipient, **({"_expected_keep": expected} if expected is not None else {})}
         result = await asyncio.to_thread(request_model, task_id, body)
     except (recipients.RecipientsUnconfirmed, recipients.RecipientPreview) as exc:  # nothing accepted
         return json_error(str(exc), 409, task_id=task_id, reason_code=exc.code, recipients=exc.view)
@@ -66,14 +68,16 @@ async def api_task_model(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
-def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) -> dict | None:
+def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) -> tuple[dict, tuple[str, bool] | None] | None:
     """This work's own model on a server engine: what its conversation would send there, shown and answered before
     the act is accepted (``remote_recipients.judge_work_switch``). What this work's own card or start stamp already
     confirmed for that very recipient is not asked again: its writer keeps it (``owner_model.admit``)."""
     from ouroboros import remote_recipients
     from ouroboros.gateway._helpers import request_drive_root
+    from ouroboros.owner_model import eligibility
     from ouroboros.task_results import load_task_result
 
+    expected = None
     if body["action"] == "keep":
         from supervisor import queue as q
         with q._queue_lock:
@@ -82,12 +86,16 @@ def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) 
         if fact.get("basis") != "fallback" or not fact.get("model"):
             return None  # admit refuses with model_action_state
         model, use_local = str(fact["model"]), bool(fact.get("use_local", False))
+        expected = (model, use_local)
     else:
         model, use_local = body["model"], body["use_local"]
     root = request_drive_root(request)
     task = load_task_result(root, task_id, strict=True)
+    if task and eligibility(task):
+        return None  # admit refuses with live_call_model_unsupported / not_a_root_task before asking consent
     row = task or {}
     category = str(row.get("usage_category") or (row.get("metadata") or {}).get("usage_category") or "")
     with remote_recipients.owner_answer(answer):
-        return remote_recipients.judge_work_switch("lead", model, use_local, root=root,
-                                                   task_id=task_id, category=category, own=True, task=task)
+        found = remote_recipients.judge_work_switch("lead", model, use_local, root=root,
+                                                    task_id=task_id, category=category, own=True, task=task)
+    return (found, expected) if found else None

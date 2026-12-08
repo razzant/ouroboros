@@ -585,15 +585,15 @@ export function applyCardWorkViews(records, state) {
         const silent = state?.memberStates && !state.memberReadFailed && !state.memberStates.has(id);
         if (child && (record.finished || (silent && record.livePhaseAt >= state.memberReadAt))) continue;
         const work = child ? null : state?.episodes?.get(id);
-        const lead = child ? null : work?.lead || state?.leads?.get(id) || null;
+        const lead = child || record.finished ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work
-        // an incomplete body did not list again: only a complete body proves it gone.
+        // an incomplete body did not list again: only a complete body proves it gone; a finished root withdraws it.
         if (lead) {
             const model = work && work.confirmed !== false ? workModelControl(work) : { target: '', canWait: true };
             paintCardModel(record, { lead, target: model.target, canWait: model.canWait,
                 main: state.main, queued: work?.activity === 'queued', since: clock(lead.since),
                 processing: work?.processing || state?.processings?.get(id) || null, tiers: state.tiers || null });
-        } else if (record.cardModel && !state?.complete) paintCardModel(record, { ...record.cardModel.view, target: '' });
+        } else if (record.cardModel && !state?.complete && !record.finished) paintCardModel(record, { ...record.cardModel.view, target: '' });
         else if (!child) paintCardModel(record, null);
         let subject = work?.episode?.live ? work : null;
         if (child && state?.memberStates) {
@@ -625,12 +625,6 @@ export function promoteChildCard(record, state) {
     return applyCardWorkViews([record], state);
 }
 
-/**
- * A work's controls, one press each: Stop (every episode root that still owns live work, in the server's order),
- * Stop earlier attempt (each earlier root that does), the current episode's Pause, Resume, Hurry and Wrap up, and
- * the task whose model may be changed (`model`: the card's model fact is its door, card_model.js).
- * Unknown actions are not offered.
- */
 /** The offered `model` control's target and wait capability (`can_wait !== false`). */
 export function workModelControl(work) {
     for (const control of list(work?.controls)) {
@@ -642,6 +636,12 @@ export function workModelControl(work) {
     return { target: '', canWait: true };
 }
 
+/**
+ * A work's controls, one press each: Stop (every episode root that still owns live work, in the server's order),
+ * Stop earlier attempt (each earlier root that does), the current episode's Pause, Resume, Hurry and Wrap up, and
+ * the task whose model may be changed (`model`: the card's model fact is its door, card_model.js).
+ * Unknown actions are not offered.
+ */
 export function workControls(work) {
     const out = { stop: [], stopEarlier: [], pause: '', resume: '', hurry: '', wrapUp: '', model: '' };
     for (const control of list(work?.controls)) {

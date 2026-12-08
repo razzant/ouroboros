@@ -85,7 +85,15 @@ def test_legacy_light_presence_keeps_its_basis_without_a_place_carrier(focus, ob
     ctx.active_model, ctx.active_use_local = model, local
     assert ctx.task_route_source == "presence" and "lead" not in ctx.task_metadata
     leads.publish_lead(ctx)
-    assert ctx.event_queue.get_nowait()["lead"] == {"model": B, "use_local": False, "basis": "light"}
+    published = ctx.event_queue.get_nowait()["lead"]
+    assert published == {"model": B, "use_local": False, "basis": "presence"}
+    # A start-captured Light model is NOT a live follower: changing Light later must not synthesize a pending switch
+    # or override the turn's actual binding role's tier.
+    save_owner({"OUROBOROS_MODEL_LIGHT": C,
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast", "light": "economy"}})
+    projected = leads.project_lead(published, task)
+    assert "pending" not in projected
+    assert leads.processing_fields(task, projected)["processing"]["resolved"] == "fast"
 
 
 @pytest.mark.parametrize("source,basis", [("switch_model", "mind"), ("fallback", "fallback")])

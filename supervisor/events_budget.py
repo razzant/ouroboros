@@ -571,7 +571,7 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
             latch_root_park_locked(marker, owner_fence, revoked=revoked)
             if not direct_turn and isinstance(meta, dict) and isinstance(meta.get("task"), dict):
                 from ouroboros.owner_model import preserve_carrier
-                paused_task = preserve_carrier(meta["task"], paused_task)
+                paused_task.update(preserve_carrier(meta["task"], paused_task))
             ctx.RUNNING.pop(task_id, None)
             paused_task["_budget_pause"] = marker
             paused_task["_park_confirmation"] = ticket

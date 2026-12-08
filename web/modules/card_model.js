@@ -24,7 +24,7 @@ import { observeLayout } from './capsule.js';
 import { computerMarkHtml } from './computers.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
-import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
+import { modelCatalog } from './model_catalog_store.js';
 import { closeModelSheet, openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
 import { receiptWords, resolvedTier, routeTiers, servedWords, tierNamed, tierWord } from './processing_choice.js';
@@ -51,6 +51,7 @@ const BASIS_WORDS = Object.freeze({
     mind: ['model.basis.mind', 'Ouroboros switched to it'],
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
+    presence: ['model.basis.presence', 'started on Light'],
 });
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js). No card waits for a server engine this computer may not send to
@@ -94,9 +95,9 @@ export function causeWords(cause) {
 }
 
 /**
- * One act on a work's model. A `set` on a server engine is first refused with what this work's conversation would send
- * there; the owner's answer in the shared dialog sends the same act again with it (recipient_disclosure.js), and a
- * declined one sends nothing more. Every other act is sent as it is.
+ * One act on a work's model. A `set` or `keep` on a server engine is first refused with what this work's conversation
+ * would send there; the owner's answer in the shared dialog sends the same act again with it (recipient_disclosure.js),
+ * and a declined one sends nothing more. Every other act is sent as it is.
  */
 export function sendAct(act, target, requestId, body, { ask = (preview) => confirmRecipients({ preview,
     confirmLabel: body.action === 'keep' ? 'Confirm and keep' : 'Confirm and switch' }) } = {}) {
@@ -155,15 +156,22 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
     const pendingCollides = Boolean(pendingSaid && pendingSaid.short === said.short);
     const primaryCollides = Boolean(primarySaid && !sameRoute(primary, said.route) && primarySaid.short === said.short);
     const forceDisambiguate = pendingCollides || primaryCollides;
-    const qualifyShort = (described, qualify) => {
+    const sameSourceCollision = (other) => Boolean(other && shortSourceLabel(said, index) === shortSourceLabel(other, index)
+        && said.id !== other.id);
+    const useFullId = (pendingCollides && sameSourceCollision(pendingSaid))
+        || (primaryCollides && sameSourceCollision(primarySaid));
+    const displayModel = useFullId ? said.id : said.short;
+    const qualifyShort = (described, qualify, other = null) => {
         if (!described) return '';
         if (!qualify) return described.short;
         const source = shortSourceLabel(described, index);
-        return source ? `${source} · ${described.short}` : described.short;
+        const otherSource = other ? shortSourceLabel(other, index) : '';
+        const name = other && source === otherSource && described.id !== other.id ? described.id : described.short;
+        return source ? `${source} · ${name}` : name;
     };
     // What the acting route left: Main for a work that followed it, else the model that was the work's own.
     const leftMain = primary && lead.primary.basis === 'main';
-    const primaryLabel = primary ? qualifyShort(primarySaid || describeRoute(index, primary), primaryCollides) : '';
+    const primaryLabel = primary ? qualifyShort(primarySaid || describeRoute(index, primary), primaryCollides, said) : '';
     const leftName = primary ? (leftMain ? 'Main' : primaryLabel) : '';
     const left = primary && !awaitingPrimary ? (leftMain ? fmt('left Main ({model})', { model: primaryLabel })
         : fmt('left {model}', { model: leftName })) : '';
@@ -172,7 +180,7 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
     const quote = primary ? lead.primary.cited : lead.cited;
     const cited = typeof quote?.text === 'string' && quote.text.length ? { text: quote.text, clipped: quote.clipped === true } : null;
     const facePrefix = cardFaceSourcePrefix(said, index, { forceDisambiguate });
-    const modelWord = fallback && forceDisambiguate ? qualifyShort(said, true) : said.short;
+    const modelWord = fallback && facePrefix ? `${facePrefix} · ${displayModel}` : displayModel;
     const parts = [fallback ? origin : facePrefix, modelWord, fallback && since ? fmt('since {time}', { time: since }) : ''];
     // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`).
     const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis;
@@ -181,7 +189,7 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
         name: parts.filter(Boolean).join(' · '),
         why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), left].filter(Boolean).join(' · '),
         pending: hasPending
-            ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides) }) : '',
+            ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides, said) }) : '',
         cause: causeWords(lead.cause),
     };
 }
@@ -304,7 +312,17 @@ export function disposeCardModel(record) {
 export function followCardCatalogue({ store = modelCatalog, records, viewport = (write) => write() } = {}) {
     if (!records || typeof store?.subscribe !== 'function') return () => {};
     const mounted = () => [...records.values()].filter((record) => Boolean(record?.cardModel?.view?.lead));
-    return watchModelCatalog(() => {
+    let lastCatalog = store.catalog?.();
+    let lastRemote = store.remoteEngines?.();
+    let lastConnections = store.connections?.();
+    return store.subscribe(() => {
+        const catalog = store.catalog?.();
+        const remote = store.remoteEngines?.();
+        const connections = store.connections?.();
+        if (catalog === lastCatalog && remote === lastRemote && connections === lastConnections) return;
+        lastCatalog = catalog;
+        lastRemote = remote;
+        lastConnections = connections;
         const cards = mounted();
         if (!cards.length) return;  // nothing to repaint: the seam is not entered
         viewport(() => {
@@ -313,7 +331,7 @@ export function followCardCatalogue({ store = modelCatalog, records, viewport = 
                 if (state) paintCardModel(record, state.view);
             }
         });
-    }, store);
+    });
 }
 
 /**
@@ -337,11 +355,11 @@ function nextChoice({ lead, said, main }) {
 }
 
 /**
- * Paints one card's model fact. `view` is `{ lead, target, main, queued, since, processing, tiers }`: the published
- * fact, the task id the server's `model` control acts on ('' when it offers none), Main's route, whether the work has
- * not started, the fact's `since` in the viewer's clock, the work's tier fact (`works[].processing`) and the tiers
- * Main and a lead take (`processing_tiers`); null (or a fact without a model) takes the fact away. Returns whether a
- * fact stands on the card.
+ * Paints one card's model fact. `view` is `{ lead, target, canWait, main, queued, since, processing, tiers }`: the published
+ * fact, the task id the server's `model` control acts on ('' when it offers none), whether the turn's surface allows
+ * `Wait`, Main's route, whether the work has not started, the fact's `since` in the viewer's clock, the work's tier fact
+ * (`works[].processing`) and the tiers Main and a lead take (`processing_tiers`); null (or a fact without a model) takes
+ * the fact away. Returns whether a fact stands on the card.
  */
 export function paintCardModel(record, view, deps = {}) {
     if (!record?.modelEl && !record?.metaEl) return false;
@@ -385,7 +403,7 @@ export function paintCardModel(record, view, deps = {}) {
     if (computerKey !== state.computerKey) {
         state.computerKey = computerKey;
         state.computer.innerHTML = said.said.computer
-            ? ` ·\u00a0${computerMarkHtml(said.said.computer, { engines: [{ name: said.said.computer, label: where }] }, { size: 12 })}`
+            ? `·${computerMarkHtml(said.said.computer, { engines: [{ name: said.said.computer, label: where }] }, { size: 12 })}`
             : '';
     }
     state.computer.hidden = !said.said.computer;
@@ -417,11 +435,13 @@ export function paintCardModel(record, view, deps = {}) {
     if (pressable) {
         state.fact.classList.toggle('btn-warn', said.fallback);
         state.fact.classList.toggle('btn-default', !said.fallback);
-        // WCAG 2.5.3 Label in Name: begin with every visible word inside the pill in order, then full source & basis.
+        // WCAG 2.5.3 Label in Name: begin with every visible word inside the pill in order, then full route, basis & role.
         const visible = [said.name, inPillTier, where].filter(Boolean).join(' · ');
-        const extraSource = said.said.sourceLabel && said.parts[0] !== said.said.sourceLabel ? said.said.sourceLabel : '';
+        const fullId = said.said.id && said.said.id !== said.said.short && !visible.includes(said.said.id) ? said.said.id : '';
+        const extraSource = said.said.sourceLabel && said.parts[0] !== said.said.sourceLabel
+            && !said.parts[1].startsWith(`${said.said.sourceLabel} · `) ? said.said.sourceLabel : '';
         const extraBasis = said.fallback ? '' : basisWords(said.basisKey);
-        const label = [visible, extraSource, extraBasis].filter(Boolean).join(', ');
+        const label = [visible, fullId, extraSource, extraBasis, tr('model.card.aria_role', "this work's model")].filter(Boolean).join(', ');
         if (state.fact.getAttribute('aria-label') !== label) state.fact.setAttribute('aria-label', label);
     }
     if (fresh || detailChanged || leadDetailChanged) state.deps.rerender(record);

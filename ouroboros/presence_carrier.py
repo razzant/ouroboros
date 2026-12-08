@@ -650,9 +650,9 @@ def saved_turn_record(task: Mapping[str, Any], drive_root: Any, *, carried: Any 
     if kept := kept_allowance_lift(task):  # the owner's lift the queue row keeps
         lift_allowance(base, kept)
     from ouroboros.owner_model import preserve_carrier
+    base = preserve_carrier(task, base)
     if isinstance(stored, Mapping) and stored:
         base = preserve_carrier(stored, base)
-    base = preserve_carrier(task, base)
     return base
 
 

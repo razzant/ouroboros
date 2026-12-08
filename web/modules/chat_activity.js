@@ -1463,10 +1463,12 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         chip ? executorIdentityMarkup(chip, { model: fact }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
         effortChipMarkup(record.effort),
         ...[
-            record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
-            !record.finished && record.projectHoldDetail || '',
-            record.historyRetentionProblem || '',
-            record.reviewGateLine || '',
+            ...[
+                record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
+                !record.finished && record.projectHoldDetail || '',
+                record.historyRetentionProblem || '',
+                record.reviewGateLine || '',
+            ].filter(Boolean).map(text),
             // Under a Done chip the block's own rows name the errors; this line does not repeat them (DESIGN principle 7).
             toolErrors > 0 && !(record.finished && record.phaseEl?.dataset?.phase === 'done')
                 ? `<span class="chat-live-meta-text chat-live-meta-error">${escapeHtml(`${toolErrors} error${toolErrors === 1 ? '' : 's'}`)}</span>` : '',

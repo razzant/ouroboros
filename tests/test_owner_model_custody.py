@@ -1120,6 +1120,18 @@ def test_moved_presence_saved_turn_preserves_owner_model_and_processing(host):
     adopt_saved_records([parked], host[0])
     assert parked["owner_processing"]["request_id"] == "m-tier-def"
     assert parked["metadata"]["processing"] == {"source": "default"}
+    # Sparse seed recovery (park_record without carried): newer durable document wins over older queue seed.
+    stale_seed = {
+        "id": "moved-1", "type": "presence", "source": "presence", "chat_id": 1, "_presence_turn": True,
+        "owner_model": {"request_id": "m-set", "action": "set"},
+        "owner_processing": {"request_id": "m-tier", "receipts": {}},
+        "metadata": {"source": "presence", "presence_event_identity": "ev-moved",
+                     "lead": {"source": "owner", "model": B, "use_local": False},
+                     "processing": {"source": "owner", "tier": "fast"}},
+    }
+    recovered = saved_turn_record(stale_seed, host[0])
+    assert recovered["owner_processing"]["request_id"] == "m-tier-def"
+    assert recovered["metadata"]["processing"] == {"source": "default"}
 
 
 def test_work_projection_gates_presence_queue_custody_and_emits_can_wait_false(host):
@@ -1157,8 +1169,9 @@ def test_follow_main_checks_standing_remote_consent_without_start_stamp_and_repl
     running(host)
     seen_calls = []
 
-    def fake_refusal(root, task_id, model, use_local, category, *, own=True, role="lead", task=None, durable=False):
-        seen_calls.append((role, own, model))
+    def fake_refusal(root, task_id, model, use_local, category, *, own=True, role="lead", task=None, durable=False,
+                     owner_facing=None):
+        seen_calls.append((role, own, durable, owner_facing, model))
         if role == "main":
             return "Sending to the server engine is not confirmed for Main."
         return ""
@@ -1167,7 +1180,7 @@ def test_follow_main_checks_standing_remote_consent_without_start_stamp_and_repl
     resp = act(host, "follow", request_id="follow-remote")
     assert resp.status_code == 409
     assert resp.json()["reason_code"] == "remote_recipient_unconfirmed"
-    assert seen_calls == [("main", False, A)]
+    assert seen_calls == [("main", False, True, True, A)]
 
     # Duplicate confirmed request_id replays saved receipt without re-running _confirmed preview.
     preview_calls = []
@@ -1184,3 +1197,85 @@ def test_follow_main_checks_standing_remote_consent_without_start_stamp_and_repl
     replay = act(host, model=B, request_id="dup-remote")
     assert replay.status_code == 200 and replay.json() == first.json()
     assert len(preview_calls) == 1
+
+
+def test_real_census_preserves_lane_work_names_inline_degraded_controls_and_excludes_unqueued_registry(host):
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+    from ouroboros.gateway.work_projection import works_snapshot
+    from supervisor.active_activity import DirectActivityEntry
+
+    root, _, q, _ = host
+    write_task_result(root, "direct-named", "running", suggested_name="Fix the login page", metadata={"source": "chat"})
+    write_task_result(root, "degraded-place", "running", source="presence", suggested_name="Reply in the garden chat",
+                      _presence_turn=True, execution_owner={"kind": "presence", "lane": "conversation", "executor": "inline_degraded"},
+                      metadata={"source": "presence", "model_role": "consciousness", "presence_event_identity": "ev-deg"})
+    write_task_result(root, "registry-only", "running", suggested_name="Unqueued actor", metadata={"source": "chat"})
+    q.RUNNING["direct-named"] = {
+        "task": {"id": "direct-named", "type": "task", "chat_id": 1, "_is_direct_chat": True, "metadata": {}},
+        "worker_id": 1, "started_at": 10.0, "attempt": 1,
+        "lead": {"model": A, "use_local": False, "basis": "main"},
+    }
+    q.RUNNING["degraded-place"] = {
+        "task": {"id": "degraded-place", "type": "presence", "chat_id": 2, "_is_direct_chat": True,
+                 "_presence_turn": True, "_execution_owner": {"executor": "inline_degraded"},
+                 "metadata": {"source": "presence", "model_role": "consciousness"}},
+        "worker_id": "inline:degraded-place", "started_at": 11.0, "attempt": 1,
+        "lead": {"model": C, "use_local": False, "basis": "consciousness"},
+    }
+    deg_entry = DirectActivityEntry(activity_id="degraded-place", chat_id=2, kind="presence", phase="working", started_at=11.0)
+    deg_entry.executor = "inline_degraded"
+    reg_only = DirectActivityEntry(activity_id="registry-only", chat_id=1, kind="direct_chat", phase="working", started_at=12.0)
+    direct_rows = [
+        {"activity_id": "direct-named", "chat_id": 1, "kind": "direct_chat", "phase": "working", "started_at": 10.0,
+         "executor": "worker", "lead": {"model": A, "use_local": False, "basis": "main"}},
+        deg_entry.to_dict(),
+        reg_only.to_dict(),
+    ]
+    assert deg_entry.to_dict()["executor"] == "inline_degraded"
+    work_facts = {}
+    activities = _chat_activities_snapshot_safe(root, {}, direct_turns=direct_rows, work_facts=work_facts)
+    by_act = {a["activity_id"]: a for a in activities}
+    assert by_act["degraded-place"]["lead"]["model"] == C
+    works = {w["work_id"]: w for w in works_snapshot(root, activities, work_facts)["works"]}
+    assert works["direct-named"]["name"] == "Fix the login page"
+    assert works["degraded-place"]["name"] == "Reply in the garden chat"
+    assert [c for c in works["degraded-place"]["controls"] if c["action"] == "model"] == [
+        {"action": "model", "target": "degraded-place", "can_wait": False}]
+    assert [c for c in works["registry-only"]["controls"] if c["action"] == "model"] == []
+
+
+def test_wait_refusal_precedence_live_call_preview_guard_and_keep_route_race(host, monkeypatch):
+    from ouroboros import remote_recipients as recipients
+
+    root, _, q, client = host
+    # Stale Wait on a non-fallback / queued Presence turn still gets wait_model_unsupported (not generic model_action_state).
+    queued(host, metadata={"source": "presence", "presence_event_identity": "pw-q"})
+    q.PENDING[0]["_presence_turn"] = True
+    resp = client.post("/api/tasks/work/model", json={"request_id": "wq-1", "action": "wait"})
+    assert resp.status_code == 409 and resp.json()["reason_code"] == "wait_model_unsupported"
+    q.PENDING.clear()
+
+    # Ineligible live call refuses with live_call_model_unsupported before invoking remote preview.
+    running(host)
+    q.RUNNING["work"]["task"]["metadata"]["execution_transport"] = "live_call"
+    write_task_result(root, "work", "running", metadata={"execution_transport": "live_call"})
+    previewed = []
+    monkeypatch.setattr(recipients, "judge_work_switch", lambda *a, **k: previewed.append(a) or None)
+    call_resp = client.post("/api/tasks/work/model", json={"request_id": "call-set", "action": "set", "model": B, "use_local": False})
+    assert call_resp.status_code == 409 and call_resp.json()["reason_code"] == "live_call_model_unsupported"
+    assert previewed == []
+    q.RUNNING.clear()
+
+    # Remote Keep whose live fallback route switches from B to C between _confirmed and admit is refused (model_action_state).
+    running(host)
+    q.RUNNING["work"]["lead"] = {"model": B, "use_local": False, "basis": "fallback", "role": "fallback:0",
+                                 "primary": {"model": A, "use_local": False, "basis": "main"}}
+
+    def swap_during_confirm(*_a, **_k):
+        q.RUNNING["work"]["lead"] = {"model": C, "use_local": False, "basis": "fallback", "role": "fallback:1",
+                                     "primary": {"model": A, "use_local": False, "basis": "main"}}
+        return {"engine": "vps", "source": "codex", "purpose": "work"}
+
+    monkeypatch.setattr(recipients, "judge_work_switch", swap_during_confirm)
+    race_resp = client.post("/api/tasks/work/model", json={"request_id": "keep-r1", "action": "keep"})
+    assert race_resp.status_code == 409 and race_resp.json()["reason_code"] == "model_action_state"

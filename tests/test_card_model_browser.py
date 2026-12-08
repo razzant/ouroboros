@@ -697,3 +697,130 @@ def test_exact_model_citations_on_panes_phone_and_telegram_host(direct_server_wi
                 _citation_walk(page, direct_server_with_data['url'], shots, f'{engine}-{tag}', transcript, phone, tag == 'telegram390')
             finally:
                 browser.close()
+
+
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """Verify red tool-error emphasis + neutral separator, compact pill tier + outside servedWords,
+    remote computer glyph, expanded Details Agent model row, 28px 1-line fallback height, long fallback ID wrap,
+    and hidden model row on finished history cards — capturing screenshots across light and dark themes."""
+    pytest.importorskip('playwright.sync_api', reason='Playwright is not installed')
+    from playwright.sync_api import sync_playwright
+
+    shots = pathlib.Path(os.environ.get('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path)))
+    shots.mkdir(parents=True, exist_ok=True)
+    stand = Stand()
+    stand.leads['t-follow'] = _lead(VPS, 'room')
+    for row in stand.history:
+        if row['task_id'] == 't-own':
+            row.update(tool_calls=15, tool_errors=1, duration_sec=183,
+                       cost_projection={'kind': 'tracked', 'usd': 4.3, 'label': 'Tracked: $4.30'})
+    stand.history.extend([
+        {'task_id': 't-done', 'chat_id': 1, 'role': 'assistant', 'is_progress': True, 'narration': True,
+         'content': 'Finished work', 'text': 'Finished work', 'suggested_name': 'Completed check',
+         'model': 'gpt-6-astra', 'tool_calls': 4, 'duration_sec': 92, 'ts': '2026-11-11T01:55:00Z'},
+        {'task_id': 't-done', 'chat_id': 1, 'role': 'system', 'system_type': 'task_summary', 'text': '',
+         'status': 'completed', 'task_terminal_status': 'completed', 'tool_calls': 4, 'duration_sec': 92,
+         'outcome_axes': {'lifecycle': {'status': 'completed'}, 'execution': {'status': 'ok'}},
+         'ts': '2026-11-11T01:56:00Z'},
+    ])
+    orig_state = stand.state
+
+    def enriched_state(real: dict) -> dict:
+        body = orig_state(real)
+        for work in body['works']:
+            tid = work['episode']['task_id']
+            if tid == 't-own':
+                work['processing'] = {
+                    'choice': 'economy', 'source': 'owner', 'resolved': 'economy',
+                    'last': {'requested': 'economy', 'submitted': 'economy', 'observed': 'standard'},
+                }
+        return body
+
+    stand.state = enriched_state
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport={'width': 1000, 'height': 900})
+        try:
+            _serve(page, stand)
+            _open(page, direct_server_with_data['url'], f'{engine}-rich581', 581)
+            _show(page, 't-own')
+            for theme in ('light', 'dark'):
+                page.evaluate('(t) => window.ouroTheme.set(t)', theme)
+                page.wait_for_function('(t) => document.documentElement.dataset.theme === t', arg=theme)
+                page.wait_for_timeout(180)
+                metrics = page.evaluate("""() => {
+                    const card = (id) => document.querySelector(`.chat-live-card[data-task-id="${id}"]`);
+                    const own = card('t-own');
+                    const err = own?.querySelector('.chat-live-meta-text.chat-live-meta-error');
+                    const sep = err?.querySelector('.chat-live-meta-sep');
+                    const ownBtn = own?.querySelector('button.card-model-fact');
+                    const fbBtn = card('t-fallback')?.querySelector('button.card-model-fact');
+                    const rem = card('t-follow')?.querySelector('.card-model-computer');
+                    const doneModel = card('t-done')?.querySelector('[data-live-model]');
+                    const probe = document.createElement('span');
+                    probe.style.color = 'var(--status-error-fg)';
+                    own.appendChild(probe);
+                    const errToken = getComputedStyle(probe).color;
+                    probe.style.color = 'var(--text-secondary)';
+                    const secToken = getComputedStyle(probe).color;
+                    probe.remove();
+                    return {
+                        errText: err?.innerText?.trim() || '',
+                        errColor: err ? getComputedStyle(err).color : '',
+                        sepColor: sep ? getComputedStyle(sep).color : '',
+                        errToken, secToken,
+                        pillTier: own?.querySelector('.card-model-pill-tier')?.innerText?.trim() || '',
+                        outsideTier: own?.querySelector('.card-model-tier')?.innerText?.trim() || '',
+                        ownBtnH: ownBtn ? Math.round(ownBtn.getBoundingClientRect().height * 10) / 10 : 0,
+                        fbBtnH: fbBtn ? Math.round(fbBtn.getBoundingClientRect().height * 10) / 10 : 0,
+                        remoteHidden: rem ? rem.hidden : true,
+                        remoteHasMark: Boolean(rem?.querySelector('.computer-mark')),
+                        doneHidden: doneModel ? doneModel.hidden : null,
+                        overflow: document.documentElement.scrollWidth > innerWidth,
+                    };
+                }""")
+                assert metrics['errColor'] == metrics['errToken'] and metrics['errColor'] != metrics['secToken'], (theme, metrics)
+                assert metrics['sepColor'] == metrics['secToken'], (theme, metrics)
+                assert 'Flex' in metrics['pillTier'] and 'Flex asked' in metrics['outsideTier'], (theme, metrics)
+                assert metrics['fbBtnH'] >= 27.5 and metrics['ownBtnH'] >= 27.5, (theme, metrics)
+                assert metrics['remoteHidden'] is False and metrics['remoteHasMark'] is True, (theme, metrics)
+                assert metrics['doneHidden'] is True and metrics['overflow'] is False, (theme, metrics)
+                page.screenshot(path=str(shots / f'21-rich-states-{engine}-desk581-{theme}.png'), animations='disabled')
+            # Expand Details on t-own to verify enriched Agent model provenance row visually & programmatically.
+            page.evaluate('(t) => window.ouroTheme.set(t)', 'light')
+            page.wait_for_function('(t) => document.documentElement.dataset.theme === t', arg='light')
+            _show(page, 't-own')
+            page.locator('.chat-live-card[data-task-id="t-own"] > .chat-live-summary-button [data-live-disclosure]').click()
+            page.wait_for_selector('.chat-live-card[data-task-id="t-own"][data-expanded="1"] .chat-live-facts')
+            agent_fact = page.evaluate("""() => {
+                const rows = [...document.querySelectorAll('.chat-live-card[data-task-id="t-own"] .chat-live-fact')];
+                return rows.map((r) => r.innerText.replace(/\\s+/g, ' ').trim()).find((t) => t.startsWith('Agent model')) || '';
+            }""")
+            assert 'OpenRouter' in agent_fact and KIMI in agent_fact and 'you chose it' in agent_fact, agent_fact
+            page.screenshot(path=str(shots / f'22-details-provenance-{engine}-desk581-light.png'), animations='disabled')
+        finally:
+            browser.close()
+        # Narrow 282px check with long Local fallback filename: must wrap inside capsule without horizontal overflow.
+        stand.leads['t-fallback'] = {'model': 'Llama-3.3-70B-Instruct-Q4_K_M.gguf', 'use_local': True,
+                                     'basis': 'fallback', 'role': 'fallback:0', 'primary': _lead(ASTRA, 'main'),
+                                     'since': stand.leads['t-fallback']['since'], 'cause': 'quota_exhausted'}
+        browser, page = _launch(pw, engine, viewport={'width': 360, 'height': 900})
+        try:
+            _serve(page, stand)
+            _open(page, direct_server_with_data['url'], f'{engine}-longfb282', 282)
+            _show(page, 't-fallback')
+            wrap = page.evaluate("""() => {
+                const id = document.querySelector('.chat-live-card[data-task-id="t-fallback"] .card-model-id');
+                return {
+                    whiteSpace: id ? getComputedStyle(id).whiteSpace : '',
+                    scrollW: id ? id.scrollWidth : 0,
+                    clientW: id ? id.clientWidth : 0,
+                    text: id?.innerText?.trim() || '',
+                    overflow: document.documentElement.scrollWidth > innerWidth,
+                };
+            }""")
+            assert wrap['whiteSpace'] == 'normal' and wrap['scrollW'] <= wrap['clientW'] + 1, wrap
+            assert 'Local · Llama-3.3-70B-Instruct-Q4_K_M.gguf' in wrap['text'] and not wrap['overflow'], wrap
+            page.screenshot(path=str(shots / f'23-long-local-fallback-{engine}-desk282-light.png'), animations='disabled')
+        finally:
+            browser.close()
