@@ -47,8 +47,12 @@ def _stat_of(path: pathlib.Path) -> Optional[List[int]]:
 
 
 def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> bool:
-    """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry): held, never released."""
-    return os.path.lexists(pathlib.Path(workspace_root) / str(rel_path).rstrip("/") / ".git")
+    """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry), or an ignored ``HEAD``
+    beside ``objects/`` and ``refs/`` (Git lists a bare repository file by file): held, never released."""
+    entry = pathlib.Path(workspace_root) / str(rel_path).rstrip("/")
+    if os.path.lexists(entry / ".git"):
+        return True
+    return entry.name == "HEAD" and (entry.parent / "objects").is_dir() and (entry.parent / "refs").is_dir()
 
 
 def _branch_may_hold_commits(row: Dict[str, Any], base: str) -> bool:

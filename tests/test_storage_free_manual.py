@@ -22,7 +22,7 @@ from tests._shared import retire_synthetic_retention
 from tests._store_shared import seed_result
 from tests._workspace_git import git_repository
 from tests.test_storage_free import _fake_sizer, _join, _owner, _preview, _run
-from tests.test_storage_free_safety import _capture, _copy, _git, _prune, copies  # noqa: F401 -- the plain copies fixture
+from tests.test_storage_free_safety import _capture, _copy, _git, _prune, _released_ignored, copies  # noqa: F401 -- the plain copies fixture
 from tests.test_session_service_directories import _synthetic_temp_parent  # noqa: F401 -- keep scratch below the isolated root
 from tests.test_store import document
 
@@ -429,6 +429,27 @@ def test_a_nested_repository_is_not_offered(copies):  # noqa: F811
     owner = _ready(copies, {"ignored-nested": False})
     assert _page(owner, copies)["total"] == 0 and any(
         row["reason"] == "capture_unproven" and row["path"] == str(under_ignored) for row in _page(owner, copies, "excluded")["items"])
+
+
+def test_a_bare_repository_under_an_ignored_folder_is_held_and_a_lone_head_file_is_released(copies):  # noqa: F811
+    """Git lists a bare repository file by file; its own layout (HEAD beside objects/ and refs/) still holds the copy."""
+    bare_copy = Path(_copy(copies, "bare-nested").path)
+    (bare_copy / ".gitignore").write_text("build/\n", encoding="utf-8")
+    source = git_repository(copies[2].parent / "bare-source", unborn=True)
+    (source / "result.txt").write_text("only in the bare repository\n", encoding="utf-8")
+    subprocess.run(["git", "add", "result.txt"], cwd=source, check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=source, check=True)
+    subprocess.run(["git", "clone", "-q", "--bare", str(source), str(bare_copy / "build" / "up.git")], check=True)
+    head_only = Path(_copy(copies, "head-file").path)
+    (head_only / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (head_only / "build").mkdir()
+    (head_only / "build" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    owner = _ready(copies, {"bare-nested": False, "head-file": False})
+    assert _page(owner, copies)["total"] == 0 and any(
+        row["reason"] == "capture_unproven" and row["path"] == str(bare_copy) for row in _page(owner, copies, "excluded")["items"])
+    assert _prune(copies)["removed"] == 1
+    assert (bare_copy / "build" / "up.git" / "HEAD").is_file() and not head_only.exists()
+    assert _released_ignored(copies, "head-file") == {"build/HEAD": len("ref: refs/heads/main\n")}
 
 
 def test_a_delegated_snapshot_is_never_offered(copies):  # noqa: F811
