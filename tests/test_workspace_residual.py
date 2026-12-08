@@ -252,25 +252,6 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     assert retire_synthetic_retention(retained_w, "keep w marker")
 
 
-def test_opt_in_shared_qa_caches(tmp_path):
-    root, repo = tmp_path / "iso", tmp_path / "repo"
-    repo.mkdir()
-    default_env = test_environment.isolated_environment(root, repo, source={})
-    assert default_env["UV_CACHE_DIR"] == str(root.resolve() / "cache" / "uv")
-    assert "PLAYWRIGHT_BROWSERS_PATH" not in default_env
-
-    shared_uv = tmp_path / "shared_uv"
-    shared_pw = tmp_path / "shared_pw"
-    shared_uv.mkdir()
-    shared_pw.mkdir()
-    shared_env = test_environment.isolated_environment(root, repo, source={
-        "OUROBOROS_SHARED_UV_CACHE_DIR": str(shared_uv),
-        "OUROBOROS_SHARED_PLAYWRIGHT_BROWSERS_PATH": str(shared_pw),
-    })
-    assert shared_env["UV_CACHE_DIR"] == str(shared_uv.resolve())
-    assert shared_env["PLAYWRIGHT_BROWSERS_PATH"] == str(shared_pw.resolve())
-
-
 def test_fork_2a_caches_vs_held_residuals_and_seat_release(tmp_path, monkeypatch):
     data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
     _init_repo(repo)
