@@ -105,19 +105,26 @@ def _counter_due(drive_root: pathlib.Path, k: int) -> bool:
 
 
 def _loose_json(text: str) -> Optional[Dict[str, Any]]:
-    """The first JSON object in ``text``, decoded from each ``{`` in turn: braces in prose before it and any text
-    after it (another object included) are not part of it. None when no ``{`` starts one."""
-    decoder, start = json.JSONDecoder(), text.find("{")
+    """The decision object in ``text``: each top-level JSON object is decoded from a ``{`` (braces in prose around it
+    are not part of it), and the one that carries ``promote`` is the decision; without one, the first object. None
+    when no object decodes; ValueError when two decisions do (a draft and a final word, an array of two)."""
+    decoder, start, found = json.JSONDecoder(), text.find("{"), []
     while start >= 0:
         try:
-            return decoder.raw_decode(text, start)[0]
+            obj, end = decoder.raw_decode(text, start)
         except (ValueError, RecursionError):
             start = text.find("{", start + 1)
-    return None
+            continue
+        found.append(obj)
+        start = text.find("{", end)
+    decisions = [obj for obj in found if "promote" in obj]
+    if len(decisions) > 1:
+        raise ValueError(f"the post-task chooser's reply holds {len(decisions)} decision objects")
+    return (decisions or found or [None])[0]
 
 
 def _typed_decision(text: str) -> Dict[str, Any]:
-    """The chooser's reply as a typed decision: the first JSON object the text holds (leniently), its
+    """The chooser's reply as a typed decision: the one decision object the text holds (leniently), its
     types read strictly. ``promote`` is a JSON boolean; ``promote: true`` names a non-empty string
     ``objective``; ``requires_plan_review``, when present, is a boolean (absent: True, so the
     advisory->reviewed boundary holds). Anything else raises, which the post-task stage records as

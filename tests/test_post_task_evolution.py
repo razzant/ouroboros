@@ -818,6 +818,8 @@ def test_promotion_chooser_reads_its_inputs_whole(tmp_path, monkeypatch):
     ('I weighed {b1} and {b2}. {"promote": false, "objective": ""}',  # braces in prose before it
      {"promote": False, "objective": "", "requires_plan_review": True, "backlog_id": ""}),
     ("No object here, only {prose}.", ValueError),
+    ('Draft: {"promote": true, "objective": "Rewrite X"} Final: {"promote": false, "objective": ""}', ValueError),
+    ('[{"promote": true, "objective": "Rewrite X"}, {"promote": false, "objective": ""}]', ValueError),
     ('{"promote": "false", "objective": "Sharpen X"}', ValueError),  # a string is not a JSON boolean
     ("Nothing here is worth a reviewed cycle.", ValueError),
     ('["promote", false]', ValueError),  # not an object
@@ -825,7 +827,8 @@ def test_promotion_chooser_reads_its_inputs_whole(tmp_path, monkeypatch):
     ('{"promote": true, "objective": "Sharpen X", "requires_plan_review": "no"}', ValueError),
 ])
 def test_promotion_chooser_reads_only_a_typed_decision(tmp_path, monkeypatch, reply, expected):
-    """The first object is found in surrounding text, braces in it included, then read strictly: anything but a
+    """The one decision object is found in surrounding text, braces in it included, then read strictly (two decisions
+    raise): anything but a
     typed decision raises, so the post-task stage records ``promotion_failed`` instead of an abstention (or a yes)."""
     if expected is ValueError:
         with pytest.raises(ValueError):
