@@ -178,6 +178,11 @@ def test_unreadable_container_is_not_packable_and_a_readable_one_is(tmp_path):
     tss.container_path_for_task(data, "task-broken").write_bytes(b"not a sqlite database" * 64)
     assert tsv.container_has_packable_rows(data, "task-broken") is False
     assert tsv.has_packable_container(data / "task_results" / "artifacts" / "task-broken") is False
+    # The handle-name listing answers a damaged container with the readers' own (OSError, ValueError) classes.
+    assert evidence_packs.packed_handle_names(data, "task-readable") == [rel.rsplit("/", 1)[1]]
+    with pytest.raises((OSError, ValueError)) as unread:
+        evidence_packs.packed_handle_names(data, "task-broken")
+    assert not isinstance(unread.value, sqlite3.Error)
 
 
 def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monkeypatch):
@@ -767,8 +772,9 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
     bad_db = tss.container_path_for_task(data, "task-corrupt-db")
     bad_db.parent.mkdir(parents=True, exist_ok=True)
     bad_db.write_bytes(b"not a valid sqlite database at all")
-    with pytest.raises((tss.SourceContainerError, sqlite3.Error, evidence_packs.EvidenceCorrupt)):
+    with pytest.raises(OSError) as refused:  # the write is unavailable, with the readers' own class
         tsv.store_checkpoint_if_absent(data, "task-corrupt-db", ref_rep["path"], good, source_id="rep", fence=lambda: None)
+    assert isinstance(refused.value.__cause__, sqlite3.DatabaseError)
 
     # 5. Real piece damage (bit flip, bad codec, missing piece) -> source_identity_mismatch / digest_mismatch.
     for idx_p, sql_stmt in enumerate((

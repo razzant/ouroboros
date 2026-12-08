@@ -213,7 +213,11 @@ def has_packable_container(task_dir: Any) -> bool:
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
     retired = retired_keys(root, task_id)
     out: Dict[str, str] = {}
-    for r in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY):
+    try:
+        rows = tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, "listing") from exc
+    for r in rows:
         parts = pathlib.PurePosixPath(r["path"]).parts
         if len(parts) == 3 and not row_retired(retired, r["path"], r["sha256"]):
             out[parts[2]] = tss.SOURCE_CONTAINER_NAME
@@ -227,6 +231,7 @@ def store_checkpoint_if_absent(
     """Write checkpoint into ``sources.sqlite`` unless a copy of these bytes is already in place.
 
     A streamed file is hashed once here and read once more to chunk it; an existing container row is not read back.
+    A container that refuses the write (a full volume, an I/O error) raises ``OSError``, as a loose file write does.
     """
     from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
@@ -245,28 +250,32 @@ def store_checkpoint_if_absent(
         raise ValueError(f"checkpoint bytes sha256 {in_sha} does not match path digest {path_digest}")
 
     try:
-        info = packs.handle_info(drive_root, task_id, rel_path)
-    except packs.EvidenceCorrupt:
-        tss.get_source_info(drive_root, task_id, rel_path)
-        info = None
-    if info is not None and info.get("sha256") == in_sha and int(info.get("size", -1)) == in_size:
-        if tss.get_source_info(drive_root, task_id, rel_path) is None:
-            if info.get("loose"):
-                return
-            try:
-                raw = packs.handle_bytes(drive_root, task_id, rel_path)
-                if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
+        try:
+            info = packs.handle_info(drive_root, task_id, rel_path)
+        except packs.EvidenceCorrupt:
+            tss.get_source_info(drive_root, task_id, rel_path)
+            info = None
+        if info is not None and info.get("sha256") == in_sha and int(info.get("size", -1)) == in_size:
+            if tss.get_source_info(drive_root, task_id, rel_path) is None:
+                if info.get("loose"):
                     return
-            except Exception:
-                pass
+                try:
+                    raw = packs.handle_bytes(drive_root, task_id, rel_path)
+                    if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
+                        return
+                except Exception:
+                    pass
+            else:
+                return  # the container row already holds these bytes; reads verify every piece
+        fence()
+        if file_path is not None:
+            tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY,
+                                source_id=source_id, digest=in_sha, size=in_size)
         else:
-            return  # the container row already holds these bytes; reads verify every piece
-    fence()
-    if file_path is not None:
-        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id,
-                            digest=in_sha, size=in_size)
-    else:
-        tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id)
+            tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY,
+                           source_id=source_id)
+    except sqlite3.Error as exc:
+        raise OSError(errno.EIO, f"source container write failed: {exc}") from exc
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:

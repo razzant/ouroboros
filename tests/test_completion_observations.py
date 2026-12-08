@@ -127,6 +127,42 @@ def test_full_source_failure_is_disclosed_without_inventing_a_ref(tmp_path, monk
     assert result["delivery_counts"]["send_photo"]["reported_ok"] == 0
 
 
+def test_container_write_the_volume_refuses_is_an_os_error_and_degrades_the_completion_source(tmp_path, monkeypatch):
+    import sqlite3
+
+    from ouroboros import artifacts
+    from ouroboros import task_source_store as tss
+
+    monkeypatch.setattr("ouroboros.skill_readiness.acceptance_skill_lifecycle", lambda *_a, **_k: [])
+    first = b'{"kept": "' + b"a" * 2000 + b'"}'
+    kept = artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="kept",
+                                              data=first, extension="json")
+    opened = tss._open_verified_rw
+
+    def full_volume(*args, **kwargs):
+        conn = opened(*args, **kwargs)
+        if conn is not None:  # the container may not grow by one page: SQLite answers SQLITE_FULL, as on a full disk
+            conn.execute(f"PRAGMA max_page_count = {conn.execute('PRAGMA page_count').fetchone()[0]}")
+        return conn
+
+    monkeypatch.setattr(tss, "_open_verified_rw", full_volume)
+    big = ",".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(4000)).encode()
+    with pytest.raises(OSError) as refused:
+        artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="big",
+                                           data=big, extension="json")
+    assert isinstance(refused.value.__cause__, sqlite3.OperationalError)
+    from ouroboros.delivery_facts import DISPLACED_ANSWER_KEY
+
+    trace = {"tool_calls": [], DISPLACED_ANSWER_KEY: [big.decode()]}
+    result = build_completion_observations(tmp_path, {"id": "full"}, trace, final_text="short final")
+    assert result["source_status"] == "unavailable" and "source_ref" not in result
+    monkeypatch.setattr(tss, "_open_verified_rw", opened)
+    again = artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="big",
+                                               data=big, extension="json")
+    assert artifacts.read_actor_source_bytes(tmp_path, "full", again) == big
+    assert artifacts.read_actor_source_bytes(tmp_path, "full", kept) == first
+
+
 def test_empty_and_legacy_observations_remain_unknown_without_an_extra_artifact(tmp_path, monkeypatch):
     monkeypatch.setattr("ouroboros.skill_readiness.acceptance_skill_lifecycle", lambda *_a, **_k: [])
     empty = build_completion_observations(tmp_path, {"id": "empty"}, {"tool_calls": []})
