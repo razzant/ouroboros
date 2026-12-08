@@ -476,7 +476,7 @@ def _stop_owned_daemon_for_new_pin() -> None:
     daemon on every door: its data root may already require that engine's serving floor. This preserves live
     availability, not cold-start compatibility after that daemon later exits. Other version or build changes make
     the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
-    that daemon served end with it, and the next generation's startup sweep and resumed parents close them as absent
+    that daemon served end with it, and the next generation's first custody pass and resumed parents close them as absent
     (no invented spend).
     """
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway

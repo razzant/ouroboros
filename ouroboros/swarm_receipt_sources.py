@@ -5,7 +5,7 @@ import json
 
 from ouroboros import store
 from ouroboros.swarm_receipt import instant
-from ouroboros.subagent_metrics import set_name
+from ouroboros.subagent_metrics import PRODUCERS, set_name
 
 
 def tree_inputs(root, root_id, *, task=None):
@@ -27,7 +27,6 @@ def tree_inputs(root, root_id, *, task=None):
                 "terminal": row.get("status") in _TRULY_TERMINAL_STATUSES,
                 "parent_task_id": row.get("parent_task_id"), "basis": "host_task_lifetime",
                 "supervisor_route": row.get("supervisor_route")}
-            measurements.extend(txn.set_rows(set_name("swarm_actors", tid)).values())
             waits.extend(txn.set_rows(set_name("swarm_waits", tid)).values())
             for op_id, op in (row.get("review_operations") or {}).items():
                 if op.get("state") in {"preparing", "retained", "dispatched"}:
@@ -59,6 +58,7 @@ def tree_inputs(root, root_id, *, task=None):
                            "reason": str((facts.get("failure") or {}).get("reason") or "")}
                           for name, key, facts in tree_requests(txn, root_id, refused=True)
                           if name == "custody_refused" and not (request := facts.get("request") or {}).get("review_wave_id")]
+        measurements = _measurements(txn, ids)
         cursor = txn.meta("subagent_metrics_cursor") or {}
     # Receipt refresh runs on ordinary producer threads. It uses retained facts;
     # only an explicit rollup read catches up legacy history.
@@ -93,6 +93,24 @@ def tree_inputs(root, root_id, *, task=None):
                      "usage": usage_coverage, "causal_edges": "unknown",
                      "history_before_instrumentation": "unknown"},
         "mind_comparison": owner.get("swarm_comparison", (task or {}).get("swarm_comparison"))}
+
+
+def _measurements(txn, ids):
+    """The measurement producers of the tree's tasks, by task id then first write, through the
+    ``subagent_producers_by_task`` index, named (the planner would walk the whole set by its name). A body SQLite
+    cannot read as JSON (NaN, Infinity) has no task key there: those few rows are decoded here and kept when
+    their task is in the tree, never dropped. A store below the index's version is read without it: correct, slower,
+    and no schema change on a passive read."""
+    from ouroboros.store_hot_facts import PRODUCER_TASK, PRODUCER_TASK_VERSION
+
+    indexed = int(txn.meta("schema_version") or 1) >= PRODUCER_TASK_VERSION
+    where = (f"FROM obligations {'INDEXED BY subagent_producers_by_task ' if indexed else ''}"
+             f"WHERE set_name='{PRODUCERS}' AND {PRODUCER_TASK}")
+    rows = [*txn.conn.execute(f"SELECT rowid, facts {where} IN (SELECT value FROM json_each(?))", (json.dumps(ids),)),
+            *txn.conn.execute(f"SELECT rowid, facts {where} IS NULL")]
+    tree = set(ids)
+    found = [(event.get("task_id"), rowid, event) for rowid, event in ((rowid, json.loads(facts)) for rowid, facts in rows)]
+    return [event for _task, _rowid, event in sorted(item for item in found if item[0] in tree)]
 
 
 def _usage(root, root_id, measurements):

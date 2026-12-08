@@ -459,7 +459,7 @@ def test_brief_view_reads_one_index_pass_and_keeps_words_when_the_store_is_busy(
 @pytest.mark.parametrize("mode", ["off", "light", "full"])
 def test_owner_views_keep_manifest_labels_safety_and_accounts_without_identity(client, connector, monkeypatch, mode):
     skill, _ = connector
-    monkeypatch.setattr("ouroboros.config.runtime_setting", lambda key, default='': mode if key == "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE" else default)
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", mode)  # the own-life level, read from the environment first
     place = client.post("/api/places", json={"connector": skill.name, "account_id": "account"}).json()["place"]
     assert place["safety_mode"] == mode
     assert place["labels"] == {"mention": "Mentions you", "signal.words": "Words you chose appear"}

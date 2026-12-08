@@ -579,6 +579,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_bootstrap.py" = "D18"
 "ouroboros/launcher_onboarding.py" = "D12"
 "ouroboros/launcher_server_reaper.py" = "D18"
+"ouroboros/launcher_startup_failure.py" = "D18"
 "ouroboros/runtime_venv.py" = "D18"
 "ouroboros/llm.py" = "D02"
 "ouroboros/llm_anthropic.py" = "D02"
@@ -820,6 +821,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/review_ledger.py" = "D06"
 "ouroboros/review_native_episode.py" = "D06"
 "ouroboros/review_native_images.py" = "D06"
+"ouroboros/review_frames.py" = "D06"
 "ouroboros/review_owner_custody.py" = "D06"
 "ouroboros/review_pool_migration.py" = "D06"
 "ouroboros/review_pool_receipts.py" = "D06"
@@ -836,6 +838,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/review_state.py" = "D06"
 "ouroboros/review_words.py" = "D06"
 "ouroboros/result_material.py" = "D06"  # what a task produced for its result review, with exact retained copies
+"ouroboros/result_excerpts.py" = "D06"  # a packet seat's excerpts of those copies; a non-text or unread copy's own line
 "ouroboros/review_history.py" = "D06"
 "ouroboros/review_history_brief.py" = "D06"  # the prior-rounds section every review brief carries
 "ouroboros/review_history_view.py" = "D03"
@@ -1632,6 +1635,7 @@ lazy_only = [
   "D13->D07",
   "D13->D08",
   "D13->D09",
+  "D13->D11",
   "D13->D14",
   "D13->D16",
   "D14->D01",
@@ -1656,6 +1660,7 @@ lazy_only = [
   "D16->D08",
   "D16->D09",
   "D16->D11",
+  "D16->D14",
   "D16->D15",
   "D17->D02",
   "D17->D03",

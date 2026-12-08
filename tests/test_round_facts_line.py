@@ -168,6 +168,116 @@ def test_a_nanny_facts_line_carries_its_burn_and_a_protocol_task_its_latch(tmp_p
     assert "FINAL ANSWER line latched: yes" in line
 
 
+def _no_money_reads(monkeypatch):
+    monkeypatch.setattr(task_pacing, "shared_wallet_observation", lambda: {"status": "no_global_limit"})
+    monkeypatch.setattr(loop, "_loop_tree_accounting", lambda **_kw: None)
+
+
+def test_reported_tokens_stand_beside_an_unknown_cost_in_the_round_row_alone(tmp_path, monkeypatch):
+    """A subscription route records no price: beside "own cost unknown" the row states the task's cumulative
+    reported tokens, read from the usage fold's ``reported_tokens``. They change every round, so they ride the
+    per-round facts row at the tail and no row before it; a counter a later call left unreported leaves the row
+    instead of reading as 0."""
+    from ouroboros.llm_pricing import add_usage
+
+    _no_money_reads(monkeypatch)
+    context = _facts_ctx(tmp_path, monkeypatch)
+    usage = context.accumulated_usage
+    add_usage(usage, {"prompt_tokens": 100_000, "cached_tokens": 80_000, "completion_tokens": 2_500})
+    add_usage(usage, {"prompt_tokens": 40_000, "cached_tokens": 30_000, "completion_tokens": 1_000})
+    assert append_context_facts(context) is True
+    row = context.messages[-1]
+    assert (row["role"], row[HOST_CONTEXT_KIND_KEY]) == ("user", CONTEXT_FACTS_NAME)
+    assert (" | own cost unknown | own recorded tokens Σprompt 140,000 (cached 110,000, 79%; uncached 30,000), "
+            "Σoutput 3,500 | ") in row["content"]
+    assert [message for message in context.messages if "Σprompt" in str(message.get("content"))] == [row]
+    add_usage(usage, {"prompt_tokens": 10_000, "completion_tokens": 100})  # this call reports no cache count
+    context.round_idx += 1
+    assert append_context_facts(context) is True
+    line = context.messages[-1]["content"]
+    assert " | own cost unknown | own recorded tokens Σprompt 150,000, Σoutput 3,600 | " in line
+
+
+def test_a_priced_route_keeps_its_dollars_and_only_a_reported_count_is_stated(tmp_path, monkeypatch):
+    """On a priced route the dollar fact reads as before, the tokens beside it; a reported zero is a zero (no cache
+    hit), while a total restored from before the reported fact holds billing counters whose zero cannot say
+    whether anything was reported: no token count is stated, and the dollars stay."""
+    from ouroboros.llm_pricing import add_usage
+
+    _no_money_reads(monkeypatch)
+    context = _facts_ctx(tmp_path, monkeypatch)
+    usage = context.accumulated_usage
+    add_usage(usage, {"prompt_tokens": 20_000, "cached_tokens": 0, "cache_write_tokens": 4_000,
+                      "completion_tokens": 500, "cost": 0.4})
+    assert append_context_facts(context) is True
+    assert (" | own recorded cost $0.40 | own recorded tokens Σprompt 20,000 (cached 0, 0%; uncached 20,000), "
+            "cache_write 4,000, Σoutput 500 | ") in context.messages[-1]["content"]
+    del usage["reported_tokens"]  # as a checkpoint written before the fact existed restores it: billing counters only
+    add_usage(usage, {"prompt_tokens": 1_000, "cached_tokens": 0, "completion_tokens": 10, "cost": 0.01})
+    context.round_idx += 1
+    assert append_context_facts(context) is True
+    line = context.messages[-1]["content"]
+    assert " | own recorded cost $0.41 | " in line and "own recorded tokens" not in line and "Σ" not in line
+
+
+def test_a_cache_count_reported_without_the_prompts_total_stands_on_its_own():
+    """A provider can report cache reads, or writes, while the prompt's total stays unknown: each known count is
+    stated on its own, never dropped with the unknown total, and a hit share or an uncached rest only where the
+    counts it needs are known; a nanny's growth since its anchor reads the same way."""
+    from ouroboros.event_usage import REPORTED_TOKENS_KEY, format_cumulative_token_fact
+
+    def counts(**known):
+        return {"prompt_tokens": None, "cached_tokens": None, "cache_write_tokens": None, "completion_tokens": None,
+                **known}
+
+    def fact(**known):
+        return format_cumulative_token_fact({REPORTED_TOKENS_KEY: counts(**known)})
+
+    assert fact(cached_tokens=321, completion_tokens=6) == "own recorded tokens cached 321, Σoutput 6"
+    assert fact(cached_tokens=321) == "own recorded tokens cached 321"
+    assert fact(cache_write_tokens=50) == "own recorded tokens cache_write 50"
+    assert fact(prompt_tokens=1_000, cached_tokens=250, completion_tokens=6) == (
+        "own recorded tokens Σprompt 1,000 (cached 250, 25%; uncached 750), Σoutput 6")
+    assert fact(prompt_tokens=1_000, completion_tokens=6) == "own recorded tokens Σprompt 1,000, Σoutput 6"
+    assert fact() == ""
+    grown = format_cumulative_token_fact({REPORTED_TOKENS_KEY: counts(cached_tokens=500, completion_tokens=9)},
+                                         baseline=counts(cached_tokens=179, completion_tokens=3), label="tokens")
+    assert grown == "tokens cached 321, Σoutput 6"
+
+
+def test_a_nanny_row_states_the_cumulative_tokens_once_and_their_growth_since_a_start(tmp_path, monkeypatch):
+    """The row's own cost part already states the task's cumulative tokens, so the nanny segment does not repeat a
+    count from task start; after a delegate_start it adds their growth since that call, beside its dollars."""
+    from ouroboros.llm_pricing import add_usage
+    from ouroboros.loop import _note_nanny_delegate_activity
+
+    _no_money_reads(monkeypatch)
+    context = _facts_ctx(tmp_path, monkeypatch, _nanny_route_dispatched=True)
+    tool_ctx = context.tools._ctx
+    tool_ctx._accumulated_usage = usage = context.accumulated_usage
+    add_usage(usage, {"prompt_tokens": 100_000, "cached_tokens": 80_000, "completion_tokens": 2_500})
+    _note_nanny_delegate_activity(tool_ctx, 1, usage, [])
+    assert append_context_facts(context) is True
+    line = context.messages[-1]["content"]
+    assert line.count("Σprompt") == 1 and "own recorded tokens Σprompt 100,000" in line
+    assert ("nanny: no delegate_start/schedule_subagent call yet; since task start 1 own rounds, own recorded cost "
+            "unknown (no provider price recorded) | ") in line
+    add_usage(usage, {"prompt_tokens": 40_000, "cached_tokens": 30_000, "completion_tokens": 1_000})
+    _note_nanny_delegate_activity(tool_ctx, 2, usage, [
+        {"id": "c", "type": "function", "function": {"name": "delegate_start", "arguments": "{}"}}])
+    add_usage(usage, {"prompt_tokens": 50_000, "cached_tokens": 45_000, "completion_tokens": 700})
+    _note_nanny_delegate_activity(tool_ctx, 3, usage, [])
+    context.round_idx = 3
+    assert append_context_facts(context) is True
+    line = context.messages[-1]["content"]
+    assert line.count("own recorded tokens") == 1
+    assert "own recorded tokens Σprompt 190,000 (cached 155,000, 82%; uncached 35,000), Σoutput 4,200 | " in line
+    assert ("own recorded cost unknown (no provider price recorded), tokens Σprompt 50,000 (cached 45,000, 90%; "
+            "uncached 5,000), Σoutput 700 since the last delegate_start/schedule_subagent call (round 2); these anchors "
+            "are requests") in line
+    assert line.count("since the last delegate_start/schedule_subagent call") == 1
+
+
 def test_tool_counts_come_from_the_loop_usage_carrier(tmp_path, monkeypatch):
     monkeypatch.setattr(task_pacing, "shared_wallet_observation", lambda: {"status": "no_global_limit"})
     monkeypatch.setattr(loop, "_loop_tree_accounting", lambda **_kw: None)

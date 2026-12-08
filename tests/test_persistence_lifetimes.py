@@ -139,3 +139,27 @@ def test_the_told_rows_of_template_cautions_state_their_growth_and_what_removes_
     cell = dict(ROWS)["state/capability_evidence.json"]
     assert f"`{TOLD}`" in cell and "`template:` rows grow by one per route and served model told" in cell
     assert "never pruned" in cell and "go only with this file" in cell
+
+
+def test_the_authors_frames_name_their_lifetimes():
+    """The frozen frames are a task record (digest-named, write-once, with the task's artifacts); their project copies
+    in a review checkout are the review view's disposable plane, released through the view's own retirer."""
+    rows = {row[0]: row[1] for row in inventory_rows(DOC.read_text(encoding="utf-8"), whole=True)}
+    [store] = [cell for path, cell in rows.items() if "source_handles/review_frames/frame-<sha256>.<ext>" in path]
+    assert lifetime(store) == ("record", None)
+    [view] = [(path, cell) for path, cell in rows.items() if ".review-drive/<task>/frames/<sha256>.<ext>" in path]
+    assert lifetime(view[1]) == ("disposable", "ouroboros.review_evidence.release_commit_review_session_view")
+    assert "review_frames.release_frames_session_view" in view[1]
+    assert resolves("ouroboros.review_frames.release_frames_session_view")
+    # The other places an attached frame's bytes are kept, each under its own row's lifetime, and what does not go.
+    assert "state/review_checkouts/views/<digest>/<task>/frames/<sha256>.<ext>" in view[0]
+    assert "`observability/{calls,blobs,salvaged}/**` row" in store and "one blob per distinct message" in store
+    assert [path for path in rows if path.startswith("`observability/{calls,blobs,salvaged}/**`")], "the row it names"
+    assert "never removes it" in store and "ouroboros-external-review-*" in store  # the script's default drive
+    assert "review_frames.release_recorded_frames" in view[1] and resolves("ouroboros.review_frames.release_recorded_frames")
+    assert "in a project read in place nothing else removes it" in view[1]
+    # A read by reference that returns before the collection leaves the copy; a lost frozen frame is left out of a
+    # continued seat's restored checkout (the store row's effect of loss), never that continuation's refusal.
+    assert "`review_collection.settled_read`" in view[1] and resolves("ouroboros.tools.review_collection.settled_read")
+    [whole] = [line for line in DOC.read_text(encoding="utf-8").splitlines() if "source_handles/review_frames/frame-" in line[:120]]
+    assert "put back without that frame and the seat continues" in whole and resolves("ouroboros.tools.review_subject.released_subject")

@@ -12,9 +12,9 @@ These tests pin the startup REORDERING and the single wizard host:
   neither may the readiness probe;
 * neither onboarding surface hands a stored credential back out;
 * the desktop host has NO save path of its own: completion is the single atomic
-  `POST /api/onboarding/complete` on every host, and that endpoint authors the
-  fresh-install `OUROBOROS_SAFETY_MODE=light` while the generic save path still
-  cannot lower safety;
+  `POST /api/onboarding/complete` on every host, whose first write saves the
+  fresh-install `OUROBOROS_SAFETY_MODE=light` as any creating write does, while an
+  ordinary save still cannot lower safety;
 * closing the setup window without saving stays non-fatal;
 * both setup entries follow the core they reach: an older core keeps setup in
   its main window, Help reloads only with consent, and two missing pages give a
@@ -864,12 +864,12 @@ def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_
     """D-8 closed: the desktop host has NO save path of its own.
 
     The one deliberately preserved exception was authoring the fresh-install
-    `light` safety coverage. `POST /api/onboarding/complete` now authors it on
-    its own server-side freshness proof (see
+    `light` safety coverage. A fresh install now reads `light` without any writer,
+    and the write that creates the file saves it (see
     `test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install`
     in tests/test_onboarding_complete_endpoint.py), so the exception is gone and
-    the full->light ratchet is the ONLY rule an ordinary save sees — before and
-    after a settings file exists."""
+    the lowering ratchet is the ONLY rule an ordinary save sees: below `light`
+    before a settings file exists, below `full` once a file omits the level."""
     from ouroboros import config as cfg
     from ouroboros import launcher_onboarding
 
@@ -877,9 +877,9 @@ def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_
     monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
     monkeypatch.delenv("OUROBOROS_SAFETY_MODE", raising=False)
 
-    # Generic (non-owner) save of that lowering: refused on a fresh install.
+    # Generic (non-owner) save of a lowering: refused on a fresh install.
     with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
-        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10})
+        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10})
     assert not (tmp_path / "settings.json").exists()
 
     seen = {}
@@ -901,10 +901,10 @@ def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_
     # bytes on disk (if any) came from the endpoint the page posted to.
     assert not (tmp_path / "settings.json").exists()
 
-    # With a settings file present, the ratchet still refuses the same lowering.
+    # With a settings file present that omits the level, `light` is a lowering too.
     (tmp_path / "settings.json").write_text(json.dumps({"TOTAL_BUDGET": 10}), encoding="utf-8")
     with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
-        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10})
+        cfg.save_settings({"OUROBOROS_SAFETY_MODE": "light", "TOTAL_BUDGET": 10})
 
 
 def test_the_launcher_never_authors_settings_during_first_run(monkeypatch, tmp_path):

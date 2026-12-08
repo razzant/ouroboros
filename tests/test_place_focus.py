@@ -979,6 +979,45 @@ def test_focus_frame_folds_the_allowance_to_counts_behind_an_exact_reader(focus,
     assert task["metadata"]["focus_allowance"]["roots"] == allowance["roots"]
 
 
+def _allowance_row(focus, allowance):
+    """The FOCUS frame's allowance line for a focus admitted with this allowance window."""
+    from ouroboros.presence_context import frame_focus_content
+    root, _place, admission, event = focus
+    task = _build_task(replace(admission, allowance=allowance), event, drive_root=root, staged_files=())
+    return next(line for line in frame_focus_content(task, "hello").splitlines()
+                if line.startswith("- allowance (last 24 h): "))
+
+
+def test_focus_allowance_line_says_the_known_spend_is_a_floor_beside_unpriced_calls(focus):
+    """Calls recorded without a price (the window's ``unknown_unmetered``) make the known spend a floor: the line says
+    "at least" and their count where the bare number stood (BIBLE P8: unknown cost is shown as unknown), and the other
+    counts stay. A window without one keeps the line byte for byte."""
+    window = {"status": "available", "limit_usd": 300.0, "settled_usd": 0.0, "remaining_usd": 300.0,
+              "resets_at": "2026-12-08T10:00:00+00:00"}
+    quiet = ('- allowance (last 24 h): {"status": "available", "limit_usd": 300.0, "settled_usd": 0.0, '
+             '"remaining_usd": 300.0, "resets_at": "2026-12-08T10:00:00+00:00"}')
+    assert _allowance_row(focus, window) == _allowance_row(focus, {**window, "unknown_unmetered": 0}) == quiet
+    assert _allowance_row(focus, {**window, "unknown_unmetered": 2400}) == quiet.replace(
+        '"settled_usd": 0.0', '"settled_usd": "at least $0.00 (2400 unmetered calls)"')
+
+
+def test_focus_allowance_line_and_the_own_wake_word_unpriced_calls_alike(focus):
+    """One wording, so the two cannot drift: a place focus's allowance line says the known spend and the calls without a
+    price exactly as the own wake's spend by cause says them (``consciousness_view.known_spend_text``)."""
+    from pathlib import Path
+    from ouroboros.consciousness_view import cause_views, known_spend_text
+    from ouroboros.consciousness_wake import render_wake_message
+    window = {"status": "available", "limit_usd": 20.0, "settled_usd": 2.5, "remaining_usd": 17.5,
+              "unknown_unmetered": 7}
+    said = json.loads(_allowance_row(focus, window).split(": ", 1)[1])["settled_usd"]
+    wake = render_wake_message(Path(__file__).resolve().parents[1], drive_root=focus[0], reason="heartbeat",
+                               last_wake_at=0, now=0, level="act", disabled_tools=[], spent_usd=2.5, daily_usd=20.0,
+                               running=0, max_tasks=2, interval=900, events="nothing new", spent_is_floor=True,
+                               spend_by_cause=cause_views([{"cause": "own", "usd": 2.5, "unmetered_calls": 7}], []))
+    words = known_spend_text(2.5, 7)
+    assert said == words and f"own thoughts: {words}" in wake
+
+
 def _publish_bridge_tools(monkeypatch, *declarations, plugin_api=None):
     """The focus's own connector ``bridge`` with these declared tools, in its registration order, as the dispatcher's
     published registry holds them (``plugin_api``: its manifest's declared minimum); their surface names."""

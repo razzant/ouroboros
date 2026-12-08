@@ -730,7 +730,13 @@ def test_openrouter_ultrafast_retries_only_a_clean_refusal_at_standard(transport
     assert [p["service_tier"] for p in sent] == ["ultrafast", "default"]
     first_payload, second_payload = sent
     assert first_payload["max_tokens"] == 123
-    assert second_payload == {**first_payload, "service_tier": "default"}
+    first_extra = dict(first_payload.get("extra_body") or {})
+    second_extra = dict(second_payload.get("extra_body") or {})
+    assert first_extra.get("session_id") and second_extra.get("session_id")
+    assert second_extra["session_id"] != first_extra["session_id"]  # P2: Standard retry re-partitions sticky session_id
+    assert {**second_payload, "extra_body": {**second_extra, "session_id": first_extra["session_id"]}} == {
+        **first_payload, "service_tier": "default",
+    }
     first, second = ledger_rows(root)
     assert (first["state"], first["settle_reason"]) == ("settled", "processing_not_started")
     if evidence in {"sdk_zero", "returned_zero"}:

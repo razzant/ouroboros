@@ -9,7 +9,11 @@ import { setup } from './dashboard_dom_fixture.js';
 const now = Date.parse('2027-01-15T12:00:00Z');
 const facts = { enabled: true, status: 'due', next_wake_at: '2027-01-15T11:50:00Z', appointment_at: '2027-01-15T11:30:00Z' };
 
-for (const [zone, past, future] of [['UTC', '11:30', '13:00'], ['Europe/Moscow', '14:30', '16:00']]) {
+// A wall clock in the device locale's digits (`14:30` in English).
+const clock = (hours, minutes) => new Date(Date.UTC(2027, 0, 15, hours, minutes))
+    .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
+
+for (const [zone, past, future] of [['UTC', clock(11, 30), clock(13, 0)], ['Europe/Moscow', clock(14, 30), clock(16, 0)]]) {
     test(`deadline words use the appointment and the viewer's clock in ${zone}`, (t) => {
         const prior = process.env.TZ;
         process.env.TZ = zone;
@@ -40,12 +44,12 @@ for (const [zone, past, future] of [['UTC', '11:30', '13:00'], ['Europe/Moscow',
         const appointmentAt = new Date(localMidnight - 120000).toISOString();
         const previousDay = new Date(appointmentAt).toLocaleDateString([], { month: 'short', day: 'numeric' });
         assert.equal(deadlineWords({ ...snapshot, appointmentAt, nextWakeAt: appointmentAt }, localMidnight),
-            `since ${previousDay} 23:59`);
+            `since ${previousDay} ${clock(23, 59)}`);
         const tomorrow = new Date(localMidnight + 86400000).toISOString();
         const nextDay = new Date(tomorrow).toLocaleDateString([], { month: 'short', day: 'numeric' });
-        assert.equal(deadlineWords({ ...snapshot, nextWakeAt: tomorrow }, localMidnight), `${nextDay} 00:01`);
+        assert.equal(deadlineWords({ ...snapshot, nextWakeAt: tomorrow }, localMidnight), `${nextDay} ${clock(0, 1)}`);
         assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', allowanceResetsAt: tomorrow, nextWakeAt: tomorrow },
-            localMidnight), `${nextDay} 00:01`);
+            localMidnight), `${nextDay} ${clock(0, 1)}`);
     });
 }
 
@@ -94,7 +98,11 @@ test('Activity refresh keeps the host sentence as its only clock and names own t
         const said = override.detail.replace(/\.$/, '');  // inside the row's «·» list, without its closing period
         assert.equal(text.split(said).length - 1, 1);
         assert.equal(text.includes(override.detail), false, 'the row\'s list carries the sentence without its period');
-        assert.doesNotMatch(text.replace(said, ''), /\d\d:\d\d|[Dd]ue|since|[Nn]ext wake/);
+        const rest = text.replace(said, '');
+        // A clock in any script's digits (`١٤:٣٠` in Arabic), and none of the device's clocks for the facts' moments
+        // (11:30, 11:50 and 13:00 UTC read 14:30, 14:50 and 16:00 in Moscow).
+        assert.doesNotMatch(rest, /\p{Nd}{2}:\p{Nd}{2}|[Dd]ue|since|[Nn]ext wake/u);
+        for (const local of [clock(14, 30), clock(14, 50), clock(16, 0)]) assert.equal(rest.includes(local), false, local);
         assert.match(text, /own tasks 1\/2/);
     }
 });

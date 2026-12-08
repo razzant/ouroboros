@@ -202,6 +202,6 @@ def test_nano_standing_set_is_resident_where_permitted_and_within_its_budget(tmp
         names = set(_names(initial_tool_schemas(child, "nano")))
         permitted = set(_names(child.schemas()))
         assert names == NANO_RESIDENT_SCHEMA_NAMES & permitted and "finish_task" in names
-    # Low and Max share the exact same 46-tool standing seed.
+    # Low and Max share the exact same 51-tool standing seed.
     assert _names(initial_tool_schemas(registry, "max")) == _names(initial_tool_schemas(registry, "low"))
-    assert len(initial_tool_schemas(registry, "max")) == 46
+    assert len(initial_tool_schemas(registry, "max")) == 51

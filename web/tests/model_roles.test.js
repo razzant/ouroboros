@@ -1099,12 +1099,14 @@ test('the role page hides redundant Standard processing without hiding a reset o
         assert.equal(page.editor.entry().processing, '');
         assert.equal(page.field().hidden, true);
     }
-    page.editor.load({ ...settings, OUROBOROS_PROCESSING_PREFERENCE: 'fast' }, contract);
-    assert.equal(page.field().hidden, false, 'inherited Fast remains visible and overridable');
-    assert.match(page.host.querySelector('[data-processing-summary]').textContent, /Fast/);
-    assert.ok(page.options().some(([tier]) => tier === 'standard'));
-    await page.tier('standard');
-    assert.equal(page.editor.entry().processing, 'standard');
+    // An empty following role inheriting Main's Fast keeps the field visible and overridable.
+    const lightPage = await rolePage(t, 'light', { ...settings, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'fast' } });
+    lightPage.editor.adoptCatalog({ items: [{ id: 'example', value: settings.OUROBOROS_MODEL, processing_transport: ['standard'] }] });
+    assert.equal(lightPage.field().hidden, false, 'inherited Fast remains visible and overridable');
+    assert.match(lightPage.host.querySelector('[data-processing-summary]').textContent, /Fast/);
+    assert.ok(lightPage.options().some(([tier]) => tier === 'standard'));
+    await lightPage.tier('standard');
+    assert.equal(lightPage.editor.entry().processing, 'standard');
 });
 
 test('a Standard-only endpoint list does not erase the OpenRouter workspace override', async (t) => {
@@ -1115,13 +1117,17 @@ test('a Standard-only endpoint list does not erase the OpenRouter workspace over
     assert.equal(page.field().hidden, false);
     assert.match(page.note(), /OpenRouter may apply a workspace default/);
     assert.deepEqual(page.options().map(([tier]) => tier), ['', 'standard']);
-    page.editor.load({ ...settings, OUROBOROS_PROCESSING_PREFERENCE: 'standard' }, contract);
-    assert.equal(page.field().hidden, true, 'inheriting explicit Standard already requests the same mode');
+    // An empty follower inheriting Main's explicit Standard already requests Standard, so redundant Standard hides.
+    const lightPage = await rolePage(t, 'light', { ...settings, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'standard' } },
+        { detail: () => ({ state: 'ok', complete: true, modes: new Set(['standard']), endpoints: [] }) });
+    lightPage.editor.adoptCatalog({ items: [{ id: settings.OUROBOROS_MODEL, value: settings.OUROBOROS_MODEL, provider_id: 'openrouter',
+        processing_transport: ['standard', 'fast', 'economy', 'ultrafast'] }] });
+    assert.equal(lightPage.field().hidden, true, 'inheriting explicit Standard already requests the same mode');
 });
 
 test('a role\'s page offers the tiers its own route lists for its own account; another account of the same model is another word', async (t) => {
     const page = await rolePage(t, 'main', MAIN_ON_CODEX);
-    assert.deepEqual(page.options(), [['', 'Use global setting'], ['standard', 'Standard'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast · not confirmed']],
+    assert.deepEqual(page.options(), [['', 'Route default'], ['standard', 'Standard'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast · not confirmed']],
         'pinned to the account that does not list Ultrafast: never confirmed on the other account\'s word (its transport carries it, so Main may try it); Flex is beyond the transport');
     assert.equal(page.note(), '', 'the ordinary service needs no note');
     assert.deepEqual(page.seen.endpoints, ['claudexor::codex=gpt-6-astra'], 'the page\'s own model is asked for once, however often it repaints');
@@ -1864,4 +1870,67 @@ test('a window being typed when the source it follows moves keeps its text, and 
     assert.deepEqual([field.value, row.context, row.typedFor], ['1000', '65536', 'remote:studio:codex'], 'that edit stays its source\'s too');
     assert.equal(move('remote:studio:codex'), 1);
     assert.deepEqual([field.value, row.context, row.typedFor], ['1000', '1000', undefined], 'back there it is the row\'s own again');
+});
+
+test('roleSummaryWords shows Main manual window on All-models-local and hides it on cloud-Main local-Light break', async () => {
+    const { roleSummaryWords, modelRoleRows, roleBreaksFollow } = await import('../modules/model_role_values.js');
+    const { routeWords, windowWords } = await import('../modules/chat_model_routes.js');
+    const { tierNamed, tierWord } = await import('../modules/processing_choice.js');
+    const slots = {
+        main: { slot: 'main', settingKey: 'OUROBOROS_MODEL', settingsToggleId: 'use-local-main' },
+        light: { slot: 'light', settingKey: 'OUROBOROS_MODEL_LIGHT', settingsToggleId: 'use-local-light' },
+        safety: { slot: 'safety', settingKey: 'OUROBOROS_MODEL_SAFETY' },
+    };
+    const allLocal = {
+        OUROBOROS_MODEL: 'qwen', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_SAFETY: '',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 131072 }),
+    };
+    const localFn = (slot) => slot === 'main' || slot === 'light';
+    const pageRows = modelRoleRows(allLocal, Object.values(slots));
+    const route = (slot, follows) => routeWords(allLocal[slots[slot].settingKey], { follows, local: localFn(slot) });
+    const lightWords = roleSummaryWords('light', {
+        settings: allLocal, slots, pageRows, local: localFn, mainLocal: true,
+        route, routeWords, tierNamed, tierWord, windowWords, sources: [], engines: [],
+    });
+    assert.match(lightWords.name, /131K window/, 'same-lane local Light shows inherited Main manual window');
+    // Reverse: cloud Main + local Light breaks follow.
+    const mixed = { ...allLocal, USE_LOCAL_MAIN: 'false' };
+    const mixedRows = modelRoleRows(mixed, Object.values(slots));
+    const lightRow = mixedRows.find((r) => r.slot.slot === 'light');
+    const mainRow = mixedRows.find((r) => r.slot.slot === 'main');
+    assert.equal(roleBreaksFollow(lightRow, mainRow, (s) => s === 'light'), true);
+});
+
+test('local follower subpage does not duplicate window text when both inherited and local windows are present', async (t) => {
+    const page = await readsPage(t, {
+        OUROBOROS_MODEL: 'fixture-local.gguf', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 131072 }),
+    }, {
+        only: false, slots: ['main', 'light'],
+        localSlot: (slot) => slot === 'main' || slot === 'light',
+        answer: (url) => (url.includes('provider_id=local')
+            ? { items: [{ use_local: true, value: 'fixture-local.gguf', max_context_window: 131072 }], read_state: 'ok' }
+            : { items: [], model_sources: [], read_state: 'ok' }),
+    });
+    const statuses = page.host.querySelectorAll('[data-model-role-status]');
+    assert.equal(statuses.length, 2);
+    const lightStatus = statuses[1].textContent;
+    assert.equal((lightStatus.match(/131K window/g) || []).length, 1, `expected single window label, got: ${lightStatus}`);
+    // Reverse: unequal inherited manual window (33K) beside a 131K local catalog window stays visible.
+    const unequal = await readsPage(t, {
+        OUROBOROS_MODEL: 'fixture-local.gguf', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 32768 }),
+    }, {
+        only: false, slots: ['main', 'light'],
+        localSlot: (slot) => slot === 'main' || slot === 'light',
+        answer: (url) => (url.includes('provider_id=local')
+            ? { items: [{ use_local: true, value: 'fixture-local.gguf', max_context_window: 131072 }], read_state: 'ok' }
+            : { items: [], model_sources: [], read_state: 'ok' }),
+    });
+    const unequalStatus = unequal.host.querySelectorAll('[data-model-role-status]')[1].textContent;
+    assert.match(unequalStatus, /33K window/, `unequal inherited window must stay visible, got: ${unequalStatus}`);
 });
