@@ -59,6 +59,15 @@ class InputSelectionError(ValueError):
         self.code, self.detail, self.results = code, detail, list(results or [])
 
 
+class InputUnavailable(OSError):
+    """A source its reader may read whose bytes cannot be read now (``read_admission`` answered ``unavailable`` for a
+    reason other than the owner's settled release, a Free still moving or accounting it included): the start refuses
+    typed and may be retried, never a denial that drops it."""
+
+
+_RELEASED = frozenset({"artifact_released"})  # the owner let these bytes go; a Free still pending may yet keep them
+
+
 class ReadonlyInputs(NamedTuple):
     scope_root: str       # the folderless scope ("" when the run keeps its own root)
     instruction: str      # appended to the run's instructions
@@ -292,6 +301,9 @@ def _admit_read(reader: Any, binding: Any, *, prospective_copy: Optional[pathlib
     _, _, refusal = read_admission(reader, binding.root, str(binding.target_path), resolved_binding=binding,
                                   prospective_copy=prospective_copy)
     if refusal is not None:
+        reason = str((getattr(refusal, "meta", None) or {}).get("reason_code") or "")
+        if getattr(refusal, "status", "") == "unavailable" and reason not in _RELEASED:
+            raise InputUnavailable(f"{binding.target_path} is unavailable now ({reason or 'unavailable'})")
         raise PermissionError(getattr(refusal, "text", refusal))
 
 
@@ -454,8 +466,9 @@ def resolve_selection(ctx: Any, entries: List[Dict[str, Any]], receiving: Any = 
                                                                            scheduled=receiving is not None)
             row["root"] = binding.root
             target = binding.target_path
-        except Exception as exc:  # an escape, policy or resolver refusal: all are denials
-            results.append({**row, "status": "denied", "detail": f"{type(exc).__name__}: {exc}"})
+        except Exception as exc:  # an escape, policy or resolver refusal: all are denials; unavailable bytes are not
+            results.append({**row, "status": "unavailable" if isinstance(exc, InputUnavailable) else "denied",
+                            "detail": f"{type(exc).__name__}: {exc}"})
             continue
         try:
             if not target.exists():
@@ -578,12 +591,14 @@ def _retain_selection(ctx, entries, folder, receiving=None):
 
 
 def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any, prepared: Any,
-                 thread_folder: Optional[str] = None, *, configured_order: bool = False):
+                 thread_folder: Optional[str] = None, *, configured_order: bool = False, scope_paths: Any = None):
     """``(inputs, refusal)`` for one new start: the explicit selection, else the default lineage staging.
 
     Only a read-only run (readonly access or an evidence-only investigation) stages inputs; a
     nonempty selection for a writable run refuses typed, while omission and [] never gate it.
     ``thread_folder``: a plan-thread turn's, the folder its engine thread keeps (``prepare_readonly_inputs``).
+    An investigation whose ``scope_paths`` narrow its copy carries only an explicit selection there
+    (``delegate_directory.prepare_directory_execution``), so its instructions then promise no automatic copies.
     Every refusal follows engine discovery and precedes the request row, and says whose it is: the folder its run
     works in (``workspace_unprepared``, ``_folder_step``), else this start's inputs (``inputs_unprepared``)."""
     from ouroboros.delegate_evidence import record_start_blocked
@@ -603,6 +618,8 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
                               "this start can write. Omit input_files, or start it read-only.")
             return NO_INPUTS._replace(selected=[] if asked else None), None
         inputs = prepare_readonly_inputs(ctx, invocation_id, entries, prepared, thread_folder=thread_folder)
+        if authority.investigation and inputs.scope_root and not inputs.selected and _narrowed(scope_paths):
+            inputs = inputs._replace(instruction=SCOPED_OUT)  # the copy's scope leaves the automatic copies out
         bootstrap = getattr(ctx, "_configured_actor_bootstrap", None) or {}
         if configured_order and entries is not None and bootstrap.get("prepared_input_files"):
             note = ("\nThis start's explicit input_files replaces the original schedule-time selection. "
@@ -614,6 +631,18 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
         return refuse("readonly_inputs_unavailable", str(exc), **(
             {"workspace_unprepared": True} if getattr(exc, "workspace_unprepared", False) is True else {}))
     return inputs._replace(selected=inputs.selected if asked else None), None
+
+
+SCOPED_OUT = ("\nREADONLY INPUTS: this start's scope_paths leave out its automatic input copies and their manifest "
+              "(inputs.json), so none of them is in this run's folder.\n")
+
+
+def _narrowed(scope_paths: Any) -> bool:
+    """Whether ``scope_paths`` name part of a copy, not the whole folder (``.``, as the engine reads each path)."""
+    from ouroboros.delegate_directory import engine_scope_path
+
+    return isinstance(scope_paths, (list, tuple)) and bool(scope_paths) and "." not in {
+        engine_scope_path(str(path)) for path in scope_paths}
 
 
 def replayed_lineage(request: Any, invocation_id: str, investigation: bool, selected: Any) -> Optional[str]:
@@ -845,7 +874,6 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     compression in the clone."""
     from ouroboros.artifact_storage import compression_supported, is_compressed
     from ouroboros.artifacts import copy_artifact_file
-    from ouroboros.protected_artifacts import block_reason_for_path
     from ouroboros.record_compression import in_scope
     from ouroboros.tool_access import (
         active_tool_profile,
@@ -854,39 +882,83 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
         decide_tool_access,
         lineage_read_roots,
     )
-    from ouroboros.tools.core_file_tools import _runtime_data_read_check
+    from ouroboros.tool_access_reads import scheduled_origin
 
     reader = receiving_reader(ctx)
     manifest, data = [], canonical_data_root(ctx)
     preserve_compression = compression_supported()
     mode = stat.S_IMODE(root.stat().st_mode) & 0o666  # ROOT is this start's new folder: what a new file gets here
-    runtime_check = _runtime_data_read_check(reader)
-    for label in ("task_drive", "artifact_store"):
-        if not decide_tool_access(profile=active_tool_profile(reader), root=label, operation="read").allow:
-            continue
-        for index, base in enumerate(lineage_read_roots(ctx, label)):
-            try:
-                if not stat.S_ISDIR(base.stat().st_mode):
-                    raise OSError(f"lineage input container is not a directory: {base}")
-            except FileNotFoundError:
+    try:
+        try:  # read once for this crawl (``lineage_read_roots`` asks it again): an unread receipt is no absent origin
+            scheduled_origin(ctx, strict=True)
+        except Exception as exc:
+            raise InputUnavailable(f"the schedule receipt naming this task's origin cannot be read now ({exc}), so "
+                                   "which origin's files belong here is unknown") from exc
+        for label in ("task_drive", "artifact_store"):
+            if not decide_tool_access(profile=active_tool_profile(reader), root=label, operation="read").allow:
                 continue
-            for source in _input_files(base):
-                relative = source.relative_to(base)
-                if source.is_symlink():
+            for index, base in enumerate(lineage_read_roots(ctx, label)):
+                try:
+                    if not stat.S_ISDIR(base.stat().st_mode):
+                        raise OSError(f"lineage input container is not a directory: {base}")
+                except FileNotFoundError:
                     continue
-                binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source))
-                if runtime_check(binding.target_path):
-                    continue
-                if block_reason_for_path(reader, binding.target_path, "read_bytes", binding):
-                    continue
-                local = pathlib.Path("inputs") / label / str(index) / relative
-                clone = (not preserve_compression or not in_scope(data, binding.target_path)
-                         or is_compressed(os.lstat(binding.target_path)))
-                measured = copy_artifact_file(binding.target_path, root / local, mode=mode, clone=clone)  # fenced, verified
-                manifest.append({"root": label, "source": str(source), "local": local.as_posix(),
-                                 "source_sha256": measured["sha256"], "source_size": measured["size"],
-                                 "sha256": measured["sha256"], "size": measured["size"]})
+                if label == "artifact_store":
+                    _moved_slots(reader, base)
+                seen = set()
+                for source in _input_files(base):
+                    relative = source.relative_to(base)
+                    seen.add(relative.as_posix())
+                    if source.is_symlink():
+                        continue
+                    binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source))
+                    try:
+                        admit_selected_source(reader, binding)
+                    except PermissionError:  # a denial or the owner's release; unavailable bytes refuse the start
+                        continue
+                    local = pathlib.Path("inputs") / label / str(index) / relative
+                    clone = (not preserve_compression or not in_scope(data, binding.target_path)
+                             or is_compressed(os.lstat(binding.target_path)))
+                    measured = copy_artifact_file(binding.target_path, root / local, mode=mode,
+                                                  clone=clone)  # fenced, verified
+                    manifest.append({"root": label, "source": str(source), "local": local.as_posix(),
+                                     "source_sha256": measured["sha256"], "source_size": measured["size"],
+                                     "sha256": measured["sha256"], "size": measured["size"]})
+                if label == "artifact_store":
+                    _moved_slots(reader, base, seen)  # a Free begun while the crawl ran moved none it missed
+    except InputUnavailable as exc:
+        raise InputUnavailable(f"{exc}. This start copies every lineage file it may read; a nonempty input_files "
+                               "selection replaces that automatic copy with the files it names") from exc
     return manifest
+
+
+def _moved_slots(reader: Any, base: pathlib.Path, seen: Optional[set] = None) -> None:
+    """Before ``base``'s crawl (one task's file store), and again after it with the paths it ``seen``: each address
+    its release record holds with no settled receipt (a Free still moving or accounted uncertain,
+    ``PublicationReleases``) that no entry names now, or that the crawl never met, as ``release`` moves a slot after
+    recording it and before its accounting, takes a present file's admission. A denial or settled release leaves it
+    out; anything else, an unreadable record included, refuses the start (``InputUnavailable``)."""
+    from ouroboros import payload_release_state as release_state
+    from ouroboros.tool_access import build_resolved_resource_binding
+
+    position = release_state._store_position(base)
+    if position is None or position[2]:
+        return
+    try:
+        state = release_state.read_release_state(*position[:2])
+    except Exception as exc:  # as ``require_file_available`` reads it: any failure is ``artifact_unavailable``
+        raise InputUnavailable(f"{base}'s release record cannot be read now ({exc})") from exc
+    for rel in sorted({*state.pending, *state.uncertain} - set(state.released)):
+        parts, path = rel.split("/"), base / rel
+        if (CONTAINER in parts or (os.path.lexists(path) if seen is None else rel in seen)
+                or any(base.joinpath(*parts[:depth]).is_symlink() for depth in range(1, len(parts)))):
+            continue  # what the crawl reads or skips anyway
+        try:
+            admit_selected_source(reader, build_resolved_resource_binding(reader, root="artifact_store",
+                                                                          operation="read", path=str(path)))
+        except PermissionError:
+            continue
+        raise InputUnavailable(f"{path} is addressed by a Free not settled, and no entry the crawl met holds it")
 
 
 def _input_files(base):

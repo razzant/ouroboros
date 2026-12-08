@@ -77,7 +77,7 @@ def seat_scratch_released(data_root: Any, key: str) -> bool:
 
 def seat_capture_owed(data_root: Any, row: Any) -> bool:
     """Whether the seat copy a custody ``row`` ran in (``execution_root``) still waits for its capture receipt: until
-    one stands, a remote run's host copy keeps what that capture brings home (``remote_workspace.copy_hold``). A run in
+    one stands, a remote run's host copy keeps what that capture brings home (``remote_retirement.copy_hold``). A run in
     no seat copy owes nothing here; an unreadable marker or receipt is owed (a host copy goes only on a receipt)."""
     root = str(getattr(row, "execution_root", "") or "")
     try:

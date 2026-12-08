@@ -19,6 +19,7 @@ from ouroboros.artifact_storage import clone_file, is_atomic_temp, temporary_sib
 from ouroboros.utils import atomic_write_json, file_identity, read_json_dict, update_json_locked, write_bytes_atomic
 from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SCRATCH_MANIFEST_NAME, task_artifacts_dir
 from ouroboros.outcome_receipt_store import is_verification_receipts_path
+from ouroboros.platform_file_rename import publish_exclusive
 from ouroboros.task_custody import fence_publication
 from ouroboros.task_results import validate_task_id
 
@@ -686,13 +687,11 @@ def artifact_store_path_block_reason(
     *,
     base_path: pathlib.Path | None = None,
 ) -> str:
-    """Return a block reason for task-artifact control/provenance paths."""
+    """Return a block reason for task-artifact control/provenance paths; a returned file keeps its bytes in any mode."""
 
     from ouroboros.config import get_runtime_mode
+    from ouroboros.delegate_folder_results import returned_file_block
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-
-    if mode_has_unrestricted_agency(get_runtime_mode()):
-        return ""
 
     try:
         candidate = pathlib.Path(path)
@@ -706,7 +705,10 @@ def artifact_store_path_block_reason(
         parts = candidate.parts
     except TypeError:
         parts = (str(path),)
-    from ouroboros.headless import SCRATCH_MANIFEST_NAME
+    if base_path is not None and len(parts) == 1 and (held := returned_file_block(pathlib.Path(base_path), parts[0])):
+        return held
+    if mode_has_unrestricted_agency(get_runtime_mode()):
+        return ""
 
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}
            for part in parts):
@@ -1165,18 +1167,6 @@ def record_task_scratch(ctx: Any, fingerprints: Dict[str, str]) -> None:
             log.debug("record_task_scratch failed for root=%s", root, exc_info=True)
 
 
-def read_task_scratch_fingerprints(drive_root: Union[pathlib.Path, str], task_id: str) -> Dict[str, str]:
-    """Return the recorded ephemeral-scratch fingerprints {abs_path: sha256} for a task (empty when
-    none). Patch capture excludes an untracked file only when its CURRENT sha matches the value here."""
-    try:
-        artifact_dir = task_artifact_dir_path(pathlib.Path(drive_root), validate_task_id(task_id), create=False)
-        data = read_json_dict(artifact_dir / SCRATCH_MANIFEST_NAME) or {}
-    except Exception:  # noqa: BLE001
-        return {}
-    vals = data.get("scratch")
-    return {str(k): str(v) for k, v in vals.items()} if isinstance(vals, dict) else {}
-
-
 class ArtifactIdentityError(OSError):
     """Stable captured identity mismatch after a complete, unchanged file read."""
     def __init__(self, message: str, *, source_path: Any, source_stamp: tuple):
@@ -1230,14 +1220,16 @@ def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -
 
 
 def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any = None, clone: bool = True,
-                       mode: Optional[int] = None) -> Dict[str, Any]:
+                       mode: Optional[int] = None, exclusive: bool = False) -> Dict[str, Any]:
     """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
     ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
     (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
     in bounded chunks. ``clone=False`` always streams (a file a later compression must find unshared). An
     int ``mode`` stands in for ``shutil.copystat``: these permission bits and the copy's own times, never the
     source's; a clone keeps only harmless flags and extended attributes (compression included), as
-    ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned."""
+    ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
+    ``destination`` only while no entry has it (``FileExistsError`` otherwise: ``publish_exclusive``). A volume with
+    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one."""
     source_path, destination = (pathlib.Path(source) if isinstance(source, (str, os.PathLike)) else None), pathlib.Path(destination)
     if source_path is not None and not destination.is_symlink() and source_path.resolve(strict=False) == destination.resolve(strict=False):
         return stream_artifact_file(source, expected=expected)
@@ -1262,7 +1254,8 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
             os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
         elif source_path is not None:
             shutil.copystat(source_path, temporary)
-        temporary.replace(destination)
+        if not exclusive or publish_exclusive(temporary, destination):
+            temporary.replace(destination)
         return measured
     finally:
         temporary.unlink(missing_ok=True)
@@ -1475,10 +1468,17 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
         require_file_available(dest, anchor=drive_root, identity=source_identity)
     if reused_existing_source and dest.resolve(strict=False) != source.resolve(strict=False):  # user files and process outputs alike
         _archive_previous_artifact_version(drive_root, task_id, dest, source)
-    if immutable and dest.exists() and not dest.is_symlink() and (not source.exists() or not dest.samefile(source)):
+    present, linked = immutable and dest.exists(), dest.is_symlink()  # one look decides: an alias seen here (any link,
+    alias = linked or present and source.exists() and dest.samefile(source)  # a hard link of the source) is replaced
+    if present and not alias:
         measured = stream_artifact_file(dest, expected=source_identity)
-    elif dest.is_symlink() or dest.resolve(strict=False) != source.resolve(strict=False):
-        measured = copy_artifact_file(source, dest, expected=source_identity)
+    elif linked or dest.resolve(strict=False) != source.resolve(strict=False):
+        try:  # else an immutable name is taken in one atomic decision, only while no entry has it: one there first keeps it
+            measured = copy_artifact_file(source, dest, expected=source_identity, exclusive=immutable and not alias)
+        except FileExistsError:  # that winner stands only as these very bytes of its own, never replaced (nor an alias adopted)
+            if dest.is_symlink() or source.exists() and dest.samefile(source):
+                raise
+            measured = stream_artifact_file(dest, expected=source_identity)
     else:
         measured = stream_artifact_file(dest, expected=source_identity)
     own = captured if (captured and pathlib.Path(captured["path"]) == source == dest.resolve(strict=False)
@@ -1566,6 +1566,7 @@ def collect_task_artifact_records(
 
 
 def merge_artifact_records(*groups: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    from ouroboros.delegate_folder_results import RESULT_KIND
     merged: Dict[str, Dict[str, Any]] = {}
     for group in groups:
         for item in group:
@@ -1586,13 +1587,12 @@ def merge_artifact_records(*groups: Iterable[Dict[str, Any]]) -> List[Dict[str, 
                 merged[key].update({field: existing.get(field) for field in ("immutable", "size", "sha256")})
                 if changed:
                     merged[key].update(status=ARTIFACT_STATUS_FAILED, errors=["immutable artifact bytes changed after capture"])
-            if existing.get("kind") and fresh.get("kind") == "task_artifact" and existing.get("kind") != "task_artifact":
-                merged[key]["kind"] = existing["kind"]
+            kept = ("kind", "name") if fresh.get("kind") == "task_artifact" else ()  # a bare listing names no origin
+            if existing.get("kind") == RESULT_KIND:  # a helper returned it: an equal copy registered there changes none
+                kept = ("kind", "name", "source_path")
             for meta_key in ("kind", "source_path", "name"):
-                if existing.get(meta_key) and not fresh.get(meta_key):
+                if existing.get(meta_key) and (meta_key in kept or not fresh.get(meta_key)):
                     merged[key][meta_key] = existing[meta_key]
-            if existing.get("name") and fresh.get("kind") == "task_artifact":
-                merged[key]["name"] = existing["name"]
     return list(merged.values())
 
 

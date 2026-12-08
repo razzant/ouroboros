@@ -788,11 +788,15 @@ def promote_child_task_refs(
             from ouroboros.headless import _copy_child_artifacts_to_parent
             from ouroboros.outcomes import artifact_bundle_from_result
 
-            pending = {str(row.get("path") or "") for row in
+            def source(path: Any) -> str:  # a row's file as its copy-back names it pending: resolved in the child
+                path = pathlib.Path(str(path))  # (a configured data root's spelling may differ from the resolved one)
+                return str((path if path.is_absolute() else child_root / path).resolve(strict=False))
+
+            pending = {source(row["path"]) for row in
                        (child_result.get("child_ref_promotion") or {}).get("pending_refs", [])
-                       if isinstance(row, dict) and row.get("kind") == "task_artifact"}
-            selected = [row for row in artifacts if isinstance(row, dict)
-                        and (not retry_only or initially_deferred or str(row.get("path") or "") in pending)]
+                       if isinstance(row, dict) and row.get("kind") == "task_artifact" and row.get("path")}
+            selected = [row for row in artifacts if isinstance(row, dict) and (
+                not retry_only or initially_deferred or bool(row.get("path")) and source(row["path"]) in pending)]
             if selected:
                 copied = _copy_child_artifacts_to_parent(parent_root, task_id, child_root, selected, promotion=state)
                 iterator = iter(copied)

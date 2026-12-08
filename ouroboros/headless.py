@@ -857,12 +857,12 @@ def _copy_child_artifacts_to_parent(
     child_drive: pathlib.Path, artifacts: List[Dict[str, Any]],
     *, promotion: Dict[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
-    """Copy back at child-store relpaths (nested rows gain ``relpath``). Immutable
-    bytes stay exact; differing mutable copies are versioned first. A failure
-    keeps the original row and a pending reference."""
-    from ouroboros.artifacts import (
-        ArtifactIdentityError, _archive_previous_artifact_version, copy_artifact_file, stream_artifact_file,
-    )
+    """Copy back at child-store relpaths (nested rows gain ``relpath``). Immutable bytes stay exact; differing mutable
+    copies are versioned first; nothing at a helper's returned name or a name taken beside a file is written over
+    (``returned_file_home``, ``free_beside``). A failure keeps the row and a pending reference to the child's file."""
+    from ouroboros.artifacts import (ArtifactIdentityError, _archive_previous_artifact_version, copy_artifact_file,
+                                     stream_artifact_file)
+    from ouroboros.delegate_folder_results import free_beside, returned_file_home
     from ouroboros.outcome_receipt_store import is_verification_receipts_path
     from ouroboros.payload_release_state import read_release_state, released_publication_row
 
@@ -877,8 +877,7 @@ def _copy_child_artifacts_to_parent(
         if not raw_path:
             rebased.append(item)
             continue
-        src = pathlib.Path(raw_path)
-        source = src = (src if src.is_absolute() else child_drive / raw_path).resolve(strict=False)
+        source = src = (child_drive / raw_path).resolve(strict=False)  # an absolute path stands as it is
         if is_verification_receipts_path(child_drive, task_id, src):
             # Receipt union has its own locked writer; never replace its rows.
             continue
@@ -887,6 +886,9 @@ def _copy_child_artifacts_to_parent(
                 parent_dir / (src.relative_to(child_base) if src.is_relative_to(child_base) else src.name))
         canonical_candidate = dest
         try:
+            if dest != src and (home := returned_file_home(parent_dir, dest, src, item, releases)):
+                dest, src = home  # src is dest where that name holds these very bytes: nothing to copy
+                item["name"] = dest.name
             if settled := released_publication_row(releases, src, dest, item):
                 rebased.append(settled)  # keep the canonical name/identity its accepted result already carries
                 continue
@@ -894,17 +896,17 @@ def _copy_child_artifacts_to_parent(
                 try:
                     stream_artifact_file(dest, expected=item)
                     src = dest  # Exact canonical bytes already survive this copy-back.
-                except OSError:
-                    dest = dest.with_name(f"{src.stem}_{sha256(str(src).encode('utf-8')).hexdigest()[:8]}{src.suffix}")
+                except OSError:  # beside it, never over another file there
+                    dest, src = free_beside(dest.with_name(f"{src.stem}_{sha256(str(src).encode('utf-8')).hexdigest()[:8]}{src.suffix}"), src, item)
             if (final_rel := releases.address(dest.resolve(strict=False).relative_to(parent_base).as_posix())) in releases.pending or final_rel in releases.released:
                 raise OSError("payload_release_pending" if final_rel in releases.pending else "released_path_conflict")
             if expected is None and dest != src and dest.is_file() and not dest.is_symlink():
                 _archive_previous_artifact_version(pathlib.Path(parent_drive_root), task_id, dest, src)
-            measured = copy_artifact_file(src, dest, expected=expected)
+            measured = copy_artifact_file(src, dest, expected=expected, exclusive=dest != canonical_candidate)
         except OSError as exc:
             item.update(copy_status="failed", copy_error=f"{type(exc).__name__}: {exc}")
             if promotion is not None:
-                pending = {"path": str(src), "kind": "task_artifact", "reason": item["copy_error"]}
+                pending = {"path": str(source), "kind": "task_artifact", "reason": item["copy_error"]}
                 if expected is not None and isinstance(exc, ArtifactIdentityError):
                     pending.update(failure_kind="immutable_identity_mismatch", source_path=str(source),
                                    destination_path=str(dest), canonical_path=str(canonical_candidate),
@@ -916,8 +918,7 @@ def _copy_child_artifacts_to_parent(
         item.pop("copy_status", None)
         item.pop("copy_error", None)
         item.update(path=str(dest), name=str(item.get("name") or dest.name), **measured)
-        relpath = dest.resolve(strict=False).relative_to(parent_base).as_posix() \
-            if dest.resolve(strict=False).is_relative_to(parent_base) else ""
+        relpath = dest.resolve(strict=False).relative_to(parent_base).as_posix()
         item.update({"relpath": relpath} if "/" in relpath else {})
         rebased.append(item)
     return rebased

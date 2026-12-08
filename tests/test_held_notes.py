@@ -463,7 +463,8 @@ def test_reviewers_councils_safety_and_writers_never_reach_the_held_heads():
              "append_held_changes(": {"ouroboros/held_note_relay.py", "ouroboros/live_context_view.py"},
              "held_note_relay.append_round_changes(": {"ouroboros/loop_round_limits.py"},
              "session_memory_references(": {"ouroboros/subagent_work_order.py"},
-             "session_host_references(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
+             "session_host_references(": {"ouroboros/subagent_work_order.py"},
+             "session_host(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
     for needle, owners in seams.items():
         assert {path for path, text in sources.items() if needle in text} == owners, needle
 
