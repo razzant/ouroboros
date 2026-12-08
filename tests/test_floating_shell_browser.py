@@ -793,7 +793,7 @@ EXIT_DROP = """async ([leave, follow]) => {
 @pytest.mark.parametrize("follow", [False, True], ids=["to-main", "to-another-project"])
 def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown(shell_ui, follow):
     """While a Project room leaves for Main (Close), it is inert but not yet hidden as the panel slides away, and its bar
-    still takes the pointer (so a repeated press at its × stays its own, below): a file released over the bar then is
+    still takes the pointer (its drop strip alone: a leaving bar's controls take no press): a file released over the bar then is
     refused, the drop cancelled so the browser never opens it, and nobody stages it, so no draft is left where nobody can
     reach it. A Project that replaces it in the panel takes the file (the room it replaces is hidden at once). A settled
     Project takes its drop (the case above)."""
@@ -834,8 +834,8 @@ CLICKS = """() => { window.__clicks = []; addEventListener('click', (event) => {
 @pytest.mark.parametrize("width,height,touch", [(390, 844, True), (844, 722, False)], ids=["phone", "docked-844"])
 def test_a_press_at_a_leaving_projects_close_never_reaches_mains_panic(shell_ui, how, width, height, touch):
     """Main's Panic (or another control of its bar) stands under a Project's × once the Project is gone. While the room
-    leaves its bar keeps its presses, so a second press at × as the Project fades, or one press there right after the
-    Project was removed elsewhere, ends on the leaving Close: no command is sent and nothing of Main is pressed. Main's
+    leaves its place takes no press, so a second press at × as the Project fades, or one press there right after the
+    Project was removed elsewhere, reaches nothing: no command is sent and nothing of Main is pressed. Main's
     settled Panic still sends its command, once (the fixture's socket)."""
     page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
     transport = Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"),

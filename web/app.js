@@ -434,6 +434,7 @@ function syncNavigationState() {
     document.querySelectorAll('[data-project-id]').forEach((button) => choose(button, button.dataset.projectId === activeProjectId));
     let exit = Promise.resolve();
     let arrived = Promise.resolve();
+    let leaving = false;  // a closed Project is still on its way out: in every sync until its panel is hidden
     if (projectPanel) {
         if (activeProjectId) {
             panelExits += 1;
@@ -445,6 +446,7 @@ function syncNavigationState() {
             // The panel leaves with its room in it and is hidden once its own motion has run (motion.js): docked it
             // slides home, on a phone or with reduced motion it fades.
             const closing = ++panelExits;
+            leaving = true;
             projectPanel.classList.remove('open');
             projectPanelBackdrop?.classList.remove('open');
             exit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(projectPanel, { property }).done)).then(() => {
@@ -462,6 +464,8 @@ function syncNavigationState() {
     // Project panel's layer, modal only where it covers the room (the phone's card, a finger's docked column, where the
     // sidebar beside it stays live); only the covered room's inert (the whole room restyles) waits for the motion that
     // covers it, the phone's card or the docked panel's arrival. Another Project is a new layer: its room takes the focus.
+    // A leaving Project keeps the room it covered inert until its own exit has ended, in whichever sync runs meanwhile
+    // (each waits for its own `exit`): a press where its × stood reaches nothing of Main (#4814, owner 2026-12-08, 1A).
     const covers = roomCoversMain();
     rooms.rememberSelection(mainChat);  // Main beside a docked panel: WebKit's focus handover can clear its range.
     layers.batch(() => {
@@ -476,7 +480,7 @@ function syncNavigationState() {
                 const jump = layers.returnPage();
                 return jump?.destination === `project:${activeProjectId}` ? jump.onClose(reason) : closeProjectPanel();
             }, focus: focusProjectRoom });
-    }, { inertAfter: isStackLayout() ? settled : covers ? arrived : null });
+    }, { inertAfter: leaving ? Promise.all([settled, exit]) : isStackLayout() ? settled : covers ? arrived : null });
     // The layer's inert release is registered first. A delayed read behind the drawer keeps its notice pending.
     Promise.all([settled, exit]).then(() => {
         if (navState.mobileDrawerOpen) return;
@@ -1079,8 +1083,14 @@ async function acknowledgeProjectAfterPaint(project, instance = null, { forcePai
     return promise;
 }
 
-document.getElementById('project-panel-close')?.addEventListener('click', () => layers.back('control'));
-projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim'));
+// Close and the scrim dismiss the Project's own layer and nothing else: pressed again while it leaves, they do nothing.
+document.getElementById('project-panel-close')?.addEventListener('click', () => layers.back('control', 'project'));
+projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim', 'project'));
+// The scrim is nobody's room: a file dragged over it is refused, and the browser never opens it.
+for (const type of ['dragover', 'drop']) projectPanelBackdrop?.addEventListener(type, (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+});
 
 // The registry's list of every Project (Find a project, Show more: projects_nav.js): one that says it is complete
 // under the profile it names takes that profile's saved text of the Projects it omits (chat_preview.js).
