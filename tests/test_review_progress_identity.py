@@ -61,7 +61,7 @@ def test_same_requested_model_keeps_per_task_observed_route_and_profile():
         progress = []
         events = queue.Queue()
         ctx = SimpleNamespace(event_queue=events, emit_progress_fn=progress.append, execution_id=task)
-        request = SimpleNamespace(surface="task_acceptance", task_attempt=1)
+        request = SimpleNamespace(surface="task_acceptance", reporting_surface="task_acceptance", task_attempt=1)
         actor = _actor(usage={"provider": "claudexor", "delegated_route": "cursor",
                               "resolved_model": model, "applied_profile": profile})
         _emit_operation(ctx, task_id=task, request=request, entry=SimpleNamespace(operation_id=task),
@@ -147,7 +147,7 @@ def test_progress_failure_cannot_drop_started_custody_event():
 
     events = queue.Queue()
     _emit_operation(SimpleNamespace(event_queue=events, emit_progress_fn=broken_progress),
-                    task_id="task", request=SimpleNamespace(surface="scope_review"),
+                    task_id="task", request=SimpleNamespace(surface="scope_review", reporting_surface="scope_review"),
                     entry=SimpleNamespace(operation_id="operation"),
                     slot=ReviewSlot("scope", "requested-model"), phase="started")
     assert observed_queue_sizes == [1]
