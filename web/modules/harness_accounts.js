@@ -482,12 +482,12 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
         return { tone: 'warn', text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. Claudexor ${target} is staged and activates after the daemon next restarts.` };
     }
-    // A LOWER pin never activates: planned restarts keep the newer engine, and
-    // after it stops the older one may refuse data the newer one served. The
+    // A LOWER pin never activates: planned restarts keep the newer engine, and after it stops the older one
+    // cannot start on the data it used (the words of ouroboros/engine_pin_policy.py, with the way out). The
     // same facet gate decides whether the line may say what is serving.
     if (runtimeState === 'newer_serving') {
         const pinned = runtime.target_version || '?';
-        const refusal = `After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
+        const refusal = `Once it stops (Quit, Restart Claudexor, Panic or an engine exit), ${pinned} cannot start with the data ${daemon.engine_version || '?'} used until an update to a version that pins ${daemon.engine_version || '?'} or newer.`;
         if (!unread.length) {
             return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving; this Ouroboros version pins older Claudexor ${pinned}. ${refusal}` };
         }

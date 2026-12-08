@@ -1831,7 +1831,8 @@ test('a lower pin under a newer engine is never promised to activate', () => {
     const line = daemonStatusLine(read, {});
     assert.equal(line.tone, 'warn');
     assert.match(line.text, /^Engine 4\.3\.1 keeps serving; this Ouroboros version pins older Claudexor 4\.3\.0\./);
-    assert.match(line.text, /After Quit, Restart Claudexor, Panic or an engine exit, 4\.3\.0 may refuse data a newer engine served\./);
+    // The consequence and the way out in the words Restore's dialog and the mind read (engine_pin_policy.py).
+    assert.match(line.text, /Once it stops \(Quit, Restart Claudexor, Panic or an engine exit\), 4\.3\.0 cannot start with the data 4\.3\.1 used until an update to a version that pins 4\.3\.1 or newer\./);
     assert.ok(!/activate|staged|ready/.test(line.text), line.text);
     // A facet gap: the serving claim yields to the facets; the pin fact stays.
     const gap = daemonStatusLine({ ...read, reads: { catalog: 'ok', accounts: 'failed', quota: 'ok' } }, {});
@@ -1859,7 +1860,7 @@ test('the displayed lower-pin banner keeps the warning beside failed facets', as
         try {
             const line = serviceBannerLine(store);
             assert.match(line.text, /pins older Claudexor 4\.3\.0/);
-            assert.match(line.text, /4\.3\.0 may refuse data a newer engine served/);
+            assert.match(line.text, /4\.3\.0 cannot start with the data 4\.3\.1 used/);
             assert.match(line.text, /Last observed engine 4\.3\.1/);
             assert.doesNotMatch(line.text, /keeps serving|activate|Claudexor ready/);
             assert.equal(line.text.match(/pins older Claudexor/g)?.length, 1);
@@ -1894,7 +1895,7 @@ test('a failed request keeps the last observed lower-pin warning without claimin
         assert.match(line.text, /network unavailable/);
         assert.match(line.text, /Last observed engine 4\.3\.1/);
         assert.match(line.text, /pins older Claudexor 4\.3\.0/);
-        assert.match(line.text, /may refuse data a newer engine served/);
+        assert.match(line.text, /cannot start with the data 4\.3\.1 used until an update/);
         assert.doesNotMatch(line.text, /keeps serving|activate|Claudexor ready/);
         assert.equal(line.tone, 'error');
     } finally { store.dispose(); }

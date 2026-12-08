@@ -750,6 +750,26 @@ def _route_health_line(root: pathlib.Path, today: Any) -> str:
         return ""
 
 
+def _engine_pin_line() -> str:
+    """This computer's engine off this version's pin, in the words Restore's dialog used (``engine_pin_policy``), with
+    whether Main goes silent with it, from what this process already holds (no engine call): a newer version than the
+    pin that this process last proved serving by handshake (the owned engine's ``engine_version``); "" otherwise or
+    unreadable."""
+    from ouroboros import engine_pin_policy as policy
+    from ouroboros.claudexor_daemon import get_owned_daemon
+    from ouroboros.claudexor_runtime import get_runtime_manager
+
+    try:
+        pin, daemon = get_runtime_manager().pin, get_owned_daemon(create=False)
+        serving = daemon.engine_version if daemon is not None and pin is not None else ""
+        said = policy.engine_pin_lines(policy.engine_pin_transition(pin, (serving, "") if serving else None),
+                                       main=policy.main_on_owned_engine(), subject="This version")
+        return " ".join(said) + f" ({serving}: as this process last proved it by handshake)" if said else ""
+    except Exception:
+        log.debug("engine pin fact unreadable for the body fact", exc_info=True)
+        return ""
+
+
 def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
     """CPython and SQLite as this process runs them with each present store's journal as its header
     says (read once per process: a boot or a handoff is the only writer of that choice), and the WAL
@@ -815,6 +835,8 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
     the engine's per-route failure shares (the newest ``claudexor_route_health`` row, kept
     in its own file, which the custody sweep replaces only when they change: failed/runs and the top
     cause per route, most failed first, or a window without runs; no row, no key),
+    the engine off this version's pin (``_engine_pin_line``: a newer engine kept serving, in Restore's words; no
+    engine call; otherwise no key),
     the runtime (CPython, SQLite, journal per store, the WAL gate while a store runs a
     rollback journal), the retained update's before/after, the boot row, and a note that names the
     journal's reader. ``observed_at`` is the fact's own instant (the clocks' day); it is written only
@@ -862,6 +884,8 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
         routes = _route_health_line(root, observed_at)
         if routes:
             fact["route_health"] = routes
+        if engine := _engine_pin_line():
+            fact["engine_pin"] = engine
         fact["runtime"], gate = _runtime_facts(root)
         if gate:
             fact["wal_gate"] = gate
@@ -926,7 +950,7 @@ def vitals_line(fact: Optional[Dict[str, Any]]) -> str:
         return ""
     parts = [f"body as of {fact['observed_at']}" if fact.get("observed_at") else "body"]
     for key in ("owner_turns", "owner_turns_note", _STALLS_KEY, "busy_minute", "engine_pool", "vendor_programs", "conversation_carriers",
-                "inline_executors", "route_health", "runtime", "wal_gate", "last_update", "boot"):
+                "inline_executors", "route_health", "engine_pin", "runtime", "wal_gate", "last_update", "boot"):
         value = fact.get(key)
         if isinstance(value, list) and value:
             parts.append(f"{key.replace('_', ' ')} " + " | ".join(str(item) for item in value))

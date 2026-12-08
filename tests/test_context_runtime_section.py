@@ -954,6 +954,39 @@ class TestVitalsFact:
         if "wal_gate" in vitals:
             assert vitals["wal_gate"] == context_runtime_facts.WAL_GATE and "reinstall" not in vitals["wal_gate"]
 
+    def test_the_engine_off_this_versions_pin_reaches_the_mind_without_an_engine_call(self, tmp_path, monkeypatch):
+        """Item 28b: a newer engine kept serving is a runtime fact the mind reads (DESIGN: a host fact goes to its
+        carrier; the mind decides whether and how to tell its owner), from what this process already holds: preparing
+        the turn asks the engine nothing."""
+        from types import SimpleNamespace
+
+        from ouroboros import claudexor_daemon, claudexor_runtime, engine_pin_policy
+        from ouroboros.context_runtime_facts import vitals_line
+        from ouroboros.gateways.claudexor import ClaudexorGateway
+
+        def no_call(*_a, **_k):
+            raise AssertionError("preparing a turn never calls the engine")
+
+        for name in ("read_owned_gateway", "ensure_owned_gateway"):
+            monkeypatch.setattr(claudexor_daemon, name, no_call)
+        monkeypatch.setattr(claudexor_daemon.OwnedClaudexorDaemon, "_classify_liveness", no_call)
+        monkeypatch.setattr(ClaudexorGateway, "handshake", no_call)
+        pin = SimpleNamespace(version="6.6.3", build_sha="c" * 40)
+        monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(pin=pin))
+        monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: False)
+        proven = SimpleNamespace(engine_version="6.6.4")  # what this process's last successful handshake proved
+        monkeypatch.setattr(claudexor_daemon, "get_owned_daemon", lambda create=True: proven)
+        env = self._env(tmp_path, monkeypatch)
+        vitals = self._runtime(env)[1]["vitals"]
+        line = vitals["engine_pin"]
+        assert line.startswith("Claudexor 6.6.4 is serving now. This version pins the older 6.6.3, so 6.6.4 keeps serving.")
+        assert "an Ouroboros crash does not stop it" in line and "a version that pins 6.6.4 or newer" in line
+        assert "Main runs on another route and keeps answering." in line
+        assert line.endswith("(6.6.4: as this process last proved it by handshake)") and line in vitals_line(vitals)
+        for version in ("6.6.3", "6.6.2", ""):  # the pin itself, an older engine, nothing proven here: no key
+            proven.engine_version = version
+            assert "engine_pin" not in self._runtime(env)[1]["vitals"]
+
     def test_an_unreadable_journal_or_a_failing_source_never_breaks_the_section(self, tmp_path, monkeypatch):
         env = self._env(tmp_path, monkeypatch)
         (tmp_path / "logs").mkdir()

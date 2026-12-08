@@ -474,33 +474,34 @@ def _stop_owned_daemon_for_new_pin() -> None:
     unprovisioned home, an unpublished or unreadable pin and an unreachable, foreign or stopped daemon leave the
     existing handoff untouched: the next generation attaches. A lower release pin keeps the authenticated newer
     daemon on every door: its data root may already require that engine's serving floor. This preserves live
-    availability, not cold-start compatibility after that daemon later exits. Other version or build changes make
-    the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
+    availability, not cold-start compatibility after that daemon later exits: the log says so in Restore's words
+    (``engine_pin_lines``; the pins alone, against this process's pin, when the engine cannot be asked), and no Main
+    message (the mind's runtime facts and Accounts carry it: 07-managed-update-rule). Other version or build changes
+    make the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
     that daemon served end with it, and the next generation's startup sweep and resumed parents close them as absent
     (no invented spend).
     """
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
-    from ouroboros.engine_pin_policy import engine_pin_transition
+    from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.engine_pin_policy import engine_pin_lines, engine_pin_transition
 
     from ouroboros.remote_engines import check_next_generation
     check_next_generation()  # connected computers first, before any engine or tunnel stops, even with no local engine
     if not owned_daemon_provisioned():
         return
+    pin = serving = None
     try:
         pin = _next_generation_pin()
-        if pin is None:
-            return
-        with read_owned_gateway() as gateway:
-            serving = (gateway.engine_version, gateway.engine_build_sha)
+        if pin is not None:
+            with read_owned_gateway() as gateway:
+                serving = (gateway.engine_version, gateway.engine_build_sha)
     except Exception as exc:
         log.info("Planned restart keeps the owned Claudexor daemon: the engine pin comparison is "
                  "unavailable (%s)", exc)
-        return
     transition = engine_pin_transition(pin, serving)
-    if transition["action"] == "keep" and transition["direction"] == "backward":
-        log.warning("Planned restart keeps newer owned Claudexor %s: checkout pin %s would downgrade "
-                    "its data root; cold start still requires a compatible pin", serving[0], pin.version)
-        return
+    if said := engine_pin_lines(transition, current_pin=get_runtime_manager().pin if pin and not serving else None,
+                                subject="The next generation"):
+        log.warning("Planned restart: %s", " ".join(said))
     if transition["action"] != "replace":
         return
     log.warning("Planned restart stops the owned Claudexor daemon: engine %s (%s) is serving while the "

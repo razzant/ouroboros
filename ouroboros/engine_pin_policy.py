@@ -1,5 +1,5 @@
 """The pure engine-pin rule and its sentence, shared by Apply disclosure, the Restart Claudexor preview, every restart
-teardown, Restore's dialog and ``vcs_rollback``.
+teardown, Restore's dialog, ``vcs_rollback`` and the mind's runtime facts.
 
 One rule for every restart door, the owner's Restart included (owner 3A, 2026-11-06): a forward
 pin replaces the serving engine, a lower pin keeps the newer live one, an unknown comparison
@@ -8,8 +8,8 @@ engine's own restart is the Accounts action (``claudexor_restart``).
 
 Keeping the newer engine does not make its forward-only data readable by the lower pin on a later cold start
 (docs/PERSISTENCE.md). Going back to such a pin stays the owner's choice, said loudly and concretely and never
-refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move.
-``main_on_owned_engine`` is the one reader of live settings here: whether Main loses its voice with this
+refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move and to the mind after
+it. ``main_on_owned_engine`` is the one reader of live settings here: whether Main loses its voice with this
 computer's engine.
 """
 
