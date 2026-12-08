@@ -691,16 +691,21 @@ def _attempt_request(
     context = _canonical_candidate_bytes({
         key: payload[key] for key in CANDIDATE_CONTEXT_KEYS if key in payload
     })
-    from ouroboros.send_clock import alternating_form, alternating_layout, record_candidate, split_clock_note
+    from ouroboros.send_clock import alternating_form, alternating_layout, joined_tail_layout, record_candidate, split_clock_note
     from ouroboros.vision_routing import note_candidate_images, payload_image_digests
 
     # The same bytes carry the Main clock line; its clock-free twin identifies
     # the candidate across two samples (the forced-final admission predicate),
     # exactly, beside the other turn order a local server may be sent (``local_role_order``).
-    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
+    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target),
+                                              joined=joined_tail_layout(target))
     alternate = alternating_form(clock_free, target) if image_context is None else clock_free
     raw_sha256, layout = hashlib.sha256(raw).hexdigest(), target.get("wire_layout") or {}
     record_candidate(raw_sha256, clock_note)
+    if "pieces" in (layout.get("notice") or {}):  # a size refusal of it retries the one notice first
+        from ouroboros.local_request_pages import note_paged
+
+        note_paged(raw_sha256)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
     measured = _exact_local_measurement(target, payload)
@@ -792,13 +797,14 @@ def _finalized_physical_candidate(
     target: Dict[str, Any], payload: Dict[str, Any], api_surface: str, *, fresh_clock: bool = False,
 ) -> Dict[str, Any]:
     from ouroboros.request_wire_recovery import refresh_wire_clock
-    from ouroboros.send_clock import alternating_layout
+    from ouroboros.send_clock import alternating_layout, joined_tail_layout
 
     # Bind the caller's exact logical input before removing host/socket metadata
     # or sampling a fresh clock; recovery must not guess those transformations.
     physical = _physical_candidate({key: value for key, value in payload.items() if key != "timeout"})
     if fresh_clock:
-        physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target))
+        physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target),
+                                      joined=joined_tail_layout(target))
     physical = bound_reply_allowance(target, physical)
     return priced_for(prepare_wire_payload_for_send(  # the context priced here serves its request too
         {**target, "contract_headers": processing_contract_headers(target, physical)},
@@ -818,7 +824,11 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     then follows the window down to the reserve. A
     payload without a numeric field (the web-search Responses body) is left alone too;
     the field is never created. An exact Nano shortfall is the typed local overflow before
-    any send, carrying this candidate's facts; an estimate never refuses.
+    any send, carrying this candidate's facts; an estimate never refuses. A paged copy
+    (``local_request_pages``) is sized as its one notice (``send_clock.one_notice_form``), so its
+    frames take nothing from the reply: an estimate's slack holds them, and on an exact count, which
+    leaves none, the copy goes only while the whole ceiling fits beside it (else the same typed
+    overflow, on which its sender takes the one notice).
     """
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, LocalContextTooLargeError
     from ouroboros.llm_helper_window import window_reply_candidate, wire_reply_ceiling
@@ -834,14 +844,23 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     limit = response_limit_for_target(target)
     payload = {**payload, field: wire_reply_ceiling(payload[field], limit, target, sealed_provider_routing(payload) or {}, context)}
     context = context or _helper_attempt_context(target, payload)
-    if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
-        return priced_for(payload, context) if helper else payload  # only a context built here is bound
-    nano = context.rendered_mode == "nano"
-    window, measured = context.capacity_total_tokens, _exact_local_measurement(target, payload)
+    measured = _exact_local_measurement(target, payload)
+    window = context.capacity_total_tokens if context is not None else None
     if target.get("provider") == "local":
         window = target.get("context_window_tokens") if target.get("context_window_confirmed") else window
-    candidate, shortfall, input_tokens, window = window_reply_candidate(
-        payload, field, context, window, measured, helper=helper, nano=nano)
+    if measured and "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}) and (
+            int(measured.get("context_window") or window or 0) - int(measured["input_tokens"]) < payload[field]
+            or _asked_max_room(context) is not None and not pages_fit(target, payload, whole=True)):
+        raise LocalContextTooLargeError("a paged copy's frames would take room the reply or a Max's work has: "
+                                        "its one notice goes")
+    if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
+        return priced_for(payload, context) if helper else payload  # only a context built here is bound
+    from ouroboros.send_clock import one_notice_form
+
+    nano = context.rendered_mode == "nano"
+    sized, shortfall, input_tokens, window = window_reply_candidate(payload if measured else one_notice_form(
+        payload, target), field, context, window, measured, helper=helper, nano=nano)
+    candidate = {**payload, field: sized[field]}
     if shortfall:
         request = _attempt_request(target, priced_for(candidate, context) if helper else candidate)
         error = LocalContextTooLargeError(
@@ -852,6 +871,56 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
             request, input_tokens=input_tokens, context_window_tokens=int(window))
         raise error
     return priced_for(candidate, context) if helper else candidate
+
+
+def pages_fit(target: Dict[str, Any], payload: Dict[str, Any], *, whole: bool = False) -> bool:
+    """Whether ``payload``, a local server's paged copy (``local_request_pages``), passes the check Main's admission makes
+    of a candidate (``main_context_fit_refusal``): the window, less the reply's reserve at its floor and the clock line
+    still to come, holds its input by the same count (an exact one where the candidate has it), with no estimate slack.
+    Above the floor the reply is sized as the one notice's (``bound_reply_allowance``), the frames held by the
+    estimate's slack, so they never turn a send the one notice's copy would make into a refusal; the fit priced the one
+    notice, so no frame is ever paid by memory. ``whole``: the built-in model's copy, whose exact count leaves no slack,
+    is checked with the whole reply ceiling the send would carry (its route's own reply limit applied) instead of the
+    floor, by its calibrated estimate before it is counted, so a copy the frames would cost reply room is not counted
+    twice. A Max I asked back is checked as its send seam checks it (``loop_routes.max_unfit``): the whole reply and
+    the work's room beside it, by an exact count where there is one, so the frames never keep out a Max its one notice
+    would bring back. Without a Main view, a known window or a reply field the paged copy stays."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, NANO_MIN_HEADROOM_TOKENS
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+    from ouroboros.llm_helper_window import wire_reply_ceiling
+    from ouroboros.response_limits import response_limit_for_target
+    from ouroboros.send_clock import pending_line_tokens
+
+    context = current_physical_attempt_context() or _helper_attempt_context(target, payload)
+    field = next((key for key in ("max_completion_tokens", "max_tokens") if type(payload.get(key)) is int), None)
+    window = context.capacity_total_tokens if context is not None else None
+    if target.get("provider") == "local" and target.get("context_window_confirmed"):
+        window = target.get("context_window_tokens") or window
+    if context is None or field is None or not window:
+        return True
+    measured = _exact_local_measurement(target, payload)
+    window = int(measured.get("context_window") or window) if measured else window
+    size = int(measured["input_tokens"]) if measured else math.ceil(
+        bounded_prompt_tokens_for_payload(payload, 0) * float(context.measurement_density or 1.0))
+    work = _asked_max_room(context)
+    floor = wire_reply_ceiling(payload[field], response_limit_for_target(target), target, {}, context) if (
+        whole or work is not None) else min(
+        NANO_MIN_HEADROOM_TOKENS if context.rendered_mode == "nano" else MAIN_REPLY_RESERVE_TOKENS, payload[field])
+    reserve = main_context_response_reserve(SimpleNamespace(  # the admission's own reserve, at the reply's floor
+        physical_context=context, max_completion_tokens=floor, working_reserve_tokens=0,
+        provider=str(target.get("provider") or ""), candidate_measurement_kind="canonical_json_v1"))
+    record = getattr(context, "window_record", None) if not measured else None
+    room = record.input_room(reserve, under_way=work is None) if record is not None else None
+    return (window - reserve if room is None else room) - size - (pending_line_tokens() if work is None else work) >= 0
+
+
+def _asked_max_room(context: Any) -> Optional[int]:
+    """The work's room the send seam keeps beside the whole reply for a Max I asked back (``loop_routes.max_unfit``,
+    named by the call's predicate), None for every other send."""
+    start = getattr(current_physical_attempt_predicate(), "start_room", None)
+    return start() if callable(start) and getattr(context, "rendered_mode", "") == "max" else None
 
 
 def released_local_max_refusal(error: BaseException, prior_id: str | None, observed_ids: set[str]) -> bool:

@@ -611,6 +611,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/local_model_server.py" = "D02"
 "ouroboros/local_reply_grammar.py" = "D02"
 "ouroboros/local_model_autostart.py" = "D02"
+"ouroboros/local_request_pages.py" = "D02"
 "ouroboros/local_role_order.py" = "D02"
 "ouroboros/loop.py" = "D01"
 "ouroboros/loop_budget.py" = "D01"
@@ -1558,6 +1559,7 @@ lazy_only = [
   "D02->D05",
   "D02->D11",
   "D02->D13",
+  "D02->D14",
   "D02->D17",
   "D03->D05",
   "D03->D06",

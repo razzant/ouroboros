@@ -172,9 +172,11 @@ def main_send_scope(policy: Optional[SendClockPolicy],
         canonical.append(bound_host_row(CLOCK_ROW_NAME, note))  # typed host state; the wire copy drops the keys
 
 
-def _tail_note(messages: List[Any], notes: List[str], alternating: bool = False) -> Tuple[Optional[str], List[Any]]:
+def _tail_note(messages: List[Any], notes: List[str], alternating: bool = False,
+               joined: bool = False) -> Tuple[Optional[str], List[Any]]:
     """``(this call's line at the tail or None, a copy of messages without it)``; ``alternating``: the copy a strict
-    template accepts (``_joined_tail_note``)."""
+    template accepts (``_joined_tail_note``); ``joined``: the paged form's last message, whose text the line ends
+    (``_unglued``), else a row of its own."""
     rest = list(messages or [])
     last = rest[-1] if rest and notes else None
     if not isinstance(last, dict) or str(last.get("role") or "") != "user":
@@ -189,7 +191,44 @@ def _tail_note(messages: List[Any], notes: List[str], alternating: bool = False)
             and block.get("type") == "text" and block.get("text") in notes):
         kept = content[:-1]
         return str(block["text"]), (rest[:-1] + [{**last, "content": kept}] if kept else rest[:-1])
+    if joined and (found := _unglued(last, notes)) is not None:
+        return found[0], [*rest[:-1], found[1]]
     return None, rest
+
+
+_TEXT_PARTS = ("text", "input_text")  # a Chat part, a Responses input part
+
+
+def _glued(last: Dict[str, Any], note: str) -> Optional[Dict[str, Any]]:
+    """``last`` with ``note`` after ``TURN_SEPARATOR`` at the end of its text: a string's, or a list's last part when
+    it is text, so the line stands as the next request's projection glues its kept row into the paged form's last
+    message (``local_request_pages``) and a sealed copy carries as one block; None for any other content."""
+    from ouroboros.llm_messages import TURN_SEPARATOR
+
+    content = last.get("content")
+    if isinstance(content, str):
+        return {**last, "content": content + TURN_SEPARATOR + note}
+    part = content[-1] if isinstance(content, list) and content else None
+    if isinstance(part, dict) and part.get("type") in _TEXT_PARTS and isinstance(part.get("text"), str):
+        return {**last, "content": [*content[:-1], {**part, "text": part["text"] + TURN_SEPARATOR + note}]}
+    return None
+
+
+def _unglued(last: Dict[str, Any], notes: List[str]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """``(line, last without it)`` where ``_glued`` put one of this call's lines at the end of ``last``, checked by
+    gluing it back; else None."""
+    from ouroboros.llm_messages import TURN_SEPARATOR
+
+    content = last.get("content")
+    part = content[-1] if isinstance(content, list) and content and isinstance(content[-1], dict) else {}
+    text = content if isinstance(content, str) else part.get("text") if part.get("type") in _TEXT_PARTS else None
+    for note in reversed(notes) if isinstance(text, str) else ():
+        if text.endswith(TURN_SEPARATOR + note):
+            base = text[:-len(TURN_SEPARATOR + note)]
+            row = {**last, "content": base if isinstance(content, str) else [*content[:-1], {**part, "text": base}]}
+            if _glued(row, note) == last:
+                return note, row
+    return None
 
 
 def _joined_tail_note(rest: List[Any], notes: List[str]) -> Tuple[Optional[str], List[Any]]:
@@ -216,6 +255,15 @@ def _joined_tail_note(rest: List[Any], notes: List[str]) -> Tuple[Optional[str],
     return None, rest
 
 
+def joined_tail_layout(target: Any) -> bool:
+    """Whether the per-call ``target``'s copy ends with the paged form's last message (its insertion fact,
+    ``local_request_pages.paged_rows``), whose text this call's line ends (``stamp_clock_note``); never a copy whose
+    turns alternate."""
+    layout = target.get("wire_layout") if isinstance(target, dict) else None
+    notice = layout.get("notice") if isinstance(layout, dict) else None
+    return isinstance(notice, dict) and notice.get("joined_tail") is True and not alternating_layout(target)
+
+
 def alternating_layout(target: Any) -> bool:
     """Whether the per-call ``target``'s copy is the one whose turns alternate (its ``wire_layout`` fact,
     ``llm_messages.alternating_turns``): this call's line then takes its place there (``stamp_clock_note``)."""
@@ -232,30 +280,52 @@ def _rows_key(payload: Any) -> str:
     return "messages"
 
 
-def split_clock_note(payload: Any, *, alternating: bool = False) -> Tuple[Optional[str], Any]:
-    """``(line, payload without it)`` for a line this call stamped, else ``(None, payload)``; ``alternating`` as
-    ``stamp_clock_note`` takes it."""
+def split_clock_note(payload: Any, *, alternating: bool = False, joined: bool = False) -> Tuple[Optional[str], Any]:
+    """``(line, payload without it)`` for a line this call stamped, else ``(None, payload)``; ``alternating`` and
+    ``joined`` as ``stamp_clock_note`` takes them."""
     scope = _SCOPE.get()
     key = _rows_key(payload)
     messages = payload.get(key) if isinstance(payload, dict) else None
     if scope is None or not isinstance(messages, list):
         return None, payload
-    note, rest = _tail_note(messages, scope.notes, alternating)
+    note, rest = _tail_note(messages, scope.notes, alternating, joined)
     return (None, payload) if note is None else (note, {**payload, key: rest})
+
+
+def one_notice_form(payload: Any, target: Any) -> Any:
+    """A paged copy (``local_request_pages``) as the one notice's copy of the same source, this call's line a row of
+    its own as that copy takes it and the field naming the last message to the server dropped; any other ``payload``
+    itself. A paged send's reply is sized on it (``llm_attempt.bound_reply_allowance``), and a strict template's
+    copy is made from it (``alternating_form``)."""
+    from ouroboros.local_model_server import TURN_START_FIELD
+    from ouroboros.local_request_pages import one_notice_rows
+
+    notice = (target.get("wire_layout") or {}).get("notice") if isinstance(target, dict) else None
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list) or "pieces" not in (notice or {}):
+        return payload
+    note, free = split_clock_note(payload, joined=joined_tail_layout(target))
+    single = one_notice_rows(free["messages"], notice)
+    if single is None:
+        return payload
+    extra = {key: value for key, value in (payload.get("extra_body") or {}).items() if key != TURN_START_FIELD}
+    return {**{key: value for key, value in payload.items() if key != "extra_body"}, **({"extra_body": extra} if extra
+            else {}), "messages": single[0] + ([{"role": "user", "content": note}] if note is not None else [])}
 
 
 def alternating_form(payload: Any, target: Any) -> Any:
     """``payload`` with its rows in the turn order a strict template accepts when ``target`` is a local route, else
     (or when they already alternate) ``payload`` itself: there the ordinary copy and the alternating one
     (``local_role_order``) are one source's two exact forms, both admitted by the forced final
-    (``AttemptRequest.alternate_clock_free_sha256``)."""
+    (``AttemptRequest.alternate_clock_free_sha256``). A paged copy's other form is its one notice's
+    (``one_notice_form``), as a strict template's copy is made."""
     from ouroboros.llm_messages import alternating_turns
     from ouroboros.llm_openai_compatible import local_server_route
 
-    rows = payload.get("messages") if isinstance(payload, dict) else None
-    if not isinstance(rows, list) or not isinstance(target, dict) or not local_server_route(target):
+    if not isinstance(payload, dict) or not isinstance(target, dict) or not local_server_route(target):
         return payload
-    turns = alternating_turns(rows)[0]
+    payload = one_notice_form(payload, target)
+    rows = payload.get("messages")
+    turns = alternating_turns(rows)[0] if isinstance(rows, list) else rows
     return payload if turns is rows else {**payload, "messages": turns}
 
 
@@ -266,7 +336,7 @@ def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
         scope.by_candidate[str(raw_sha256)] = note
 
 
-def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternating: bool = False,
+def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternating: bool = False, joined: bool = False,
                      fresh_source: bool = False, same_line_as: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return ``payload`` ending with a fresh clock line; no policy, no change.
 
@@ -276,7 +346,9 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
     template accepts (``llm_messages.alternating_turns``, the per-call layout fact):
     the copy of these rows with the line as a user turn of its own, so it joins a
     last user turn after the separator, or follows a tool round after a bridge, as
-    the next request's projection of its canonical row puts it. A pending line is
+    the next request's projection of its canonical row puts it; ``joined``: the paged form's last message ends the
+    copy (``joined_tail_layout``), and the line ends its text (``_glued``), as the next request glues the kept row
+    there; a copy with any other last row takes the line as a row of its own. A pending line is
     replaced, never stacked; previously consumed lines belong to earlier scopes and
     remain history. ``fresh_source``: a copy its builder has just made from the
     messages, which hold no line of this scope, so nothing is taken from its last
@@ -289,12 +361,12 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
     messages = payload.get(key) if isinstance(payload, dict) else None
     if scope is None or scope.policy is None or not isinstance(messages, list):
         return payload
-    _found, rest = (None, list(messages)) if fresh_source else _tail_note(messages, scope.notes, alternating)
+    _found, rest = (None, list(messages)) if fresh_source else _tail_note(messages, scope.notes, alternating, joined)
     if same_line_as is None:
         note = render_clock_note(scope.policy, _now())
         scope.notes.append(note)
     else:
-        note, _ = split_clock_note(same_line_as, alternating=alternating)
+        note, _ = split_clock_note(same_line_as, alternating=alternating, joined=joined)
         if note is None:
             return payload
     last = rest[-1] if rest else None
@@ -302,12 +374,26 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
         from ouroboros.llm_messages import alternating_turns
 
         rest = alternating_turns([*rest, {"role": "user", "content": note}])[0]
+    elif (joined and isinstance(last, dict) and str(last.get("role") or "") == "user"
+          and (glued := _glued(last, note)) is not None):
+        rest[-1] = glued
     elif (blocks and isinstance(last, dict) and str(last.get("role") or "") == "user"
             and isinstance(last.get("content"), list)):
         rest[-1] = {**last, "content": [*last["content"], {"type": "text", "text": note}]}
     else:
         rest.append({"role": "user", "content": note})  # a Responses ``input`` takes the same user message
     return {**payload, key: rest}
+
+
+def pending_line_tokens() -> int:
+    """Estimated token weight of the row this Main send's clock will stamp (``stamp_clock_note``); 0 without a policy."""
+    scope = _SCOPE.get()
+    if scope is None or scope.policy is None:
+        return 0
+    import json
+    from ouroboros.utils import estimate_tokens
+
+    return estimate_tokens(json.dumps({"role": "user", "content": render_clock_note(scope.policy, _now())}, ensure_ascii=False))
 
 
 def pending_clock_row_tokens(task_metadata: Optional[Dict[str, Any]], *, task_type: str = "") -> int:

@@ -625,12 +625,13 @@ def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
              window=0, alternating=None, tools_optional=False):
     from dataclasses import replace
     from ouroboros.llm_attempt import _attempt_request, _finalized_physical_candidate
-    from ouroboros.send_clock import alternating_layout, stamp_clock_note
+    from ouroboros.send_clock import alternating_layout, joined_tail_layout, stamp_clock_note
     image_urls = []
     payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream=stream,
                           response_format=response_format, window=window, image_urls=image_urls, alternating=alternating,
                           tools_optional=_leave(tools_optional))  # each copy reads the caller's leave as it is built
-    payload = stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True)  # a fresh copy
+    payload = stamp_clock_note(payload, alternating=alternating_layout(target), joined=joined_tail_layout(target),
+                               fresh_source=True)  # a fresh copy
     payload = _finalized_physical_candidate(target, payload, "ollama/chat")
     target = {**target, "requested_reasoning_effort": reasoning_effort}
     request = _attempt_request(target, payload, image_context=image_context(payload, image_urls),
@@ -665,10 +666,11 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
     request = _prepare(target, *args, tools_optional=tools_optional)[1]  # with or without the catalogue, as sent
     if names_go_template(target):  # a named Go template joins turns itself: its ordinary form is the one admitted
         return replace(request, alternate_clock_free_sha256=None)
-    if not request.candidate_image_digests:
+    if not request.candidate_image_digests and "pieces" not in (request.sealed_layout or {}).get("local_notice", {}):
         return request
     # With an image both turn orders are this candidate's forms (the alternating copy pairs each image with the text
-    # before it, which the native rows do not tell apart afterwards): the fresh send's identity may be either
+    # before it, which the native rows do not tell apart afterwards), and a paged copy's other form is a strict
+    # template's one notice, made from the messages as that send makes it: the fresh send's identity may be either
     other = _prepare(dict(target), *args, alternating=not alternating_layout(target), tools_optional=tools_optional)[1]
     return replace(request, alternate_clock_free_sha256=other.candidate_clock_free_sha256 or other.candidate_raw_sha256)
 
