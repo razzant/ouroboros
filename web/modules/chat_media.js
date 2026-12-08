@@ -8,12 +8,12 @@ import { MAX_LINK_ACTIONS } from './api_types.js';
 import { apiFetch, taskArtifactDownloadUrl } from './api_client.js';
 import { bindMenu } from './ui_interactions.js';
 import { stampHistoryNode } from './chat_history_replay.js';
-import { isFileDrag } from './chat_activity.js';
 import { buildAttachmentBlock } from './chat_attachments.js';
 import { createDocumentReader, documentReaderKind } from './document_reader.js';
 import { createChatCards } from './chat_cards.js';
 import { recordCardSource } from './message_actions.js';
 import { artifactNameText } from './result_files.js';
+import { takeFileDrops } from './window_file_drop.js';
 
 // Player controls draw the set's Regular action glyphs; each button's aria-label names its
 // current action and is rewritten with the icon whenever the state flips.
@@ -199,15 +199,13 @@ export function decorateContactSource(bubble, contact) {
     sender.append(separator, source);
 }
 
-export function bindComposerFileTargets({ page, inputArea, input, stagePendingFiles }) {
+export function bindComposerFileTargets({ page, inputArea, input, hint, isMain, stagePendingFiles }) {
     // The two implicit routes a file takes into the composer beside
-    // "+" → Attach file: an image pasted into the textarea, and a file dropped
-    // anywhere on the room. Both end in the caller's local stager, so
-    // nothing uploads before Send, and the drop target is the whole room
-    // while only the input area shows the active state. A Project room's bar
-    // stands beside its page in the panel (several rooms kept there, the others
-    // hidden), so the drop covers the panel for the room shown; the returned
-    // disposer releases those listeners with the composer.
+    // "+" → Attach file: an image pasted into the textarea, and a file dragged
+    // from the desktop and let go anywhere in the window while the room is on
+    // screen (window_file_drop.js: who receives, what lights). Both end in the
+    // caller's local stager, so nothing uploads before Send; the returned
+    // disposer withdraws the room from the window's drags with the composer.
     input.addEventListener('paste', (e) => {
         const items = e.clipboardData && e.clipboardData.items;
         if (!items) return;
@@ -227,26 +225,7 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
         stagePendingFiles(pastedImages);
     });
 
-    const room = page.closest?.('.project-panel') || page;
-    const listening = new AbortController();
-    // A file drag by the room's state. Shown, the room takes it: its outline while the file is over it, the file staged
-    // on the drop. Leaving (inert, not yet hidden: its bar still stands under the pointer), it refuses the file but
-    // keeps the browser from opening it. Hidden, another room is shown and takes it. A room away keeps no drag outline.
-    let fileDragDepth = 0;
-    const on = (type, depth) => room.addEventListener(type, (event) => {
-        if (!isFileDrag(event)) return;
-        if (!page.hidden && type !== 'dragleave') event.preventDefault();
-        const shown = !page.hidden && !page.inert;
-        fileDragDepth = shown ? depth(fileDragDepth) : 0;
-        inputArea.classList.toggle('drag-active', fileDragDepth > 0);
-        if (shown && type === 'dragover' && event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-        if (shown && type === 'drop') stagePendingFiles(event.dataTransfer?.files || []);
-    }, { signal: listening.signal });
-    on('dragenter', (n) => n + 1);
-    on('dragover', (n) => Math.max(n, 1));
-    on('dragleave', (n) => Math.max(0, n - 1));
-    on('drop', () => 0);
-    return () => listening.abort();
+    return takeFileDrops({ page, inputArea, hint, main: isMain, stage: stagePendingFiles });
 }
 
 export function createChatMedia({
