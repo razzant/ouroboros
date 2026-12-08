@@ -118,8 +118,33 @@ def test_merge_and_replacement_disclose_their_own_pin(scene, monkeypatch):
     pin["release"]["version"] = "4.4.0"
     plan["merge_commit"] = _commit(repo, "local pin", {"ouroboros/claudexor_runtime_pin.json": json.dumps(pin)})
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: Gateway(("4.5.0", "b" * 40)))
+    monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
     effects = update_impact.update_effects(plan)
     assert effects["engine"]["action"] == "keep" and effects["replacement_engine"]["action"] == "replace"
+    # One sentence, one place: Apply's lower pin carries the rule's own lines, the words Restore says (Opus C9).
+    from ouroboros.engine_pin_policy import engine_pin_lines
+
+    assert effects["engine"]["lines"] == engine_pin_lines(effects["engine"]) and effects["engine"]["lines"]
+    assert effects["replacement_engine"]["lines"] == [], "a forward pin says nothing here"
+
+
+def test_the_live_pin_read_keeps_stop_aware_git(scene, monkeypatch):
+    """Astra C10: Apply's and Restore's pin read runs through the tracked Git runner (Stop refuses or ends it), parsed
+    by the one parser; a refused admission leaves the pin unknown, never invented."""
+    _repo, plan, _stops = scene
+    real, ran = git_ops._run_git_process_bounded, []
+
+    def tracked(cmd, **kw):
+        ran.append(cmd[1:3])
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", tracked)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: Gateway(("4.5.0", "b" * 40)))
+    assert update_impact.update_effects(plan)["engine"]["target"]["version"] == "4.6.0"
+    assert ["cat-file", "-p"] in ran, "the pin is read through the tracked runner"
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", lambda *_a, **_kw: (127, b"", "admission closed by Stop"))
+    effects = update_impact.update_effects(plan)
+    assert effects["engine"]["target"] is None and effects["engine"]["action"] == "unknown"
 
 
 def test_bundle_unknown_is_not_filled_from_the_running_install(scene):
@@ -178,6 +203,22 @@ def test_a_lower_pin_beside_a_newer_engine_says_both_versions_what_stops_it_and_
     assert lines[2:] == ([clause] if clause else [])
 
 
+def test_an_explicit_engine_binary_qualifies_the_cold_start(monkeypatch, tmp_path):
+    """Astra C8: while OUROBOROS_CLAUDEXOR_BIN names the engine binary (the runtime's own override), a cold start runs
+    that binary instead of the pin, so the sentence says so; without it, nothing is added."""
+    from ouroboros.engine_pin_policy import engine_pin_lines, engine_pin_transition
+
+    binary = tmp_path / "claudexord"
+    binary.write_text("", encoding="utf-8")
+    kept = engine_pin_transition(_pin("6.6.3"), ("6.6.4", "d" * 40))
+    monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(binary))
+    said = " OUROBOROS_CLAUDEXOR_BIN overrides the pin here: a cold start runs the binary it names."
+    assert engine_pin_lines(kept)[1].endswith(said)
+    assert engine_pin_lines(engine_pin_transition(_pin("6.6.3"), None), current_pin=_pin("6.6.4"))[0].endswith(said)
+    monkeypatch.delenv("OUROBOROS_CLAUDEXOR_BIN")
+    assert not any("OUROBOROS_CLAUDEXOR_BIN" in line for line in engine_pin_lines(kept))
+
+
 @pytest.mark.parametrize("serving", [("6.6.3", "c" * 40), ("6.6.2", "d" * 40), ("6.6.3", "d" * 40), ("v6.6.4", "d" * 40)],
                          ids=["unchanged", "forward", "same release", "unordered"])
 def test_an_unchanged_forward_or_unordered_pin_says_nothing(serving):
@@ -200,8 +241,8 @@ def test_an_engine_that_did_not_answer_is_said_from_the_pins_alone():
 
 
 def test_restore_reads_the_target_pin_against_one_attach_only_handshake(scene, monkeypatch):
-    """The engine effect a Restore or vcs_rollback shows before its press: the target's pin (one reader,
-    ``store_switch.next_engine_pin``) against the serving engine; an unanswered engine is said from the pins alone."""
+    """The engine effect a Restore or vcs_rollback shows before its press: the target's pin (the one parser, read
+    through the tracked Git runner) against the serving engine; an unanswered engine is said from the pins alone."""
     from types import SimpleNamespace
 
     from ouroboros import claudexor_runtime
@@ -250,7 +291,7 @@ def test_remote_impact_carries_the_engine_apart_from_connected_computers(scene, 
     monkeypatch.setattr(remote_engines, "downgrade_report", lambda kinds, **_kw: {"lines": list(remote_lines)})
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: Gateway(("4.7.0", "b" * 40)))
     monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: False)
-    request = SimpleNamespace(query_params={"target": plan["target_sha"]})
+    request = SimpleNamespace(query_params={"target": plan["target_sha"], "engine": "1"})
     answer = json.loads(asyncio.run(engine_connections.api_update_remote_impact(request)).body)
     # The connected computers' fields are exactly what they were; the engine is its own field beside them.
     assert (answer["target"], answer["supported"], answer["lines"]) == (plan["target_sha"], not remote_lines, remote_lines)
@@ -258,25 +299,91 @@ def test_remote_impact_carries_the_engine_apart_from_connected_computers(scene, 
     assert answer["engine"]["lines"][0].startswith("Claudexor 4.7.0 is serving now.")
     assert answer["engine"]["lines"][-1] == "Main runs on another route and keeps answering."
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: Gateway(("4.5.0", "b" * 40)))
-    assert engine_connections._remote_impact(plan["target_sha"])["engine"]["lines"] == []  # a forward pin: silent
-    assert engine_connections._remote_impact("no-such-ref")["engine"]["lines"] == []  # unresolvable: no version read
+    assert engine_connections._remote_impact(plan["target_sha"], engine=True)["engine"]["lines"] == []  # forward: silent
+    assert engine_connections._remote_impact("no-such-ref", engine=True)["engine"]["lines"] == []  # nothing to compare
+    # Update and Replace say the engine from their own preflight: without engine=1 no handshake and no field (C9).
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: pytest.fail("Update pays no handshake"))
+    request = SimpleNamespace(query_params={"target": plan["target_sha"]})
+    answer = json.loads(asyncio.run(engine_connections.api_update_remote_impact(request)).body)
+    assert "engine" not in answer and (answer["supported"], answer["lines"]) == (not remote_lines, remote_lines)
 
 
-@pytest.mark.parametrize("model,local,expected", [
-    ("claudexor::codex=gpt-6.2-sol", False, True),
-    ("claudexor@default::codex=gpt-6.2-sol", False, True),
-    ("claudexor@build-box::codex=gpt-6.2-sol", False, False),
-    ("openai/gpt-6.2", False, False),
-    ("claudexor::codex=gpt-6.2-sol", True, False),
-], ids=["owned engine", "owned engine by name", "remote engine", "network model", "local lane"])
-def test_main_depends_on_this_engine_only_through_its_own_route(monkeypatch, model, local, expected):
-    from ouroboros import engine_pin_policy, route_choice
+def test_an_engine_effect_that_could_not_be_checked_is_said_and_never_blocks(scene, monkeypatch):
+    """Item 28 (Astra C4, Neon SHOULD-FIX 2, Fable C-1): a read that leaves the effect unknown is said as such in the
+    answer's own lines (an HTTP 200 the dialog and the tool show), never an empty paragraph and never a refusal; no
+    handshake without a target pin to compare; every read stays inside the never-raises guard."""
+    from types import SimpleNamespace
 
-    monkeypatch.setattr(route_choice, "following_route", lambda role, *_a, **_k: (model, local) if role == "main" else None)
+    from ouroboros import claudexor_runtime, config, remote_engines
+    from ouroboros.gateway import engine_connections
+
+    repo, plan, _stops = scene
+    monkeypatch.setattr(config, "REPO_DIR", repo)
+    monkeypatch.setattr(remote_engines, "target_kinds", lambda repo_dir, sha: frozenset(remote_engines.BINDING_KINDS))
+    monkeypatch.setattr(remote_engines, "downgrade_report", lambda kinds, **_kw: {"lines": []})
+    monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: pytest.fail("no pin, no handshake"))
+    unreadable = _commit(repo, "a pin this reader refuses", {"ouroboros/claudexor_runtime_pin.json": "not JSON"})
+    absent = _commit(repo, "no pin file", delete=["ouroboros/claudexor_runtime_pin.json"])
+    for sha in (unreadable, absent):
+        impact = engine_connections._remote_impact(sha, engine=True)["engine"]
+        assert impact["target"] is None and impact["action"] == "unknown"
+        assert impact["lines"] == [
+            "The engine effect of this change could not be checked: the selected version's Claudexor pin could not be "
+            "read. Engine data cannot be downgraded: if the selected version pins an older Claudexor than the one that "
+            "used this data, its engine cannot start here.",
+            "Main runs on this engine, so Main does not answer while it cannot start."]
+    assert "managed runtime pin is unreadable" in update_impact.engine_impact(repo, unreadable)["error"]
+
+    def raising(*_a, **_k):
+        raise OSError("fixture: unreadable")
+
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", raising)  # the home itself: unknown, not empty
+    impact = update_impact.engine_impact(repo, plan["target_sha"])
+    assert impact["lines"][0].startswith("The engine effect of this change could not be checked: this computer's "
+                                         "engine could not be read.") and "fixture: unreadable" in impact["error"]
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", raising)  # silent engine, and this pin unreadable too
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", raising)
+    assert update_impact.engine_impact(repo, plan["target_sha"])["lines"][0].startswith(
+        "The engine effect of this change could not be checked: the engine did not answer and this version's own "
+        "Claudexor pin could not be read.")
+    # A pin that reads and is not below this process's own stays quiet; an unprovisioned home has nothing to refuse.
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(pin=_pin("4.6.0")))
+    assert update_impact.engine_impact(repo, plan["target_sha"])["lines"] == []
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: False)
+    assert update_impact.engine_impact(repo, unreadable)["lines"] == []
+
+
+_ENGINE, _CLOUD = "claudexor::codex=gpt-6.2-sol", "openai/gpt-6.2"
+
+
+@pytest.mark.parametrize("chat,role,expected", [
+    (None, (_ENGINE, False), True),
+    (None, (_CLOUD, False), False),
+    ((_ENGINE, False), (_CLOUD, False), True),
+    ((_CLOUD, False), (_ENGINE, False), False),
+    (None, ("claudexor@default::codex=gpt-6.2-sol", False), True),
+    (None, ("claudexor@build-box::codex=gpt-6.2-sol", False), False),
+    ((_ENGINE, True), (_ENGINE, False), False),
+], ids=["chat follows a role on this engine", "chat follows a cloud role", "chat chose this engine under a cloud role",
+        "chat chose a cloud model under a role on this engine", "owned engine by name", "remote engine", "local lane"])
+def test_the_main_chat_depends_on_this_engine_through_the_route_its_work_runs_on(monkeypatch, chat, role, expected):
+    """Item 28 (Astra C2): the composer's choice for the Main chat routes its new work as admission binds it
+    (``route_choice.capture_lead``), else Main's followed role; read by the one route grammar."""
+    from ouroboros import composer_cognition, engine_pin_policy, route_choice
+
+    choice = {"kind": "model", "model": chat[0], "use_local": chat[1]} if chat else {"kind": "main"}
+    monkeypatch.setattr(composer_cognition, "main_chat_choice", lambda *_a, **_k: {"model_choice": choice})
+    monkeypatch.setattr(route_choice, "following_route", lambda role_name, *_a, **_k: role if role_name == "main" else None)
     assert engine_pin_policy.main_on_owned_engine() is expected
 
     def unreadable(*_a, **_k):
         raise OSError("settings unreadable")
 
-    monkeypatch.setattr(route_choice, "following_route", unreadable)
-    assert engine_pin_policy.main_on_owned_engine() is None
+    for name, module in (("main_chat_choice", composer_cognition), ("following_route", route_choice)):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, unreadable)
+            if chat and name == "following_route":
+                continue  # a chat with its own model never asks the role
+            assert engine_pin_policy.main_on_owned_engine() is None, f"unreadable {name}: unknown, never a guess"

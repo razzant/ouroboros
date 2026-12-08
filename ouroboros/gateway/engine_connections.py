@@ -153,12 +153,14 @@ async def api_engine_connection_ssh_hosts(_request: Request) -> JSONResponse:
     return JSONResponse({"hosts": await asyncio.to_thread(ssh_config_hosts)})
 
 
-def _remote_impact(target: str) -> Dict[str, Any]:
+def _remote_impact(target: str, *, engine: bool = False) -> Dict[str, Any]:
     """The report every code-changing door says in Main, for a dialog before it is confirmed: ``supported`` when the
     target tree knows connected computers (nothing changes for them), else the report's lines. An unresolvable or
-    absent target is not known to support them. ``engine`` is the same target's effect on this computer's own engine
-    (``update_impact.engine_impact``), computed apart from that report: ``supported`` and ``lines`` speak of connected
-    computers alone, and a target that knows them all skips the report (``store_switch._prepare_remote_switch``)."""
+    absent target is not known to support them. ``engine``, asked only by Restore's dialog (Update and Replace say the
+    engine from their own preflight and pay no second handshake), adds the same target's effect on this computer's
+    own engine (``update_impact.engine_impact``), computed apart from that report: ``supported`` and ``lines`` speak
+    of connected computers alone, and a target that knows them all skips the report
+    (``store_switch._prepare_remote_switch``)."""
     from ouroboros import config, remote_engines
     from ouroboros.update_impact import engine_impact
     from supervisor.git_ops import git_capture
@@ -168,11 +170,14 @@ def _remote_impact(target: str) -> Dict[str, Any]:
         rc, out, _error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         sha = out.strip() if rc == 0 else ""
     lines = remote_engines.downgrade_report(remote_engines.target_kinds(config.REPO_DIR, sha) if sha else None)["lines"]
-    return {"target": sha, "supported": not lines, "lines": lines, "engine": engine_impact(config.REPO_DIR, sha)}
+    answer = {"target": sha, "supported": not lines, "lines": lines}
+    return {**answer, "engine": engine_impact(config.REPO_DIR, sha)} if engine else answer
 
 
 async def api_update_remote_impact(request: Request) -> JSONResponse:
-    return JSONResponse(await asyncio.to_thread(_remote_impact, str(request.query_params.get("target") or "")))
+    query = request.query_params
+    return JSONResponse(await asyncio.to_thread(_remote_impact, str(query.get("target") or ""),
+                                                engine=query.get("engine") == "1"))
 
 
 TEST_PROMPT = "Reply with the single word READY."

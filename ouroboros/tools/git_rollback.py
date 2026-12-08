@@ -7,8 +7,8 @@ the authority switch intent or the restore, restart), named by the target asked 
 interrupted at once and the facts the store holds are exported before an older tree runs. The tool answers
 «requested». The preview names the full commit and asks for the confirmation with ``target=<that commit>``, so a ref
 that moves between the two calls cannot change what is executed; a direct confirmed call stays authorized. The
-preview and the answer say what Restore's dialog says: the effect on this computer's own engine and on connected
-computers; the owner chose warning, never refusal (07.12.2026).
+preview and the answer say what Restore's dialog says: the effect on this computer's own engine (or that it could not
+be checked) and on connected computers; the owner chose warning, never refusal (07.12.2026).
 """
 
 from __future__ import annotations

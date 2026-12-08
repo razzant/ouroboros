@@ -13,16 +13,20 @@ const TASK_EFFECTS = [
     + 'instead of continuing waits for Resume.',
 ];
 
+const saidLines = (lines) => (Array.isArray(lines) ? lines.filter((line) => typeof line === 'string' && line.trim()) : []);
+
 export function updateEffectsText(preflight, { replace = false } = {}) {
     const effects = preflight?.effects?.target_sha === preflight?.merge_plan?.target_sha
         ? preflight?.effects || {} : {};
     const engine = (replace ? effects.replacement_engine : effects.engine) || {};
     const version = (pin) => pin?.version || 'unknown';
     const parts = [...TASK_EFFECTS, `Claudexor: ${version(engine.serving)} → ${version(engine.target)}.`];
+    // A lower pin: the server's one sentence (ouroboros/engine_pin_policy.py), the words Restore's dialog says too.
+    const lower = engine.direction === 'backward' ? saidLines(engine.lines) : [];
     if (engine.action === 'replace') {
         parts.push('Restart will replace the shared engine and end all its active runs, including other work.');
     } else if (engine.action === 'keep') {
-        parts.push('This pin keeps the serving engine running.');
+        parts.push(lower.length ? lower.join(' ') : 'This pin keeps the serving engine running.');
     } else {
         parts.push('The engine transition could not be confirmed; active runs may end.');
     }
@@ -30,11 +34,7 @@ export function updateEffectsText(preflight, { replace = false } = {}) {
     parts.push(active?.status === 'known'
         ? `Currently active engine work: ${active.model} model call(s), ${active.non_model} other job(s).`
         : 'Currently active engine work: unknown.');
-    if (engine.direction === 'backward') {
-        parts.push(`Engine data is forward-only. After this engine stops, cold start needs a body pinning ${version(engine.serving)} or newer.`);
-    } else {
-        parts.push('Engine data is forward-only; restoring code does not downgrade it.');
-    }
+    if (!lower.length) parts.push('Engine data is forward-only; restoring code does not downgrade it.');
     if (effects.provisional && !replace) parts.push('The final pin may change during reviewed resolution.');
     const runtime = effects.runtime || {};
     parts.push(`This install: Python ${runtime.installed?.python || 'unknown'}, SQLite ${runtime.installed?.sqlite || 'unknown'}.`);
@@ -43,32 +43,33 @@ export function updateEffectsText(preflight, { replace = false } = {}) {
     return parts.join('\n\n');
 }
 
-/** The heading the confirmation gives what a version change does to connected computers' sessions. */
+/** The headings the confirmation gives what a version change does to connected computers and to this computer's engine. */
 export const REMOTE_IMPACT_HEADING = 'Connected computers after this change';
+export const ENGINE_IMPACT_HEADING = 'Claudexor on this computer after this change';
 export const REMOTE_IMPACT_UNREAD = 'Effect on connected computers could not be read';
 export const ENGINE_IMPACT_UNREAD = 'Effect on Claudexor and on connected computers could not be read';
 
-const saidLines = (lines) => (Array.isArray(lines) ? lines.filter((line) => typeof line === 'string' && line.trim()) : []);
-
 /**
- * Restore's engine paragraph: the server's one sentence of what the target pin does to this computer's own engine
- * (`engine.lines`, ouroboros/engine_pin_policy.py), never Apply's task, Python or SQLite lines; '' when it says nothing.
+ * Restore's engine paragraph under its heading: the server's one sentence of what the target pin does to this
+ * computer's own engine, or that it could not be checked (`engine.lines`, ouroboros/engine_pin_policy.py), never
+ * Apply's task, Python or SQLite lines; '' when it says nothing.
  */
 export function engineImpactText(engine) {
     const lines = saidLines(engine?.lines);
-    return lines.length ? `\n\n${lines.join(' ')}` : '';
+    return lines.length ? `\n\n${ENGINE_IMPACT_HEADING}\n${lines.join('\n')}` : '';
 }
 
 /**
  * What Restore, Replace or Update does to sessions on connected computers (GET /api/update/remote-impact,
  * `{supported, lines}`), as the paragraph the confirmation adds after its body: '' when the target keeps them
  * (`supported`) or says nothing, the heading and the server's plain lines otherwise, and a failed read said, never
- * blocking. `target` is a ref or sha; '' lets the server use the update's own target. `engine` (Restore) puts the
- * same answer's engine paragraph first; Update and Replace say the engine in their own effects.
+ * blocking. `target` is a ref or sha; '' lets the server use the update's own target. `engine` (Restore) asks the
+ * server for this computer's engine too and puts that paragraph first; Update and Replace say the engine in their
+ * own effects and never ask for it (no second handshake).
  */
 export async function remoteImpactText(api, target = '', { engine = false } = {}) {
     let answer;
-    try { answer = await api.updateRemoteImpact(target); } catch { return `\n\n${engine ? ENGINE_IMPACT_UNREAD : REMOTE_IMPACT_UNREAD}.`; }
+    try { answer = await api.updateRemoteImpact(target, { engine }); } catch { return `\n\n${engine ? ENGINE_IMPACT_UNREAD : REMOTE_IMPACT_UNREAD}.`; }
     const said = engine ? engineImpactText(answer?.engine) : '';
     const lines = saidLines(answer?.lines);
     if (answer?.supported !== false || !lines.length) return said;

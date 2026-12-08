@@ -9,10 +9,11 @@ engine's own restart is the Accounts action (``claudexor_restart``).
 Keeping the newer engine does not make its forward-only data readable by the lower pin on a later cold start
 (docs/PERSISTENCE.md). Going back to such a pin stays the owner's choice, said loudly and concretely and never
 refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move and to the mind after
-it, ``floor_refusal_lines`` once the lower pin's engine refused the data. ``main_on_owned_engine`` is the one
-reader of live settings here: whether Main loses its voice with this computer's engine. Only then does the host
-write a Main row (``say_floor_refusal``, DESIGN "Chat authorship and System rows": no mind can speak); otherwise the
-mind's runtime facts and Accounts carry it.
+it, ``floor_refusal_lines`` once the lower pin's engine refused the data, ``unchecked_lines`` when the effect could not
+be checked. Two readers of live facts sit beside them: ``main_on_owned_engine`` (whether new work in the Main chat
+runs on this computer's engine) and ``_explicit_clause`` (``OUROBOROS_CLAUDEXOR_BIN`` overrides the pin at a cold
+start). Only when the Main chat positively runs on that engine does the host write a Main row (``say_floor_refusal``,
+DESIGN "Chat authorship and System rows": no mind can speak); otherwise the mind's runtime facts and Accounts carry it.
 """
 
 import logging
@@ -52,6 +53,15 @@ def _main_clause(main: bool | None) -> list:
             else "Main runs on another route and keeps answering."]
 
 
+def _explicit_clause() -> str:
+    """The cold start's qualifier while ``OUROBOROS_CLAUDEXOR_BIN`` names the engine binary (the runtime's ``override``
+    source): that binary starts instead of the pin."""
+    from ouroboros.claudexor_runtime import _explicit_binary
+
+    said = " OUROBOROS_CLAUDEXOR_BIN overrides the pin here: a cold start runs the binary it names."
+    return said if _explicit_binary()[0] else ""
+
+
 def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = None,
                      subject: str = "The selected version") -> list:
     """What moving to ``transition``'s target pin does to this computer's engine, in owner words; never a refusal.
@@ -59,7 +69,7 @@ def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = 
     A lower pin beside the serving newer engine: both versions, that the newer one keeps serving, what stops it,
     what the lower pin cannot do then, and the way out. An engine that did not answer: only what the pins show
     against ``current_pin`` (this process's), never a version that was not read and never "stopped" from a failed
-    probe. ``main`` is whether Main's route runs on this engine (``None``: unknown, unsaid); ``subject`` names the
+    probe. ``main`` is whether the Main chat runs on this engine (``None``: unknown, unsaid); ``subject`` names the
     pinned side (the selected version before a move, this version after it). Nothing for an unchanged, forward,
     unordered or unknown pin."""
     target = (transition.get("target") or {}).get("version")
@@ -67,12 +77,22 @@ def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = 
     if transition.get("action") == "keep" and transition.get("direction") == "backward":
         return [f"Claudexor {serving} is serving now. {subject} pins the older {target}, so {serving} keeps serving.",
                 f"Once it stops ({_STOPS}), {target} cannot start with the data {serving} used, and nothing runs on "
-                f"this engine until an update to a version that pins {serving} or newer.", *_main_clause(main)]
+                f"this engine until an update to a version that pins {serving} or newer.{_explicit_clause()}",
+                *_main_clause(main)]
     current = str(getattr(current_pin, "version", "") or "")
     if serving is None and target and current and release_below(target, current):
         return [f"Current code pins {current}. {subject} pins {target}. The engine's data minimum could not be "
-                f"checked. If {current} has opened this data, {target} cannot start with it.", *_main_clause(main)]
+                f"checked. If {current} has opened this data, {target} cannot start with it.{_explicit_clause()}",
+                *_main_clause(main)]
     return []
+
+
+def unchecked_lines(reason: str, *, main: bool | None = None) -> list:
+    """The engine effect could not be checked (``reason``: what was not read), said rather than hidden, with what
+    forward-only engine data means for an older pin; never a refusal: the move stays possible."""
+    return [f"The engine effect of this change could not be checked: {reason}. Engine data cannot be downgraded: if "
+            "the selected version pins an older Claudexor than the one that used this data, its engine cannot start "
+            "here.", *_main_clause(main)]
 
 
 def floor_refusal_lines(version: str, *, main: bool | None = None) -> list:
@@ -84,28 +104,34 @@ def floor_refusal_lines(version: str, *, main: bool | None = None) -> list:
 
 
 def main_on_owned_engine() -> bool | None:
-    """Whether Main's configured route runs on this computer's own Claudexor engine: Main's following route read by
-    the one route grammar, a valid ``claudexor`` route naming no remote engine. ``None`` when unreadable."""
+    """Whether new work in the Main chat runs on this computer's own Claudexor engine, as admission binds it
+    (``route_choice.capture_lead``): the chat's own model choice when it names one (the composer's), else Main's
+    followed route; read by the one route grammar, a valid ``claudexor`` route naming no remote engine. ``None``
+    when unreadable."""
+    from ouroboros.composer_cognition import main_chat_choice
     from ouroboros.provider_models import parse_model_route
     from ouroboros.route_choice import following_route
 
     try:
-        model, local = following_route("main")
+        choice = main_chat_choice()["model_choice"]
+        model, local = ((choice["model"], bool(choice["use_local"])) if choice.get("kind") == "model"
+                        else following_route("main"))
         route = parse_model_route(model, use_local=local)
     except Exception:
-        log.debug("Main's route is unreadable; its dependence on this engine stays unsaid", exc_info=True)
+        log.debug("The Main chat's route is unreadable; its dependence on this engine stays unsaid", exc_info=True)
         return None
     return route.kind == "claudexor" and route.valid and not route.connection
 
 
 def say_floor_refusal(record: dict) -> str:
     """The owner's one Main row when this version's engine refused data a newer engine used (``record``: the classified
-    start failure) and no mind can speak: Main's route runs on this engine (unknown counts as that). One typed notice
-    (``host_notice``: phrase, step, details) through the owed outbox under one id per pin, so the latch's release
-    retries, a status read and every other process's refusal of the same pin add none. The diagnostic class decides
-    only what is said, never a spawn, stop or retry. The outbox's word, "" when nothing is said; never raises."""
+    start failure) and no mind can speak: the Main chat positively runs on this engine (unknown or unreadable writes
+    none; the mind's runtime facts still carry it). One typed notice (``host_notice``: phrase, step, details) through
+    the owed outbox under one id per pin, so the latch's release retries, a status read and every other process's
+    refusal of the same pin add none. The diagnostic class decides only what is said, never a spawn, stop or retry.
+    The outbox's word, "" when nothing is said; never raises."""
     try:
-        if record.get("classification") != "engine_floor" or main_on_owned_engine() is False:
+        if record.get("classification") != "engine_floor" or main_on_owned_engine() is not True:
             return ""
         from ouroboros.claudexor_startup_failure import start_failure_detail
         from ouroboros.config import DATA_DIR

@@ -195,17 +195,17 @@ class RemoteImpactEngine(TypedDict):
     data_direction: str  # forward_only
     source_sha: str
     error: str  # what could not be read, "" when nothing failed
-    lines: List[str]
+    lines: List[str]  # the rule's sentence, or that the effect could not be checked; empty when nothing changes
 
 
 class RemoteImpactResponse(TypedDict):
     """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers (``supported``,
-    ``lines``) and to this computer's own engine (``engine``)."""
+    ``lines``) and, asked with ``engine=1`` (Restore's dialog), to this computer's own engine (``engine``)."""
 
     target: str
     supported: bool
     lines: List[str]
-    engine: RemoteImpactEngine
+    engine: NotRequired[RemoteImpactEngine]
 
 
 class SshHostsResponse(TypedDict):

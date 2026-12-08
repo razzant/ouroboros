@@ -124,6 +124,21 @@ def test_a_retag_between_preview_and_confirm_cannot_change_what_runs(ctx):
     assert ctx.event_queue.get_nowait()["target_sha"] == moved
 
 
+def test_the_preview_says_an_engine_effect_that_could_not_be_checked(ctx, monkeypatch):
+    """Item 28 (Astra C4): a target whose pin cannot be read is not silent in the mind's preview: the same uncertainty
+    line Restore's dialog shows, under the same heading; the call stays possible."""
+    from ouroboros import claudexor_daemon, update_impact
+    from ouroboros.tools.git_rollback import _rollback_to_target
+
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: pytest.fail("no pin, no handshake"))
+    monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
+    preview = _rollback_to_target(ctx, target="HEAD", confirm=False)  # this repository has no pin file
+    assert ("Claudexor on this computer after this change:\n  The engine effect of this change could not be checked: "
+            "the selected version's Claudexor pin could not be read.") in preview
+    assert "confirm=true" in preview and "ROLLBACK_ERROR" not in preview
+
+
 def test_rollback_confirm_failure(ctx):
     from ouroboros.tools.git_rollback import _rollback_to_target
     ctx.event_queue = queue.Queue()

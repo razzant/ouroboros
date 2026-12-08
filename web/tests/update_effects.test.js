@@ -18,12 +18,20 @@ test('Apply shows shared-engine interruption, current work, and the unchanged in
         'Python 3.10.22, SQLite 3.53.1', 'keeps the interpreter and SQLite']) assert.ok(text.includes(phrase), phrase);
 });
 
-test('a backward pin explains its cold-start limit and replacement uses its own pin', () => {
-    const data = preflight({ action: 'keep', direction: 'backward', target: { version: '4.4.0' } });
-    assert.match(updateEffectsText(data), /keeps the serving engine running/);
-    assert.match(updateEffectsText(data), /cold start needs a body pinning 4.5.0 or newer/);
-    assert.doesNotMatch(updateEffectsText(data), /end all its active runs/);
+test('a backward pin says the server sentence Restore says, and replacement uses its own pin', () => {
+    // One sentence, one place (ouroboros/engine_pin_policy.py): Apply and Replace carry the rule's own lines.
+    const said = ['Claudexor 4.5.0 is serving now. The selected version pins the older 4.4.0, so 4.5.0 keeps serving.',
+        'Once it stops, 4.4.0 cannot start with the data 4.5.0 used.'];
+    const data = preflight({ action: 'keep', direction: 'backward', target: { version: '4.4.0' }, lines: said });
+    const text = updateEffectsText(data);
+    assert.ok(text.includes(`Claudexor: 4.5.0 → 4.4.0.\n\n${said.join(' ')}`), text);
+    assert.doesNotMatch(text, /keeps the serving engine running|cold start needs a body|restoring code does not downgrade/);
+    assert.doesNotMatch(text, /end all its active runs/);
     assert.match(updateEffectsText(data, { replace: true }), /end all its active runs/);
+    // An unchanged pin keeps its own short words; no lower-pin lines are borrowed.
+    const kept = updateEffectsText(preflight({ action: 'keep', direction: 'unchanged', lines: said }));
+    assert.match(kept, /This pin keeps the serving engine running\.[\s\S]*restoring code does not downgrade it/);
+    assert.ok(!kept.includes(said[0]));
 });
 
 test('unreadable or differently bound observations never become zero work', () => {
@@ -59,11 +67,11 @@ test('every Update and Replace leads with what the restart does to tasks, whatev
 test('a version change says what it does to connected computers before its press, and a failed read never blocks', async () => {
     const { REMOTE_IMPACT_HEADING, remoteImpactText } = await import('../modules/update_effects.js');
     const asked = [];
-    const api = (answer) => ({ updateRemoteImpact: async (target) => { asked.push(target); if (answer instanceof Error) throw answer; return answer; } });
+    const api = (answer) => ({ updateRemoteImpact: async (target, options) => { asked.push([target, options]); if (answer instanceof Error) throw answer; return answer; } });
     assert.equal(REMOTE_IMPACT_HEADING, 'Connected computers after this change');
     assert.equal(await remoteImpactText(api({ supported: false, lines: ['build-box: running sessions stop at the restart', ''] }), 'abc123'),
         '\n\nConnected computers after this change\nbuild-box: running sessions stop at the restart');
-    assert.deepEqual(asked, ['abc123'], 'the exact target is asked about');
+    assert.deepEqual(asked, [['abc123', { engine: false }]], 'the exact target, and no engine handshake for Update or Replace');
     assert.equal(await remoteImpactText(api({ supported: true, lines: ['ignored'] })), '', 'a target that keeps them adds nothing');
     assert.equal(await remoteImpactText(api({ supported: false, lines: [] })), '', 'nothing to say adds nothing');
     assert.equal(await remoteImpactText(api(new Error('HTTP 500'))), '\n\nEffect on connected computers could not be read.');
@@ -72,15 +80,23 @@ test('a version change says what it does to connected computers before its press
 });
 
 test('Restore says the server engine sentence before its press, never Apply lines, and a failed read never blocks', async () => {
-    const { ENGINE_IMPACT_UNREAD, engineImpactText, remoteImpactText } = await import('../modules/update_effects.js');
+    const { ENGINE_IMPACT_HEADING, ENGINE_IMPACT_UNREAD, engineImpactText, remoteImpactText } = await import('../modules/update_effects.js');
     const said = ['Claudexor 6.6.4 is serving now. The selected version pins the older 6.6.3, so 6.6.4 keeps serving.',
         'Once it stops, 6.6.3 cannot start with the data 6.6.4 used.', ''];
-    const api = (answer) => ({ updateRemoteImpact: async () => { if (answer instanceof Error) throw answer; return answer; } });
+    const asked = [];
+    const api = (answer) => ({ updateRemoteImpact: async (_target, options) => { asked.push(options); if (answer instanceof Error) throw answer; return answer; } });
     const engine = (answer) => remoteImpactText(api(answer), 'v1', { engine: true });
-    // The engine paragraph comes first, alone when connected computers keep their sessions, then the computers'.
-    assert.equal(await engine({ supported: true, lines: [], engine: { lines: said } }), `\n\n${said[0]} ${said[1]}`);
+    // The engine paragraph comes first under its own heading (the owner's "loudly"), alone when connected computers
+    // keep their sessions, then the computers'.
+    assert.equal(ENGINE_IMPACT_HEADING, 'Claudexor on this computer after this change');
+    assert.equal(await engine({ supported: true, lines: [], engine: { lines: said } }), `\n\n${ENGINE_IMPACT_HEADING}\n${said[0]}\n${said[1]}`);
+    assert.deepEqual(asked, [{ engine: true }], 'Restore alone asks the server for its engine');
     assert.equal(await engine({ supported: false, lines: ['build-box: stops'], engine: { lines: said } }),
-        `\n\n${said[0]} ${said[1]}\n\nConnected computers after this change\nbuild-box: stops`);
+        `\n\n${ENGINE_IMPACT_HEADING}\n${said[0]}\n${said[1]}\n\nConnected computers after this change\nbuild-box: stops`);
+    // An inspection that failed is an HTTP 200 whose lines say so (ouroboros/update_impact.py): shown, never hidden.
+    const unchecked = 'The engine effect of this change could not be checked: the selected version\'s Claudexor pin could not be read.';
+    assert.equal(await engine({ supported: true, lines: [], engine: { error: 'runtime_pin_invalid', lines: [unchecked] } }),
+        `\n\n${ENGINE_IMPACT_HEADING}\n${unchecked}`);
     // Silent for an unchanged or forward pin (no lines); Update and Replace never take this paragraph.
     assert.equal(await engine({ supported: true, lines: [], engine: { lines: [] } }), '');
     assert.equal(await remoteImpactText(api({ supported: true, lines: [], engine: { lines: said } }), 'v1'), '');
@@ -90,7 +106,4 @@ test('Restore says the server engine sentence before its press, never Apply line
     }
     // A failed read says both are unknown and returns at once: Restore anyway stays possible.
     assert.equal(await engine(new Error('HTTP 500')), `\n\n${ENGINE_IMPACT_UNREAD}.`);
-    const source = (await import('node:fs')).readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
-    assert.match(source, /remoteImpactText\(apiClient, target, \{ engine: true \}\)/, 'Restore asks for its engine paragraph');
-    assert.doesNotMatch(source, /Engine data cannot be downgraded/, 'the fixed sentence gave way to the concrete one');
 });
