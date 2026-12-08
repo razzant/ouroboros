@@ -69,6 +69,7 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_row,
 )
 from ouroboros import claudexor_served_runtime as served_runtime
+from ouroboros.engine_pin_policy import say_engine_floor
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
@@ -885,7 +886,8 @@ class OwnedClaudexorDaemon:
         peer startup that vanished leaves nothing to classify and never latches.
         The latch, if any, was taken with ``pending`` under the lock; it is
         replaced by the classified record only while it is still that object —
-        a sweep that released it meanwhile is never re-latched.
+        a sweep that released it meanwhile is never re-latched, and Main is told
+        only then (``say_engine_floor``): an attach in between always wins.
         """
         interval, written = read_startup_log_interval(
             pathlib.Path(pending["log_path"]), start=int(attempt["log_start"]),
@@ -894,9 +896,11 @@ class OwnedClaudexorDaemon:
             pending, classification=classify_startup_failure(written, exit_status), log_interval=interval)
         latched = exit_status.failed_without_control
         with self._lock:
-            if latched and self._last_start_failure is pending:
+            held = latched and self._last_start_failure is pending  # no attach released it before this settle
+            if held:
                 self._last_start_failure = record
         log.warning("Owned Claudexor start failed (latched=%s): %s", latched, start_failure_detail(record))
+        say_engine_floor(record, held=held)  # Main's one row when no mind can speak (said, never selected)
         self._supervisor_row(start_failure_row(record, latched=latched))
         return record
 

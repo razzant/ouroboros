@@ -1035,3 +1035,146 @@ def test_the_sweep_retry_never_waits_and_treats_daemon_starting_as_expected(monk
     ours = [rec for rec in caplog.records if "retry after latch release" in rec.getMessage()]
     assert [rec.levelno for rec in ours] == [logging.INFO], "expected outcome, not a warning"
     assert "starting under custody" in ours[0].getMessage()
+
+
+# --- Main's one row when its own engine cannot open newer data (item 28, PR D) ---------------------------------------
+
+def _owed_floor_rows(data_dir: pathlib.Path) -> list:
+    from supervisor.terminal_delivery import pending_deliveries
+
+    return [row for row in pending_deliveries(data_dir) if row.get("system_type") == "engine_floor_notice"]
+
+
+def _floor_stand(monkeypatch, tmp_path, *, main=True, banner=_FLOOR_BELOW):
+    """A stand whose every spawn this pin's engine refuses (by default on newer data), with the server's bus, the
+    owner's chat and Main's route fixed."""
+    import queue
+
+    from ouroboros import engine_pin_policy
+    from supervisor import schedule_notes, workers
+
+    stand = _Stand(monkeypatch, tmp_path, returncode=1, banner=banner)
+    stand.events = queue.Queue()
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: stand.events)
+    monkeypatch.setattr(schedule_notes, "owner_chat_id", lambda root: 42)
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: main)
+    monkeypatch.delenv("OUROBOROS_CLAUDEXOR_BIN", raising=False)
+    return stand
+
+
+def _delivered(stand) -> None:
+    """The supervisor's send of every queued row landed (its own registration)."""
+    from supervisor.terminal_delivery import register_delivery
+
+    while not stand.events.empty():
+        event = stand.events.get_nowait()
+        register_delivery(stand.data_dir, event["delivery_id"], emitted=event)
+
+
+@pytest.mark.parametrize("main", [True, False, None], ids=["Main on this engine", "Main elsewhere", "route unreadable"])
+def test_a_floor_refusal_tells_main_once_and_only_when_no_mind_can_speak(monkeypatch, tmp_path, main):
+    """DESIGN "Chat authorship and System rows": this manager's own managed start refused on newer data is one typed
+    Main row only when the Main chat positively runs on this engine; elsewhere or unreadable, the mind's runtime facts
+    and Accounts carry it. The class only decides whether the sentence is said: the latch, spawn and retry stay as for
+    any class. The row's id is the facts' own, so the same pairing refused again owes nothing new."""
+    stand = _floor_stand(monkeypatch, tmp_path, main=main)
+    first = stand.fail_once()
+    assert "startup_failure=engine_floor" in str(first) and stand.manager._last_start_failure is not None
+    if main is not True:
+        assert _owed_floor_rows(stand.data_dir) == [] and stand.events.empty()
+        return
+    [row] = _owed_floor_rows(stand.data_dir)
+    assert row["delivery_id"] == f"engine_floor:3.11.0:{'b' * 12}:none"
+    assert (row["chat_id"], row["task_id"], row["role"], row["system_type"]) == (42, "", "system", "engine_floor_notice")
+    assert row["text"] == ("Main cannot answer: Claudexor 3.11.0, the engine this version of Ouroboros starts, cannot "
+                           "open data a newer Claudexor already used.")
+    notice = row["progress_meta"]["notice"]
+    assert (notice["code"], notice["step"], notice["values"]) == ("engine_floor_notice", "update_ouroboros",
+                                                                   {"version": "3.11.0"})
+    assert "startup_failure=engine_floor" in notice["details"] and "selected_version=3.11.0" in notice["details"]
+    stand.fail_once()  # latched: refused at once, no spawn, nothing said
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()  # the sweep's one retry is refused again: the same pairing, the same owed row
+    assert len(stand.spawned) == 2 and [r["delivery_id"] for r in _owed_floor_rows(stand.data_dir)] == [row["delivery_id"]]
+    queued = [stand.events.get_nowait() for _ in range(stand.events.qsize())]
+    assert {event["delivery_id"] for event in queued} == {row["delivery_id"]}, "one id, which the sender sends once"
+    for event in queued:
+        stand.events.put(event)
+    _delivered(stand)
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()
+    assert len(stand.spawned) == 3 and _owed_floor_rows(stand.data_dir) == [] and stand.events.empty()
+
+
+def test_another_failure_class_or_an_override_says_nothing(monkeypatch, tmp_path):
+    stand = _floor_stand(monkeypatch, tmp_path, banner=_LEASE_BUSY)
+    assert "startup_failure=writer_lease_contended" in str(stand.fail_once())
+    assert _owed_floor_rows(stand.data_dir) == [] and stand.events.empty()
+    floor = _floor_stand(monkeypatch, tmp_path / "override")
+    binary = tmp_path / "claudexord"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(binary))  # the fixture runtime still answers its command
+    assert "startup_failure=engine_floor" in str(floor.fail_once())
+    assert floor.manager._last_start_failure["source"] == "override"
+    assert _owed_floor_rows(floor.data_dir) == [] and floor.events.empty(), "an explicit binary's failure is its own"
+
+
+def test_an_attach_that_releases_the_latch_before_the_classification_finishes_wins(monkeypatch, tmp_path):
+    """The settle takes the latch, then pauses before classifying; a live engine attaches meanwhile (its accept clears
+    the latch); the settle resumes: the attempt is rowed as it ended, but Main is told nothing and nothing re-latches."""
+    stand = _floor_stand(monkeypatch, tmp_path)
+    real, attached = owned.read_startup_log_interval, []
+
+    def paused(*args, **kwargs):
+        if not attached and kwargs.get("limit") is None:
+            assert stand.manager._last_start_failure is not None, "the settle took the latch first"
+            stand.manager._accept_endpoint(stand.endpoint, stand.manager._generation)
+            attached.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owned, "read_startup_log_interval", paused)
+    stand.fail_once()
+    assert attached and stand.manager._last_start_failure is None
+    assert _owed_floor_rows(stand.data_dir) == [] and stand.events.empty()
+    assert [row["latched"] for row in _rows(stand.data_dir) if row["type"] == "claudexor_daemon_start_failed"] == [True]
+
+
+def test_a_failed_registration_is_retried_by_the_next_failure(monkeypatch, tmp_path):
+    from supervisor import terminal_delivery
+
+    stand = _floor_stand(monkeypatch, tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(terminal_delivery, "register_pending_delivery",
+                      lambda *_a, **_k: (_ for _ in ()).throw(OSError("registry unwritable")))
+        stand.fail_once()
+    assert _owed_floor_rows(stand.data_dir) == [] and stand.events.empty(), "nothing recorded, nothing said"
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()
+    assert len(_owed_floor_rows(stand.data_dir)) == 1
+
+
+def test_after_the_production_reset_plan_the_next_failure_says_it_once(monkeypatch, tmp_path):
+    """Reset keeps ``claudexor/`` and ``state/cx`` and drops ``state/terminal_deliveries.json``: the new profile is told
+    once on its own failure. The record of what served stays beside the engine's data and holds no notice field."""
+    from ouroboros import claudexor_served_runtime as served
+    from supervisor.state_initialization import _clear_reset_directory, _reset_footprint
+
+    stand = _floor_stand(monkeypatch, tmp_path)
+    monkeypatch.delenv("OUROBOROS_CLAUDEXOR_ATTACH_HOME", raising=False)
+    monkeypatch.delenv("OUROBOROS_REVIEW_RUN_CAP_USD", raising=False)
+    stand.config_dir.mkdir(parents=True, exist_ok=True)
+    served.record_served({"compatible": True, "protocolMajor": 3, "engine": {"version": "6.6.4", "sha": "d" * 40}})
+    (stand.data_dir / "state" / "cx").mkdir(parents=True)
+    stand.fail_once()
+    [row] = _owed_floor_rows(stand.data_dir)
+    assert row["delivery_id"] == f"engine_floor:3.11.0:{'b' * 12}:6.6.4"
+    _delivered(stand)
+    plan = _reset_footprint(stand.data_dir, {"initialization_id": "0" * 32})["clear_state"]
+    _clear_reset_directory(plan["path"], entries=plan["entries"], keep=plan["keep"])
+    assert not (stand.data_dir / "state" / "terminal_deliveries.json").exists()
+    assert (stand.data_dir / "state" / "cx").is_dir() and (stand.config_dir / served.SERVED_ENGINE_FILE).is_file()
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()
+    assert [r["delivery_id"] for r in _owed_floor_rows(stand.data_dir)] == [row["delivery_id"]]
+    record = json.loads((stand.config_dir / served.SERVED_ENGINE_FILE).read_text(encoding="utf-8"))
+    assert set(record) == {"_schema_version", "version", "build_sha", "protocol_major", "recorded_at"}
