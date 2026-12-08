@@ -571,8 +571,18 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
         return [sr.parent]
     if (sr / "task_results" / "artifacts").is_dir():
         roots.append(sr)
-    for sub, tail in (("task_drives", ()), ("state/headless_tasks", ("data",))):
-        base = sr.joinpath(*sub.split("/"))
+    headless_drive = sr / "data"  # one drive of ``state/headless_tasks``, searched from its own folder
+    if (sr.parent.name == "headless_tasks" and sr.parent.parent.name == "state"
+            and (headless_drive / "task_results" / "artifacts").is_dir()):
+        roots.append(headless_drive)
+    layouts = [(sr / "task_drives", ()), (sr / "state" / "headless_tasks", ("data",))]
+    if sr.name == "task_drives":  # the child-drive layout folders themselves admit the drives beneath them
+        layouts.append((sr, ()))
+    elif sr.name == "headless_tasks" and sr.parent.name == "state":
+        layouts.append((sr, ("data",)))
+    elif sr.name == "state":
+        layouts.append((sr / "headless_tasks", ("data",)))
+    for base, tail in layouts:
         if not base.is_dir() or base.is_symlink():
             continue
         with contextlib.suppress(OSError), os.scandir(base) as listing:

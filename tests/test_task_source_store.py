@@ -261,6 +261,26 @@ def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tm
     assert truncated_list[-1] == "...(truncated at 2)"
 
 
+@pytest.mark.parametrize("layout", ["task_drives", "headless_tasks"])
+def test_search_from_a_child_drive_layout_folder_finds_its_container_checkpoint(tmp_path, monkeypatch, layout):
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    repo.mkdir()
+    if layout == "task_drives":
+        drive, folders = data / "task_drives" / "child-1", ("task_drives", "task_drives/child-1", ".")
+    else:
+        drive = data / "state" / "headless_tasks" / "h-1" / "data"
+        folders = ("state", "state/headless_tasks", "state/headless_tasks/h-1", ".")
+    needle = f"CHILD_DRIVE_NEEDLE_{layout.upper()}"
+    ref = artifacts.store_actor_source_bytes(drive, "task-child", category="context_checkpoints", source_id="cp-child",
+                                             data=json.dumps({"note": needle}).encode("utf-8"), extension="json")
+    assert not (drive / "task_results" / "artifacts" / "task-child" / ref["path"]).exists()
+    ctx = ToolContext(repo_dir=repo, drive_root=data)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    for folder in folders:
+        out = core._code_search(ctx, needle, path=folder, root="runtime_data")
+        assert f"{ref['path']}:1:" in out, (folder, out)
+
+
 def test_retirement_vacuum_unlink_and_rollback_export(tmp_path):
     from ouroboros import task_source_views as tsv
 
