@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import patch
 
+import pytest
+
 from ouroboros import project_naming
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
@@ -54,7 +56,7 @@ def test_project_namer_reconstructs_persisted_budget_scope_without_double_increm
     assert scope.parent_task_id == "parent-1"
     assert scope.category == "project_naming"
     assert scope.source == "project_naming"
-    assert scope.global_limit_usd == 9
+    assert scope.global_limit_usd is None  # no copy of the total budget: its reservation reads the live one
     assert scope.root_limit_usd == 3
 
 
@@ -99,12 +101,39 @@ def test_async_project_namer_preserves_active_tree_scope_across_to_thread(
     assert scope.root_limit_usd == 0.0
 
 
-def test_project_naming_scope_accepts_unlimited_total_budget(tmp_path, monkeypatch):
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+def _reach_one_dollar(root):
+    """$1 known on ROOT's ledger: the $1 total budget the test sets is reached."""
+    from ouroboros import usage_accounting as ua, usage_store
 
-    monkeypatch.setenv("TOTAL_BUDGET", "0")
-    assert resolve_total_budget_usd() is None
+    (root / "state").mkdir(parents=True, exist_ok=True)
+    usage_store.migrate_from_journal(root)
+    spent = ua.reserve_attempt(ua.AttemptRequest(model="openai/gpt-5.2", provider="openai", reservation_usd=1.0,
+                                                 drive_root=root, task_id="spender", root_task_id="spender",
+                                                 source="test", global_limit_usd=1.0))
+    ua.mark_dispatched(spent)
+    ua.settle_attempt(spent, {}, cost_usd=1.0, cost_final=True)
 
-    scope = project_naming._project_naming_usage_scope(tmp_path, "naming-task")
 
+@pytest.mark.parametrize("surface", ["naming", "translation", "review"])
+def test_a_surface_scope_reserves_against_the_live_total_budget(tmp_path, monkeypatch, surface):
+    """A naming, translation or review scope carries no copy of the total budget: one built while the limit is
+    reached admits a paid call once the owner raises the limit, and refuses one again once it is lowered."""
+    from ouroboros import review_substrate, ui_translation
+    from ouroboros import usage_accounting as ua
+
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    _reach_one_dollar(tmp_path)
+    scope = {"naming": lambda: project_naming._project_naming_usage_scope(tmp_path, "naming-task"),
+             "translation": lambda: ui_translation._usage_scope(tmp_path),
+             "review": lambda: review_substrate.build_review_usage_scope(None, drive_root=tmp_path,
+                                                                       task_id="review-task", surface="plan"),
+             }[surface]()
     assert scope.global_limit_usd is None
+    paid = ua.AttemptRequest(model="openai/gpt-5.2", provider="openai", reservation_usd=0.5)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")  # the owner raises it
+    with usage_scope(scope):
+        ua.release_attempt(ua.reserve_attempt(paid))
+    monkeypatch.setenv("TOTAL_BUDGET", "1")  # and lowers it again
+    with usage_scope(scope), pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(paid)
