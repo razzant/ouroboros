@@ -620,6 +620,9 @@ def test_a_childs_next_start_read_names_its_parents_forms_apart_as_its_floor_not
     assert 'emergency without my telling' not in text, text
     assert '- sent by my parent, story pointers: 3 lines/3 sources -> 2 lines/2 sources' in text, text
     assert '- now: starts Max' in text and '; reduced forms — sent by my parent: story pointers: 3 lines/3 sources' in text
+    floor = roomy.projection(roomy.initial_mode).memory_facts['floor']  # the fact counts the lines the view shows
+    assert floor['forms']['emergency'] == {'story pointers': {'lines': 3, 'sources': 3}} and 'sent' not in floor['forms']
+    assert floor['note_forms']['sent'] == floor['forms']['emergency'] and floor['note_forms']['emergency'] == {}
 
 
 def test_a_childs_own_cut_reads_the_same_in_its_floor_note_and_the_next_start_read(tmp_path, monkeypatch):
@@ -646,6 +649,23 @@ def test_an_integrating_views_next_start_read_counts_the_level_its_start_holds_a
     shown = plain.projection(plain.initial_mode).memory_facts
     arm = mc.counterfactual_starts(plain, {'now': parent})['arms']['now']
     assert arm['forms']['emergency'] and arm['forms'] == mf.form_counts(parent, mf.kept_level(parent, shown))
+    assert shown['floor']['forms'] == arm['forms'] and 'note_forms' not in shown['floor']
+
+
+def test_a_childs_floor_fact_counts_the_lines_its_view_shows_beside_its_floor_notes_count(tmp_path, monkeypatch):
+    """Astra W4-A1: where the child's own walk lists pages its parent sent by pointer, its view shows one list holding
+    all of them and no pointer line. The floor fact's ``forms`` counts those visible lines and sources, as for every
+    view (``form_counts`` of the level its start holds); the floor note's count, its parent's forms apart, stands
+    beside it as ``note_forms``, and that is what the next-start read compares."""
+    _parent, child, _told = _a_childs_views()
+    start = scale.build(tmp_path, monkeypatch, window=90_000, snap=child)
+    shown = start.projection(start.initial_mode).memory_facts
+    floor, level = shown['floor'], mf.kept_level(child, shown)
+    assert floor['forms'] == mf.form_counts(child, level) and floor['note_forms'] == mf.floor_forms(child, level)[1]
+    assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}}, floor['forms']
+    assert floor['note_forms']['sent'] == {'story pointers': {'lines': 3, 'sources': 3}}, floor['note_forms']
+    assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}}, floor['note_forms']
+    assert mc.counterfactual_starts(start, {'now': child})['arms']['now']['forms'] == floor['note_forms']
 
 
 @pytest.mark.parametrize("old_effort,new_effort", [("high", "none"), ("none", "high")])

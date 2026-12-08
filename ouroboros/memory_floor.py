@@ -791,9 +791,9 @@ def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
 
 
 def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[mv.FloorLevel, Dict[str, Any]]:
-    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which my floor fact
-    keeps and the next-start read compares: the forms a child's parent sent (``inherited_pairs``) in one bin of their
-    own (``sent``), never among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
+    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which the next-start
+    read compares: the forms a child's parent sent (``inherited_pairs``) in one bin of their own (``sent``), never
+    among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
     held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
     if not held & parent:
         return level, form_counts(snapshot, level)
@@ -1035,7 +1035,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     ``runs`` are each step's addressed elements as index runs in its element order, which ``element_order``
     fingerprints, of the forms ``forms_version`` names (``kept_level``); ``newest_addressed_row`` is the newest row of
     this room that F1, F2 or F7 shows only by address; ``pointer_records`` the records F4 and F5 show by a pointer.
-    No list of rows.
+    ``forms`` counts the visible lines and sources; a child's ``note_forms`` is ``floor_forms``. No list of rows.
     """
     gone = {step: set(ids) for step, ids in level.addressed}
     room = snapshot.room or {}
@@ -1045,14 +1045,15 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     from ouroboros.memory_view_work import folded_work_rows
     addressed |= folded_work_rows(room, gone)[0]
     rows += [(item["pos"], item["address"]) for item in room.get("lane1") or () if item["address"] in addressed]
-    status = snapshot.legacy_blocks or {}
+    status, noted = snapshot.legacy_blocks or {}, floor_forms(snapshot, level)[1]
     return {"role": snapshot.spec.role, "room_id": snapshot.spec.room_id,
             "floor": {"steps": dict(level.steps), "runs": _elements(snapshot).runs(level), "forms_version": FORMS_VERSION,
                       "element_order": _elements(snapshot).order, "window_tokens": window_tokens, "mode": mode,
                       "allowance_tokens": allowances.get("margin"), "physical_allowance_tokens": allowances.get("physical"),
                       "target_tokens": target_tokens, "budget_allowance_tokens": allowances.get("budget"),
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
-                      "forms": floor_forms(snapshot, level)[1], "holding": holding_room(snapshot, level),
+                      "forms": form_counts(snapshot, level), "holding": holding_room(snapshot, level),
+                      **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
                       "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
                       "pointer_records": [ident for step, ids in level.addressed if step in ("F4", "F5l", "F5") for ident in ids]},

@@ -43,8 +43,8 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     as production's (``context_input_selection.rescued_start``) to the deliveries this start captured, in its order
     (``rescued_inputs``); an arm on one says ``"input": "rescued"``. ``{"measured": False, "missing": [...]}`` names
     inputs this plan lacks; each arm is ``{"mode", "max_room", "forms", "holding", "host"}`` (``forms``, ``holding``: its
-    floor fact's reduced forms as its floor note counts them, ``memory_floor.floor_forms``, and ``holding_room`` tokens
-    by kind, whether or not its floor note shows them; plus
+    floor fact's reduced forms as its floor note counts them, ``note_forms`` where its parent sent some, and
+    ``holding_room`` tokens by kind, whether or not its floor note shows them; plus
     ``"local_admission_deferred": True`` where a local route deferred required-handbook admission to its exact count),
     ``{"refused": reason}`` when no
     start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included; an ordinary
@@ -119,7 +119,8 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
         facts = contents[mode][1]
         deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens())
         floor = facts.get("floor") or {}  # the reduced forms and what holds the room, as the start's own fact
-        arms[name] = {"mode": mode, "max_room": facts.get("max_room"), "forms": floor.get("forms") or {},
+        arms[name] = {"mode": mode, "max_room": facts.get("max_room"),
+                      "forms": floor.get("note_forms") or floor.get("forms") or {},  # as its floor note counts them
                       "holding": dict((floor.get("holding") or {}).get("tokens") or {}), "host": [
                           (row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())],
                       **({"input": "rescued"} if rescued else {}),
