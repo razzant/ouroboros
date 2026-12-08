@@ -398,8 +398,8 @@ def test_the_introduction_goes_to_the_invitations_address_and_nowhere_else(monke
 
 
 def test_files_keeps_a_link_key_and_its_landing_temporary_to_my_human_alone(tmp_path, monkeypatch):
-    """Files never lists, reads or serves a link's key nor the temporary its owner-only write leaves while landing;
-    the folder's other files stay as visible as ever."""
+    """Files never lists, reads or serves a link's key nor the temporary its owner-only write leaves while landing,
+    nor anything else in a link's folder (its records included): the whole folder is peer state."""
     from starlette.applications import Starlette
     from starlette.testclient import TestClient
 
@@ -418,24 +418,25 @@ def test_files_keeps_a_link_key_and_its_landing_temporary_to_my_human_alone(tmp_
     monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(tmp_path))
     with TestClient(Starlette(routes=files.file_browser_routes())) as client:
         listed = client.get("/api/files/list", params={"path": "data/state/peer_links/0123456789abcdef"}).json()
-        assert [entry["name"] for entry in listed["entries"]] == ["note.txt"] and listed["truncated"] is False
-        for path in (key, landing):
+        assert listed["entries"] == [] and listed["truncated"] is False
+        for path in (key, landing, key.parent / "note.txt"):
             for route in ("/api/files/read", "/api/files/download", "/api/files/content"):
                 answer = client.get(route, params={"path": path.relative_to(tmp_path).as_posix()})
                 assert answer.status_code == 403 and "fictional-key" not in answer.text, (route, path.name)
     spelled = data / "STATE" / "PEER_LINKS" / "0123456789abcdef" / "TOKEN.JSON"  # one file on a case-blind disk
     assert is_secret_file(spelled, data) and is_secret_file(landing, data)
-    assert not is_secret_file(key.parent / "replies" / ("0" * 64 + ".json"), data)
+    assert is_secret_file(key.parent / "replies" / ("0" * 64 + ".json"), data)
 
 
 def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassified_one_out(tmp_path, monkeypatch):
-    """A listing resolves only a row that can be a link's key: one named like the key or its landing temporary, or
-    a link, which may point at one. Its ordinary rows are listed from their own names, unresolved, however many
-    they are. The resolver fails on one candidate (a link that loops raises ``RuntimeError`` before Python 3.13;
-    the error is mocked here on a key-named row every platform can create): Files still lists the folder, a link's
-    key and a link to it unlisted, and the one row whose protective classification could not finish left out
-    whole, with no name, type or size of its own. The predicate every read asks still resolves, and still raises
-    for it: an unresolved target is never taken for an ordinary file."""
+    """A listing of a folder that is not itself peer state resolves only a row that can be: one named like a peer
+    state file (a key here) or a staging sibling of one, or a link, which may point at one. Its ordinary rows are
+    listed from their own names, unresolved, however many they are. The resolver fails on one candidate (a link
+    that loops raises ``RuntimeError`` before Python 3.13; the error is mocked here on a key-named row every
+    platform can create): Files still lists the folder, a key-named file and a link to it unlisted, and the one row
+    whose protective classification could not finish left out whole, with no name, type or size of its own. The
+    predicate every read asks still resolves, and still raises for it: an unresolved target is never taken for an
+    ordinary file."""
     import os
     import pathlib
 
@@ -444,10 +445,10 @@ def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassif
 
     import ouroboros.gateway.files as files
     from ouroboros import config
-    from ouroboros.peer_link_store import is_secret_file, may_be_secret_file, token_path
+    from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 
     data = tmp_path / "data"
-    key = token_path(data, "0123456789abcdef")
+    key = data / "state" / "plain" / "token.json"
     key.parent.mkdir(parents=True)
     key.write_text('{"token": "fictional-key"}', encoding="utf-8")
     (key.parent / "folder").mkdir()
@@ -472,7 +473,7 @@ def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassif
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(tmp_path))
     with TestClient(Starlette(routes=files.file_browser_routes())) as client:
-        answer = client.get("/api/files/list", params={"path": "data/state/peer_links/0123456789abcdef"})
+        answer = client.get("/api/files/list", params={"path": "data/state/plain"})
     assert answer.status_code == 200, answer.text
     listed = answer.json()
     assert [(row["name"], row["type"]) for row in listed["entries"]] == [

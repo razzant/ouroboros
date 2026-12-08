@@ -17,6 +17,7 @@ from ouroboros import remote_deadline, remote_engines, remote_placement, remote_
 
 import functools
 import ipaddress
+import json
 import logging
 import os
 import pathlib
@@ -31,7 +32,8 @@ from typing import Any, Callable, Dict, List, Optional
 import uvicorn
 
 from ouroboros.launch_roots import data_dir as _configured_data_dir
-from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
+from ouroboros.peer_link_store import update_owner_only_json
+from ouroboros.utils import read_json_dict, utc_now_iso
 
 
 DATA_DIR = _configured_data_dir()  # config's root; a direct entry has already settled and exported it (launch_roots)
@@ -243,9 +245,7 @@ def record_service_binding(drive_root: pathlib.Path, service: str, host: str, po
         current[service] = binding
         return current
 
-    path = _service_bindings_path(drive_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    update_json_locked(path, publish, strict_existing_dict=True)
+    update_owner_only_json(_service_bindings_path(drive_root), publish)  # its lock makes the folder
     return binding
 
 
@@ -257,7 +257,7 @@ def clear_service_binding(drive_root: pathlib.Path, service: str, binding: dict)
         current.pop(service, None)
         return current
 
-    update_json_locked(_service_bindings_path(drive_root), retire, strict_existing_dict=True)
+    update_owner_only_json(_service_bindings_path(drive_root), retire)
 
 
 def read_service_bindings(drive_root: pathlib.Path) -> dict:
@@ -286,6 +286,27 @@ def service_binding_is_live(binding: dict) -> bool:
         # binding or a PID-only match. Other service ports do not pay this probe.
         return _windows_service_creation_time(binding["pid"]) == fingerprint.get("creation_time")
     return os.name != "nt" and _fingerprint_matches(binding, require_measured=True)
+
+
+def read_verified_service_binding(drive_root: pathlib.Path, service: str = "main") -> dict:
+    """The recorded binding of ``service`` a client may connect to: read from the record's own regular file (never
+    through a link), on Windows only from a handle this account owns and no other account may open, and only while
+    its process is the recorded live one. Anything else is the CLI's unreachable server (``cli.ConnectionCLIError``)."""
+    from ouroboros import confined_files, platform_layer
+    from ouroboros.cli import ConnectionCLIError
+
+    path = _service_bindings_path(drive_root)
+    try:
+        handle, _ = confined_files.open_regular_file(path.parent, path.name)
+        with handle:
+            if platform_layer.IS_WINDOWS:
+                platform_layer.windows_tcp_owner.verify_windows_private_handle(handle.fileno())
+            binding = json.loads(handle.read()).get(service)
+        if not service_binding_is_live(binding):
+            raise ValueError(f"no live {service} process is recorded")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise ConnectionCLIError(f"the recorded {service} server binding cannot be used: {exc}") from exc
+    return binding
 
 
 def _port_file_value(drive_root: pathlib.Path) -> int | None:

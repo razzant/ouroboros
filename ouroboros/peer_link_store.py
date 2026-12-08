@@ -1,11 +1,12 @@
 """What a link between two Ouroboros installations keeps on disk.
 
-``state/peer_links.json`` is one locked document that holds no secret (``read_registry``, ``update_registry``). A
-link's own folder ``state/peer_links/<link_id>/`` holds its sending key (``token.json``, written owner-only) and its
-addressed records: the answers and messages it delivered here (``replies/``, ``messages/``), the replies it is owed
-(``owed/``) and my messages to it still unsettled (``sent/``). ``is_secret_file`` names what Files never lists,
-reads, serves or writes. Introduction, permissions and authentication are ``peer_links``, which imports this module;
-nothing here imports it back.
+``state/peer_links.json`` is one locked document that holds no secret (``read_registry``, ``update_registry``),
+written owner-only like ``state/server_port.bindings.json`` (``update_owner_only_json``). A link's own folder
+``state/peer_links/<link_id>/`` holds its sending key (``token.json``, written owner-only) and its addressed records:
+the answers and messages it delivered here (``replies/``, ``messages/``), the replies it is owed (``owed/``) and my
+messages to it still unsettled (``sent/``). ``is_secret_file`` names the peer state Files never lists, reads, serves
+or writes. Introduction, permissions and authentication are ``peer_links``, which imports this module; nothing here
+imports it back.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import pathlib
 import re
 from typing import Any, Mapping
 
-from ouroboros.utils import (atomic_write_json, read_text_across_replace, update_json_locked, utc_now_iso,
+from ouroboros.utils import (atomic_write_json, machine_json, read_json_dict, read_text_across_replace, utc_now_iso,
                              write_owner_only_bytes)
 
 _SECTIONS = ("links", "invites", "accepting")  # accepting: this side's acceptances under way, by link id
@@ -54,7 +55,7 @@ def _valid_link_id(link_id: Any) -> str:
 
 
 def _document(value: Any) -> dict:
-    if value is None or value == {}:  # an absent store (update_json_locked reads it as {})
+    if value is None or value == {}:  # an absent store (update_owner_only_json reads it as {})
         return {"schema": 1, "revision": 0, **{key: {} for key in _SECTIONS}}
     if (not isinstance(value, dict) or value.get("schema") != 1
             or not all(isinstance(value.get(key, {}), dict) for key in _SECTIONS)):
@@ -98,6 +99,22 @@ def _retire_expired(root: Any, document: dict) -> None:
         document[section] = kept
 
 
+def update_owner_only_json(path: Any, change: Any) -> None:
+    """One locked read-modify-write of a JSON object that only this account may read or replace (the registry, the
+    service bindings record): ``utils.update_json_locked``'s sidecar lock and its refusal (``ValueError``) of an
+    existing file that holds no JSON object, the new object landing through ``utils.write_owner_only_bytes`` whatever
+    mode the file had. ``change(current)`` returns the new object, or None to leave the file as it is."""
+    from ouroboros.utils import json_update_lock
+
+    path = pathlib.Path(path)
+    with json_update_lock(path):
+        current = read_json_dict(path)
+        if current is None and path.exists():
+            raise ValueError(f"{path.name} is malformed or is not a JSON object")
+        if (updated := change(current or {})) is not None:
+            write_owner_only_bytes(path, machine_json(updated).encode("utf-8"))
+
+
 def update_registry(root: Any, mutate: Any) -> Any:
     """One locked read-modify-write; ``mutate(document)`` edits in place and returns its result. Expired rows
     leave first (``_retire_expired``). A store that cannot be read or written is ``peer_links_unreadable`` (503)."""
@@ -111,7 +128,7 @@ def update_registry(root: Any, mutate: Any) -> Any:
         return document
 
     try:
-        update_json_locked(registry_path(root), apply, strict_existing_dict=True)
+        update_owner_only_json(registry_path(root), apply)
     except PeerLinkError:
         raise
     except (OSError, ValueError) as exc:  # a malformed store, a held lock (TimeoutError) or a failed write
@@ -160,34 +177,66 @@ def _read_secret(root: Any, link_id: str) -> str:
         return ""
 
 
-def _key_named(name: str) -> bool:
+# Peer state below ``<data_root>/state``: these folders with everything in them, files of these names or ``c-*.json``
+# anywhere below it, and the siblings their writers stage beside such a file: ``.<name>.tmp.*`` (the atomic writers
+# in ``utils``), ``<name>.lock`` (``utils.json_update_lock``), ``.<name>.editing`` and ``.<name>.uploading`` (Files).
+_PEER_FOLDERS = ("peer_links", "peer_tls", "peer")
+_PEER_FILES = ("peer_links.json", "server_port.bindings.json", "token.json", "door.pem")
+_STAGED = re.compile(r"\.?(.*?)(?:\.tmp\..+|\.lock|\.editing|\.uploading)?")
+
+
+def _peer_state_named(name: str) -> bool:
+    """Whether a file name, in any case, names a peer state file or a staging sibling of one."""
     name = name.lower()
-    return name == "token.json" or name.startswith(".token.json.tmp.")
+    return any(text in _PEER_FILES or (text.startswith("c-") and text.endswith(".json"))
+               for text in (name, _STAGED.fullmatch(name).group(1)))
 
 
-def may_be_secret_file(entry: Any) -> bool:
-    """Whether a folder's own entry can be a link's key at all, read from the entry alone: it is named like the key
-    or its landing temporary, or it is a link, which may point at one. A listing resolves only such a candidate
-    (``is_secret_file``; one the resolver fails on, as a looping link before Python 3.13, stays unclassified and
-    unlisted); every other entry is no key under the name its folder gives it."""
+def may_be_secret_file(entry: Any, folder: Any = None) -> bool:
+    """Whether a folder's own entry can be peer state at all, read from names alone: it is named like a peer state
+    file or a staging sibling of one, its path or the listed ``folder`` (a caller passes it resolved) has a folder
+    named like a peer state folder, or it is a link, which may point at any of them. A listing resolves only such a
+    candidate (``is_secret_file``; one the resolver fails on, as a looping link before Python 3.13, stays
+    unclassified and unlisted); every other entry is no peer state under the name its folder gives it."""
     entry = pathlib.Path(entry)
-    return _key_named(entry.name) or entry.is_symlink()
+    names = {part.lower() for part in (*entry.parts, *pathlib.Path(folder or "").parts)}
+    return _peer_state_named(entry.name) or not names.isdisjoint(_PEER_FOLDERS) or entry.is_symlink()
 
 
 def is_secret_file(path: Any, data_root: Any) -> bool:
-    """Whether ``path`` is a link's sending key, or the temporary its owner-only write leaves beside it while
-    landing (``utils.write_owner_only_bytes``): what Files never lists, reads, serves or writes. The folder is
-    compared without case and by identity, as a case-insensitive disk opens ``PEER_LINKS/x/TOKEN.JSON``."""
-    target = pathlib.Path(path).resolve(strict=False)
-    if not _key_named(target.name):
-        return False
-    folder, parent = pathlib.Path(data_root).resolve(strict=False) / "state" / "peer_links", target.parent.parent
-    if str(parent).lower() == str(folder).lower():
-        return True
-    try:
-        return parent.exists() and folder.exists() and os.path.samefile(parent, folder)
-    except OSError:
-        return False
+    """Whether ``path`` is peer state of the installation at ``data_root``, existing or not: what Files never lists,
+    reads, serves or writes (``_PEER_FOLDERS`` and what they hold, ``_PEER_FILES``, ``c-*.json`` and their staging
+    siblings below ``state``). ``path`` is judged as given and resolved; on each, ``state`` is found by name without
+    case or by identity and a peer state folder by identity, so a link, another case on a case-insensitive disk and
+    a hard link of the registry or the bindings record name peer state too."""
+    state, marks = pathlib.Path(data_root).resolve(strict=False) / "state", {}
+    for name in ("", *_PEER_FOLDERS, *_PEER_FILES[:2]):  # what each existing one is, by (device, inode)
+        with contextlib.suppress(OSError):
+            found = os.stat(state / name)
+            marks[found.st_dev, found.st_ino] = name or "state"
+    path = pathlib.Path(path)
+    return any(_below_peer_state(spelling, state, marks) for spelling in {path.absolute(), path.resolve(strict=False)})
+
+
+def _below_peer_state(path: pathlib.Path, state: pathlib.Path, marks: dict) -> bool:
+    """``is_secret_file`` for one spelling of a path: its folders from the deepest up, until one is ``state`` (by
+    name or identity), a peer state folder (by identity), or the path itself is the registry or the bindings record
+    (by identity)."""
+    parts, home = path.parts, [part.lower() for part in state.parts]
+    for depth in range(len(parts), 0, -1):
+        if [part.lower() for part in parts[:depth]] == home:
+            mark = "state"
+        else:
+            try:
+                found = os.stat(pathlib.Path(*parts[:depth]))
+            except OSError:  # not there (yet) or not reachable: judged by the folders above it
+                continue
+            mark = marks.get((found.st_dev, found.st_ino))
+        if mark == "state":
+            return depth < len(parts) and (parts[depth].lower() in _PEER_FOLDERS or _peer_state_named(parts[-1]))
+        if mark in _PEER_FOLDERS or (mark and depth == len(parts)):
+            return True
+    return False
 
 
 def _receipt_path(root: Any, link_id: str, letter_id: str) -> pathlib.Path:

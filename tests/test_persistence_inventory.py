@@ -1077,7 +1077,9 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 543 -> 544: the already-written CR-faithful ``plan-evidence-exact-*.txt`` view now has its inventory row (#4606).
 # 544 -> 545: a Windows channel descriptor ``state/peer/l-*.json`` (``peer_win_endpoint.write_descriptor``), in the
 # ``state/peer/`` row.
-EXPECTED_SCAN_PATHS = 545
+# 545 -> 544: the bare ``state/peer_links`` was the Files predicate's spelling of that folder (``is_secret_file``), no
+# writer; peer state folders are now named by ``peer_link_store._PEER_FOLDERS``. Its writers' paths stay scanned.
+EXPECTED_SCAN_PATHS = 544
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts
