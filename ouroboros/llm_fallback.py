@@ -53,6 +53,7 @@ from ouroboros.llm_stream import consume_stream, consume_stream_async
 from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.provider_models import OPENAI_API_SURFACES
+from ouroboros.qwencloud import mark_qwencloud_attempt
 from ouroboros.transport_custody import ProviderNotDispatched, is_processing_refusal
 from ouroboros.reasoning_artifacts import (
     note_replay_omission,
@@ -607,6 +608,7 @@ class _RecoveryLadderMixin:
                 raise
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
+                mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
                 note_wire_send_failed()
                 raise
 
@@ -826,6 +828,7 @@ class _RecoveryLadderMixin:
                 raise
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
+                mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
                 note_wire_send_failed()
                 raise
 

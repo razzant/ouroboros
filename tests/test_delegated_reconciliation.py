@@ -61,13 +61,15 @@ def startup_owners(tmp_path, monkeypatch):
     return queue, workers, post_task_checkpoint, registry
 
 
-def test_the_startup_sweep_reconciles_delegated_runs_too(monkeypatch, startup_owners):
+def test_the_boot_reconciles_no_delegated_run_and_the_periodic_step_reads_the_empty_live_set(
+        monkeypatch, startup_owners):
     """A fresh generation has no surviving queue, direct or post-task owners.
 
-    Startup must reconcile with that actual empty set, without inheriting another
-    test's queue. Liveness now arrives as the sweep's one CALLABLE source (INV-B:
-    candidates first, liveness second), so the assertion reads what it produces.
-    An in-process revival with live owners is covered separately.
+    A boot never waits on an engine: its custody sweep runs no delegated reconcile. The
+    generation's first one is the periodic pass's step, which must reconcile with that actual
+    empty set, without inheriting another test's queue. Liveness arrives as the sweep's one
+    CALLABLE source (INV-B: candidates first, liveness second), so the assertion reads what it
+    produces. An in-process revival with live owners is covered separately.
     """
     import ouroboros.server_maintenance as sm
     import ouroboros.delegate_custody as dc
@@ -75,14 +77,15 @@ def test_the_startup_sweep_reconciles_delegated_runs_too(monkeypatch, startup_ow
 
     seen = {}
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
-    monkeypatch.setattr(dc, "reconcile_orphaned_runs",
-                        lambda root, **kw: seen.update(remote=kw.get("remote_engines"))
-                        or seen.setdefault("live", kw.get("running_task_ids")) or [])
+    monkeypatch.setattr(dc, "reconcile_orphaned_runs",  # no outcomes: a list, as the real one answers
+                        lambda root, **kw: seen.update(kw, live=kw.get("running_task_ids")) or [])
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
+    assert not seen, "a boot never waits on an engine or on SSH: the periodic sweep reconciles, off the loop"
+    sm._reconcile_delegated_runs(sm._live_task_ids)  # the periodic pass's step
     assert seen["live"] is sm._live_task_ids
     assert seen["live"]() == set(), "an empty live set is the point: nothing survived the restart"
-    assert seen["remote"] is False, "a boot never waits on SSH: remote engines are the periodic sweep's, off the loop"
+    assert "remote_engines" not in seen, "one pass reaches every engine: no boot-only variant is left"
 
 
 def test_startup_revival_keeps_actual_current_owners(tmp_path, monkeypatch, startup_owners):
@@ -113,6 +116,8 @@ def test_startup_revival_keeps_actual_current_owners(tmp_path, monkeypatch, star
                         lambda root, **kw: seen.__setitem__("processes", kw["running_task_ids"]) or [])
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
+    assert "delegated" not in seen  # the boot reaps; the delegated reconcile is the periodic pass's step
+    sm._reconcile_delegated_runs(sm._live_task_ids)
     # ONE source, evaluated by each surface after it has read its own candidates.
     assert seen["processes"] is seen["delegated"] is sm._live_task_ids
     assert seen["delegated"]() == expected

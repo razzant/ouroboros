@@ -1501,15 +1501,16 @@ settingsControls = initSettings({ ...ctx, layers });
 dashboardControls = initDashboard({ ...ctx, layers });
 logsControls = initLogs({ ...ctx, mount: document.getElementById('dashboard-panel-logs'), setControls: dashboardControls.setControls });
 evolution = initEvolution({ ...ctx, mount: document.getElementById('dashboard-panel-evolution') });
-initUpdates({ ...ctx, mount: document.getElementById('dashboard-panel-updates') });
+const tabAnswer = (tab) => (answer) => dashboardControls.setTabAnswer(tab, answer);
+initUpdates({ ...ctx, mount: document.getElementById('dashboard-panel-updates'), onTabAnswer: tabAnswer('updates') });
 initActivity({ ...ctx, mount: document.getElementById('dashboard-panel-activity') });
 initConsciousnessDashboard({ ...ctx, mount: document.getElementById('dashboard-panel-consciousness') });
-const costs = initCosts({ ...ctx, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls });
-const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('dashboard-panel-storage') });
+const costs = initCosts({ ...ctx, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls, onTabAnswer: tabAnswer('costs') });
+const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('dashboard-panel-storage'), onTabAnswer: tabAnswer('storage') });
 skillsControls = initSkills({ ...ctx, layers });
 initWidgets(ctx);
 initCircles(ctx);
-const updateStatus = initUpdateStatus(ctx);
+const updateStatus = initUpdateStatus({ ...ctx, onStatus: dashboardControls.noteUpdateStatus });
 // The interface size's one controller: the desktop keys work on every page, the slider lives in Settings.
 getInterfaceSize();
 

@@ -1491,11 +1491,16 @@ def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propa
     both, or a task wedged in the old shape still accepts new owner messages
     while the supervisor is tearing it down.
     """
+    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy) is not None
+
+
+def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool) -> Optional[Dict[str, Any]]:
+    """``cancel_pending``'s one read: the active intent row, ``{}`` for the legacy latch alone, None for neither."""
     from ouroboros.store import StoreBusy
 
     try:
-        if has_active_intent(drive_root, task_id, strict=strict):
-            return True
+        if (row := active_intent(drive_root, task_id, strict=strict)) is not None:
+            return row
     except Exception:
         if strict:
             raise
@@ -1509,17 +1514,29 @@ def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propa
             from ouroboros.task_store import task_facts
             tid = validate_task_id(task_id)
             result = task_facts(drive_root, where="task_id=?", params=(tid,)).get(tid, {})
-        status = str(result.get("status") or "")
-        return status == STATUS_CANCEL_REQUESTED
+        return {} if str(result.get("status") or "") == STATUS_CANCEL_REQUESTED else None
     except StoreBusy:
         if strict or propagate_busy:
             raise
-        return False
+        return None
     except Exception:
         if strict:
             raise
         log.debug("cancel-pending legacy latch read failed for %s", task_id, exc_info=True)
-        return False
+        return None
+
+
+def immediate_stop(drive_root: Any, task_id: str) -> Optional[Dict[str, str]]:
+    """The own immediate Stop ``immediate_stop_pending`` finds, None for none: from that one read, its intent's
+    recorded ``source`` and ``stop_policy`` (``{}`` for the legacy latch alone), which a turn it ends before its body
+    records as its origin (``worker_chat_lane.conversation_exception_terminal``): a Restart's is the host's. The exact
+    row read decides its own policy, as ``resolve_owner_stop_intent`` would from it; only the legacy latch, which has
+    no row, asks that lineage lookup for a graceful cascade keyed by its logical root."""
+    row = _pending_cancel(pathlib.Path(drive_root), task_id, strict=False, propagate_busy=True)
+    if row is None or (stop_policy(row) == STOP_POLICY_FINALIZE if row else
+                       resolve_owner_stop_intent(drive_root, task_id, propagate_busy=True)[1]):
+        return None
+    return {"source": str(row["source"]), "stop_policy": stop_policy(row)} if row.get("source") else {}
 
 
 def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str = "") -> bool:
@@ -1529,8 +1546,7 @@ def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str =
     host-written parent chain, one strict row read per hop, read only while such a cascade is open for another
     task. Unknown authority is never "no Stop": an unreadable projection or intent row, an absent, unbindable or
     cyclic lineage link, or a contended store raises."""
-    if cancel_pending(pathlib.Path(drive_root), task_id, propagate_busy=True) and not resolve_owner_stop_intent(
-            drive_root, task_id, propagate_busy=True)[1]:
+    if immediate_stop(drive_root, task_id) is not None:
         return True
     if not tree_root_id:
         return False

@@ -498,6 +498,28 @@ def owner_stop_ending(record: Dict[str, Any]) -> tuple:
 # ends the turn WITHOUT a further model call: a retained delivery candidate or
 # the typed fallback text — the honest twin of killing a worker.
 REASON_OWNER_STOPPED_DIRECT_TURN = "owner_stopped_direct_chat_turn"
+# The host's own stop of an inline turn (a pool teardown or a managed update, ``inline_carrier.arm_inline_stop``)
+# writes that same control with this typed second line naming its technical source, inside the one published frame:
+# whichever reader takes the frame first knows whose stop it is. My human's Stop writes none; readers that act on
+# the control read its first line alone, so the rail, its priorities and its zero calls stay one.
+HOST_STOP_PREFIX = "host_stop_source: "
+
+
+def host_stop_source(control_text: Any) -> str:
+    """The technical source a host-written stop control names (``HOST_STOP_PREFIX``), ``""`` for any other text."""
+    from ouroboros.owner_continue import TECHNICAL_CANCEL_SOURCES
+
+    lines = str(control_text or "").splitlines()
+    if (len(lines) < 2 or lines[0].strip() != REASON_OWNER_STOPPED_DIRECT_TURN
+            or not lines[1].startswith(HOST_STOP_PREFIX)):
+        return ""
+    source = lines[1][len(HOST_STOP_PREFIX):].strip()
+    return source if source in TECHNICAL_CANCEL_SOURCES else ""
+
+
+def host_stop_origin(source: Any) -> Dict[str, Any]:
+    """The ``cancel_origin`` a turn the host stopped (``host_stop_source``) records: the host's, never my human's."""
+    return {"source": str(source), "control_reason": REASON_OWNER_STOPPED_DIRECT_TURN} if source else {}
 
 
 def runner_reads_stop(waiter: Any) -> bool:
@@ -924,4 +946,6 @@ def handle_finalize_now_entry(entry, owner_ctx, drive_root, task_id, controls) -
                 opened.timestamp()
                 + task_pacing.effective_finalization_reserve_sec(owner_ctx)
             )
+    if owner_ctx is not None:  # the accepted frame's own host source, "" for any other: no stamp can trail it
+        owner_ctx._host_stop_source = host_stop_source(text)
     controls["finalize_now"] = text

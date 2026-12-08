@@ -395,6 +395,29 @@ def verified_layout(candidate, witnesses, *, notice=None, spans=None, parts=None
     return blocks
 
 
+def located_text(candidate, block):
+    """A located block's (``verified_layout``) own text in ``candidate``: its range, then its rest after what joined
+    them, checked against its digest; None for a block not located or not read back whole."""
+    if not isinstance(block, dict) or block.get('status') != 'located':
+        return None
+    pieces = []
+    for span in (block.get('prepared_text'), *((block['continued_text'],) if 'continued_text' in block else ())):
+        value = candidate
+        path = span.get('path') if isinstance(span, dict) else None
+        if not isinstance(path, str) or not re.fullmatch(r'\$(?:\.\w+|\[\d+\])+', path):
+            return None
+        for name, index in re.findall(r'\.(\w+)|\[(\d+)\]', path):
+            value = value.get(name) if name and isinstance(value, dict) else (
+                value[int(index)] if index and isinstance(value, list) and int(index) < len(value) else None)
+        if not isinstance(value, str) or not all(type(span.get(edge)) is int for edge in ('start_char', 'end_char')):
+            return None
+        pieces.append(value[span['start_char']:span['end_char']])
+    joins = {0: '', len(_HEAD_JOIN): _HEAD_JOIN} if len(pieces) == 2 else {0: ''}
+    join = joins.get(block.get('chars', -1) - sum(map(len, pieces)))
+    text = None if join is None else join.join(pieces)
+    return text if text is not None and digest(text) == block.get('carrier_sha256') else None
+
+
 def prepared_inventory(candidate, layout, contributions=(), *, verified_ranges=()):
     """A bounded shallow census of the prepared request, independent of the logical trace.
 
@@ -455,7 +478,8 @@ def bind_contribution_input(context, kwargs, canonical, slot=None):
     origins = tuple(schema_notes.get(id(schema), (None, None))[1] for schema in tools[:_CONTRIBUTION_ROWS])
     projected = getattr(slot, '_context_image_projections', {})
     image_forms = tuple(_image_forms(row, projected) for row in tail)
-    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms))
+    from ouroboros.chronicle_lead import lead_fact_rows  # anywhere in the request, not the tail alone: the seal reads them back
+    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms, lead_fact_rows(rows)))
 
 
 def _noted_rows(slot, bound, observations):
@@ -752,7 +776,7 @@ def verified_contributions(candidate, captured, *, notice=None, joined=None):
     template's copy made (``AttemptRequest.sealed_layout["joined_turns"]``), where no row is located even when the bytes match."""
     from collections import Counter
 
-    rows, tools, total, notes, origins, image_forms = captured
+    rows, tools, total, notes, origins, image_forms = captured[:6]
     physical, inspected, omitted, opened = _indexed_contributions(candidate, notice, frozenset(joined or ()))
     keys = [_carry(row) if isinstance(row, dict) else None for row in rows]
     counts = Counter(key for key in keys if key is not None)

@@ -408,10 +408,6 @@ export function documentMessageKey(msg) {
     ].join('|');
 }
 
-export function isFileDrag(event) {
-    return Array.from(event.dataTransfer?.types || []).includes('Files');
-}
-
 export function isNonTerminalMediaHistoryRow(msg) {
     return msg.system_type === 'photo' || msg.system_type === 'video';
 }
@@ -594,13 +590,17 @@ export function bindLiveCardTimeline(el, onActivate) {
     };
 }
 
-/** Twins share a displayed role; their model is a separately labelled fact. */
+/** Twins share the role's English projection, independent of the dictionary. */
 export function subagentIdentityKey({ parentId = '', role = '' } = {}) {
-    return `${parentId}\u0000${subagentIdentityTitle({ role })}`;
+    return `${parentId}\u0000${subagentRole({ role }) || 'Subagent'}`;
 }
 
-export function subagentIdentityTitle({ role = '' } = {}) {
-    return String(role || '').trim() || 'Subagent';
+export function subagentRole({ role = '' } = {}) {
+    return String(role || '').trim();
+}
+
+export function subagentIdentityTitle(identity) {
+    return subagentRole(identity) || tr('task.title.subagent', 'Subagent');
 }
 
 export function subagentTwin(children, childId) {
@@ -1236,12 +1236,12 @@ export function refitCollapsedActivity(record) {
     return true;
 }
 
-export function renderCollapsedActivity(record, text) {
+export function renderCollapsedActivity(record, text, activityLead = record?.collapsedActivityLead) {
     if (!record?.activityEl) return false;
     const el = record.activityEl;
     // A child's report names its reader before its words: the label is drawn by CSS from
     // `data-lead`, so the fit below counts its room and a copy of the line keeps only the words.
-    const lead = text ? String(record.collapsedActivityLead || '') : '';
+    const lead = text ? String(activityLead || '') : '';
     const leadChanged = (el.dataset?.lead || '') !== lead;
     if (leadChanged && el.dataset) {
         if (lead) el.dataset.lead = lead;

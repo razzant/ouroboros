@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.task_carrier import conversation_origin, execution_kind, inline_execution
+from ouroboros.task_carrier import admitted_opening, conversation_origin, execution_kind, inline_execution
 
 from ouroboros.config import runtime_setting
 
@@ -141,8 +141,8 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
         loop_outcome = derive_loop_outcome(text, usage, llm_trace)
         write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=(lambda current, incoming: None if current.get("status") in _TRULY_TERMINAL_STATUSES
-                              else incoming) if keep_terminal else None,
+            _field_projector=lambda row, new: (None if keep_terminal and row.get("status") in _TRULY_TERMINAL_STATUSES
+                                               else admitted_opening(task, row, new)),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
             # A start that failed before its own record (``_persist_running_record``) left no row naming this attempt, and
             # copy-back refuses a replica naming none beside a canonical row that does (``replica_attempt_matches``).
@@ -987,9 +987,8 @@ class OuroborosAgent:
             self._bind_turn(task)  # a turn that waits for storage stays the live target of its own controls
             try:
                 settings_snapshot, scope = self._prepare_task_start(task, start_settings)
-                # A read can wait inside SQLite and then succeed without unwinding
-                # through retry_presend. Observe controls accepted during that read
-                # before starting the body; only this bounded probe may repeat.
+                # A read can wait inside SQLite and succeed without unwinding through retry_presend: observe
+                # controls accepted during that read before starting the body; only this bounded probe may repeat.
                 from ouroboros._usage_wait import retry_presend
                 from ouroboros.model_wait import dispatch_control_reason
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
@@ -1000,6 +999,8 @@ class OuroborosAgent:
                     raise PhysicalDispatchInterrupted(reason)
             except Exception as exc:
                 exc.before_task_start = True  # this attempt's body never ran; a continuation it resumes still governs
+                exc.control_cause = getattr(waiter, "control_cause", "")  # a selected finalization's typed cause
+                exc.control_origin = getattr(waiter, "control_origin", {})  # a selected immediate Stop's own origin
                 from ouroboros.budget_pause import prestart_pause_event
                 if event := prestart_pause_event(task, exc, waiter):
                     if not task.get("_is_direct_chat"):
@@ -1020,10 +1021,11 @@ class OuroborosAgent:
         body runs once afterwards. The direct lane's strict money gate now shares this owner."""
         from ouroboros._usage_wait import retry_presend
         from ouroboros.config import task_settings_scope
+        from ouroboros.place_intake import budget_asked_at_door
         from ouroboros.settings_integrity import actor_settings_snapshot
         from ouroboros.usage_origin import task_usage_scope
 
-        if task.get("_is_direct_chat"):
+        if task.get("_is_direct_chat") and not budget_asked_at_door(task):
             from supervisor.state import budget_remaining, load_state
             from supervisor.worker_assignment import needs_paid_admission
             from ouroboros.llm_attempt import PhysicalDispatchInterrupted
@@ -1051,7 +1053,8 @@ class OuroborosAgent:
                 # finalization reads no unrelated history; an absent row alone proves nothing (#1528).
                 from ouroboros.task_results import STATUS_REQUESTED, write_task_result
                 try:
-                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True),
+                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True,
+                                                            _field_projector=lambda *row: admitted_opening(task, *row)),
                                   check=False, before_task_start=True)
                 except ValueError:  # a quarantined identity: the pin below refuses it as before
                     log.warning("Fresh fan-out base not written for %s", task_id, exc_info=True)
@@ -1300,8 +1303,9 @@ class OuroborosAgent:
             task_id = str(task.get("id") or "")
             physical_calls = _physical_calls_after_budget_rail(
                 task.get("budget_drive_root") or self.env.drive_root, task_id)
+            direct = conversation_origin(task)
             # Direct chats cannot honestly advertise the queued-task resume contract.
-            replay_safe = physical_calls == 0 and not conversation_origin(task)
+            replay_safe = physical_calls == 0 and not direct
             resource_limit = {
                 "status": "paused_before_dispatch" if replay_safe else "resource_limited",
                 "scope": str(getattr(exc, "limit_scope", "global") or "global"),
@@ -1311,15 +1315,14 @@ class OuroborosAgent:
                 "auto_resume": False,
                 "resume_policy": _budget_resume_policy(
                     replay_safe=replay_safe,
-                    direct_chat=conversation_origin(task),
+                    direct_chat=direct,
                 ),
             }
             from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED
             from ouroboros.consciousness_hold import own_clock_spending_stop
             own_stop = own_clock_spending_stop(self.tools._ctx, RAIL_DISPATCH_REFUSED, resource_limit["scope"])
-            if resource_limit["scope"] == "root" and not replay_safe and not conversation_origin(task) and not own_stop:
-                self._pending_events.append({
-                    "type": "budget_root_fence",
+            if not direct and not own_stop and (replay_safe or resource_limit["scope"] == "root"):
+                fields = {
                     "task_id": task_id,
                     "task_type": str(task.get("type") or "task"),
                     "worker_id": task.get("worker_id"),
@@ -1327,20 +1330,12 @@ class OuroborosAgent:
                     "root_task_id": resource_limit["root_task_id"],
                     "resource_limit": resource_limit,
                     "ts": utc_now_iso(),
-                })
-            if replay_safe and not own_stop:
-                self._pending_events.append({
-                    "type": "budget_pause",
-                    "task_id": task_id,
-                    "task_type": str(task.get("type") or "task"),
-                    "worker_id": task.get("worker_id"),
-                    "chat_id": task.get("chat_id"),
-                    "root_task_id": resource_limit["root_task_id"],
-                    "resource_limit": resource_limit,
-                    "ts": utc_now_iso(),
-                })
-                return list(self._pending_events)
-            message_fn = _budget_exhausted_message if conversation_origin(task) else _queued_budget_exhausted_message
+                }
+                if replay_safe:
+                    self._pending_events.append({"type": "budget_pause", **fields})
+                    return list(self._pending_events)
+                self._pending_events.append({"type": "budget_root_fence", **fields})
+            message_fn = _budget_exhausted_message if direct else _queued_budget_exhausted_message
             text = message_fn()
             usage = {
                 "execution_status": "cancelled" if own_stop else "failed",

@@ -351,32 +351,84 @@ def test_backfill_lock_timeout_is_fail_soft_and_heals_on_the_next_boot(tmp_path,
     assert load_task_result(tmp_path, "t-locked")["delegated_runs_unreconciled"] == []
 
 
-def test_same_boot_sweep_settlement_is_cleared_in_the_same_generation(tmp_path, monkeypatch):
-    """Server ordering (fable #9): the backfill runs AFTER the startup orphan
-    reconcile, so a settlement performed by THIS boot's sweep — even one whose
-    outcome shape the sweep-side refresh filter never sees — is already visible
-    to the backfill audit and the stored row heals in the same generation."""
+def test_the_boot_sweep_reconciles_nothing_and_still_heals_an_earlier_generations_settlement(tmp_path, monkeypatch):
+    """A boot never waits on an engine: its custody sweep calls no orphan reconcile. Its backfill
+    stays at boot and heals a row whose run an EARLIER generation settled (no current pass's
+    outcomes ever name it), before task recovery publishes cards."""
     # Campaign owner: the startup sweep lives in ouroboros.server_maintenance
     # (server.py delegates); DATA_DIR is its module-level binding.
     from ouroboros import delegate_custody as custody_mod
     from ouroboros import server_maintenance as server_mod
 
     _emit_started(tmp_path, "run-5", "t-late")
+    _emit_settled(tmp_path, "run-5", "t-late")  # an earlier generation's settlement
     _stale_terminal_result(tmp_path, "t-late", delegated_runs_unreconciled=["run-5"])
     monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
-
-    def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
-                       recoverable_handles, replay_pending, observe_pending, remote_engines, attach_remote):
-        assert remote_engines is False  # the boot pass never waits on SSH; the periodic sweep reaches them
-        _emit_settled(tmp_path, "run-5", "t-late")
-        return []
-
-    monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs", fake_reconcile)
+    monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs",
+                        lambda *a, **kw: pytest.fail("a boot runs no delegated reconcile"))
     server_mod._startup_custody_sweep()
 
     result = load_task_result(tmp_path, "t-late")
     assert result["delegated_runs_unreconciled"] == []
     assert result["delegate_terminal_reconciliation"]["trigger"] == "boot_backfill"
+
+
+def test_a_periodic_pass_settlement_is_cleared_in_that_same_pass_and_only_once(tmp_path, monkeypatch):
+    """This generation's settlements are healed by the pass that makes them: the reconcile parks the
+    closing receipt and the cursor refresh, the next step of the same pass, clears the stored
+    disclosure — even for an outcome shape the sweep-side refresh filter never sees (``[]``). A
+    second pass adds no settlement and no second notice."""
+    import threading
+
+    from ouroboros import claudexor_daemon, process_custody, process_scope, terminal_projection
+    from ouroboros import claudexor_exit_facts
+    from ouroboros import delegate_custody as custody_mod
+    from ouroboros import server_maintenance as server_mod
+
+    _emit_started(tmp_path, "run-5", "t-late")
+    _stale_terminal_result(tmp_path, "t-late", delegated_runs_unreconciled=["run-5"])
+    monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server_mod, "_installed_skill_names", lambda: None)
+    monkeypatch.setattr(terminal_projection, "reconcile_terminal_projections", lambda *_a: None)
+    monkeypatch.setattr(claudexor_daemon, "get_owned_daemon", lambda: types.SimpleNamespace(
+        clear_start_failure_latch=lambda *, cleared_by: False))
+    monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **k: [])
+    monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a, **k: None)
+    monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: None)
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes",
+                 "_release_finished_scratch", "_record_engine_pass"):
+        monkeypatch.setattr(server_mod, name, lambda: None)
+    monkeypatch.setattr(server_mod, "_prune_review_checkouts", lambda stop_event=None: None)
+    passes = []
+
+    def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
+                       recoverable_handles, replay_pending, observe_pending, attach_remote):
+        if not passes:
+            _emit_settled(tmp_path, "run-5", "t-late")
+        passes.append(drive_root)
+        return []
+
+    monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs", fake_reconcile)
+
+    def one_pass():
+        latch = threading.Lock()
+        latch.acquire()
+        server_mod._run_periodic_custody_sweep(threading.Event(), latch)
+        assert not latch.locked()
+
+    def settlements():
+        return [row for row in custody.custody_rows(tmp_path) if row.get("type") == custody.SETTLED]
+
+    one_pass()
+    result = load_task_result(tmp_path, "t-late")
+    assert len(passes) == 1 and result["delegated_runs_unreconciled"] == []
+    assert result["delegate_terminal_reconciliation"]["trigger"] == "sweep_refresh"
+    signature, settled = result_signature(tmp_path, "t-late"), settlements()
+    assert len(settled) == 1
+
+    one_pass()
+    assert len(passes) == 2 and settlements() == settled
+    assert result_signature(tmp_path, "t-late") == signature, "a second pass rewrites nothing"
 
 
 # ---------------------------------------------------------------------------

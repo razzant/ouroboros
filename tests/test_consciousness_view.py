@@ -133,6 +133,67 @@ def test_my_map_names_each_circle_once_with_its_whole_words_and_my_placements(mo
     assert text.index("not in a circle:") < text.index("Family") and text.index("Team chat") < text.index("not in a circle:")
 
 
+def test_my_map_prints_one_authors_same_words_once_and_names_them_by_number_elsewhere(monkeypatch, tmp_path):
+    """One author's exact words on several places are one source (BIBLE P1): printed whole where the map first holds
+    them, each of their lines numbered there, and named elsewhere by that number and place, so two shared notes in
+    another order, a note's own place and the end of a multi-line note stay unambiguous. Words a character apart and
+    the same words by another author are not copies, and a map without a repeat prints every line as before."""
+    monkeypatch.setattr("ouroboros.place_projection.place_declarations", lambda _root: [])
+    monkeypatch.setattr("ouroboros.place_arrivals.place_facts",
+                        lambda _root, rows, full=True: {place.place_id: {"rooms": []} for place in rows})
+
+    def map_of(name, *held):
+        """The map of places ``a``, ``b``, … (in that order), each holding its ``(author, words)`` notes."""
+        root = tmp_path / name
+        for pid, notes in zip("abc", held):
+            places.connect_place(root, place_id=pid, connector="bridge", provider="chat", conversation_id=pid,
+                                 label=f"Chat {pid.upper()}")
+            for author, words in notes:
+                places.edit_place(root, pid, "add_note", author=author, text=words)
+        views = view.place_views(root)
+        assert [row["place_id"] for row in views] == list("abc"[:len(held)])
+        return view.places_text(root, views), views
+
+    def notes(text):
+        return [line for line in text.split("\n  ") if line.lstrip().startswith("note")]
+
+    shared = "Answer in Russian.\nKeep it short."
+    text, _views = map_of("three", *[[("owner", f"Only {pid}."), ("owner", shared)] for pid in "abc"])
+    assert text.count("Answer in Russian.") == 1 and notes(text) == [
+        "  note (owner): Only a.", "  note 2 (owner): Answer in Russian.", "  note 2 (owner): Keep it short.",
+        "  note (owner): Only b.", "  note (owner) repeats note 2 on Chat A [a]",
+        "  note (owner): Only c.", "  note (owner) repeats note 2 on Chat A [a]"]
+    # Two shared notes in the other order, and the same note twice on one place, each named by its own number.
+    text, _views = map_of("order", [("owner", "First."), ("owner", "Second.")],
+                          [("owner", "Second."), ("owner", "First."), ("owner", "Third."), ("owner", "Third.")])
+    assert notes(text) == ["  note 1 (owner): First.", "  note 2 (owner): Second.",
+                           "  note (owner) repeats note 2 on Chat A [a]",
+                           "  note (owner) repeats note 1 on Chat A [a]",
+                           "  note 3 (owner): Third.", "  note (owner) repeats note 3 on Chat B [b]"]
+    # Where one note ends and the next begins is part of what a number names: these two maps read differently.
+    split = [notes(map_of(name, [("owner", first), ("owner", second)], [("owner", named)])[0])
+             for name, first, second, named in (("one", "alpha", "beta\ngamma", "beta\ngamma"),
+                                                ("two", "alpha\nbeta", "gamma", "gamma"))]
+    assert split[0] == ["  note (owner): alpha", "  note 2 (owner): beta", "  note 2 (owner): gamma",
+                        "  note (owner) repeats note 2 on Chat A [a]"]
+    assert split[1] == ["  note (owner): alpha", "  note (owner): beta", "  note 2 (owner): gamma",
+                        "  note (owner) repeats note 2 on Chat A [a]"]
+    # A repeat is named in the host's words, outside an author's slot: words that say the same still print as words.
+    copied, written = (notes(map_of(name, [("owner", "Keep.")], [("owner", "Keep.")], [("owner", third)])[0])
+                       for name, third in (("copied", "Keep."), ("written", "repeats note 1 on Chat A [a]")))
+    assert copied[-1] == "  note (owner) repeats note 1 on Chat A [a]"
+    assert written[-1] == "  note (owner): repeats note 1 on Chat A [a]" and copied[:-1] == written[:-1]
+    # Not copies: a character apart, or another author. Without a repeat every line prints as before, unnumbered.
+    text, views = map_of("apart", [("owner", shared)], [("owner", shared + "!")], [("ouroboros", shared)])
+    assert text == "\n  ".join([
+        *(line for row in views for line in (
+            f'{row.get("label") or row["place_id"]} [{row["place_id"]}]: {row["state"]}; open turns: '
+            f'{row["unanswered"] if row["unanswered"] is not None else "unknown"}; no captured room',
+            *(f'  note ({note["author"]}): {words}' for note in row["notes"] for words in note["text"].splitlines()))),
+        "a place's rooms: configure_presence(action='inspect', place_id=<its id in brackets>)"])
+    assert "Keep it short.!" in text and "note (ouroboros): Answer in Russian." in text
+
+
 def test_unavailable_index_does_not_claim_zero(monkeypatch, tmp_path):
     places.connect_place(tmp_path, connector="bridge", provider="chat")
     monkeypatch.setattr("ouroboros.place_projection.place_declarations", lambda _root: [])

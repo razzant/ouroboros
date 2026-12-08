@@ -196,7 +196,7 @@ def test_an_empty_first_text_before_an_image_stays_the_tasks_own_part():
     fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
     local, _moved, notice = project_local_system_prefix(canonical)
     target, built = LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')
-    assert notice['part'] == 'lead' and target['wire_layout']['notice'] == notice
+    assert notice['part'] == 'lead' and target['wire_layout']['notice'] == {**notice, 'stable_blocks': 1}
     for lane, messages, fact, status in (('canonical', project_wire_messages(canonical), None, 'carrier_located'),
                                          ('/v1', project_wire_messages(local), notice, 'carrier_located'),
                                          ('Ollama', native_messages(local, notice=notice), notice, 'position_unverified'),

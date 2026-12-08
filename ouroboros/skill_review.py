@@ -548,8 +548,8 @@ def _installed_review_files(ctx: Any, binding: ResolvedResourceBinding, digest: 
 def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: ResolvedResourceBinding,
                       rejoin: bool = False) -> str:
     """Read the exact wave, including after its files changed or were uninstalled, under the original
-    reference's task authority. Never enter its lifecycle. A recorded Continue's read first collects what an
-    outstanding original operation's producer saved since (``collect_change``)."""
+    reference's task authority. Never enter its lifecycle or wait for its reviewers (only ``rejoin`` waits). What an
+    outstanding original operation's producer saved since is collected first, seat by seat."""
     from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats
     from ouroboros.review_waiting import publish_delivery
     from ouroboros.skill_review_runner import read_review_job
@@ -626,15 +626,29 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
                 + json.dumps(ref, ensure_ascii=False))))
     elif not rejoin and (own_record or issued_reuse) and (record.get("state") == "pending" or open_additional_seats(record)):
         from ouroboros.store import StoreError
-        from ouroboros.tools.review_collection import collect_change, record_read
+        from ouroboros.tools.review_collection import (
+            _recorded_producers, _with_run_answers, attached_collection, record_read, resolve_reference,
+        )
 
-        try:  # read-only (``collect_wave(read_only)``, ``attached_collection``, ``record_read``): the original author's own
-            # late seat first, then a Continue's; no send, continuation, setup or grant. An issued reuse of another
-            # task's wave reads only that wave's verified original producers, never its attempt row.
-            result = (collect_change(ctx, {"record_id": record_id, "task_id": str(record.get("task_id") or ""),
-                                           "surface": "skill"}, read=True) if own_record
-                      else record_read(ctx, record, {"record_id": record_id}))
-            record = load_record(ledger_root(ctx), record_id) or record
+        try:  # read-only and never joining a live seat (only ``rejoin`` waits): no send, continuation, setup or grant.
+            # An issued reuse of another task's wave reads only that wave's verified original producers, never its row.
+            wave_ref = {"record_id": record_id, "task_id": str(record.get("task_id") or ""), "surface": "skill"}
+            root, attempt, _ = resolve_reference(ctx, wave_ref) if own_record else (None, None, None)
+            if attempt is not None:
+                # Both the author and its recorded Continue can attach to the saved attempt without waiting for a
+                # live seat. A separately issued reuse receipt grants a record read only.
+                record, gap = _recorded_producers(ledger_root(ctx), record)
+                collected = attached_collection(ctx, root, attempt, record)
+                record = load_record(ledger_root(ctx), record_id) or record
+                record, result = _with_run_answers(ctx, attempt, record, {
+                    **_result_with_stopped_offers(ctx, record, reused=True),
+                    **{key: collected[key] for key in ("collection_gap", "attempt_row") if key in collected}})
+                if gap and (record.get("state") == "pending" or open_additional_seats(record)):
+                    result["collection_gap"] = "; ".join(filter(None, (
+                        result.get("collection_gap"), gap + "; a later read of the same reference retries at $0")))
+            else:  # no attempt row of its own: the record alone is read (no second resolve, no wait)
+                result = record_read(ctx, record, {"record_id": record_id})
+                record = load_record(ledger_root(ctx), record_id) or record
         except (ValueError, LookupError, OSError, StoreError) as exc:  # a busy review-state lock is an OSError
             return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
                 f"The recorded review's original operations could not be collected now: {exc}. Nothing was sent; "

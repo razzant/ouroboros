@@ -202,7 +202,7 @@ def test_a_malformed_tool_call_is_a_sent_look_without_an_answer(subject_repo):
 
 def test_registry_failure_records_its_own_end_reason(subject_repo, tmp_path, monkeypatch):
     """A pre-loop end preserves the actual inspection-registry failure."""
-    def broken_registry(self, root, drive_root):
+    def broken_registry(self, root, drive_root, scratch=""):
         raise ReviewRouteUnavailable("no schemas", code="native_inspection_unavailable")
 
     monkeypatch.setattr(NativeToolRoundReviewExecutor, "_inspection_registry", broken_registry)
@@ -643,9 +643,9 @@ def test_data_root_is_opt_in_and_never_removed(subject_repo, tmp_path, monkeypat
     seen_roots = []
     original = native_episode.NativeToolRoundReviewExecutor._inspection_registry
 
-    def spy(self, root, drive_root):
+    def spy(self, root, drive_root, scratch=""):
         seen_roots.append(str(drive_root))
-        return original(self, root, drive_root)
+        return original(self, root, drive_root, scratch)
 
     monkeypatch.setattr(native_episode.NativeToolRoundReviewExecutor, "_inspection_registry", spy)
 
