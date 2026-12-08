@@ -63,8 +63,8 @@ def test_closed_segments_are_stat_once_until_the_chain_rotates(tmp_path, monkeyp
 def test_another_chains_rotation_in_the_same_archive_restats_only_this_chains_newest(tmp_path, monkeypatch):
     live = _chain(tmp_path, 20)
     other = tmp_path / "logs" / "events.jsonl"
-    other.write_text('{"n": "other live"}\n')
-    (tmp_path / "archive" / "events_20261001T000000.jsonl").write_text('{"n": "other"}\n')
+    other.write_text('{"n": "other live"}\n', encoding="utf-8")
+    (tmp_path / "archive" / "events_20261001T000000.jsonl").write_text('{"n": "other"}\n', encoding="utf-8")
     first, others = _segments(live), _segments(other)
     assert len(first) == 21 and others == ["events_20261001T000000.jsonl", "events.jsonl"]
     stats = []
@@ -75,7 +75,8 @@ def test_another_chains_rotation_in_the_same_archive_restats_only_this_chains_ne
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(pathlib.Path, "stat", counted)
-    (tmp_path / "archive" / "events_20261002T000000.jsonl").write_text('{"n": "other, later"}\n')  # its mtime moves
+    (tmp_path / "archive" / "events_20261002T000000.jsonl").write_text(
+        '{"n": "other, later"}\n', encoding="utf-8")  # its mtime moves
     assert _segments(live) == first
     assert [pathlib.PurePosixPath(path).name for path in stats if "/archive/chat_" in path] in (
         [], [first[-2]]), stats  # at most its newest, which a late append can grow
