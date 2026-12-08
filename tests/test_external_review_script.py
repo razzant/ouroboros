@@ -230,7 +230,7 @@ def _contributor_fakes(module, monkeypatch, repo: Path, drive: Path) -> None:
     monkeypatch.setenv("OUROBOROS_SUBAGENTS", shared.golden_pool())
 
 
-def _run_golden_contributor_review(tmp_path: Path, monkeypatch) -> SimpleNamespace:
+def _run_golden_contributor_review(tmp_path: Path, monkeypatch, *extra: str) -> SimpleNamespace:
     """The golden capture's invocation (see the golden's provenance) through the
     REAL review operation: only the paid seam (the review substrate) and the
     commit gate's hermetic test runner are stand-ins, answering as the golden's
@@ -282,7 +282,7 @@ def _run_golden_contributor_review(tmp_path: Path, monkeypatch) -> SimpleNamespa
     monkeypatch.setattr(subprocess, "Popen", RecordingPopen)
     monkeypatch.setattr(module.sys, "argv", [
         "run_external_review.py", "--contributor", "--base-ref=base", f"--head-ref={fixture['head_sha']}",
-        f"--output={output}", f"--drive-root={drive}", "--run-cap-usd=5", "--attach-host-engine",
+        f"--output={output}", f"--drive-root={drive}", "--run-cap-usd=5", "--attach-host-engine", *extra,
         "--", shared.PROPOSAL_TITLE,
     ])
     host_before = {path.name: path.read_bytes() for path in host.iterdir()}
@@ -438,6 +438,7 @@ def test_contributor_review_runs_in_this_process_on_the_installed_body(tmp_path,
         "root": "system_repo", "surface": "change", "subject": "base..head",
         "base": run.fixture["base_sha"], "head": run.fixture["head_sha"]}
     assert f"External PR title: {shared.PROPOSAL_TITLE}" in call["arguments"]["goal"]
+    assert "_frames" not in call["arguments"]  # no --frames-manifest: the operation's call is today's
     assert run.spawned and all(item["command"][0] == "git" for item in run.spawned)
     # The runtime's git helpers may drop a variable (GIT_DIFF_OPTS); nothing is rewritten.
     assert not any(item["env_rewritten"] for item in run.spawned)
@@ -446,6 +447,29 @@ def test_contributor_review_runs_in_this_process_on_the_installed_body(tmp_path,
     assert shared.git(repo, "rev-parse", "HEAD") == run.fixture["base_sha"]
     assert shared.git(repo, "status", "--porcelain") == ""
     assert shared.git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_the_contributor_lane_hands_the_authors_frames_frozen_at_the_start_to_every_seat(tmp_path, monkeypatch):
+    """``--frames-manifest`` resolves against the caller's folder before any checkout or drive is entered; its images
+    are frozen once into the review drive and every seat's brief names them; without it the call is today's."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    raw = _png("red")
+    _frames_manifest(tmp_path / "shots", {"after.png": raw})
+    monkeypatch.chdir(tmp_path)
+    run = _run_golden_contributor_review(tmp_path, monkeypatch, "--frames-manifest=shots/frames.json")
+    assert run.exit_code == 0
+    [call] = run.calls
+    frames = call["arguments"]["_frames"]
+    frame = frames["frames"][0]
+    assert frame["sha256"] == hashlib.sha256(raw).hexdigest() and Path(frames["data_root"]) == run.drive
+    assert read_actor_source_bytes(frames["data_root"], frames["task_id"], frame["ref"]) == raw
+
+    def given(brief):
+        return brief["session_task"] or json.dumps(brief["messages"], ensure_ascii=False)
+    assert run.briefs and all(frame["sha256"] in given(brief) and "no WebKit engine on this install" in given(brief)
+                              for brief in run.briefs)
 
 
 def test_contributor_lane_refuses_before_review_when_the_proposal_tests_fail(tmp_path, monkeypatch):
@@ -1041,6 +1065,7 @@ def test_contributor_proposal_checks_each_duplicate_installer_link(
     [
         "ouroboros/review_substrate.py",
         "ouroboros/utils.py",
+        "ouroboros/review_frames.py",  # the author's frames are part of what every seat is handed
         "scripts/run_external_review.py",
     ],
 )

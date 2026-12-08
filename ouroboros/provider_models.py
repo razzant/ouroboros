@@ -123,6 +123,24 @@ def normalize_minimax_reasoning_effort(model: str, value: str) -> str:
     return MINIMAX_FLASH_EFFORT_ALIASES.get(value, value) if model == MINIMAX_FLASH_MODEL else value
 
 
+# OpenRouter's public gateway validates ``reasoning.effort`` against a fixed enum
+# (none | minimal | low | medium | high | xhigh | max — read 2026-12-08 at
+# https://openrouter.ai/docs/guides/best-practices/reasoning-tokens; live HTTP 400
+# ``Invalid input: expected "xhigh" | "high" | "medium" | "low" | "minimal" | "none" | "max"``
+# observed on public openrouter.ai, including named public keys). Scoped strictly to the
+# public OpenRouter API (``is_public_openrouter_api(base_url)``), never custom/private
+# proxies. Recheck if OpenRouter adds ``ultra`` to its gateway enum: without this map
+# every first send with ``ultra`` fails with HTTP 400 per wire shape; a stale map rewrites
+# ``ultra`` to ``max`` after the gateway starts accepting ``ultra``.
+OPENROUTER_REASONING_EFFORT_ALIASES = {"ultra": "max"}
+
+
+def normalize_openrouter_reasoning_effort(value: str) -> str:
+    """Project one canonical effort tier onto public OpenRouter's gateway wire enum."""
+    normalized = str(value or "").strip().lower()
+    return OPENROUTER_REASONING_EFFORT_ALIASES.get(normalized, normalized)
+
+
 # Direct Anthropic models whose Messages API refuses thinking={"type": "disabled"} and names another off
 # state. Sonnet 5.5 400s on "disabled"; "between_tools" turns off up-front thinking, and its progress notes
 # between tool calls return as signed thinking blocks (read 2026-11-16 at

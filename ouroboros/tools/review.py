@@ -12,6 +12,7 @@ from ouroboros.utils import (
     truncate_review_artifact,  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
 )
 from ouroboros import config as _cfg  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
+from ouroboros import review_frames
 from ouroboros.review_overrides import record_override
 from ouroboros.owner_words import owner_words_text
 from ouroboros.review_substrate import SLOT_ID_PREFIX, TYPED_FAILURE_FACT_KEYS, slot_id_for_row  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
@@ -684,7 +685,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.reviewer_slot_config import commit_triad_delivery, row_plan_retrieves
     from ouroboros.tools.review_admission import (
-        assemble_packet_prompt, counted_retrieving_seats, pack_carries, prepare_retrieving_seats, seat_vectors)
+        assemble_packet_prompt, commit_checking_source, counted_retrieving_seats, drop_api_rows, pack_carries,
+        prepare_retrieving_seats, seat_vectors, triad_not_dispatched_records)
     try:
         row_plan = seat_vectors(commit_triad_delivery())
     except ValueError as exc:
@@ -748,6 +750,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     if any(route is ReviewRouteKind.AGENT_SESSION for route in row_routes):
         task_evidence = materialize_commit_review_session_view(task_evidence, target_repo)
         ctx._commit_review_evidence = task_evidence
+    frames = review_frames.prepared_frames(ctx, row_routes, target_repo)  # the author's frames, frozen at intake
     task_evidence_compact = False
     owner_words, execution = owner_words_text(ctx), dict(getattr(ctx, "_preflight_execution", None) or {})
     # The same subject lines on every seat's brief: its growth, then the selected composition's attribution gap.
@@ -764,7 +767,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
             goal_section=goal_section, scope_section=scope_section, files_section=files_section,
             diff_text=staged_diff, changed_files=review_changed, rebuttal_section=rebuttal_section,
             review_history_section=review_history_section,
-            task_evidence_section=commit_review_evidence_section(task_evidence, delivery="packet", compact=task_evidence_compact),
+            task_evidence_section=review_frames.section_with_frames(commit_review_evidence_section(
+                task_evidence, delivery="packet", compact=task_evidence_compact), frames, delivery="packet"),
             words_section=words_section,
         )
 
@@ -822,10 +826,6 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
                 # retrieving rows remain for the counted quorum (an added critic
                 # is heard, never a vote), so the api rows are DROPPED (recorded
                 # loudly, never silent) and the panel proceeds on retrieving delivery.
-                from ouroboros.tools.review_admission import (
-                    drop_api_rows,
-                    triad_not_dispatched_records,
-                )
                 # Seat identity survives the drop: each yielded api seat leaves
                 # a typed $0 not_dispatched actor record, merged into the
                 # durable raw results after the dispatched panel reports.
@@ -852,6 +852,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
                 # already IN the fit terminal — fit_triad_prompt replaces the
                 # split clause for a managed subject, never appends below it.
                 ctx._last_review_block_reason = "fixed_overflow"
+                review_frames.release_frames_session_view(frames)  # nothing is sent
                 return None, fit_error, True
 
     # Every retrieving seat receives ITS OWN two-part brief; one seat's missing
@@ -864,6 +865,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         review_words=words)
     if brief_failure is not None:
         _release_wave_copies(retrieving_manifests)  # nothing is sent: the copies made for earlier seats go
+        review_frames.release_frames_session_view(frames)
         failed_slot, exc = brief_failure
         ctx._last_review_block_reason = "infra_failure"
         _handle_review_block_or_warning(
@@ -880,12 +882,11 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     # prepared packet so the durable prompt record and the api rows' actor
     # records can carry it.
     ctx._last_triad_governance_manifest = list(governance.manifest)
-    from ouroboros.tools.review_admission import commit_checking_source
     return {
         "prompt": prompt, "stable_prefix_len": stable_prefix_len,
         "models": models, "routes": row_routes, "row_plan": row_plan,
         "session_task": "", "target_repo": target_repo,
-        "task_evidence": task_evidence, "preflight_execution": execution,
+        "task_evidence": task_evidence, "preflight_execution": execution, "authored_frames": frames,
         "layer": layer,
         "governance_manifest": list(governance.manifest), "checking_source": commit_checking_source(ctx, row_plan, target_repo, frozen),
         "governance_packet_slots": [slot.slot_id for slot in api_slots],
@@ -943,7 +944,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
             row_plan=prepared["row_plan"],
             retry_key=str(prepared.get("retry_key") or ""),
             task_evidence=prepared.get("task_evidence"), preflight_execution=prepared.get("preflight_execution"),
-            layer=str(prepared.get("layer") or "body"),
+            authored_frames=prepared.get("authored_frames"), layer=str(prepared.get("layer") or "body"),
             checking_source=prepared.get("checking_source"),
         )
         result = json.loads(result_json)

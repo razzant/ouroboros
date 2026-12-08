@@ -1,5 +1,5 @@
 // Decode saved role values, resolve inherited assignments and build patches for a role's Save.
-import { DEFAULT_API_PROVIDER, PROCESSING_PREFERENCE_KEY, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
+import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
 
 /** Role facts for a read-only summary of the current draft, including when the Models editor has not mounted. */
 export function resolveModelRoleAssignments(settings, slots, localSlot) {
@@ -11,9 +11,9 @@ export function resolveModelRoleAssignments(settings, slots, localSlot) {
         // Safety's own label names its lane, never its model (route_choice.following_route).
         return { slot: row.slot.slot, source, model: row.slot.slot === 'safety' && local ? model.replace(/ \(local\)$/, '') : model,
             local, inherits: row.source === 'inherit' ? inheritTargetOf(row.slot) : '',
-            account: !local && isSubscriptionSource(source) ? modelRoleOption(row, rows, 'account') : '',
-            context: Number(modelRoleOption(row, rows, 'context') || 0), processing: row.processing_preference,
-            inheritedProcessing: modelRoleOption(row, rows, 'processing_preference') || settings[PROCESSING_PREFERENCE_KEY] || '' };
+            account: !local && isSubscriptionSource(source) ? modelRoleOption(row, rows, 'account', localSlot) : '',
+            context: Number(modelRoleOption(row, rows, 'context', localSlot) || 0), processing: row.processing_preference,
+            inheritedProcessing: modelRoleOption(row, rows, 'processing_preference', localSlot) || '' };
     });
 }
 
@@ -33,15 +33,18 @@ const FALLBACKS_KEY = 'OUROBOROS_MODEL_FALLBACKS';
 // An empty role follows Main except Safety, which follows Light first. The contract can name its own target.
 export const inheritTargetOf = (slot) => String(slot?.inherits || (slot?.slot === 'safety' ? 'light' : 'main'));
 
+// Empty single-model roles that follow another role when blank (matching model_slots.ROLE_FOLLOWS).
+const FOLLOW_ROLES = new Set(['light', 'vision', 'consciousness', 'safety']);
+
 /** An empty Safety Supervisor's option as the runtime reads it (model_slots.model_role_option): from Safety, Light and
- *  Main in turn the first one stated, the chain ending at the first role whose model is set (`set`). */
+ *  Main in turn the first one stated, the chain ending at the first role whose model is set (`set`) or local break (`localBreak`). */
 export function safetyChain(entries, valueOf) {
     for (const slot of ['safety', 'light', 'main']) {
         const entry = entries.find((each) => each.slot === slot);
         if (!entry) continue;
         const value = valueOf(entry);
         if (value) return value;
-        if (entry.set || slot === 'main') return '';
+        if (entry.set || entry.localBreak || slot === 'main') return '';
     }
     return '';
 }
@@ -140,11 +143,37 @@ export function modelRoleTarget(row, rows) {
     return current;
 }
 
-// An empty Safety Supervisor inherits its route's authored options, per model_slots.model_role_option.
-export function modelRoleOption(row, rows, field) {
-    if (row.slot.slot !== 'safety' || row[field]) return row[field];
-    return safetyChain(rows.map((entry) => ({ slot: entry.slot.slot, set: entry.source !== 'inherit' && Boolean(entry.model),
-        value: entry[field] })), (entry) => entry.value);
+// Whether `entry` stops following its target role: explicit model, or local box ticked under a cloud Main
+// (matching Python `model_slots._role_breaks_follow` / `route_choice.model_role_slot_override`).
+export function roleBreaksFollow(entry, main, localSlot = null) {
+    if (entry.source !== 'inherit' && Boolean(entry.model)) return true;
+    const isLocal = (row) => Boolean(row && (row.local || localSlot?.(row.slot.slot)));
+    const mainLocal = Boolean(main && (main.source === 'local' || isLocal(main)));
+    return Boolean(!['safety', 'vision'].includes(entry.slot.slot) && isLocal(entry) && !mainLocal);
+}
+
+// An empty single-model role inherits ordinary processing tier and manual context window along its follow chain,
+// stopping on an explicit model or local-lane break; account pins stay role-owned except Safety (model_slots.model_role_option).
+export function modelRoleOption(row, rows, field, localSlot = null) {
+    if (row[field]) return row[field];
+    const slot = row.slot.slot;
+    if (!FOLLOW_ROLES.has(slot) || (field === 'account' && slot !== 'safety')) return field === 'context' ? 0 : '';
+    const main = rows.find((entry) => entry.slot.slot === 'main');
+    const seen = new Set([slot]);
+    let current = row;
+    for (let step = 0; step < 4 && current; step += 1) {
+        const value = current[field];
+        if (value && !(field === 'processing_preference' && current !== row && slot !== 'safety' && value === 'ultrafast')) {
+            return value;
+        }
+        if (current.slot.slot === 'main' || roleBreaksFollow(current, main, localSlot)) break;
+        const target = inheritTargetOf(current.slot);
+        if (seen.has(target)) break;
+        seen.add(target);
+        current = rows.find((entry) => entry.slot.slot === target && entry !== current)
+            || rows.find((entry) => entry.slot.slot === 'main');
+    }
+    return field === 'context' ? 0 : '';
 }
 
 // Unlike chat slots, Vision and the Safety checker's model accept a labelled route at their input boundary.
@@ -203,4 +232,28 @@ export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
         if (value || slot in map) body[key] = { ...map, [slot]: value };
     }
     return body;
+}
+
+/** Inline summary text for one Settings › Models role row (no hover): surfaces inherited tier and manual window. */
+export function roleSummaryWords(slot, { settings, slots, pageRows, local, mainLocal, route, routeWords, tierNamed, tierWord, windowWords, sources, engines }) {
+    const row = pageRows.find((entry) => entry.slot.slot === slot);
+    if (slot === 'safety') {
+        const valueOf = (key) => String(settings[slots[key]?.settingKey] ?? '').trim();
+        if (valueOf('safety')) return route('safety');
+        const lightBreaks = Boolean(valueOf('light')) || (local('light') && !mainLocal);
+        const targetValue = valueOf(lightBreaks ? 'light' : 'main') || valueOf('main');
+        const onLocal = local('light') || (!lightBreaks && mainLocal);
+        const words = routeWords(targetValue, { local: onLocal, modelSources: sources, engines });
+        const [account, tier] = row ? [modelRoleOption(row, pageRows, 'account', local), modelRoleOption(row, pageRows, 'processing_preference', local)] : ['', ''];
+        const win = row && !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context', local) || 0)) : '';
+        return { follows: true, name: [words.name, account && !onLocal && isSubscriptionSource(parseModelSource(targetValue).source)
+            ? `account ${account}` : '', tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`,
+            lightBreaks ? 'as Light' : 'as Main, via Light'].filter(Boolean).join(' · ') };
+    }
+    const base = route(slot, 'Main');
+    if (!row || row.source !== 'inherit' || (local(slot) && !mainLocal)) return base;
+    const tier = modelRoleOption(row, pageRows, 'processing_preference', local);
+    const win = !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context', local) || 0)) : '';
+    const extra = [tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`].filter(Boolean);
+    return extra.length ? { ...base, name: [base.name, ...extra].join(' · ') } : base;
 }

@@ -75,7 +75,8 @@ from ouroboros.model_slots import (
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS, _DISK_AUTHORED_SETTINGS
 from ouroboros.settings_integrity import SettingsIntegrityError
 from ouroboros.settings_scales import (
-    _RUNTIME_MODE_RANK, _SAFETY_MODE_RANK, normalize_runtime_mode, normalize_safety_mode,
+    _RUNTIME_MODE_RANK, _SAFETY_MODE_RANK, defaults_for_settings_document, normalize_runtime_mode,
+    normalize_safety_mode,
 )
 
 POLICY_ENV = "OUROBOROS_DEPLOYMENT_POLICY"
@@ -634,8 +635,9 @@ def _restore(written: dict, document: Mapping, key: str) -> None:
 
 def _keep_raw_scalar(policy: DeploymentPolicy, written: dict, document: Mapping, environ: Mapping, key: str) -> None:
     proposed, raw = written.get(key, _ABSENT), document.get(key, _ABSENT)
-    unmanaged = raw if raw is not _ABSENT else (
-        SETTINGS_DEFAULTS.get(key) if key in _DISK_AUTHORED_SETTINGS else environ.get(key, SETTINGS_DEFAULTS.get(key)))
+    unmanaged = raw if raw is not _ABSENT else (  # an absent disk-authored key: what it reads once a document exists
+        defaults_for_settings_document(True).get(key) if key in _DISK_AUTHORED_SETTINGS
+        else environ.get(key, SETTINGS_DEFAULTS.get(key)))
     shown = _managed_value(policy, key, unmanaged)
     blank = raw is _ABSENT and proposed in (None, "")  # a form's empty field over no saved value: no choice at all
     if proposed is _ABSENT or blank or _normalized(key, proposed) == _normalized(key, shown) or (
@@ -805,7 +807,8 @@ def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ:
     setting carried back unchanged or masked (``_keep_raw_fixed``). Every write validates the global processing tier."""
     from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, normalize_processing_preference
 
-    normalize_processing_preference(proposed.get(PROCESSING_PREFERENCE_KEY))
+    if PROCESSING_PREFERENCE_KEY in proposed:
+        normalize_processing_preference(proposed.get(PROCESSING_PREFERENCE_KEY))
     policy = current()
     if policy is None:
         return proposed

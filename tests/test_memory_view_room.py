@@ -1137,9 +1137,12 @@ def test_a_nanny_keeps_its_rooms_sealed_pages_on_its_room_page_and_a_child_reads
     part = store.publish_part(room_id="1", text="A part over the newer page.", member_ids=[newer.record["id"]],
                               author=shared.MIND, expected_sequence=store.room_head("1"))
     assert newer.ok and part.ok, (newer, part)
-    nanny, _text = _view(tmp_path, {**base, "id": "nan9", "configured_subagent": {"route": {"kind": "agent_session"}}})
+    nanny, nanny_text = _view(tmp_path, {**base, "id": "nan9", "configured_subagent": {"route": {"kind": "agent_session"}}})
     assert [item["id"] for item in nanny.room["under_parts"]] == [
         sealed.record["id"], draft.record["id"], newer.record["id"], part.record["id"]]
+    # The folded page stands there by its address, the part over it whole (test_memory_view_told).
+    assert "A newer page." not in nanny_text and f"memory_read(node_id='{newer.record['id']}')" in nanny_text
+    assert "A part over the newer page." in nanny_text
 
 
 def test_a_storyless_room_page_keeps_story_order_when_an_older_period_is_sealed_later(tmp_path):

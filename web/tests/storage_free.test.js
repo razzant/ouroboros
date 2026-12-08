@@ -12,15 +12,17 @@ globalThis.document = globalThis.document || {
 };
 
 const GB = 1e9;
-const NOW = new Date('2026-10-17T18:00:00Z');
-const volume = { free_bytes: 148 * GB, total_bytes: 4000 * GB, observed_at: '2026-10-17T15:40:00Z' };
+// Local wall clocks (an ISO text without a zone is local time): the day and clock said are these in every time zone.
+const local = (wall) => new Date(wall).toISOString();
+const NOW = new Date('2026-10-17T18:00:00');
+const volume = { free_bytes: 148 * GB, total_bytes: 4000 * GB, observed_at: local('2026-10-17T15:40:00') };
 const group = (id, overrides = {}) => ({
     id, count: 1629, inside_wait: 1620, in_use: 11, unreadable: 0, bytes: 6.84 * GB, bytes_complete: true,
     items: [{ id: 'direct:cde295b6', name: 'Run the QA wave on branch…', bytes: 1.966 * GB }], ...overrides,
 });
 const entry = (id, overrides = {}) => ({
     id, group: 'work_folders', kind: 'work_folder', name: `Task ${id}`, path: `/data/state/headless_tasks/${id}`, task_id: id, bytes: 1 * GB, bytes_complete: true,
-    eligible_after: '2026-11-03T08:00:00Z', reason: null, outcome: null, ...overrides,
+    eligible_after: local('2026-11-03T08:00:00'), reason: null, outcome: null, ...overrides,
 });
 const rows = () => [entry('a'), entry('b', { kind: 'working_copy', bytes: 2 * GB }), entry('c', { kind: 'environment', bytes: 0.5 * GB, eligible_after: null })];
 const pool = (overrides = {}) => ({ count: 3, bytes: 3.5 * GB, bytes_complete: true, kinds: { work_folder: 1, working_copy: 1, environment: 1 },
@@ -110,7 +112,7 @@ test('Review the carries every row’s real facts, the counts follow the choice,
     assert.match(ready, /Selected[\s\S]*2\.0 GB[\s\S]*1 of 3 items/);
     assert.match(ready, /1 of 3 items/);
     assert.match(ready, />Remove 1 selected item</);
-    assert.match(ready, /Task a[\s\S]*1\.0 GB[\s\S]*Work folder · the app may clear this by itself from 3 Nov at \d\d:\d\d[\s\S]*\/data\/state\/headless_tasks\/a/);
+    assert.match(ready, /Task a[\s\S]*1\.0 GB[\s\S]*Work folder · the app may clear this by itself from 3 Nov at 08:00[\s\S]*\/data\/state\/headless_tasks\/a/);
     assert.match(ready, /Task c[\s\S]*Temporary environment · the app does not clear this by itself/);
     const none = trayHtml(free('ready'), read(rows(), { chosen: [] }));
     assert.match(none, /Selected[\s\S]*Nothing/);
@@ -225,11 +227,11 @@ test('running, done, stopped and failed read in the owner\'s words; the result l
     const done = trayHtml(free('done', { groups: both(), run: run() }), read(), 7, { volume, now: NOW });
     assert.doesNotMatch(done, /data-tone="warn"/, 'a kept item is a fact, not a failure');
     assert.match(done, /Removed 1,584 items\./);
-    assert.match(done, /Their counted size was 8\.2 GB\. Free now: 148 GB, read today at \d\d:\d\d\. 3 are still being deleted\. 11 were kept: their results are not copied yet\. 3 were kept: still in use\. The next count will show the new total\./);
+    assert.match(done, /Their counted size was 8\.2 GB\. Free now: 148 GB, read today at 15:40\. 3 are still being deleted\. 11 were kept: their results are not copied yet\. 3 were kept: still in use\. The next count will show the new total\./);
     assert.doesNotMatch(done, /freed|reclaimed|data-free-preview/, 'no promise of space, no second start before Done');
     assert.match(done, /data-free-done[^>]*>Done</);
     assert.deepEqual(resultSentences(free('done', { run: run({ removed: 1, removed_bytes: 1e9, deleting: 0, kept: [] }) }), volume, NOW).rest.slice(0, 2),
-        ['Their counted size was 1.0 GB.', `Free now: 148 GB, read today at ${new Date(volume.observed_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}.`]);
+        ['Their counted size was 1.0 GB.', 'Free now: 148 GB, read today at 15:40.']);
     const problems = trayHtml(free('done', { run: run({ failed: 2, stuck: 1 }) }), read());
     assert.ok(problems.indexOf('data-tone="warn"') < problems.indexOf('Removed 1,584 items.'), 'what went wrong comes first');
     assert.match(problems, /2 could not be deleted\. 1 could not be deleted yet/);

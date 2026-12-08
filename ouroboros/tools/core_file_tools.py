@@ -34,7 +34,7 @@ from ouroboros.tool_access import (
     user_files_path_block_reason,
 )
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
-from ouroboros.tools.arg_feedback import ABSENT, read_end_spelling, with_argument_notes
+from ouroboros.tools.arg_feedback import ABSENT, not_text_refusal, read_end_spelling, with_argument_notes
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 from ouroboros.utils import safe_relpath
 
@@ -828,25 +828,6 @@ def _root_display_path(root: str, path: str) -> str:
     return f"{root}:{safe_relpath(str(path or '.')).removeprefix('./') or '.'}"
 
 
-def _not_text_error(root: str, path: str, target: Any, exc: UnicodeDecodeError, selectors: str = "") -> ToolResult:
-    """A file that is not UTF-8 text stays a read error, naming what its first bytes say it is and the
-    reader that opens that kind (``read_archive`` loads on demand; ``selectors``: a skill payload's own)."""
-    from ouroboros.archive_reader import file_kind
-
-    try:  # a work file through the confined intake, as its text read was (``work_domain.read_bytes``)
-        kind = file_kind(work_domain.read_bytes(target, limit=8))
-    except OSError:
-        kind = ""
-    where = json.dumps(str(target))
-    reader = {"a ZIP archive": f"read_archive(root={json.dumps(root)}, path={json.dumps(path)}{selectors}) lists it "
-                               "and reads one member's text (enable_tools(tools=\"read_archive\") loads it)",
-              "a PDF": f"extract_pdf_text(path={where}) reads its text layer",
-              **dict.fromkeys(("a PNG image", "a JPEG image", "a GIF image"), f"view_image(path={where}) shows it")}
-    return ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=(
-        f"⚠️ READ_FILE_ERROR: {_root_display_path(root, path)} is not UTF-8 text"
-        + (f" (it is {kind}); {reader[kind]}." if kind in reader else f" ({type(exc).__name__}: {exc}).")))
-
-
 def _stamp_read_view(ctx: ToolContext, target: Any, opened: str, opened_root: str,
                      extent: Dict[str, Any], rendered: str) -> str:
     """Stamp this read's resolved target, root-relative opened_path, normalized
@@ -952,7 +933,7 @@ def _read_file(
             rendered = reader(ctx, path, max_lines=max_lines, start_line=start_line, start_char=start_char,
                               display_path=display_path, _resolved_binding=binding, extent=extent, max_chars=max_chars)
         except UnicodeDecodeError as exc:
-            return _publish_tool_result(ctx, _not_text_error(normalized, path, target, exc, selectors))
+            return not_text_refusal(ctx, _root_display_path(normalized, path), normalized, path, target, exc, selectors)
         return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)
     try:
         from ouroboros.task_source_views import logical_virtual_path
@@ -966,7 +947,7 @@ def _read_file(
         return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=f"⚠️ NOT_FOUND: "
                                     f"{_root_display_path(normalized, path)} (resolved: {target}){f'; {exc}' if getattr(exc, 'retired', False) else ''}"))
     except UnicodeDecodeError as exc:
-        return _publish_tool_result(ctx, _not_text_error(normalized, path, target, exc, selectors))
+        return not_text_refusal(ctx, _root_display_path(normalized, path), normalized, path, target, exc, selectors)
     except UserFilesPathBlockedError as exc:
         # The typed policy-denial prefix keeps this runtime refusal from degrading the task to tool_failure.
         return _publish_tool_result(ctx, ToolResult(

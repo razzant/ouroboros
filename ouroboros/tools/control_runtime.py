@@ -694,6 +694,8 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
                 f"RELAY_RETURN_UNRESOLVED: originating message {relay['source']['address']} is unavailable in room {chat_id}. Nothing was sent."
             ), meta={"reason_code": "RELAY_RETURN_UNRESOLVED"}))
         reply_meta = {"reply_to": resolved, "reply_to_relay": relay["relay_id"]}
+    from ouroboros.mermaid_repair import authoring_step, delivered_text, unshown
+    text = text if relay else delivered_text(ctx, text, field="message", step=authoring_step(ctx, emission=True))
     from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, stamp_lineage
     from ouroboros.utils import append_jsonl
     event = stamp_lineage(ctx, {
@@ -712,12 +714,16 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
         # My human's Reply to a work is owed one answer: its id is the accepted relay's alone, so a Continue or retry
         # still holding it meets the first answer as registered (words, author, source row) and sends nothing new.
         from supervisor.terminal_delivery import register_pending_delivery
-        from ouroboros.tool_access import canonical_data_root
+        from ouroboros.terminal_outbox import answer_stands  # canonical_data_root: imported where the relay was selected
 
         once = relay.get("work_reply") is True
         event["delivery_id"] = f"relay-return:{relay['relay_id']}" + ("" if once else f":{getattr(ctx, 'task_id', '') or ''}")
         standing = _first_answer_witness(ctx, event) if once else {}
-        if not register_pending_delivery(canonical_data_root(ctx), event, **({"standing": standing} if once else {})):
+        owed = unshown([text], lambda: answer_stands(canonical_data_root(ctx), event["delivery_id"], standing if once else None),
+                       unreadable=(OSError, ValueError))  # unread (None) tells no answer: nothing repaired, owed or sent
+        if owed:  # keyed by the answer's own id: a retry of the same words reads the first repair's row, buying none
+            text = event["text"] = delivered_text(ctx, text, field="message", step=event["delivery_id"])
+        if owed is None or not register_pending_delivery(canonical_data_root(ctx), event, **({"standing": standing} if once else {})):
             return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
                 f"⚠️ RELAY_RETURN_NOT_OWED: the answer to relay {relay['relay_id']} could not be recorded for delivery. "
                 "Nothing was sent and the relay stays open; retry the same words."), meta={"reason_code": "RELAY_RETURN_NOT_OWED"}))
@@ -1418,6 +1424,7 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
     if error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
                                                  text="ERROR: COMPLETION_ARGUMENT: " + error))
+    # Staged as written; its diagrams are repaired once the answer is chosen and kept (``loop._first_display``).
     return _stage_checked_completion(ctx, request, source="finish_task", reply_later=False)
 
 

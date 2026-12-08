@@ -877,6 +877,70 @@ def _visible_round_text(content: Any, *, strip: bool = True) -> str:
     return (content.strip() if strip else content) if isinstance(content, str) else ""
 
 
+def shown_round(author: Any, content: Any, msg: Dict[str, Any], *, replay: bool = False) -> Tuple[Any, Dict[str, Any]]:
+    """``(content, msg)`` for ``_emit_round_progress`` at a model round's first showing: its visible words with a
+    rejected Mermaid diagram repaired once, keyed by the call that wrote them (``mermaid_repair``; ``replay`` only
+    reads its row). ``msg`` and the transcript keep the words as written; a later showing passes them unchanged."""
+    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.mermaid_repair import delivered_text
+
+    display = msg.get(DISPLAY_KEY)
+    visible = _visible_round_text((display.get("text") or "") if isinstance(display, dict) else content)
+    shown = delivered_text(author, visible, field="progress", replay=replay) if visible else visible
+    return (content, msg) if shown == visible else (shown, {"content": shown})
+
+
+def _round_words(ctx: Any, content: Any, msg: Dict[str, Any], *, replay: bool = False) -> Optional[tuple]:
+    """``shown_round``'s words, or None when their repair's row or shown words can be neither read nor recorded
+    (``mermaid_repair.UNREADABLE``): a round's progress is an optional showing, so no undetermined words are shown, the
+    transcript keeps them as written and the round goes on. A first showing still meets a control that closed
+    meanwhile first (``mermaid_repair.controls_met``); money and authority refusals are never this."""
+    from ouroboros import mermaid_repair
+
+    try:
+        return shown_round(ctx, content, msg, replay=replay)
+    except mermaid_repair.UNREADABLE:
+        log.warning("A round's words are not shown: their Mermaid repair's row is unreadable", exc_info=True)
+        if not replay:
+            mermaid_repair.controls_met(ctx)
+        return None
+
+
+def show_round(limit: Any, content: Any, msg: Dict[str, Any], emit_progress, *, transport_wait: Any = None,
+               emit: Any = None, batch: Any = None) -> Optional[tuple]:
+    """Show a round's words once (``emit``, default ``_emit_round_progress``) as ``shown_round`` gives them, after the
+    caller saved its boundary, then run its ``batch`` (``loop._dispatch_tool_batch``). While a control or refusal the
+    optional repair met holds, nothing shows: the batch closes NOT STARTED, then a Pause parks (after it, or at an
+    interim round's boundary) and the rest propagate. A held or warm park's Resume, or a launch lock an interim round
+    waited for, returns here: the words show as the repair's row left them and the next round goes on. A terminal rail
+    that ends that wait returns its result for the loop, nothing shown. Words no write or read could place are not
+    shown, and the batch runs through its own checks (``_round_words``)."""
+    from ouroboros.budget_pause import BudgetPauseRequested
+    from ouroboros.loop_delivery import _merge_finalization_trace
+    from ouroboros.loop_round_limits import _handle_model_wait_control
+    from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
+    from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
+
+    emit = emit or _emit_round_progress
+    try:
+        shown = _round_words(limit.tools._ctx, content, msg)
+    except (ModelWaitInterrupted, BudgetPauseRequested, BudgetExceeded, BillingAuthorityUnavailable,
+            ControlAuthorityUnavailable) as met:
+        if batch is not None:
+            batch(ended_by=met)  # a Pause parks after the closed batch (``post_batch``); the rest propagate
+        elif not (isinstance(met, ModelWaitInterrupted) and pause_control_kind(met)):
+            raise
+        elif ended := _handle_model_wait_control(limit, met, transport_episode=transport_wait):
+            return (*ended[:2], _merge_finalization_trace(limit.llm_trace, ended[2]))
+        if (shown := _round_words(limit.tools._ctx, content, msg, replay=True)) is not None:
+            emit(*shown, emit_progress, limit.llm_trace)
+        return
+    if shown is not None:
+        emit(*shown, emit_progress, limit.llm_trace)
+    if batch is not None:
+        batch()
+
+
 def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_trace: Dict[str, Any]) -> None:
     """Emit redacted progress safely to users.
 
@@ -964,6 +1028,7 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     """
     from ouroboros.context_runtime_facts import round_clock_fact
     from ouroboros.context_source_view import superseded_host_fact
+    from ouroboros.event_usage import format_cumulative_token_fact
     from ouroboros.nanny_pacing import nanny_burn_fact
     from ouroboros.transcript_prefix import cache_facts, reasoning_retirement_fact
 
@@ -1020,6 +1085,7 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     cost = usage.get("cost")
     parts.append((f"own recorded cost ${float(cost):.2f}" + (" (total not final)" if usage.get("cost_final") is False else ""))
                  if cost is not None else "own cost unknown")
+    parts.extend(filter(None, [format_cumulative_token_fact(usage)]))  # beside the cost, unknown counters left out
     facts = dict(money or {})
     parts.extend(_money_facts(facts))
     parts.extend([f"quota {facts['quota']}"] if facts.get("quota") is not None else [])  # never a standing "unknown"

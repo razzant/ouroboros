@@ -533,7 +533,6 @@
     "openaiKey": "",
     "openrouterKey": "",
     "perTaskCostUsd": 50.0,
-    "processingPreference": "",
     "providerProfile": "openrouter",
     "runtimeMode": "advanced",
     "safetyModel": "",

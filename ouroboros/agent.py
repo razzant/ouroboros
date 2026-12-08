@@ -1303,8 +1303,9 @@ class OuroborosAgent:
             task_id = str(task.get("id") or "")
             physical_calls = _physical_calls_after_budget_rail(
                 task.get("budget_drive_root") or self.env.drive_root, task_id)
+            direct = conversation_origin(task)
             # Direct chats cannot honestly advertise the queued-task resume contract.
-            replay_safe = physical_calls == 0 and not conversation_origin(task)
+            replay_safe = physical_calls == 0 and not direct
             resource_limit = {
                 "status": "paused_before_dispatch" if replay_safe else "resource_limited",
                 "scope": str(getattr(exc, "limit_scope", "global") or "global"),
@@ -1314,15 +1315,14 @@ class OuroborosAgent:
                 "auto_resume": False,
                 "resume_policy": _budget_resume_policy(
                     replay_safe=replay_safe,
-                    direct_chat=conversation_origin(task),
+                    direct_chat=direct,
                 ),
             }
             from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED
             from ouroboros.consciousness_hold import own_clock_spending_stop
             own_stop = own_clock_spending_stop(self.tools._ctx, RAIL_DISPATCH_REFUSED, resource_limit["scope"])
-            if resource_limit["scope"] == "root" and not replay_safe and not conversation_origin(task) and not own_stop:
-                self._pending_events.append({
-                    "type": "budget_root_fence",
+            if not direct and not own_stop and (replay_safe or resource_limit["scope"] == "root"):
+                fields = {
                     "task_id": task_id,
                     "task_type": str(task.get("type") or "task"),
                     "worker_id": task.get("worker_id"),
@@ -1330,20 +1330,12 @@ class OuroborosAgent:
                     "root_task_id": resource_limit["root_task_id"],
                     "resource_limit": resource_limit,
                     "ts": utc_now_iso(),
-                })
-            if replay_safe and not own_stop:
-                self._pending_events.append({
-                    "type": "budget_pause",
-                    "task_id": task_id,
-                    "task_type": str(task.get("type") or "task"),
-                    "worker_id": task.get("worker_id"),
-                    "chat_id": task.get("chat_id"),
-                    "root_task_id": resource_limit["root_task_id"],
-                    "resource_limit": resource_limit,
-                    "ts": utc_now_iso(),
-                })
-                return list(self._pending_events)
-            message_fn = _budget_exhausted_message if conversation_origin(task) else _queued_budget_exhausted_message
+                }
+                if replay_safe:
+                    self._pending_events.append({"type": "budget_pause", **fields})
+                    return list(self._pending_events)
+                self._pending_events.append({"type": "budget_root_fence", **fields})
+            message_fn = _budget_exhausted_message if direct else _queued_budget_exhausted_message
             text = message_fn()
             usage = {
                 "execution_status": "cancelled" if own_stop else "failed",

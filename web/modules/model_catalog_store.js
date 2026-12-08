@@ -19,7 +19,7 @@
 // no tier, tells nothing: never that a model has only its ordinary service.
 import { apiClient, apiFetch } from './api_client.js';
 import {
-    apiConnections, connectionParts, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY, tierPriced,
+    apiConnections, connectionParts, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, tierPriced,
 } from './route_editor_primitives.js';
 import { MODEL_CATALOG_TIMEOUT_MS, catalogReadFailed, invalidateModelCatalogReads, mergeModelCatalog } from './settings_catalog.js';
 import { buildModelIndex, normalizeRoute, routeKey, routeSource, sameRoute } from './chat_model_routes.js';
@@ -118,7 +118,11 @@ function detailOf(value, data) {
     if (data?.value !== value || !modes.length) throw new Error('no tiers read for this model');
     return { state: 'ok', modes: new Set(modes), complete: said.complete === true,
         endpoints: (Array.isArray(said.endpoints) ? said.endpoints : []).filter((endpoint) => typeof endpoint?.mode === 'string')
-            .map((endpoint) => ({ mode: endpoint.mode, tag: String(endpoint.tag || ''), price: endpoint.price ?? null })) };
+            .map((endpoint) => ({
+                mode: endpoint.mode, tag: String(endpoint.tag || ''), price: endpoint.price ?? null,
+                ...(Array.isArray(endpoint.conditional_charges) && endpoint.conditional_charges.length
+                    ? { conditional_charges: endpoint.conditional_charges } : {}),
+            })) };
 }
 
 /**
@@ -348,7 +352,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             }
         }
         state.revisions = revisions;
-        adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: String(settings?.[PROCESSING_PREFERENCE_KEY] || '') });
+        adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: '' });
         state.mainAccount = mainOption(settings, MODEL_ACCOUNTS_KEY);
         state.mainAccountRoute = Object.hasOwn(settings, 'USE_LOCAL_MAIN') ? mainRoute(settings) : null;
         state.connectionsFailed = false;
