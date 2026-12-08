@@ -267,9 +267,10 @@ def test_the_shell_reads_git_names_as_the_files_are_named(tmp_path):
     assert "git-tracked" in scratch(report) and scratch("черновик.txt") == ""
 
 
-def test_the_shell_lists_each_changed_path_once(tmp_path):
+def test_the_shell_names_each_status_record_field(tmp_path):
     """With ``status.renames=copies`` Git pairs a copy with its source and also lists the source's own change: the
-    changed-files list names each path once, in Git's order, the copy's source still beside its destination."""
+    changed-files list keeps one name per record field, so a staged copy that later becomes an addition changes the
+    list the before/after comparison reads, even though the distinct names stay the same."""
     from ouroboros.tools import shell_effects
 
     repo = _repo(tmp_path)
@@ -280,7 +281,7 @@ def test_the_shell_lists_each_changed_path_once(tmp_path):
     records = _git(repo, "status", "--porcelain=v1", "-z").split("\0")
     assert records[:3] == ["C  copy.txt", "seed.txt", "M  seed.txt"], records  # the case really ran
 
-    assert shell_effects._get_changed_files(repo) == ["copy.txt", "seed.txt"]
+    assert shell_effects._get_changed_files(repo) == ["copy.txt", "seed.txt", "seed.txt"]
 
 
 @pytest.mark.parametrize("command", [("reset", "--hard", "HEAD"), ("commit", "--allow-empty", "-qm", "writer"),

@@ -236,10 +236,11 @@ def _record_scratch_fingerprints(ctx: ToolContext, scratch_abs: list[pathlib.Pat
 
 
 def _get_changed_files(repo_dir: pathlib.Path) -> list:
-    """The paths ``git status`` lists as changed, each as Git names it and once, in Git's order: NUL-delimited records
+    """The paths ``git status`` lists as changed, each as Git names it, one per record field: NUL-delimited records
     carry no C-quoting, and a rename's or copy's source rides beside its destination, so a deletion Git pairs into a
-    rename still reads as a change (a copy's source that also changed is listed once). Untracked files follow the
-    repository's own ``status.showUntrackedFiles``. [] when the read fails or times out."""
+    rename still reads as a change, and a copy's source that also changed is named twice, so the before/after
+    comparison sees a record that changes. Untracked files follow the repository's own ``status.showUntrackedFiles``.
+    [] when the read fails or times out."""
     from ouroboros.tools.review_file_pack import parse_changed_paths_from_porcelain_z  # D05->D06 stays lazy-only
 
     try:
@@ -249,7 +250,7 @@ def _get_changed_files(repo_dir: pathlib.Path) -> list:
             env=host_git_env(),
         )
         if res.returncode == 0:
-            return list(dict.fromkeys(parse_changed_paths_from_porcelain_z(res.stdout, include_sources_for_renames=True)))
+            return parse_changed_paths_from_porcelain_z(res.stdout, include_sources_for_renames=True)
     except Exception:
         pass
     return []
