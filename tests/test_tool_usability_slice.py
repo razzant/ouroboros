@@ -381,7 +381,7 @@ def test_run_script_nonzero_and_timeout_keep_their_own_first_line(script_registr
     slow = {"script": "import time\ntime.sleep(30)", "timeout_sec": 1}
     with invocation_scope(_dispatch(data, slow)):
         timed_out = registry.execute("run_script", slow)
-    assert timed_out.startswith("⚠️ TOOL_TIMEOUT (run_command)")
+    assert timed_out.startswith("⚠️ TOOL_TIMEOUT (run_script)"), "the heading names the tool that was called"
     assert "get_task_result(task_id='task1', call_id='tool_dispatch_" in timed_out and not _script_path(timed_out).exists()
 
 

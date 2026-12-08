@@ -632,6 +632,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
             ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
             parent_id=parent_id, root_task_id=root_task_id, role=role,
             result_fields=result_fields, detail=acting_reject_detail,
+            reason_code=getattr(acting_reject_detail, "reason_code", None),  # only a refused folder's (WorkspaceRefusal)
         )
         return
 
@@ -687,7 +688,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
                 reject(
                     ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
                     parent_id=parent_id, root_task_id=root_task_id, role=role,
-                    result_fields=result_fields, detail=detail,
+                    result_fields=result_fields, detail=detail, reason_code=decision.reason_code,
                 )
                 return
             if isinstance(task_contract, dict) and decision.budget:

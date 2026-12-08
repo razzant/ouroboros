@@ -50,7 +50,8 @@ def test_vision_query_with_timeout_returns_without_waiting_for_hung_worker(monke
     def communicate(self, input=None, timeout=None):
         if "_hang_in_provider_call" not in str(self.args):
             return original_communicate(self, input, timeout)
-        seen.update(proc=self, window=timeout)
+        seen["proc"] = self
+        seen.setdefault("window", timeout)  # the wait that times out, not the read after the kill
         limit = time.monotonic() + 120  # start-up only: a bound for a child that never gets there
         while not ready.exists():
             if self.poll() is not None or time.monotonic() > limit:

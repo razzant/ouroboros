@@ -128,7 +128,9 @@ def _live_root_task(task_id: str, *, holds_mail: bool = False) -> Tuple[Optional
     from ouroboros.conversation_lease import presence_author_agent
     running = (task_id in q.RUNNING or direct_chat_turn(task_id) is not None
                or presence_author_agent(q.DRIVE_ROOT, task_id) is not None)
-    if not (is_reading(drive, task_id, task, running=running) or unheld_cold_sleep(drive, task_id, task)):
+    # The owner's Pause is written on the canonical data root, whichever drive the root runs on (its mail, its end).
+    if not (is_reading(drive, task_id, task, running=running, canonical=q.DRIVE_ROOT)
+            or unheld_cold_sleep(drive, task_id, task, canonical=q.DRIVE_ROOT)):
         return (task if holds_mail else None), "task_not_reading"
     return task, ""
 
