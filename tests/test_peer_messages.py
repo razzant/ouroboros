@@ -25,6 +25,14 @@ import pytest
 from tests._peer_letters_shared import introduce, letter, receiver_client, safety_reads
 
 
+@pytest.fixture(autouse=True)
+def _tariff_catalog_offline(monkeypatch):
+    """No live price catalog: the letter door's one question (#5062) reads this test's own empty cache."""
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)
+
+
 def _msg(**fields) -> dict:
     return letter(kind="message", text=fields.pop("text", "Epoch 4 finished on train-1; loss=0.142."), **fields)
 
