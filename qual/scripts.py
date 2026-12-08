@@ -62,6 +62,13 @@ to the user text without host notices (``task_text``) only when the own task nam
 its state per conversation, keyed by the SHA-256 of that first user message, and ends with a ``run binding conflict``
 final, never a wait, when this conversation's own receipt names another run than the one kept for its key.
 
+Round 16 (QUAL-15 s6/s8): on these local routes the product moves its host context notice into the first user message
+(#4571, ``llm_messages.project_local_system_prefix``), and that notice lists the works at hand by title, an exchange
+sender's ``ASSIGN`` tag among them. ``own_text`` and everything built on it (``task_text``, ``opening``, ``assign``'s
+memo key, ``side.py``'s hold gate and ``tagged``) now read the rows as the checkout's own E2E stand reads them
+(``use_stand``: ``harness.turn_texts`` cuts that notice off by its exact frame). ``assign`` ends with a final once its
+run is terminal without the expected text, instead of waiting on it again until the step cap.
+
 Synthetic data only: every marker below is invented for the qualification.
 """
 from __future__ import annotations
@@ -133,11 +140,11 @@ def tool_texts(body: dict) -> list:
 
 def wait_outputs(body: dict) -> list:
     """Outputs of slept waits, oldest first: the text between ``[BEGIN_TASK_WAIT_OUTPUT]`` and
-    ``[END_TASK_WAIT_OUTPUT]`` in user-role host notices (run 7)."""
+    ``[END_TASK_WAIT_OUTPUT]`` in user-role host notices (run 7), read from the rows as ``turn_rows`` gives them, so
+    nothing the local host notice quotes counts as delivered here (round 16)."""
     out: list = []
-    for message in body.get("messages") or []:
-        if isinstance(message, dict) and message.get("role") == "user":
-            out += _WAIT_OUTPUT_RE.findall(_content(message))
+    for text in turn_rows(body):
+        out += _WAIT_OUTPUT_RE.findall(text)
     return out
 
 
@@ -190,20 +197,55 @@ def _user_texts(body: dict) -> list:
     return [_content(m) for m in (body.get("messages") or []) if isinstance(m, dict) and m.get("role") == "user"]
 
 
+_STAND: dict = {"turn_texts": None}  # the checkout's own row reader, installed by side.py's boot (``use_stand``)
+
+
+def use_stand(harness) -> None:
+    """Read every request as the checkout's E2E stand reads it (``harness.turn_texts``): the local route's host context
+    notice (#4571: memory, the works at hand with their titles, recent activity) is cut off the first user message by
+    its exact frame, every other row kept whole; a half-framed notice raises the stand's ``NoticeFrameError``. Round 16
+    (QUAL-15): read whole, that notice made a receiver's own task name the live local sender's ``ASSIGN`` tag."""
+    _STAND["turn_texts"] = harness.turn_texts
+
+
+def turn_rows(body: dict) -> list:
+    """This request's user rows as the stub reads them: the stand's ``turn_texts`` once ``use_stand`` installed it,
+    else every user row whole (a simulation without the checkout)."""
+    reader = _STAND["turn_texts"]
+    return list(reader(body)) if reader is not None else _user_texts(body)
+
+
 def own_text(body: dict) -> str:
-    """The conversation's own task: its first user message, the task description (or the letter on a receiving side).
-    The product sends it first, before every host notice (``section_floor.with_program_history`` binds program history
-    after it), and compaction never drops it (``context_compaction``: the assignment row is never a unit), so it names
-    this conversation in every request and never another task. ``""`` when the request has no user row."""
-    texts = _user_texts(body)
+    """The conversation's own task: its first user message, the task description (or the letter on a receiving side),
+    without the local host notice that leads it on these routes (``turn_rows``; round 16). Compaction never drops it
+    (``context_compaction``: the assignment row is never a unit), so it names this conversation in every request and
+    never another task. ``""`` when the request has no user row."""
+    texts = turn_rows(body)
     return texts[0] if texts else ""
 
 
 def task_text(body: dict) -> str:
     """The conversation's user messages without host notices: its own task (``own_text``), its wakes and the owner's
-    words. Never the system prompt or tool results, and never a host notice (``HOST_NOTICE_PREFIXES``): a host notice
-    is a user row too, and the roster of other live works quotes their tags (QUAL-14)."""
-    return "\n".join(text for text in _user_texts(body) if not text.lstrip().startswith(HOST_NOTICE_PREFIXES))
+    words. Never the system prompt or tool results, and never a host notice (``HOST_NOTICE_PREFIXES``, or the local
+    notice ``turn_rows`` cuts): a host notice is a user row too, and the roster of other live works quotes their tags
+    (QUAL-14)."""
+    return "\n".join(text for text in turn_rows(body) if not text.lstrip().startswith(HOST_NOTICE_PREFIXES))
+
+
+def terminal_states(body: dict) -> dict:
+    """``{run_id: state}`` of every run the product delivered to this conversation as terminal (``delegate_wait``'s
+    ``{"status": "terminal", "run_id", "state"}``, as a tool result or a slept wait's output; the last one read)."""
+    out: dict = {}
+    for text in delivered_texts(body):
+        obj = top_object(text)
+        if isinstance(obj, dict) and obj.get("status") == "terminal" and isinstance(obj.get("run_id"), str):
+            out[obj["run_id"]] = str(obj.get("state") or "unknown")
+    return out
+
+
+def run_state(body: dict, run_id: str) -> str:
+    """The terminal state the product delivered for ``run_id`` in this conversation; ``""`` while none was."""
+    return terminal_states(body).get(run_id, "")
 
 
 def refusal(text: str) -> str:
@@ -507,7 +549,9 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
     the one whose top-level run id is the accepted run is taken, else the first. The final names the accepted run
     (``run=``), the run id at the top of that result (``result_run=``) and the one of the payload whose text it reports
     (``payload_run=``: the inline payload's, the same object, or the staged payload's own top-level ``run_id``);
-    ``none`` when absent."""
+    ``none`` when absent. Round 16: once the product reports the accepted run terminal (``run_state``) and no delivered
+    result carries ``expect``, the step ends with a final naming that state (``ended cancelled``, ``ended
+    succeeded``...), which no judge reads as the result."""
     memos: dict = {}  # SHA-256 of the conversation's first user message -> {"run", "found", "views"}
 
     def full(run_id: str, found: dict, body: dict, results: list, calls: list, views: dict) -> dict:
@@ -586,6 +630,10 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
                 memo["found"] = _found((own or candidates)[0])
         if memo["found"] is not None:
             return full(run_id, memo["found"], body, results, calls, memo["views"])
+        ended = run_state(body, run_id)
+        if ended:  # round 16 (QUAL-15 R5X): an ended run never delivers its result; waiting again ran to the step cap
+            return {"final": f"{final}: run {run_id} ended {ended} without the expected result "
+                             f"({_head(results[-1] if results else '')})"}
         answered = {str(args.get("interaction_id") or "") for name, args in calls if name == "delegate_answer"}
         open_iids = [iid for iid in asked(body) if iid not in answered]
         if open_iids and answer:

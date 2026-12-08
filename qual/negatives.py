@@ -370,6 +370,11 @@ def door_port_held(run, ev: dict) -> dict:
     the address stays the door's own for as long as the holders live and no longer, and that a second account's
     listener on 0.0.0.0:P, bound after the kill, receives no connection made to 127.0.0.1:P meanwhile but does receive
     the control made once they are gone, each recognised by its own marker in the helper's record (``_judge_held``).
+    Round 17b: Windows closes a terminating ssh.exe's handles before it signals its process object. In the abrupt
+    stop, a sample with no row while a holder looks alive is therefore tolerated, but only inside the teardown window
+    ``_judge_teardown`` defines: the server already signalled, no LISTEN row of any owner on port P, and every such
+    holder signalled within 0.25 s. Such samples are recorded under ``abrupt.teardown_window``. One whose window is
+    unobserved makes n3 NOT PROVEN, never PASS. The graceful and held stops are judged as before.
     Evidence is written into ``ev`` as it is gathered."""
     until = run.until  # the running coordinator's, stretched by --slow (an import would get a fresh SLOW = 1.0)
 
@@ -384,12 +389,20 @@ def door_port_held(run, ev: dict) -> dict:
             else:
                 server_pid = _server_pid(run)
                 action = (lambda: run.win.quit_graceful(120)) if case == "graceful" else run.win.stop
-                ev[case] = got = _sample_stop(action, door_port, holders, owned, server_pid=server_pid)
+                ev[case] = got = _sample_stop(action, door_port, holders, owned, server_pid=server_pid,
+                                              teardown=case == "abrupt")
         finally:
             run.win.start()  # a no-op for a server that is still up; s7 needs it either way
         assert "sampler_error" not in got["marks"], f"{case}: the sampler failed, nothing proven: {got['marks']}"
         assert got["listening_before"], f"{case}: 127.0.0.1:{door_port} was not proven listening before the stop"
     until(run.channel_up, 240, label="channel up after n3")
+    _judge_stops(run, ev)
+    return ev
+
+
+def _judge_stops(run, ev: dict) -> None:
+    """``door_port_held``'s verdict on the three stops' records once all three ran (round 17b moved it here unchanged,
+    plus the teardown window's NOT PROVEN, so a saved record can be judged again by the same code)."""
     assert ev["graceful"]["action"].get("graceful"), (
         f"the product's Quit did not finish by itself: {ev['graceful']['action']}")
     for case in ("graceful", "abrupt", "held"):
@@ -406,7 +419,13 @@ def door_port_held(run, ev: dict) -> dict:
             f"{case}: an owned ssh.exe outlived the stop or its end is not proven: {got['owned_left']}")
         assert got["free_at_end"], f"{case}: 127.0.0.1:{port} still listened after every owned ssh.exe ended"
     _judge_held(ev["held"])
-    return ev
+    # Last: a failure anywhere above outranks an unproven sample. Without a teardown_window nothing was tolerated, so
+    # every such sample was counted as a violation above.
+    window = ev["abrupt"].get("teardown_window")
+    if isinstance(window, dict) and window.get("unproven"):
+        unproven = json.dumps(window["unproven"], default=str)[:1200]
+        raise _not_proven(run, "abrupt: sample(s) with no 127.0.0.1 row while a tunnel looked alive whose teardown "
+                               f"window is not proven (_judge_teardown): {unproven}")
 
 
 _MARKER_RE = {"probe": re.compile(r"N3-PROBE-[0-9a-f]{16}"), "control": re.compile(r"N3-CONTROL-[0-9a-f]{16}")}
@@ -884,7 +903,118 @@ class _JobHold:
             self.server = None
 
 
-def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid: int, during=None) -> dict:
+TEARDOWN_LIMIT_S = 0.25  # round 17b: how soon after a tolerated sample every holder it saw alive must be signalled
+
+
+class _JobProbe(_JobHold):
+    """``_JobHold``'s reading only, for the abrupt stop's ``job`` facts: the duplicated Job handles are closed again
+    while the server still runs and are never used to end a Job, so the kill-on-close teardown stays the product's.
+    Bound to the real ``_JobHold`` when this module loads (a simulation's stand-in for ``_JobHold`` is not used)."""
+
+    def release(self) -> list:
+        import _winapi
+
+        for job in self.jobs:
+            _winapi.CloseHandle(job)
+        self.jobs = []
+        return []
+
+
+def _job_membership(server_pid: int, holders: set) -> dict:
+    """Facts, never judged (round 17b): which tunnels sit in a Job the server holds a handle to, read before the abrupt
+    kill. An error is recorded as such."""
+    try:
+        with _JobProbe(server_pid, holders) as probe:
+            return {"jobs": len(probe.jobs), "holders_in_jobs": sorted(probe.covered),
+                    "holders_outside": sorted(set(holders) - probe.covered)}
+    except Exception as exc:  # noqa: BLE001 - facts only
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def _not_proven(run, why: str) -> AssertionError:
+    """The running coordinator's ``NotProven`` (its scenario then reads NOT-PROVEN, never PASS), taken from ``run``'s
+    own module: the coordinator runs as ``__main__``, and an import would load a second copy whose class its
+    ``scenario`` does not catch (the reason ``door_port_held`` uses ``run.until``). Without it, a plain failure."""
+    module = sys.modules.get(type(run).__module__)
+    cls, prefix = getattr(module, "NotProven", None), getattr(module, "NOT_PROVEN", "NOT PROVEN: ")
+    if not (isinstance(cls, type) and issubclass(cls, AssertionError)):
+        cls = AssertionError
+    return cls(f"{prefix}{why}")
+
+
+def _judge_teardown(candidates: list, server: dict, holders: dict, *, door_port: int, server_pid: int,
+                    limit: float = TEARDOWN_LIMIT_S, resolution: float = 0.0) -> tuple:
+    """Round 17b (QUAL-16 n3 abrupt): the abrupt kill's teardown window. Windows closes a terminating process's
+    handles before it signals its process object (MSDN, Terminating a Process). The server's death closes its
+    kill-on-close Job, which kills the tunnels; their inherited listener handles close, and their process objects
+    are signalled only afterwards. A sample can therefore find no 127.0.0.1:P row while a holder still looks alive.
+
+    ``candidates`` are the abrupt stop's samples whose only violation was that: no 127.0.0.1:P row while holder(s)
+    were alive. Each one is tolerated only if all three hold:
+      (i) the server's process object read signalled just before that sample's table read (``server`` state
+          ``exited``: a signalled object never returns to unsignalled, so it had terminated at the read);
+      (ii) the table showed no LISTEN row of any owner on port P at all, so no ``0.0.0.0:P`` and no foreign row;
+      (iii) every holder alive at that sample was read signalled at most ``limit`` seconds after the sample's table
+          read, taking the end of the read that saw it signalled.
+    A condition proven false makes the sample a violation, as before round 17b. A condition left unobserved
+    (unknown server state, a holder's end not seen within the limit and not proven later either) makes it unproven,
+    never tolerated. ``server`` and ``holders[pid]`` hold the sampler's observations, which are unrounded seconds
+    since the sampler started: ``last_alive_at`` is the start of the last read that saw the object unsignalled, and
+    ``exit_seen_at`` is the end of the first read that saw it signalled. A time read from ``time.monotonic()`` can
+    trail the true time by up to its ``resolution``: about 15.6 ms with Python 3.12 on Windows, and QUAL-16's
+    sample times are multiples of it. A difference of two readings is therefore exact only to within one
+    ``resolution``. (iii) holds when the difference plus ``resolution`` is within ``limit``. It is proven false
+    when the difference minus ``resolution`` exceeds ``limit``. Otherwise it is unproven. Returns
+    ``(violations, tolerated, unproven)``."""
+    failed, tolerated, unproven = [], [], []
+
+    def r(x):
+        return round(x, 3) if _num(x) else x
+
+    for c in candidates:
+        t, rows, live = c.get("t"), c.get("rows"), list(c.get("holders_alive") or [])
+        bad, unseen, ended = [], [], {}
+        if not _num(t):
+            unseen.append("the sample's time is missing")
+            t = None
+        srv = c.get("server")
+        if srv == "alive":
+            bad.append(f"(i) the server {server_pid} was still running at the sample (its process object unsignalled "
+                       f"in the read ending at {r((c.get('server_read') or [None, None])[1])} s)")
+        elif srv != "exited":
+            unseen.append(f"(i) the server {server_pid}'s process object was not observed at the sample "
+                          f"(state {srv!r})")
+        if not isinstance(rows, list):
+            unseen.append("(ii) the sample's table read is missing")
+        elif rows:
+            bad.append(f"(ii) port {door_port} had LISTEN row(s) {rows} at the sample")
+        for pid in live:
+            seen = holders.get(pid) or {}
+            gone, last = seen.get("exit_seen_at"), seen.get("last_alive_at")
+            if t is not None and _num(gone) and gone - t + resolution <= limit:
+                ended[pid] = r(gone - t)
+            elif t is not None and _num(last) and last - t - resolution > limit:
+                bad.append(f"(iii) tunnel ssh.exe {pid} was still alive {r(last - t)} s after the sample "
+                           f"(limit {limit} s, clock resolution {resolution} s)")
+            else:
+                unseen.append(f"(iii) tunnel ssh.exe {pid}'s end was not observed within {limit} s of the sample "
+                              f"(last seen alive at {r(last)} s, first seen signalled at {r(gone)} s)")
+        entry = {"t": c.get("t"), "rows": rows, "holders_alive": live, "server": srv,
+                 "server_read": [r(x) for x in (c.get("server_read") or [])],
+                 "holders_read": [r(x) for x in (c.get("holders_read") or [])], "holders_signalled_after_s": ended}
+        if bad:
+            failed.append({"t": c.get("t"), "holders_alive": live, "rows": rows,
+                           "why": f"no 127.0.0.1:{door_port} row while tunnel ssh.exe {live} lived, outside the "
+                                  f"abrupt stop's teardown window: " + "; ".join(bad)})
+        elif unseen:
+            unproven.append({**entry, "why": "; ".join(unseen)})
+        else:
+            tolerated.append(entry)
+    return failed, tolerated, unproven
+
+
+def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid: int, during=None,
+                 teardown: bool = False) -> dict:
     """Sample 127.0.0.1:P's LISTEN rows and the tunnels' state every ~20 ms from before ``action`` until 3 s after it,
     and after ``during(alive)`` when given (``held``'s window). Fail-closed (round 12): a sample must positively show
     the door's own address, and whatever it cannot read is a violation.
@@ -894,17 +1024,26 @@ def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid
     it. An ``OpenProcess`` failure is a violation (``handle_errors``): that PID's exit or ownership cannot be proven.
     A process is alive while its handle is not signalled (``WaitForSingleObject(h, 0)`` answers WAIT_TIMEOUT) and has
     exited once it is (WAIT_OBJECT_0); a failed wait leaves it unknown, and ``alive`` raises rather than guess. Windows
-    signals a process when its last thread ends and only then runs down its handles (the door listener's among them),
-    so an ssh.exe judged gone may still hold the port for a moment, never the reverse.
+    closes a terminating process's handles (the door listener's among them) before it signals the process object
+    (MSDN, Terminating a Process). So a holder can look alive for a moment after its listener closed: QUAL-16's abrupt
+    kill read no row at 0.531 s while tunnel 6056 was signalled at 0.562 s. Round 12's docstring said the reverse,
+    which was wrong.
 
     A sample violates when the table read fails; when 127.0.0.1:P has LISTEN rows other than exactly one of the
     server's PID (Windows keeps the creator's PID on the row, even after it died), or that PID has no handle; when a
     holder's state is unknown; when no such row exists while a holder is alive; or when the row is back after a sample
     found it free. Listening is the exact 127.0.0.1:P row: another account may hold 0.0.0.0:P beside it (run 4), and
-    that row is not the door's."""
+    that row is not the door's.
+
+    ``teardown`` (the abrupt stop only, round 17b): before the stop it records the tunnels' Job membership
+    (``_job_membership``, facts). Each sample reads the server's process object before the table, and records when
+    each object was last seen unsignalled and first seen signalled. A sample whose only violation is no row while a
+    holder lived goes to ``_judge_teardown``. ``teardown_window`` keeps the samples it tolerated, those it left
+    unproven, and the observations, all with their timings. The graceful and held stops run without it, as before."""
     import _winapi
     import threading
 
+    job = _job_membership(server_pid, holders) if teardown else None
     handles: dict = {}
     handle_errors: list = []
     for pid in sorted({server_pid, *owned}):
@@ -934,10 +1073,26 @@ def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid
 
     samples, marks, stop, t0 = [], {}, threading.Event(), time.monotonic()
     violations = [{"t": None, "why": f"no handle to PID {e['pid']}: {e['error']}"} for e in handle_errors]
+    candidates: list = []  # teardown: samples whose only violation is no row while a holder lived
+    server_seen: dict = {"last_alive_at": None, "exit_seen_at": None}
+    holders_seen: dict = {pid: {"last_alive_at": None, "exit_seen_at": None} for pid in sorted(holders)}
+
+    def seen(record: dict, got: str, read_from: float, read_to: float) -> None:
+        """Unrounded seconds since ``t0``: the last read that found the object unsignalled (its start) and the first
+        that found it signalled (its end)."""
+        if got == "alive":
+            record["last_alive_at"] = read_from
+        elif got == "exited" and record["exit_seen_at"] is None:
+            record["exit_seen_at"] = read_to
 
     def sampler() -> None:
         try:
             while not stop.is_set():
+                if teardown:  # the server's object before the table: "exited" here holds at the table read too
+                    server_from = time.monotonic() - t0
+                    server_state = state(server_pid)
+                    server_to = time.monotonic() - t0
+                    seen(server_seen, server_state, server_from, server_to)
                 t = round(time.monotonic() - t0, 3)
                 # The port first, then the processes: a signalled process never returns to unsignalled, so "alive"
                 # read after "not listening" proves that both held at the moment of the port read.
@@ -949,7 +1104,12 @@ def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid
                     time.sleep(0.02)
                     continue
                 exact = [pid for ip, pid in rows if ip == "127.0.0.1"]
+                holders_from = time.monotonic() - t0
                 states = {pid: state(pid) for pid in sorted(holders)}
+                if teardown:
+                    holders_to = time.monotonic() - t0
+                    for pid, got in states.items():
+                        seen(holders_seen[pid], got, holders_from, holders_to)
                 live = [pid for pid, s in states.items() if s == "alive"]
                 unknown = [pid for pid, s in states.items() if s == "unknown"]
                 port_open = bool(exact)
@@ -966,7 +1126,11 @@ def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid
                 if port_open and "port_free_at" in marks:
                     why.append(f"127.0.0.1:{door_port} listened again after it was free at {marks['port_free_at']} s")
                 samples.append((t, port_open, len(live)))
-                if why:
+                if why and teardown and live and not port_open and not unknown:  # why is exactly the no-row reason
+                    candidates.append({"t": t, "rows": rows, "holders_alive": live, "server": server_state,
+                                       "server_read": [server_from, server_to],
+                                       "holders_read": [holders_from, holders_to]})
+                elif why:
                     violations.append({"t": t, "holders_alive": live, "rows": rows, "why": "; ".join(why)})
                 if not port_open:
                     marks.setdefault("port_free_at", t)
@@ -996,8 +1160,24 @@ def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid
         left = [pid for pid in sorted(owned) if state(pid) != "exited"]  # before the handles close; unknown counts
         for handle in handles.values():
             _winapi.CloseHandle(handle)
+    window = None
+    if teardown:  # judged once the sampler ended: (iii) needs the reads after each sample
+        resolution = time.get_clock_info("monotonic").resolution
+        failed, tolerated, unproven = _judge_teardown(candidates, server_seen, holders_seen, door_port=door_port,
+                                                      server_pid=server_pid, resolution=resolution)
+        violations.extend(failed)
+        violations.sort(key=lambda v: (v.get("t") is not None, v.get("t") or 0))  # handle errors first, then by time
+
+        def rounded(record: dict) -> dict:
+            return {k: (round(v, 3) if _num(v) else v) for k, v in record.items()}
+
+        window = {"limit_s": TEARDOWN_LIMIT_S, "clock_resolution_s": resolution, "tolerated": tolerated,
+                  "unproven": unproven,
+                  "outside": len(failed), "server": rounded(server_seen),
+                  "holders": {str(pid): rounded(v) for pid, v in holders_seen.items()}, "job": job}
     gone, free = marks.get("holders_gone_at"), marks.get("port_free_at")
-    return {"door_port": door_port, "holders": sorted(holders), "owned": sorted(owned), "action": result,
+    return {**({"teardown_window": window} if teardown else {}),
+            "door_port": door_port, "holders": sorted(holders), "owned": sorted(owned), "action": result,
             "server_pid": server_pid, "door_pids": [server_pid], "handled": sorted(handles),
             "handle_errors": handle_errors, "samples": len(samples),
             "listening_before": bool(samples) and samples[0][1] is True,

@@ -362,6 +362,12 @@ jobs:
             'tail -n 60 /var/log/apt/history.log; echo ==== server-stdio; tail -c 60000 ~/qroot/server-stdio.log') `
             > qual-out\guest-logs.txt 2>&1
           "ssh exit $LASTEXITCODE" | Add-Content qual-out\guest-logs.txt
+          # Round 16: the Linux server's whole output (every generation, as win-server-stdio.log is for Windows), so
+          # an admission delay on the guest can be attributed; capped at 50 MB, its ssh exit beside it.
+          & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 `
+            -o ServerAliveCountMax=3 qualpeer 'tail -c 50000000 ~/qroot/server-stdio.log' `
+            > qual-out\lin-server-stdio.log 2> qual-out\lin-server-stdio.err
+          "ssh exit $LASTEXITCODE" | Add-Content qual-out\lin-server-stdio.err
           foreach ($w in @($env:QEMU_WRAPPER_PID, $env:SEED_HTTP_WRAPPER_PID)) {
             if (-not $w) { continue }
             foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$w")) {

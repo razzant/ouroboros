@@ -154,6 +154,17 @@ class Ctl:
         /stop_receipt)."""
         return self._call("GET", "/stop_receipt")
 
+    def turns(self, tag: str = "") -> dict:
+        """Round 16: the side's turn log (side.py GET /turns, ``TurnLog``) of the conversations whose own task names
+        ``tag`` (all with ``""``), on the side's clock, with ``offset_s``: the side's clock minus this machine's,
+        read as the side's ``now`` against the middle of this request (``read_s`` its length bounds the error)."""
+        asked = time.time()
+        got = self._call("GET", "/turns" + (f"?tag={urllib.parse.quote(tag, safe='')}" if tag else ""))
+        answered = time.time()
+        if not _num(got.get("now")) or not isinstance(got.get("conversations"), list):
+            raise RuntimeError(f"{self.name} /turns answered no turn log")
+        return {**got, "offset_s": got["now"] - (asked + answered) / 2, "read_s": answered - asked}
+
     def events(self, kind: str) -> list:
         """Rows of the side's own ``logs/events.jsonl`` of type ``kind`` (side.py GET /events)."""
         rows = self._call("GET", f"/events?type={urllib.parse.quote(kind, safe='')}").get("rows")
@@ -285,6 +296,20 @@ def _num(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _epoch(value):
+    """An event row's ``ts`` as seconds since the epoch: a number as it is, an ISO-8601 time (``Z`` or an offset;
+    none read as UTC) parsed; ``None`` otherwise."""
+    if _num(value):
+        return float(value)
+    try:
+        import datetime
+
+        at = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).timestamp()
+
+
 def _card(view) -> str:
     """A channel card in one line for a problem text."""
     if not isinstance(view, dict):
@@ -352,7 +377,8 @@ def judge_exchange(name: str, ex, floor, deadline=None) -> list:
     """Problems of one fresh exchange both ways (``Run._exchange``): in each direction the sender's task completed with
     the receiver's whole text for its accepted run (``judge_result``), was started at or after ``floor`` (s8: the
     restarted Linux door seen listening; s6: the new session seen) and answered after it was started and, with a
-    ``deadline``, by then (s8: the door's earliest listening time plus the bound). Both times are this machine's
+    ``deadline``, by then (s8: its start plus its own budget, or the door's earliest listening time plus the bound
+    when host records show no timely return, ``judge_restart``). Both times are this machine's
     clock: ``sent_at`` read before the submit, ``reply_at`` after the answer arrived (R12: a time read before a slow
     request recorded 252 s as 2 s)."""
     if not isinstance(ex, dict):
@@ -566,6 +592,13 @@ S8_UNIT_COMMAND = (
     "echo QUAL-R6-T1=$(date +%s.%N); echo QUAL-R6-INFO-BEGIN; cat /tmp/qual-r6-info.json; echo; echo QUAL-R6-INFO-END")
 S8_HOLD_TIMEOUT = 2400.0  # a held receiver round waits at most this long for the scenario's release
 S8_WORK_TIMEOUT = 420.0  # x SLOW: the sender's wait for its result once the channel is back
+# Round 16: an s8 exchange's own budget from its start, both directions at once (x SLOW; 960 s at --slow 4). QUAL-15 on
+# the loaded TCG guest (RUN-15-ANALYSIS, section 2): a Linux sender's submit to its first model request up to 201 s, a
+# letter's acceptance to the Linux receiver's first request 160-258 s, Windows steps 1-16 s; the Linux sender of L2W
+# also needs its wake and final turns.
+S8_EXCHANGE_BUDGET = 240.0
+S8_RISE_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) .*peer-ssh (\S+): \S+ -> up "
+                        r"reason=\S* subreason=return_check_verified\b")
 # H5 (round 15): once a step failed, the later steps still run, each with its own caps, but a step starts only while
 # s8 has run less than this (wall clock, not stretched by --slow); one that cannot start is recorded as not attempted
 # (NOT PROVEN). A run with no failed step never reads it.
@@ -585,6 +618,40 @@ def s8_bound() -> float:
     """Seconds after the restarted Linux door listens within which the Windows channel must be up and verified again:
     one full retry backoff, one check interval, and the TCG guest's SSH and CLI latency (30 s, stretched by --slow)."""
     return S8_BACKOFF_CAP + S8_CHECK_INTERVAL + 30.0 * SLOW
+
+
+def s8_exchange_budget() -> float:
+    """Round 16: seconds from an s8 exchange's start (``started_at``) by which both directions must have answered."""
+    return S8_EXCHANGE_BUDGET * SLOW
+
+
+def channel_back(lines, door, renewed, timeline=None, t_stop=None, broke=None, link=None) -> dict:
+    """Round 16: when the channel came back after a Linux restart, from host records, each at or after ``door`` (the
+    restarted door's earliest listening time): the first line of the Windows server's own log recording the link's
+    verified rise (``peer-ssh <link>: <state> -> up ... subreason=return_check_verified``, its own UTC time), the
+    first card read showing a new verified session (``renewed``, ``channel_renewed``), and, once the card had shown
+    the drop (``broke``), its first read up and verified again (``s8_fresh_up``) in the watch's ``timeline`` (rows at
+    ``t`` seconds after ``t_stop``). ``at`` is the earliest, ``None`` when none exists. A rise logged, or a card read,
+    before the door could listen is no return to the restarted server and is not counted, nor is a line of another
+    link than ``link`` when it is given; a card never seen leaving its verified state proves no return by being up."""
+    out: dict = {"log_up_at": None, "log_line": None, "renewed_at": renewed, "card_up_at": None, "at": None}
+    for line in lines or []:
+        match = S8_RISE_RE.match(str(line))
+        at = _epoch(match.group(1)) if match and (not link or match.group(2) == link) else None
+        if _num(at) and _num(door) and at >= door:
+            out.update(log_up_at=at, log_line=str(line)[:400])
+            break
+    if _num(broke) and _num(t_stop) and _num(door):
+        for row in timeline or []:
+            at = t_stop + row["t"] if isinstance(row, dict) and _num(row.get("t")) else None
+            if _num(at) and at >= max(door, broke) and s8_fresh_up(row.get("win")):
+                out["card_up_at"] = at
+                break
+    found = {source: t for source, t in (("win_log", out["log_up_at"]), ("card_renewed", renewed),
+                                         ("card_up", out["card_up_at"])) if _num(t) and _num(door) and t >= door}
+    out["source"] = min(found, key=found.get) if found else None
+    out["at"] = found[out["source"]] if found else None
+    return out
 
 
 def s8_fresh_up(view) -> bool:
@@ -620,7 +687,14 @@ def judge_restart(r: dict, bound: float) -> list:
     before and after, are facts: QUAL-12's R5 outage fell between two channel checks and the channel carried on.
     Round 15 (R13): a server restart whose stop did not confirm the old server's exit (``leftovers`` not an empty
     list) or whose start did not start (``start_async.started`` not ``True``) is ``NOT_PROVEN``: the exchange shows a
-    working channel, not that this restart happened."""
+    working channel, not that this restart happened. Round 16 (QUAL-15: the channel was back 7-12 s after each door
+    listened, while the slow guest's model turns, not the channel, ran the exchanges past ``door + bound``): when host
+    records show the channel back within ``bound`` of the door's earliest listening time (``channel_back``: the
+    Windows server's logged verified rise, the card's new verified session, or its verified read after a drop it
+    showed) and the restarted server was ready within it too (``linux_up_at``; until round 15 the bound covered the
+    readiness and the exchange), the exchange, still started once the door was seen listening, must answer both ways
+    by its own deadline, ``started_at`` plus ``s8_exchange_budget()``; otherwise (an outage between two checks, a late
+    readiness, an older record) the round-15 rule holds, both replies by ``door + bound``."""
     name = str(r.get("label") or "restart")
     out = []
     stop = r.get("stop") if isinstance(r.get("stop"), dict) else {}
@@ -649,7 +723,27 @@ def judge_restart(r: dict, bound: float) -> list:
                    f"{r.get('owner_actions')}")
     if not _num(r.get("linux_up_at")):
         out.append(f"{name}: the restarted Linux server never became ready ({r.get('linux_up_error')})")
-    out += judge_exchange(name, r.get("exchange"), seen, door + bound)
+    ex = r.get("exchange")
+    start = ex.get("started_at") if isinstance(ex, dict) else None
+    back = r.get("channel_back")
+    if not isinstance(back, dict):  # a record kept before round 16: the same reading from what it holds
+        back = channel_back((r.get("win_log") or {}).get("matched"), door, r.get("renewed_at"), r.get("timeline"),
+                            t_stop, r.get("broke_at"))
+    ready, back_in_time = r.get("linux_up_at"), _num(back.get("at")) and back["at"] - door <= bound
+    if _num(start) and back_in_time and _num(ready) and ready - door <= bound:
+        out += judge_exchange(name, ex, seen, start + s8_exchange_budget())  # round 16: back and ready in time
+    else:  # no return or readiness in time (an outage between two checks, an older record): the round-15 rule
+        late = judge_exchange(name, ex, seen, door + bound)
+        if any("after its deadline" in p for p in late):
+            why = [] if back_in_time else [
+                "host records show no return of the channel within it (" + (
+                    f"{back.get('source')} {back['at'] - door:.0f} s after the door" if _num(back.get("at"))
+                    else "none at or after the door") + ")"]
+            if _num(ready) and ready - door > bound:
+                why.append(f"the restarted Linux server was ready {ready - door:.0f} s after the door")
+            out.append(f"{name}: both replies had to arrive within {bound:.0f} s of the door's listening (the round-15 "
+                       f"rule): {'; '.join(why) or 'the exchange has no start time'}")
+        out += late
     if not s8_fresh_up(r.get("card_after")):
         out.append(f"{name}: the Windows card was not up and verified after the exchange "
                    f"({_card(r.get('card_after'))})")
@@ -1017,6 +1111,7 @@ class Run:
         else:
             if needs_link:
                 rec["channel_at_start"] = self._channel_note()
+            rec["quiesce_before"] = self._quiesce(f"before {name}")  # round 16: no old task meets these scripts
             try:
                 fn(rec["evidence"])
                 rec["status"] = "PASS"
@@ -1312,6 +1407,73 @@ class Run:
             # Run 5 left the place Paused when the note assertion failed; s6 and n1 then failed on it.
             ev["restore"] = self._restore_active(self.win, self.place_win, task_id)
 
+    QUIESCE_WAIT = 60.0  # x SLOW: the longest the harness waits for its cancelled tasks to be terminal
+    HARNESS_TASK_RE = re.compile(r"Synthetic|\[[SN]\d[A-Z0-9]*(?:-[A-Z0-9]+)*\]")  # its texts and tags: [S6X-W2L-ASSIGN]
+
+    @classmethod
+    def _live_tasks(cls, ctl: Ctl) -> list:
+        """``[{id, status, title}]`` of the harness's tasks on ``ctl`` that are not terminal: every row of the side's
+        task list (``limit=0``: all rows, not the newest 50) that names a scenario tag (``[S6X-W2L-ASSIGN]``,
+        ``[N1D-0]``) or the harness's synthetic text, or is a received letter's task (``letter-``)."""
+        rows = []
+        for row in ctl.api("GET", "/api/tasks?limit=0").get("tasks", []):
+            task_id, status = str(row.get("task_id") or row.get("id") or ""), str(row.get("status") or "")
+            if task_id and status not in ENDED + ("rejected_duplicate",) and (
+                    task_id.startswith("letter-") or cls.HARNESS_TASK_RE.search(json.dumps(row))):
+                rows.append({"id": task_id, "status": status,
+                             "title": str(row.get("title") or row.get("description") or "")[:120]})
+        return rows
+
+    def _quiesce(self, label: str) -> dict:
+        """Round 16 (QUAL-15: s6's exchange chains and stale receivers lived on into s8, and a late first turn of R1's
+        exchange receiver met R2's scripts): before a scenario or an s8 step sets its scripts, every harness task still
+        live on either side (``_live_tasks``) is cancelled with its children (``cascade``), and both sides are read
+        until each is terminal, at most ``QUIESCE_WAIT x slow``. Facts, never judged and never raised: per side what
+        was live, the cancel answers and what was still live at the end."""
+        out: dict = {"label": label}
+        try:  # never raised: a quiesce that fails is recorded and the scenario goes on
+            out["at"] = time.time()
+            ids: dict = {}
+            for ctl in (self.win, self.lin):
+                try:
+                    rows = self._live_tasks(ctl)
+                except Exception as exc:  # facts only
+                    out[f"{ctl.name}_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                    continue
+                out[f"{ctl.name}_live"], answers = rows, {}
+                for row in rows:
+                    try:
+                        answers[row["id"]] = ctl.api_status("POST", f"/api/tasks/{row['id']}/cancel",
+                                                            {"cascade": True}).get("status")
+                    except Exception as exc:  # facts only
+                        answers[row["id"]] = f"{type(exc).__name__}: {exc}"[:200]
+                out[f"{ctl.name}_cancel"] = answers
+                ids[ctl.name] = set(answers)
+
+            def left() -> dict:
+                still = {}
+                for ctl in (self.win, self.lin):
+                    if ids.get(ctl.name):
+                        try:
+                            rows = [row for row in self._live_tasks(ctl) if row["id"] in ids[ctl.name]]
+                        except Exception as exc:  # unread: not shown terminal
+                            rows = [f"unreadable: {type(exc).__name__}: {exc}"[:200]]
+                        if rows:
+                            still[ctl.name] = rows
+                return still
+
+            if any(ids.values()):
+                try:
+                    until(lambda: not left(), self.QUIESCE_WAIT, step=2.0,  # until() stretches it by --slow
+                          label=f"{label}: the cancelled tasks terminal")
+                except AssertionError as exc:
+                    out["wait"] = str(exc)[:300]
+                out["still_live"] = left()
+            out["seconds"] = round(time.time() - out["at"], 1)
+        except Exception as exc:  # facts only
+            out["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return out
+
     def _restore_active(self, ctl: Ctl, place_id: str, task_id: str = "") -> dict:
         """Put ``place_id`` back to Active and stop ``task_id`` if it still runs; facts, never an exception."""
         out: dict = {}
@@ -1337,15 +1499,17 @@ class Run:
     def _exchange_routes(self, tag: str) -> dict:
         """Per side, the routes of one fresh exchange ``tag``: the side asks the other for a small whole result
         (``assign``; a transient "channel down now" refusal is retried, as a model would after the stub's patience) and
-        answers the other's letter with one (``plain_final``)."""
+        answers the other's letter with one (``plain_final``). Round 16 (QUAL-15): the letter's route comes first, so a
+        turn whose own task names both tags answers the letter (``scripts.route`` takes the first route whose tag the
+        own task names) and never delegates it back."""
         out = {}
         for ctl, place, mine, theirs in ((self.win, self.place_win, "W2L", "L2W"),
                                          (self.lin, self.place_lin, "L2W", "W2L")):
             out[ctl.name] = [
+                (f"[{tag}-{theirs}-LETTER]", "plain_final", dict(final=exchange_text(f"{tag}-{theirs}"))),
                 (f"[{tag}-{mine}-ASSIGN]", "assign", dict(
                     place_id=place, letter=f"Synthetic exchange [{tag}-{mine}-LETTER]", answer="",
-                    expect=f"{tag}-{mine}-RESULT", final=f"{tag}-{mine}-FINAL", retry_transient=6)),
-                (f"[{tag}-{theirs}-LETTER]", "plain_final", dict(final=exchange_text(f"{tag}-{theirs}")))]
+                    expect=f"{tag}-{mine}-RESULT", final=f"{tag}-{mine}-FINAL", retry_transient=6))]
         return out
 
     def _register_exchange(self, tag: str) -> None:
@@ -1354,14 +1518,21 @@ class Run:
         self.win.route(*routes["windows"])
         self.lin.route(*routes["linux"])
 
-    def _exchange(self, tag: str, deadline=None) -> dict:
+    def _exchange(self, tag: str, deadline=None, budget=None) -> dict:
         """One fresh exchange both ways, the two directions at once: Windows asks Linux (``W2L``) and Linux asks
         Windows (``L2W``) for a small whole result over the current channel (routes from ``_exchange_routes``, set
         before). Per direction: the sender's task, ``sent_at`` (read before its submit), ``reply_at`` (read after its
         wait answered: the L2W wait starts after the W2L one, so its time is never early), how it ended, the facts of
         the text it holds (``final_facts``) and the expected length and SHA-256. The waits end at ``deadline`` (this
-        machine's clock; at least 30 s more) or after ``EXCHANGE_TIMEOUT x slow``; ``judge_exchange`` decides."""
-        out: dict = {"tag": tag, "deadline": deadline}
+        machine's clock; at least 30 s more) or after ``EXCHANGE_TIMEOUT x slow``; ``judge_exchange`` decides. Round
+        16 (QUAL-15 s8: a deadline counted from the door left 101-153 s from submit, and the loaded Linux guest took
+        138-250 s from an L2W submit to the Windows receiver's start): with ``budget`` the deadline is ``started_at``
+        (read before the first submit) plus ``budget``, the exchange's own; per direction ``submitted_at`` and, never
+        judged, the observed latencies (``_leg_latency``)."""
+        out: dict = {"tag": tag, "started_at": time.time()}
+        if budget is not None:
+            deadline, out["budget_s"] = out["started_at"] + budget, budget
+        out["deadline"] = deadline
         started = []
         for direction, sender in (("W2L", self.win), ("L2W", self.lin)):
             leg: dict = {"sent_at": time.time()}
@@ -1369,6 +1540,7 @@ class Run:
             try:
                 leg["task_id"] = sender.submit(f"Ask the other Ouroboros for the {tag} {direction} exchange. "
                                                f"[{tag}-{direction}-ASSIGN]")
+                leg["submitted_at"] = time.time()
                 started.append((direction, sender, leg))
             except Exception as exc:  # recorded; judge_exchange fails the direction
                 leg["error"] = f"submit: {type(exc).__name__}: {exc}"[:600]
@@ -1386,6 +1558,49 @@ class Run:
             leg.update(status=str((got.get("row") or {}).get("status") or ""), sender_final=final[:700],
                        expected_chars=len(expected),
                        expected_sha256=hashlib.sha256(expected.encode("utf-8")).hexdigest(), **final_facts(final))
+        for direction, sender, leg in started:
+            receiver = self.lin if sender is self.win else self.win
+            leg["latency"] = self._leg_latency(tag, direction, sender, receiver, leg)
+        return out
+
+    def _leg_latency(self, tag: str, direction: str, sender: Ctl, receiver: Ctl, leg: dict) -> dict:
+        """Round 16, facts never judged: the observed latencies of one exchange direction, in seconds after its
+        ``sent_at`` on this machine's clock. ``submit_s`` (the sender side's submit answered), the sender's first and
+        last scripted model request and the receiver's (each side's turn log, ``Ctl.turns``: the conversation whose own
+        task names the direction's ASSIGN or LETTER tag, its times moved to this clock by the side's read offset), the
+        receiver's acceptance row of the sender's own receipt run (``peer_letter_accepted``, its ``ts`` moved the same
+        way) and ``reply_s``. A part that cannot be read keeps its error."""
+        sent = leg.get("sent_at")
+        out: dict = {}
+
+        def rel(t, offset):
+            return round(t - offset - sent, 1) if _num(t) and _num(offset) and _num(sent) else None
+
+        for key, at in (("submit_s", leg.get("submitted_at")), ("reply_s", leg.get("reply_at"))):
+            out[key] = rel(at, 0.0)
+        run = ""
+        for role, ctl, mark in (("sender", sender, f"[{tag}-{direction}-ASSIGN]"),
+                                ("receiver", receiver, f"[{tag}-{direction}-LETTER]")):
+            try:
+                got = ctl.turns(mark)
+            except Exception as exc:  # facts only
+                out[role] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+                continue
+            convs, offset = got["conversations"], got["offset_s"]
+            if role == "sender":
+                run = next((c["receipt_run"] for c in convs if c.get("receipt_run")), "")
+            out[role] = {"side": ctl.name, "conversations": len(convs),
+                         "requests": sum(c.get("requests", 0) for c in convs),
+                         "first_request_s": rel(min((c["first_at"] for c in convs), default=None), offset),
+                         "last_request_s": rel(max((c["last_at"] for c in convs), default=None), offset),
+                         "clock_offset_s": round(offset, 3), "read_s": round(got["read_s"], 3)}
+        out["run"] = run
+        try:
+            rows = [row for row in receiver.events("peer_letter_accepted") if run and row.get("letter_id") == run]
+            offset = (out.get("receiver") or {}).get("clock_offset_s")
+            out["accepted_s"] = [rel(_epoch(row.get("ts")), offset) for row in rows]
+        except Exception as exc:  # facts only
+            out["accepted_s"] = f"{type(exc).__name__}: {exc}"[:300]
         return out
 
     @staticmethod
@@ -1491,8 +1706,10 @@ class Run:
 
         Each judged restart is proven by use (R12, and the coordinator's correction to round 14): after the restarted
         Linux door was seen listening and its server is ready, a fresh exchange both ways (Windows asks Linux, Linux
-        asks Windows) completes with each side's whole text, each reply received within ``s8_bound()`` of the door's
-        earliest listening time, with no owner action from the stop to the exchange, and the Windows card up and
+        asks Windows) completes with each side's whole text, the channel back within ``s8_bound()`` of the door's
+        earliest listening time: by host records (``channel_back``, round 16), the exchange then within its own budget
+        (``s8_exchange_budget``), else by use, each reply within that bound as until round 15; with no owner action
+        from the stop to the exchange, and the Windows card up and
         verified at the end. Whether the card ever showed the drop, and the sessions before and after, are kept as
         facts. Work in flight must be done and delivered exactly once; the places' permissions never change.
         ``judge_s8`` decides from the record and unknown evidence fails; a condition the harness could not create (a
@@ -1502,7 +1719,8 @@ class Run:
         while s8 has run less than ``S8_CONTINUE_BUDGET``), and a step that cannot start is recorded as not attempted
         (NOT PROVEN); a failed step keeps the verdict FAIL."""
         bound = s8_bound()
-        ev.update(bound_s=bound, check_interval_s=S8_CHECK_INTERVAL, backoff_cap_s=S8_BACKOFF_CAP,
+        ev.update(bound_s=bound, exchange_budget_s=s8_exchange_budget(), check_interval_s=S8_CHECK_INTERVAL,
+                  backoff_cap_s=S8_BACKOFF_CAP,
                   patience_s=S8_PATIENCE, boot_gaps_s=list(S8_BOOT_GAPS), unit_attempts=S8_UNIT_ATTEMPTS, items=[],
                   permissions=[], continue_budget_s=S8_CONTINUE_BUDGET)
         self.expect_active("before S8")
@@ -1553,6 +1771,7 @@ class Run:
             ev["aborted"] = f"{type(exc).__name__}: {exc}"[:1500]
             ev["trace"] = traceback.format_exc()[-3000:]
         finally:
+            ev["sender_observations"] = self._s8_sender_observations(ev.get("items") or [])
             ev["restore"] = self._s8_restore()
             self.win.owner_log = self.lin.owner_log = None
         stops = [r.get("t_stop") for item in ev["items"] for r in item.get("restarts") or []]
@@ -1580,6 +1799,7 @@ class Run:
                       "expected_chars": len(text), "expected_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
         item = {"label": label, "direction": direction, "work": work, "restarts": []}
         items.append(item)  # kept whatever happens below
+        item["quiesce"] = self._quiesce(f"{label} start")  # round 16: before this step's scripts replace the last
         exchange = self._exchange_routes(f"{tag}X")
         sender.route((assign_tag, "assign", dict(place_id=self.place_win if w2l else self.place_lin,
                                                  letter=f"Synthetic work across a Linux restart {letter_tag}",
@@ -1610,9 +1830,15 @@ class Run:
         work["receiver_tasks_before"] = self._s8_tasks(receiver, letter_tag)
         restart = self._s8_restart(f"{label} ({direction} in flight)", exchange_tag=f"{tag}X", register=False)
         item["restarts"].append(restart)
-        if [p for p in judge_restart(restart, s8_bound()) if not p.startswith(NOT_PROVEN)]:
-            # the channel was not shown back: the work is not waited for (H5: the next steps still run, so the held
-            # round is released and the sender's state at that moment is kept; the item fails on its restart)
+        ex = restart.get("exchange")
+        start = ex.get("started_at") if isinstance(ex, dict) else None
+        work["exchange_problems"] = judge_exchange(label, ex, restart.get("door_seen_at"),
+                                                   start + s8_exchange_budget() if _num(start) else "no exchange start")
+        if work["exchange_problems"]:
+            # the exchanges did not show the channel working: the work is not waited for (H5: the next steps still
+            # run, so the held round is released and the sender's state at that moment is kept; the item fails on its
+            # restart). Round 16 (QUAL-15): only the exchanges decide this, so a restart judged on anything else (its
+            # reconnect bound, a NOT PROVEN stop) still has its working phase run and judged.
             work["gate_after"] = receiver.gate_release(remove=False)
             work["sender_status_after_failed_restart"] = self._task_status(sender, task_id)
             return item
@@ -1631,6 +1857,7 @@ class Run:
     def _s8_idle(self, label: str, items: list) -> dict:
         item = {"label": label, "direction": "idle", "restarts": []}
         items.append(item)
+        item["quiesce"] = self._quiesce(f"{label} start")  # round 16: before the restart's exchange routes
         item["restarts"].append(self._s8_restart(f"{label} (idle)", exchange_tag=f"S8{label}X"))
         return item
 
@@ -1644,6 +1871,7 @@ class Run:
         on time."""
         item = {"label": f"{first}+{second}", "direction": "idle burst", "restarts": [], "boot_stop_required": True}
         items.append(item)
+        item["quiesce"] = self._quiesce(f"{first}+{second} start")  # round 16: before the burst's exchange routes
         gaps = list(S8_BOOT_GAPS)
         prev = self._s8_restart(f"{first} (idle, first of a burst)", stop_after=gaps[0])
         item["restarts"].append(prev)
@@ -1673,6 +1901,7 @@ class Run:
         item = {"label": label, "direction": "idle unit", "restarts": [], "unit_restart_required": True,
                 "unit_attempts": []}
         items.append(item)
+        item["quiesce"] = self._quiesce(f"{label} start")  # round 16: before the unit restart's exchange routes
         item["windows_before"] = self._s8_windows_pids()
         gaps = (list(S8_BOOT_GAPS) + [0.0] * S8_UNIT_ATTEMPTS)[:S8_UNIT_ATTEMPTS]
         tag, prev = f"S8{label}X", None
@@ -1858,11 +2087,82 @@ class Run:
 
     def _s8_recover(self, r: dict, tag: str, register: bool, regate: bool = False) -> None:
         """A judged restart's proof by use (R12; the coordinator's round-14 correction): once the restarted door was
-        seen listening and the Linux server is ready, a fresh exchange both ways (``_exchange``) due by the door's
-        earliest listening time plus the bound, then the Windows card read until it shows the channel up and verified
+        seen listening and the Linux server is ready, a fresh exchange both ways (``_exchange``) due by its start plus
+        its own budget, then the Windows card read until it shows the channel up and verified
         (at most 30 s x slow). ``register`` sets the exchange's routes on both sides first (a work item set them with
         its own); ``regate`` gives a new Linux side its patience gate again (R6). Owner actions are those from the stop
-        to the exchange's start; none is expected."""
+        to the exchange's start; none is expected. Round 16: the exchange has its own budget
+        (``s8_exchange_budget``), and the channel's return is read from host records once it is over
+        (``_s8_channel_back``)."""
+        try:
+            self._s8_recover_by_use(r, tag, register, regate)
+        finally:
+            r["channel_back"] = self._s8_channel_back(r)
+
+    def _s8_sender_observations(self, items: list) -> dict:
+        """Round 16, raw facts never judged (QUAL-15: one sender's wait saw its receiver ``cancelled`` 11 s after the
+        Linux server's stop, R1's work sender kept waiting): for every Linux stop, each conversation on either side that
+        the stub answered with a delegation before that stop (``delegated_at``) and that had neither its run (the one
+        its own receipt names, once a later request showed it) shown terminal nor a final by then (a sender waiting
+        across the stop), what it was shown afterwards: the first terminal state of that run and how many seconds after
+        the stop, or that it was still waiting when s8 ended, with its last request's time. From the sides' turn logs
+        (``Ctl.turns``), moved to this machine's clock; a Linux side restarted with its unit lost its log before."""
+        stops = []  # (label, stop, its step's start: a conversation delegated before it belongs to an earlier step,
+        for item in items:  # whose tasks that step's ``_quiesce`` cancelled)
+            begun = (item.get("quiesce") or {}).get("at", item.get("started_at"))
+            stops += [(str(r.get("label")), r["t_stop"], begun if _num(begun) else float("-inf"))
+                      for r in item.get("restarts") or [] if isinstance(r, dict) and _num(r.get("t_stop"))]
+        out: dict = {"stops": [label for label, _, _ in stops], "ended_at": time.time(), "senders": []}
+        for ctl in (self.win, self.lin):
+            try:
+                got = ctl.turns()
+            except Exception as exc:  # facts only
+                out[f"{ctl.name}_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                continue
+            offset = got["offset_s"]
+            out[f"{ctl.name}_log"] = {k: got.get(k) for k in ("matched", "unreadable", "dropped")}
+            for conv in got["conversations"]:
+                if not _num(conv.get("delegated_at")):
+                    continue
+                run = str(conv.get("receipt_run") or "")
+                seen = sorted((t - offset, state) for state, t in (conv.get("runs") or {}).get(run, {}).items()
+                              if _num(t))
+                final = conv["final_at"] - offset if _num(conv.get("final_at")) else None
+                for label, t_stop, begun in stops:
+                    delegated = conv["delegated_at"] - offset
+                    if not begun <= delegated < t_stop or any(t <= t_stop for t, _ in seen) or (
+                            final is not None and final <= t_stop):
+                        continue
+                    after = [(t, state) for t, state in seen if t > t_stop]
+                    out["senders"].append({
+                        "side": ctl.name, "stop": label, "own": str(conv.get("own"))[:120], "run": run or None,
+                        "delegated_s_before_stop": round(t_stop - (conv["delegated_at"] - offset), 1),
+                        "seen": after[0][1] if after else None,
+                        "seen_s_after_stop": round(after[0][0] - t_stop, 1) if after else None,
+                        "still_waiting_at_end": not after,
+                        "last_request_s_after_stop": round(conv["last_at"] - offset - t_stop, 1)})
+        return out
+
+    def _s8_channel_back(self, r: dict) -> dict:
+        """Round 16: ``channel_back`` over the Windows server's own output from this restart's mark, read after the
+        exchange (a return after the watch is in it), and the card's ``renewed_at``; an unreadable output leaves the
+        card's time alone, the read error kept."""
+        try:
+            got = self.win.stdio(int(r.get("win_stdio_mark") or 0), cap=400_000)
+            lines, error = str(got.get("text") or "").splitlines(), None
+        except Exception as exc:  # recorded; the card's renewal may still show the return
+            lines, error = [], f"{type(exc).__name__}: {exc}"[:200]
+        try:
+            link = self.link16
+        except Exception:  # unknown: every link's line counts (s8 has one link)
+            link = None
+        out = channel_back(lines, r.get("door_listen_at"), r.get("renewed_at"), r.get("timeline"), r.get("t_stop"),
+                           r.get("broke_at"), link)
+        if error:
+            out["log_unreadable"] = error
+        return out
+
+    def _s8_recover_by_use(self, r: dict, tag: str, register: bool, regate: bool) -> None:
         log = self.win.owner_log
         if _num(r.get("door_seen_at")) and not _num(r.get("linux_up_at")) and not r.get("linux_up_error"):
             try:
@@ -1885,7 +2185,7 @@ class Run:
             return
         started = time.time()
         r["owner_actions"] = None if log is None else [a for a in log if r["t_stop"] < a["t"] < started]
-        r["exchange"] = self._exchange(tag, deadline=r["door_listen_at"] + s8_bound())
+        r["exchange"] = self._exchange(tag, budget=s8_exchange_budget())
         try:
             r["card_after"] = until(lambda: (lambda v: v if s8_fresh_up(v) else None)(self._s8_view()), 30,
                                     label="the Windows card up and verified after the exchange")
@@ -2360,7 +2660,10 @@ class Run:
 
 DISCLOSURES = [
     "Model calls are a scripted keyless stub on both sides: transport, auth, permissions, queueing, Pause/Stop/"
-    "Panic/Revoke and de-duplication are qualified, not live model judgment or Safety decisions.",
+    "Panic/Revoke and de-duplication are qualified, not live model judgment or Safety decisions. Before each scenario "
+    "and each s8 step the harness cancels its own tasks still live on either side, with their children, and waits up "
+    "to 60 x slow seconds for them to end (round 16), so no earlier task's late turn meets the next scripts; what it "
+    "cancelled is recorded.",
     "The Linux peer is an Ubuntu 24.04 cloud image provisioned in a separate Linux job and booted under QEMU TCG "
     "on the Windows runner (real Linux kernel, real OpenSSH sshd, user-mode networking); not a separate physical "
     "machine, no WAN, NAT, VPN or sleep/wake. The harness's own waits are stretched by --slow for the emulated "
@@ -2371,7 +2674,12 @@ DISCLOSURES = [
     "Quit in s7 and n3 is the product's own Quit (quit on the launcher stop pipe). n3 also kills the server tree "
     "abruptly and asserts the same: every tunnel ssh.exe inherits its own handle to the door listener (an explicit "
     "handle list, round 8), so none may be alive (exit code still 259) while the door's exact address 127.0.0.1:P "
-    "is not listening; a 0.0.0.0:P row never counts. n3's third stop kills the server while the harness holds the "
+    "is not listening; a 0.0.0.0:P row never counts. Windows closes a terminating process's handles before it "
+    "signals the process, so in the abrupt kill a sample with no row while a tunnel still looks alive is tolerated "
+    "only inside that teardown (round 17b): the server already signalled before the sample's table read, no LISTEN "
+    "row of any owner on port P, and every such tunnel signalled within 0.25 s. Those samples are recorded with "
+    "their timings under abrupt.teardown_window, and one whose teardown was not observed leaves n3 NOT PROVEN. "
+    "n3's third stop kills the server while the harness holds the "
     "tunnels' Job open through a handle it duplicated from the server: the product never lets a tunnel outlive "
     "its server (kill-on-close), so that window is made by the harness. In it the address stays the door's and a "
     "second account's 0.0.0.0:P listener gets no connection made to 127.0.0.1:P, then gets the control made after "
@@ -2407,11 +2715,18 @@ DISCLOSURES = [
     "while the Windows side runs on. In flight means the receiver's first model round is held by the stub's gate, "
     "so the letter was accepted and its work started. Each judged restart is proven by use: after the restarted "
     "door was seen listening and the Linux server is ready, a fresh exchange both ways (Windows asks Linux, Linux "
-    "asks Windows, each for a small whole result) must complete, each reply received within 60 + 15 + 30 x slow "
-    "seconds of the door's earliest listening time (the product's retry backoff cap, its 15 s check interval, and "
-    "the TCG guest's SSH and CLI latency; the bound also covers the server's readiness and the exchange itself), "
-    "with no owner API write on either side from the stop to the exchange, and the Windows card up + "
-    "return_check_verified + remote code check confirmed at the end. Whether the card ever showed the drop, and the "
+    "asks Windows, each for a small whole result) must complete. The channel must be back within 60 + 15 + 30 x "
+    "slow seconds of the door's earliest listening time (the product's retry backoff cap, its 15 s check interval, "
+    "and the TCG guest's SSH and CLI latency). Round 16: when host records show it back in time (the Windows "
+    "server's own log line of the link's verified rise, the card's first new verified session, or its first "
+    "verified read after a drop it showed) and the restarted Linux server was ready within the same bound, both "
+    "replies must arrive within the exchange's own budget, 240 x slow seconds from its start (QUAL-15: the channel "
+    "was back 7-12 s after each door listened while the loaded Linux guest took 138-250 s from an L2W submit to the "
+    "Windows receiver's start); otherwise (an outage between two checks, a late readiness) both replies must arrive "
+    "within the bound, as until round 15. The exchange's observed "
+    "latencies are recorded, never judged. No owner API write on either side from the stop to the exchange, and the "
+    "Windows card up + return_check_verified + remote code check confirmed at the end. Whether the card ever showed "
+    "the drop, and the "
     "sessions before and after, are recorded as facts, not required. A judged R5 stop that did not land in the boot, "
     "or an R6 unit restart the harness could not make in a boot, leaves s8 NOT-PROVEN, never passed. Superseded "
     "stops are not judged by use (the next stop supersedes their return).",

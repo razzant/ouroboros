@@ -26,6 +26,9 @@ Endpoints (JSON in, JSON out):
                                deliveries carrying it, their ids, the letters sent, the run ids shown, the task opening
                                (and whether its own task names ``tag``); ``brief=1`` leaves the texts out
   GET  /events?type=K          rows of the server's own ``logs/events.jsonl`` of type K (ids, reason codes, time)
+  GET  /turns?tag=T            (round 16) per conversation the stub answered (whose own task names T): when its first
+                               and last scripted request arrived on this side's clock, the run its own receipt names
+                               and when each terminal state of a run was first shown to it (``TurnLog``)
   POST /write {relpath,text}   write a synthetic file under the side's data dir
   POST /stop, POST /start      stop / start the server process tree (same data dir); /stop also stops a server that
                                an asynchronous start is still booting, and answers with guest-clock times
@@ -72,6 +75,7 @@ faulthandler.enable(file=sys.stderr, all_threads=True)
 import argparse  # noqa: E402 - after the first line on purpose
 import json  # noqa: E402
 import pathlib  # noqa: E402
+import re  # noqa: E402
 import signal  # noqa: E402
 import socket  # noqa: E402
 import subprocess  # noqa: E402
@@ -94,6 +98,7 @@ class Side:
         self.starts, self.last_boot = 0, {}
         self.stub = None
         self.gate = None  # QualGate on the stub, armed by /gate (s8)
+        self.turn_log = TurnLog()  # round 16: what each scripted conversation was shown, and when (/turns)
         self.phase, self.error = "created", ""
         self.stdio = root / "server-stdio.log"
         self.previous_stop = read_json(root / STOP_RECEIPT)  # the receipt the side before this one left (R6)
@@ -114,6 +119,7 @@ class Side:
 
             import scripts  # noqa: E402
 
+            scripts.use_stand(harness)  # round 16: the stub reads each turn without the local host notice
             self.h, self.scripts = harness, scripts
             self.set_phase("starting the scripted stub model")
             self.stub = harness.ScriptedStubModel()
@@ -383,8 +389,18 @@ class Side:
             name = "route:" + ",".join(str(r["tag"]) for r in routes)
         else:
             step = self.scripts.FACTORIES[name](self.h.body_text, **args)
+        log, scripts_module = self.turn_log, self.scripts
+
+        def logged(body: dict, _step=step) -> dict:  # round 16: noted, never changing the answer
+            at, answer = time.time(), None
+            try:
+                answer = _step(body)
+                return answer
+            finally:
+                log.note(scripts_module, body, answer, at)
+
         with self.stub._lock if hasattr(self.stub, "_lock") else self.lock:
-            self.stub.script = [step] * max(1, int(repeat))
+            self.stub.script = [logged] * max(1, int(repeat))
             self.stub._script_index = 0
         return {"script": name, "repeat": repeat}
 
@@ -604,6 +620,60 @@ def read_json(path: pathlib.Path):
         return {"unreadable": f"{type(exc).__name__}: {exc}"[:300]}
 
 
+class TurnLog:
+    """Round 16: per conversation the stub answered on this side, keyed by its own task (``scripts.own_text``): when
+    its first and last scripted request arrived (this side's clock), when the stub first answered it with a delegation
+    (``delegated_at``) and with a final (``final_at``), the run its own receipt names (``scripts.receipt_run``) and when
+    each terminal state of a run was first shown to it (``scripts.terminal_states``). Facts for the coordinator's
+    exchange latencies and s8's sender observations; noting never changes an answer, and a request it cannot read is
+    only counted. Bounded: past ``CAP`` conversations the oldest is dropped (counted)."""
+
+    CAP = 3000
+    TAG_RE = re.compile(r"\[[A-Z0-9]+(?:-[A-Z0-9]+)*\]")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.convs: dict = {}
+        self.unreadable = self.dropped = 0
+
+    def note(self, scripts_module, body: dict, answer=None, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        try:
+            own = scripts_module.own_text(body)
+            receipt = scripts_module.receipt_run(body)
+            ended = scripts_module.terminal_states(body)
+        except Exception:  # noqa: BLE001 - the step reads the same body and answers or fails on its own
+            with self.lock:
+                self.unreadable += 1
+            return
+        key = own[:4000]
+        with self.lock:
+            conv = self.convs.get(key)
+            if conv is None:
+                if len(self.convs) >= self.CAP:
+                    del self.convs[next(iter(self.convs))]
+                    self.dropped += 1
+                conv = self.convs[key] = {"own": own[:240], "tags": self.TAG_RE.findall(own)[:12], "first_at": now,
+                                          "requests": 0, "receipt_run": "", "runs": {}}
+            conv["last_at"] = now
+            conv["requests"] += 1
+            if receipt and not conv["receipt_run"]:
+                conv["receipt_run"], conv["receipt_at"] = receipt, now
+            for run, state in ended.items():
+                conv["runs"].setdefault(run, {}).setdefault(state, now)
+            if isinstance(answer, dict) and answer.get("tool") == "delegate_to_ouroboros":
+                conv.setdefault("delegated_at", now)
+            elif isinstance(answer, dict) and "final" in answer:
+                conv.setdefault("final_at", now)
+
+    def read(self, tag: str = "") -> dict:
+        with self.lock:
+            convs = [dict(c, runs={r: dict(s) for r, s in c["runs"].items()}) for c in self.convs.values()
+                     if not tag or tag in c["tags"] or tag in c["own"]]
+            return {"now": time.time(), "matched": len(convs), "conversations": convs[-400:],
+                    "unreadable": self.unreadable, "dropped": self.dropped}
+
+
 class QualGate:
     """The stub's gate (``LoopbackModelServer.do_POST`` calls ``gate(body)`` before its call lock, so nothing here
     blocks the side's other model calls). Two harness behaviours for s8:
@@ -655,7 +725,11 @@ class QualGate:
         return out
 
     def _matches(self, hold: dict, body: dict) -> bool:
-        if not body.get("tools") or hold["tag"] not in self.scripts.own_text(body):
+        try:  # round 16: a request the stand cannot read is not held; its step then fails it loudly (a 500)
+            own = self.scripts.own_text(body)
+        except Exception:  # noqa: BLE001
+            return False
+        if not body.get("tools") or hold["tag"] not in own:
             return False
         return not hold["after_tool"] or any(name == hold["after_tool"] for name, _ in self.scripts.own_calls(body))
 
@@ -812,6 +886,8 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
                                                             int(query.get("cap", ["400000"])[0])))
                 if url.path == "/stop_receipt":
                     return self._reply(200, side.stop_receipt())
+                if url.path == "/turns":
+                    return self._reply(200, side.turn_log.read(query.get("tag", [""])[0]))
                 return self._reply(404, {"error": "unknown"})
             except Exception as exc:
                 return self._reply(500, {"error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()})

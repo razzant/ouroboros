@@ -1,0 +1,124 @@
+{
+  "status": "terminal",
+  "run_id": "62a870f660ad4e318664bb4b3092af6a",
+  "state": "succeeded",
+  "model": "",
+  "observed_attempt": {},
+  "outcome_banner": null,
+  "outcome_facts": null,
+  "output_conformance": null,
+  "final_summary": {
+    "cost": {
+      "final": false,
+      "known_usd": null
+    },
+    "finished_at": "2026-12-07T19:19:12.852114+00:00",
+    "result_available": true
+  },
+  "primary_output": {
+    "bytes": 160,
+    "text": "qual: no script route for this turn ([Host record: 2 superseded host rows (ouroboros_context_facts 1, ouroboros_send_clock 1), ≈707 tokens, left at message 0)",
+    "truncated": false
+  },
+  "failure": null,
+  "last_seq": 1,
+  "cost": {
+    "billed_by": "peer",
+    "sender_cost_usd": 0.0,
+    "receiver_cost": {
+      "known_usd": null,
+      "final": false
+    },
+    "cost_usd": null,
+    "cost_final": false,
+    "note": "Paid and booked by the receiving Ouroboros; the receiver disclosed no spend for this letter (treat receiver cost as UNKNOWN, not zero). $0.00 charged to this Ouroboros's ledger or caps."
+  },
+  "access_evidence": {
+    "requested": "readonly",
+    "effective": "",
+    "verified": false,
+    "state": "succeeded",
+    "note": "this run SUCCEEDED without ever disclosing an effective access profile, so there is no evidence the engine enforced 'readonly' — do not report its containment as verified"
+  },
+  "containment": {
+    "verified": false,
+    "attempts": 0,
+    "disclosed": 0,
+    "os_boundary": "",
+    "nested_under_operator_home": false,
+    "note": "this run recorded no harness-HOME fact, so its confinement is UNPROVEN — do not report it as isolated"
+  },
+  "work_order_verification": {
+    "status": "not_required",
+    "can_authorize": true
+  },
+  "output_delivery": {
+    "complete": true,
+    "consumed": true,
+    "inline_is_preview": false,
+    "total_chars": 1738,
+    "artifact": null,
+    "retained_sha256": "32d01677a66319539018782620e4eca7625445f7535f2996c508377ba61f9ddd",
+    "read_next": null,
+    "note": "The retained full terminal payload is inline; receipt follows actual full delivery."
+  },
+  "current_observation": {
+    "status": "retained",
+    "basis": "retained_terminal_source"
+  },
+  "settlement": {
+    "retried": false,
+    "settled": true,
+    "ledger_recorded": false,
+    "peer_billed": true,
+    "project_retired": false,
+    "project_persistent": false
+  },
+  "collection": {
+    "status": "retained"
+  },
+  "receipt": "access applied: not disclosed by the engine (requested readonly) [observed]",
+  "coordination_context": {
+    "observed_at": "2026-12-07T19:19:24.818245+00:00",
+    "root_task_id": "letter-0469f1e0a59e667c14f1f918",
+    "parent_intent": {
+      "state": "absent",
+      "authority": "parent_authored_advisory",
+      "text": ""
+    },
+    "time": {
+      "state": "not_set",
+      "remaining_sec": null,
+      "reserve_sec": null,
+      "inside_reserve": null,
+      "expired": null
+    },
+    "settled_spend": {
+      "state": "partial",
+      "settled_usd": 0.0,
+      "accounted_usd": 0.0,
+      "cost_final": false,
+      "unknown_unmetered": 3,
+      "integrity_degraded": false
+    },
+    "active_descendants": {
+      "state": "known",
+      "count": 0,
+      "by_status": {},
+      "scope": "host_visible_descendants",
+      "vendor_internal": "opaque_not_counted"
+    }
+  },
+  "sleep": {
+    "entered_at": "2026-12-07T19:19:24.795246+00:00",
+    "slept_sec": 0.0,
+    "mode": "answered_at_call",
+    "woke_by": "run:62a870f660ad4e318664bb4b3092af6a"
+  },
+  "previous_model_response": {
+    "finished_at": "2026-12-07T19:19:24.438200+00:00",
+    "request_cache_ttl": "1h"
+  },
+  "leaf_live_input": "unknown",
+  "supervision_wake_id": "ddb3ec666cab476fb70a33ddee8511fb"
+}

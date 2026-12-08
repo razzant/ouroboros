@@ -85,6 +85,8 @@ def _exchange(ex, door) -> str:
         reply = leg.get("reply_at")
         when = f"reply {reply - door:.0f} s after the door's earliest listening" if _num(reply) and _num(door) \
             else "no reply"
+        if _num(reply) and _num(ex.get("started_at")):  # round 16: its own budget runs from its start
+            when += f", {reply - ex['started_at']:.0f} s after its start"
         parts.append(f"{direction} {leg.get('status') or str(leg.get('error') or 'not run')[:60]} ({when})")
     return "exchange " + "; ".join(parts)
 
@@ -127,7 +129,15 @@ def _s8(ev: dict) -> list[str]:
                 ret = "superseded by the next stop" + (" (missed the boot)" if r.get("missed_boot") else "")
             else:
                 card = r.get("card_after") if isinstance(r.get("card_after"), dict) else {}
-                ret = (f"{_exchange(r.get('exchange'), door)} (bound {r.get('bound_s')} s); card at the end "
+                back, ex = r.get("channel_back"), r.get("exchange") if isinstance(r.get("exchange"), dict) else {}
+                judged = ""  # round 16: the bound is judged on the channel's return in host records
+                if isinstance(back, dict):
+                    judged = (f"; channel back {back['at'] - door:.0f} s after the door's earliest listening "
+                              f"({back.get('source')})" if _num(back.get("at")) and _num(door)
+                              else "; no host record of the channel's return")
+                if _num(ex.get("budget_s")):
+                    judged += f"; exchange budget {ex['budget_s']:.0f} s from its start"
+                ret = (f"{_exchange(r.get('exchange'), door)} (bound {r.get('bound_s')} s{judged}); card at the end "
                        f"{card.get('state')}/{card.get('subreason')}; owner writes before the exchange "
                        f"{r.get('owner_actions')}")
             lines.append(f"- s8 {r.get('label')}: {landed}; door listening {at(door)} (seen {at(seen)}); {ret}; "
