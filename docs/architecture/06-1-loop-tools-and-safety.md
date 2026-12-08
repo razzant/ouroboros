@@ -4,7 +4,7 @@ This part gives me my working loop and my hands. `loop.py` runs tasks, direct tu
 
 ### Task lifecycle
 
-`OuroborosAgent` runs pooled tasks and foci in workers (§5 Conversation lane). `agent_task_pipeline.py` freezes contract/context, runs the loop, saves results/artifacts and root post-work (`post_task_synthesis.py`, `post_task_checkpoint.py`), then publishes. Store rows (`task_result_schema.py`, §11) own lifecycle (`get_task_result`, `query_data`); usage owns money/tokens. Crash: `failure.kind="runtime"`; lost capture stays unknown. `finalization_timing.py` times delivery; final evidence reads fresh. `supervisor/cognitive_operations.py` exempts typed operations from idle inference, not deadlines/budgets/cancellation.
+`OuroborosAgent` workers run pooled tasks and foci (§5). `agent_task_pipeline.py` freezes contract/context, runs the loop, saves results/artifacts and root post-work (`post_task_synthesis.py`, `post_task_checkpoint.py`), then publishes. Store rows (`task_result_schema.py`, §11) own lifecycle (`get_task_result`, `query_data`); usage owns money/tokens. Crashes set `failure.kind="runtime"`; lost capture stays unknown. `finalization_timing.py` times delivery; final checks read fresh evidence. Typed operations skip only idle inference (`supervisor/cognitive_operations.py`).
 
 `task_store`: stable terminal page plus uncertain rows; gateway applies global top N. `task_status` derives stability on body writes; `store_hot_facts` backfills legacy NULLs by CAS; GET never writes.
 
