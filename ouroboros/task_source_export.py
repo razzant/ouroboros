@@ -17,6 +17,7 @@ from ouroboros import task_source_views as tsv
 from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
+CAPTURE_CATEGORY = "delegated_capture"  # a delegated run's captured files, at ``delegated_runs/<run>/...``
 
 _RESERVED_FILENAMES_CF = frozenset({
     ".artifact_manifest.json",
@@ -45,6 +46,9 @@ def validate_container_namespace(
     elif cat == "workspace_residual":
         if len(parts) < 2 or parts[0] != "workspace_residual":
             raise error_cls(f"{prefix}residual path outside workspace_residual/: {rel_path}")
+    elif cat == CAPTURE_CATEGORY:
+        if len(parts) < 3 or parts[0] != "delegated_runs":
+            raise error_cls(f"{prefix}capture path outside delegated_runs/<run>/: {rel_path}")
     else:
         raise error_cls(f"{prefix}unsupported container category {cat!r} for {rel_path}")
     return parts

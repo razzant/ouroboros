@@ -1282,6 +1282,14 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
         tse.validate_container_namespace("workspace_residual/cp.json", tss.CHECKPOINT_CATEGORY)
     with pytest.raises(ValueError, match="unsupported container category"):
         tse.validate_container_namespace("workspace_residual/x.json", "other_cat")
+    # A delegated run's capture lives in the public container at its run's address; call bodies never enter it.
+    assert tse.validate_container_namespace("delegated_runs/run-1/after-0", "delegated_capture") == [
+        "delegated_runs", "run-1", "after-0"]
+    for outside in ("workspace_residual/run-1/after-0", "delegated_runs/after-0"):
+        with pytest.raises(ValueError, match="capture path outside"):
+            tse.validate_container_namespace(outside, "delegated_capture")
+    with pytest.raises(ValueError, match="unsupported container category"):
+        tse.validate_container_namespace("observability/calls/t/c.json", "observability_blob")
 
     # 4. Mixed-case source_handles/sources.sqlite is refused by artifact_store_path_block_reason.
     from ouroboros import config
