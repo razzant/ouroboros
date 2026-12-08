@@ -7,6 +7,7 @@ import contextvars
 import functools
 import http.server
 import json
+import os
 import socket
 import threading
 import time
@@ -21,6 +22,7 @@ from ouroboros.transport_custody import (
 from tests._ollama import TARGET, OllamaHTTP, chat, completed
 from tests._ollama import install_http as install_http  # noqa: F401 - fixture
 from tests._usage_store_testing import attempt_rows_in_start_order
+from tests.test_call_task_lifecycle import direct_call as direct_call  # noqa: F401 - an admitted call's lane fixture
 from tests.test_pause_model_receiver import _extract, scope as scope  # noqa: F401 - the ledger's task scope fixture
 
 
@@ -268,6 +270,107 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
     assert all(row["state"] == "settled" for row in rows)
     assert [event["physical_attempt_id"] for event in _events(tmp_path) if event["type"] == "llm_call_yielded"] == [
         rows[0]["attempt_id"]]
+
+
+def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(direct_call, monkeypatch, tmp_path):
+    """A call is a turn the owner awaits (``model_wait.owner_awaits_current_call``: Main, a project room, a call). The
+    call door's opening message is routed (``server_owner_routing._route_owner_message``), admitted on the call's
+    inline executor (``worker_chat_lane.handle_chat_direct``, ``inline_carrier.run_inline_turn``) and entered by the
+    real task entry (``OuroborosAgent.handle_task``). A model call made during the call on the call host's tool executor
+    (``StatefulToolExecutor``, a copy of the call's context) is ranked as the owner's: on the built-in model with no
+    number chosen a background call holding the engine is cut, the call's model call is answered, and the background
+    call goes again after it. Pins the behaviour the call already had."""
+    import openai
+
+    from ouroboros import model_wait, server_owner_routing, subagent_runtime
+    from ouroboros.loop_tool_execution import StatefulToolExecutor
+    from ouroboros.settings_integrity import task_settings_snapshot
+    from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, carrier_executor
+    from ouroboros.task_results import write_task_result
+    from supervisor import state, worker_chat_lane, workers
+    from tests._agent_entry_helpers import task_entry_agent
+
+    world = direct_call
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # no number chosen: the built-in model, one at a time
+    monkeypatch.setattr(subagent_runtime, "apply_task_start_settings_or_disclose",
+                        lambda *_a, **_k: task_settings_snapshot({}, os.environ))
+    monkeypatch.setattr(state, "load_state", lambda **_k: {})  # the direct turn's prestart money gate: money left
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 1000.0)
+    message_id = f"call:{world.turn.spec.call_id}:open"
+    opening, admitted = "The owner has just opened this call and can hear you now.", []
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, PENDING=[], RUNNING={},
+                          load_state=lambda: {"owner_id": 1, "owner_chat_id": 1},
+                          update_state=lambda mutate: mutate({"owner_id": 1, "owner_chat_id": 1}),
+                          handle_chat_direct=lambda *args, **kwargs: admitted.append((args, kwargs)))
+    server_owner_routing._route_owner_message(object(), ctx, {  # the call door's accepted opening message
+        "chat_id": 1, "text": opening, "log_text": opening, "client_message_id": message_id, "source": "web",
+        "origin_message_ref": {"chat_id": 1, "client_message_id": message_id, "ts": "2026-12-09T00:00:00+00:00"},
+        "task_metadata": {"execution_transport": world.turn.request, "_realtime_turn": world.turn,
+                          "host_fact": {"kind": "call_open", "call_id": world.turn.spec.call_id}}})
+    for _ in range(3000):  # the call's admission runs on a thread of this process
+        if admitted:
+            break
+        time.sleep(0.01)
+    [(args, kwargs)] = admitted
+    assert kwargs["realtime_turn"] is world.turn
+    server, held, holding = _engine()
+    route = {"provider": "local", "usage_model": "local-model",
+             "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1"}
+    outcome, seen = {}, {}
+
+    def model_call(name, text):  # one physical send to the built-in model through the real queue and attempt
+        request = ua.AttemptRequest(model="local-model", provider="local", reservation_usd=0)
+        with openai.OpenAI(base_url=route["base_url"], api_key="local", max_retries=0,
+                           http_client=net_transport.local_http_client()) as client:
+            def send():
+                seen.setdefault(name, model_wait.owner_awaits_current_call())
+                return client.chat.completions.create(
+                    model="local-model", messages=[{"role": "user", "content": text}], max_tokens=5)
+
+            with mc.model_call_scope("local-model", True, deadline_ts=time.time() + 30):  # a call left in line ends
+                reply = llm_attempt._execute_candidate(request, mc.limit_physical_send(route, send), None)
+        return reply.choices[0].message.content
+
+    def background():  # a background call: no turn of the owner's is bound on its thread
+        try:
+            with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="background", root_task_id="background")):
+                outcome["background"] = model_call("background", "hold this long read")
+        except BaseException as error:  # pragma: no cover - reported to the test
+            outcome["background"] = error
+
+    def body(task):  # the call's run (``LiveConversationTurn.run``): its tools run on the host's tool executor
+        seen.update(task=task, actor_turn=getattr(agent, "_realtime_turn", None))
+        tools = StatefulToolExecutor()
+        try:
+            outcome["call"] = tools.submit(model_call, "call", "How many days are in a week?").result(60)
+        except BaseException as error:  # pragma: no cover - reported to the test
+            outcome["call"] = error
+        finally:
+            tools.shutdown(wait=True)
+        return []
+
+    agent = task_entry_agent(tmp_path, body)
+    monkeypatch.setattr(workers, "_get_chat_agent", lambda: agent)
+    write_task_result(tmp_path, "background", "running", root_task_id="background")
+    holder = threading.Thread(target=background, name="background", daemon=True)  # an uncut holder never returns
+    holder.start()
+    try:
+        assert holding.wait(30)
+        worker_chat_lane.handle_chat_direct(*args, **kwargs)  # the call's body runs here (``inline_synchronously``)
+        holder.join(30)
+    finally:
+        server.shutdown()
+    task = seen["task"]
+    assert task["_is_direct_chat"] is True and carrier_executor(task) == EXECUTOR_INLINE_CALL
+    assert seen["actor_turn"] is world.turn and task["metadata"]["work_kind"] == "owner"
+    assert (seen.get("call"), seen.get("background")) == (True, False), seen  # ranked by the call's own binding
+    assert outcome == {"call": "answer", "background": "answer"}, outcome
+    assert held and held[0] is not None and held[0] < 10  # the engine saw the background client leave
+    rows = attempt_rows_in_start_order(tmp_path)
+    assert [row["state"] for row in rows] == ["settled"] * 3, rows  # the background's yield, the call's, the repeat
+    assert [row.get("settle_reason") == "yielded_to_owner_turn" for row in rows] == [True, False, False]
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
