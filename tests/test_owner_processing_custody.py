@@ -758,16 +758,15 @@ def test_default_tier_receipt_during_pending_model_switch_and_wait_card_same_rou
     from ouroboros.lead_fact import processing_fields
     from tests._task_settings_helpers import save_owner
 
-    save_owner({'OUROBOROS_PROCESSING_PREFERENCE': 'standard',
-                'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'fast', 'consciousness': 'economy'}})
+    save_owner({'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'fast', 'consciousness': 'economy'}})
     live(host, {'lead': {'source': 'main'}})
     host[2].RUNNING['work']['lead'] = {'model': A, 'use_local': False, 'basis': 'main'}
     assert act(host, 'set', request_id='pend-set', model=B).status_code == 200
-    # Default tier pressed before the worker acknowledges the model switch must resolve to the new owner lead's tier
-    # ('standard'), not the old acting Main route's tier ('fast').
+    # Default tier pressed before the worker acknowledges the model switch must resolve to the new owner lead's default
+    # (''), not the old acting Main route's tier ('fast').
     resp = tier(host, '', request_id='def-during-switch')
     assert resp.status_code == 200
-    assert resp.json()['processing'] == {'choice': '', 'resolved': 'standard'}
+    assert resp.json()['processing'] == {'choice': '', 'resolved': ''}
     # Wait-card Switch to the same route publishes basis='owner' without explicit work-owned lead (including
     # explicit Main reference {'source': 'main'}): keep Main's tier ('fast').
     wait_lead = {'model': A, 'use_local': False, 'basis': 'owner'}
