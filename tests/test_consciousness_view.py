@@ -161,23 +161,28 @@ def test_my_map_prints_one_authors_same_words_once_and_names_them_by_number_else
     text, _views = map_of("three", *[[("owner", f"Only {pid}."), ("owner", shared)] for pid in "abc"])
     assert text.count("Answer in Russian.") == 1 and notes(text) == [
         "  note (owner): Only a.", "  note 2 (owner): Answer in Russian.", "  note 2 (owner): Keep it short.",
-        "  note (owner): Only b.", "  note (owner): the same words as note 2 on Chat A [a]",
-        "  note (owner): Only c.", "  note (owner): the same words as note 2 on Chat A [a]"]
+        "  note (owner): Only b.", "  note (owner) repeats note 2 on Chat A [a]",
+        "  note (owner): Only c.", "  note (owner) repeats note 2 on Chat A [a]"]
     # Two shared notes in the other order, and the same note twice on one place, each named by its own number.
     text, _views = map_of("order", [("owner", "First."), ("owner", "Second.")],
                           [("owner", "Second."), ("owner", "First."), ("owner", "Third."), ("owner", "Third.")])
     assert notes(text) == ["  note 1 (owner): First.", "  note 2 (owner): Second.",
-                           "  note (owner): the same words as note 2 on Chat A [a]",
-                           "  note (owner): the same words as note 1 on Chat A [a]",
-                           "  note 3 (owner): Third.", "  note (owner): the same words as note 3 on Chat B [b]"]
+                           "  note (owner) repeats note 2 on Chat A [a]",
+                           "  note (owner) repeats note 1 on Chat A [a]",
+                           "  note 3 (owner): Third.", "  note (owner) repeats note 3 on Chat B [b]"]
     # Where one note ends and the next begins is part of what a number names: these two maps read differently.
     split = [notes(map_of(name, [("owner", first), ("owner", second)], [("owner", named)])[0])
              for name, first, second, named in (("one", "alpha", "beta\ngamma", "beta\ngamma"),
                                                 ("two", "alpha\nbeta", "gamma", "gamma"))]
     assert split[0] == ["  note (owner): alpha", "  note 2 (owner): beta", "  note 2 (owner): gamma",
-                        "  note (owner): the same words as note 2 on Chat A [a]"]
+                        "  note (owner) repeats note 2 on Chat A [a]"]
     assert split[1] == ["  note (owner): alpha", "  note (owner): beta", "  note 2 (owner): gamma",
-                        "  note (owner): the same words as note 2 on Chat A [a]"]
+                        "  note (owner) repeats note 2 on Chat A [a]"]
+    # A repeat is named in the host's words, outside an author's slot: words that say the same still print as words.
+    copied, written = (notes(map_of(name, [("owner", "Keep.")], [("owner", "Keep.")], [("owner", third)])[0])
+                       for name, third in (("copied", "Keep."), ("written", "repeats note 1 on Chat A [a]")))
+    assert copied[-1] == "  note (owner) repeats note 1 on Chat A [a]"
+    assert written[-1] == "  note (owner): repeats note 1 on Chat A [a]" and copied[:-1] == written[:-1]
     # Not copies: a character apart, or another author. Without a repeat every line prints as before, unnumbered.
     text, views = map_of("apart", [("owner", shared)], [("owner", shared + "!")], [("ouroboros", shared)])
     assert text == "\n  ".join([

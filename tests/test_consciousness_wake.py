@@ -1970,11 +1970,13 @@ def test_narrow_task_window_equals_full_scan_and_reads_only_selected_bodies(tmp_
     assert narrow.full_text() == reference.full_text()
 
 
-def test_the_question_read_walks_no_task_row_and_keeps_an_underived_flag_unknown(tmp_path):
+def test_the_question_read_walks_no_task_row_and_keeps_an_underived_flag_unknown(tmp_path, monkeypatch):
     """The question read is two indexed arms, so a wake no longer walks every task row for it: each SCAN or SEARCH
-    of its plan, on a store the ordinary writers built (their derivation keeps ``tasks_underived_flags``), names an
-    index. An unchanged row is read for its flag alone: 1 and NULL (an older writer's row, not derived yet: unknown is
-    never absence) are selected, 0 is not."""
+    of the plan of the statement the wake itself sends, on a store the ordinary writers built (their derivation keeps
+    ``tasks_underived_flags``), names an index. An unchanged row is read for its flag alone: 1 and NULL (an older
+    writer's row, not derived yet: unknown is never absence) are selected, 0 is not."""
+    import contextlib
+
     from ouroboros import task_store
 
     for tid in ("asked", "plain", "old-writer"):
@@ -1985,13 +1987,27 @@ def test_the_question_read_walks_no_task_row_and_keeps_an_underived_flag_unknown
         txn.conn.execute("UPDATE tasks SET has_owner_questions=NULL WHERE task_id='old-writer'")
     with task_store.open_store(tmp_path, write=False) as txn:
         flags = dict(txn.conn.execute("SELECT task_id, has_owner_questions FROM tasks"))
-        plan = [row[3] for row in txn.conn.execute("EXPLAIN QUERY PLAN " + wake.QUESTION_IDS)]
     assert flags == {"asked": 1, "plain": 0, "old-writer": None}
-    walks = [line for line in plan if line.startswith(("SCAN", "SEARCH"))]
-    assert walks and all("INDEX" in line for line in walks), plan
     prior, _chain = wake.accepted_transitions(tmp_path, first.boundary)
+    executed, opened = [], task_store.open_store
+
+    @contextlib.contextmanager
+    def traced(root, **kwargs):  # the statements the wake's own read sends, as SQLite runs them
+        with opened(root, **kwargs) as txn:
+            txn.conn.set_trace_callback(executed.append)
+            try:
+                yield txn
+            finally:
+                txn.conn.set_trace_callback(None)
+
+    monkeypatch.setattr(task_store, "open_store", traced)
     rows, _signatures, retained = wake._task_window(tmp_path, prior, [])
     assert {row["task_id"] for row in rows} == {"asked", "old-writer"} and set(retained) == {"plain"}
+    asked = [sql for sql in executed if "has_owner_questions" in sql]
+    with opened(tmp_path, write=False) as txn:
+        plan = [row[3] for sql in asked for row in txn.conn.execute("EXPLAIN QUERY PLAN " + sql)]
+    walks = [line for line in plan if line.startswith(("SCAN", "SEARCH"))]
+    assert asked and walks and all("INDEX" in line for line in walks), (asked, plan)
 
 
 def test_boundary_without_signatures_reads_once_then_preserves_inventory(tmp_path, monkeypatch):

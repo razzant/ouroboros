@@ -119,8 +119,8 @@ def test_digest_orders_standing_first_then_attention_then_one_shots():
 
 def test_a_held_occurrence_says_since_when_and_why_and_every_held_row_is_listed():
     """A row whose due occurrence cannot start (``hold``) is owed work: its entry carries the hold's ``since`` and its
-    detail (bounded), never ``retry_after``, which moves every pass; held rows stand outside the bound, which the other
-    rows still keep, and the count of what it left out stays exact."""
+    whole detail (``held_since``, ``held_detail``), never ``retry_after``, which moves every pass; held rows stand
+    outside the bound, which the other rows still keep, and the count of what it left out stays exact."""
     why = "this schedule does not record which folder it runs in; " + "x" * 300
     hold = {"reason": "resource_intent_unknown", "detail": why, "since": "2026-10-01T08:00:00+00:00",
             "retry_after": "2026-10-21T12:01:00+00:00"}
@@ -131,13 +131,13 @@ def test_a_held_occurrence_says_since_when_and_why_and_every_held_row_is_listed(
     assert [entry["id"] for entry in view["attention"]] == [*(f"held-{n}" for n in range(9)), "waiting"]
     assert len(view["one_shots"]) == 7 and view["omitted_count"] == 1
     entry = view["attention"][0]
-    assert entry["waiting_reason"] == "resource_intent_unknown" and entry["waiting_since"] == hold["since"]
-    assert entry["waiting_detail"] == why[:160]
+    assert entry["waiting_reason"] == "resource_intent_unknown" and entry["held_since"] == hold["since"]
+    assert entry["held_detail"] == why  # whole: a cut would need a mark and a reader
     assert "retry_after" not in json.dumps(view) and hold["retry_after"] not in json.dumps(view)
     # A standing row's held occurrence says the same; a row with nothing held carries neither.
     standing = digest([row("cron", trigger={"type": "cron", "expr": "0 9 * * *"}, hold=dict(hold))], NOW)["standing"][0]
-    assert (standing["waiting_since"], standing["waiting_detail"]) == (hold["since"], why[:160])
-    assert not {"waiting_since", "waiting_detail"} & set(view["attention"][-1])
+    assert (standing["held_since"], standing["held_detail"]) == (hold["since"], why)
+    assert not {"held_since", "held_detail"} & set(view["attention"][-1])
 
 
 def _cron(sid, **kw):

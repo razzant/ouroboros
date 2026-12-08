@@ -749,7 +749,7 @@ def _place_lines(drive_root, view, counted, repeats, seen) -> list[str]:
     for number, note in enumerate(view.get("notes") or [], 1):
         same = (note["author"], note["text"])  # one author's exact words: similar words are not copies (BIBLE P1)
         if same in seen:  # printed whole above: one source, said once
-            lines.append(f'  note ({note["author"]}): the same words as {seen[same]}')
+            lines.append(f'  note ({note["author"]}) repeats {seen[same]}')  # the host's words: no author's colon
             continue
         seen[same] = f"note {number} on {here}"  # where it printed whole, for a later repeat to name
         tag = f" {number}" if repeats[same] > 1 else ""  # numbered on each line where another note repeats it

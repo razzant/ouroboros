@@ -256,11 +256,11 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
               or (f"own_time_{row['own_time_wait']}" if row.get("own_time_wait") else ""))
     if reason:
         entry["waiting_reason"] = str(reason)[:160]
-    hold = _held(row)  # since when and why its owed occurrence waits; never its retry time, which moves every pass
-    if hold.get("since"):
-        entry["waiting_since"] = str(hold["since"])[:64]
+    hold = _held(row)  # since when and why its owed occurrence waits, whole (its writer bounds the detail); never its
+    if hold.get("since"):  # retry time, which moves every pass
+        entry["held_since"] = str(hold["since"])
     if hold.get("detail"):
-        entry["waiting_detail"] = str(hold["detail"])[:160]
+        entry["held_detail"] = str(hold["detail"])
     if row.get("followup_hold"):
         entry["hold_persisted"] = row.get("hold_persisted", True)
     if row.get("previous_run_open"):
