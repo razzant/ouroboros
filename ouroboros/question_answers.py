@@ -12,13 +12,17 @@ per-question in-flight owner guards ordinary delivery so concurrent callers do
 not double-stage or double-deliver; across restarts the canonical disk record
 remains authoritative. An owner's closure of such a card is pinned by its winning close to the asker's one admitted
 immediate Continue reading then (``closure_route``): that task and store only, never a second address.
+An answer written to a reader that reads now is carried down that reader's tree at once, as its drain will hold it
+(``_carry_at_receipt``); the drain stays the catch-up, and nothing that fails there changes the letter's delivery.
 """
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from pathlib import Path
 
+log = logging.getLogger(__name__)
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_ORDINARY: set[tuple[str, str, str]] = set()
 
@@ -582,6 +586,24 @@ def acknowledge_answer(root, recipient: str, entry: dict) -> None:
             mark_discharged(canonical, asker, quiz_id)
 
 
+def _carry_at_receipt(root, recipient: str, reader, block: dict) -> None:
+    """The host's carriage of an answer it just wrote to ``recipient``, a reader that reads now, down that reader's
+    logical tree (``owner_relay.carry_held_at_receipt``): the stored history row the letter's own snapshot holds
+    (``delivery.answer_row`` of ``block``), quoted as the reader's drain will hold it, so its drain finds each member
+    and session already holding that row. No stored row (an unknown publication room, an older card), or none that is
+    my human's quotable answer (a secret outcome): nothing here, the drain carries what it holds. Never raises: a
+    failure is logged and the letter stands as written."""
+    try:
+        from ouroboros.owner_relay import carry_held_at_receipt
+
+        row = (block.get("delivery") or {}).get("answer_row")
+        if isinstance(row, dict):
+            tree = str((reader if isinstance(reader, dict) else {}).get("root_task_id") or recipient)
+            carry_held_at_receipt(root, recipient, row, tree=tree)
+    except Exception:
+        log.warning("Answer to %s written; its tree hears it at its drain, not at receipt", recipient, exc_info=True)
+
+
 def _deliver_answer_unlocked(
     root, asker: str, quiz_id: str, block: dict, live_reader, fallback, *, ordinary: bool | None = None,
 ) -> tuple[bool, str]:
@@ -630,9 +652,10 @@ def _deliver_answer_unlocked(
         held = previous == recipient and delivery.get("mailbox_at")
         elsewhere = pin is not None and (recipient, Path(drive)) != (pin[0], pin[2])  # no copy, no letter there
         note, staged = ("", []) if held or elsewhere else _staged_answer_files(root, drive, recipient, block)
+        written = False
         with lock:
             # Same admission owner as room intake: no final-drain admission after closure.
-            current, _reason = live_reader(recipient)
+            current, reason = live_reader(recipient)
             store = drive if current is None or agent is not None else q._task_drive_for_task(current, recipient)
             if current is not None and store == drive and not elsewhere:
                 msg_id = pin[1] if pin else answer_message_id(asker, quiz_id)
@@ -653,7 +676,11 @@ def _deliver_answer_unlocked(
                         attachment_manifest=staged or None):
                     return False, "mailbox_write_failed"  # the append's outcome is unknown: its copies stay
                 _update_delivery(root, asker, quiz_id, {"mailbox_at": utc_now_iso()})
-                return False, "awaiting_recipient_read"
+                written = True
+        if written:  # outside the admission lock: a paused, held or queued reader's tree hears it at its drain
+            if not reason:
+                _carry_at_receipt(root, recipient, current, block)
+            return False, "awaiting_recipient_read"
         # Not admitted: the reader ended, or lives on in another store, while this attempt copied the files (they stay
         # in that store: another attempt's letter may name the same copies, one name per bytes) or waited for the lock.
         # Another attempt may have delivered meanwhile: its saved recipient and letter are resolved as at the start,

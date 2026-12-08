@@ -12,7 +12,8 @@ from tests.test_quiz_answer import _post
 from tests.test_quiz_late_answer import _late_bridge, _inbox
 
 
-def runtime(tmp_path, monkeypatch, *, running=True):
+def runtime(tmp_path, monkeypatch, *, running=True, published=True):
+    """``published``: the card's publication room is known (its answer gets a stored history row), else unknown."""
     from starlette.applications import Starlette
     from starlette.routing import Route
     from supervisor import queue as q
@@ -24,10 +25,13 @@ def runtime(tmp_path, monkeypatch, *, running=True):
     monkeypatch.setattr(td, "request_drive_root", lambda request: tmp_path)
     from ouroboros.task_results import write_task_result
     write_task_result(tmp_path, "asker", status="running" if running else "completed", chat_id=1)
+    if not published:  # ``_late_bridge`` witnesses the room of every card already asked: this one is asked after it
+        bridge, frames = _late_bridge(tmp_path, monkeypatch)
     record_asked(tmp_path, "asker", quiz_id="q", question="Which database?", options=["sqlite", "postgres"],
                  assumption="sqlite", chat_id=1)
-    record_publication(tmp_path, "asker", "q", 1)
-    bridge, frames = _late_bridge(tmp_path, monkeypatch)
+    if published:
+        record_publication(tmp_path, "asker", "q", 1)
+        bridge, frames = _late_bridge(tmp_path, monkeypatch)
     app = Starlette(routes=[Route("/api/decisions", endpoint=td.api_decision_answer, methods=["POST"])])
     return app, bridge, q, task
 
@@ -157,6 +161,193 @@ def test_crash_after_mailbox_append_retries_same_message_identity(tmp_path, monk
     assert [r["msg_id"] for r in drain_owner_entries(tmp_path, "asker")] == [identity]
     drain(tmp_path, "asker")
     assert debt(tmp_path)["state"] == "delivered" and not _inbox(bridge)
+
+
+# --- The asker's tree hears an answer written to a reading asker at receipt ---------------------------------------
+
+
+@pytest.fixture
+def custody():
+    from ouroboros import delegate_custody
+
+    delegate_custody._CUSTODY.clear()
+    yield
+    delegate_custody._CUSTODY.clear()
+
+
+def _asker_tree(tmp_path, monkeypatch):
+    """The asker's tree: a running helper with its live session and the asker's own session, an engine stub taking
+    frames; the receipt's session placements are kept to be joined. Returns ``(stub, joined)``."""
+    from ouroboros import owner_relay
+    from ouroboros.task_results import write_task_result
+    from tests._delegate_start_shared import _Stub, _install, _open_run
+
+    write_task_result(tmp_path, "helper", "running", chat_id=1, delegation_role="subagent", parent_task_id="asker",
+                      root_task_id="asker")
+    for run, task in (("run-helper", "helper"), ("run-asker", "asker")):
+        _open_run(tmp_path, run, task_id=task, root_task_id="asker")
+    threads, carry = [], owner_relay.carry_at_receipt
+    monkeypatch.setattr(owner_relay, "carry_at_receipt", lambda *a, **k: threads.append(carry(*a, **k)) or threads[-1])
+
+    def joined():
+        for thread in threads:
+            if thread is not None:
+                thread.join(10)
+                assert not thread.is_alive()
+        return threads
+
+    return _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""})), joined
+
+
+def _helper_mail(root):
+    from ouroboros.owner_mailbox import drain_owner_entries
+
+    return drain_owner_entries(root, "helper", include_acknowledged=True)
+
+
+def test_an_answer_written_to_a_reading_asker_reaches_its_tree_at_receipt_and_its_drain_adds_nothing(
+        tmp_path, monkeypatch, custody):
+    """The answer's letter goes to the asker that reads now and, at once, its tree hears the answer as the asker's
+    drain will hold it: before that drain the helper holds ``relay:carry:<address>:helper``, the stored history row
+    with its question card, and each open session of the tree is offered one frame. The asker's drain then holds the
+    same stored row under the same address and writes no second row; its round top offers no second frame and tells it
+    once what the host placed in its session. The letter itself stays owed until it is read."""
+    from ouroboros.delegate_interactions import place_rows_into_runs
+    from ouroboros.owner_relay import owner_row_address
+
+    app, bridge, q, task = runtime(tmp_path, monkeypatch)
+    stub, joined = _asker_tree(tmp_path, monkeypatch)
+    assert answer(app).status_code == 200
+    assert len(joined()) == 1, "one carriage at receipt"
+    row = debt(tmp_path)["answer_row"]
+    address = owner_row_address(row)
+    [entry] = _helper_mail(tmp_path)
+    assert (entry["msg_id"], entry["host_carried"], entry["source_task_id"]) == (
+        f"relay:carry:{address}:helper", {"went_to": ""}, "asker")
+    assert entry["owner_rows"][0]["client_message_id"] == row["client_message_id"] == "quiz_answer:asker:q"
+    assert "Question was: Which database?" in entry["relay"]["question_frame"], "its card beside it"
+    assert sorted(post["run_id"] for post in stub.posts) == ["run-asker", "run-helper"], "one frame per session"
+    assert (debt(tmp_path)["state"], debt(tmp_path)["recipient_task_id"]) == ("owed", "asker")
+    ctx, _messages = drain(tmp_path, "asker")
+    assert address in ctx._held_owner_messages and debt(tmp_path)["state"] == "delivered"
+    assert len(_helper_mail(tmp_path)) == 1, "the drain writes no second row"
+    assert place_rows_into_runs(ctx) == [f"[Host fact: my human's row {address} for session run run-asker: delivered]"]
+    assert len(stub.posts) == 2 and place_rows_into_runs(ctx) == [], "no second frame, told once"
+
+
+@pytest.mark.parametrize("case", ["task_not_reading", "no_stored_row", "carriage_raises"])
+def test_an_answer_its_asker_does_not_read_now_or_without_a_stored_row_is_carried_by_its_drain(
+        tmp_path, monkeypatch, custody, case):
+    """No receipt carriage where it does not belong, and nothing of the letter changes with it: a paused asker
+    (``task_not_reading``) gets its letter and its tree nothing, no one woken, until it reads; an answer whose
+    publication room is unknown has no stored row in its letter, so the receipt carries nothing and the asker's drain
+    carries the answer as it holds it; a carriage that raises leaves the same return and delivery state as one that
+    works, and the drain carries."""
+    from ouroboros import owner_relay, question_answers as qa
+    from ouroboros.owner_mailbox import drain_owner_entries
+
+    app, bridge, q, task = runtime(tmp_path, monkeypatch, published=case != "no_stored_row")
+    stub, joined = _asker_tree(tmp_path, monkeypatch)
+    if case == "task_not_reading":
+        task["_owner_hold"] = True
+    returned, deliver = [], qa._deliver_answer_unlocked
+    monkeypatch.setattr(qa, "_deliver_answer_unlocked", lambda *a, **k: returned.append(deliver(*a, **k)) or returned[-1])
+    if case == "carriage_raises":
+        def broken(*_a, **_k):
+            raise OSError("the tree could not be read")
+        monkeypatch.setattr(owner_relay, "carry_at_receipt", broken)
+    assert answer(app).status_code == 200
+    joined()
+    assert returned == [(False, "awaiting_recipient_read")]
+    assert [entry["msg_id"] for entry in drain_owner_entries(tmp_path, "asker")] == ["quiz_answer:asker:q"]
+    owed = debt(tmp_path)
+    assert (owed["state"], owed["recipient_task_id"], bool(owed["mailbox_at"])) == ("owed", "asker", True)
+    assert owed["reason_code"] == ("publication_address_unknown" if case == "no_stored_row" else "awaiting_recipient_read")
+    assert ("answer_row" in owed) is (case != "no_stored_row")
+    assert not _helper_mail(tmp_path) and stub.posts == [], "nothing carried at receipt, no one woken"
+    if case == "task_not_reading":
+        task.pop("_owner_hold")
+    drain(tmp_path, "asker")
+    [entry] = _helper_mail(tmp_path)
+    assert entry["msg_id"].startswith("relay:carry:") and entry["msg_id"].endswith(":helper"), "its drain carries it"
+    assert entry["host_carried"]["went_to"] == "" and debt(tmp_path).get("read_at")
+
+
+ANSWERS = {"press": {"option_index": 1}, "words": {"comment": "use duckdb"},
+           "press_and_words": {"option_index": 1, "comment": "exact answer"}}
+
+
+@pytest.mark.parametrize("shape", ANSWERS)
+def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_session_does(
+        tmp_path, monkeypatch, custody, shape):
+    """The words a helper of the asking work reads of an answer carried at receipt (its mail, at its drain) are, byte
+    for byte, the frame its open session receives on the wire. Each shows the question; a press, with or without words,
+    names the asking task as its label's author; free words name no asking task; and the card's assumption line is the
+    frame's own "You continued…": a member's copy is rendered with no reader, so what an answer frame tells a reader
+    other than its asker stays as it was before this carriage (a question of its own)."""
+    import json
+    import queue as queues
+
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_quiz import ANSWER_WORDS_ABOVE
+    from ouroboros.owner_relay import owner_row_address
+    from tests._delegate_start_shared import _ctx
+
+    app, bridge, q, task = runtime(tmp_path, monkeypatch)
+    stub, joined = _asker_tree(tmp_path, monkeypatch)
+    assert _post(app, {"decision_id": "quiz:asker:q", "request_id": "r", **ANSWERS[shape]}).status_code == 200
+    joined()
+    [frame] = [json.loads(post["text"])["text"] for post in stub.posts if post["run_id"] == "run-helper"]
+    helper = _ctx(tmp_path, "helper")
+    helper.task_metadata = {"root_task_id": "asker", "parent_task_id": "asker", "delegation_role": "subagent"}
+    helper._owner_directives, helper.task_attempt, messages = [], 1, []
+    _drain_incoming_messages(messages, queues.Queue(), tmp_path, "helper", None, set(), owner_ctx=helper)
+    row = debt(tmp_path)["answer_row"]
+    asked, answered = row["quiz"]["asked_at"], row["quiz"]["answered_at"]
+    press = "The owner pressed option 2"
+    heading, words, act = {
+        "press": ("Owner card press",
+                  "(host record: my human pressed «2. postgres» and wrote no words; the label is the text of task asker)",
+                  f"{press} and wrote no words. The label «postgres» is the text of task asker, from when it asked ({asked})."),
+        "words": ("Owner words quoted verbatim", "use duckdb",
+                  f"The owner answered in their own words without choosing an offered option. {ANSWER_WORDS_ABOVE}"),
+        "press_and_words": ("Owner words quoted verbatim", "exact answer",
+                            f"{press} («postgres», the text of task asker) and wrote words beside it. {ANSWER_WORDS_ABOVE}"),
+    }[shape]
+    head = f"[{heading}; {row['ts']}; Main; carried to this work by the host (reached this work); handle {owner_row_address(row)}]"
+    assert frame == "\n".join([
+        head, words, "[Host question frame]", f"[Owner quiz answer] quiz q — asked {asked}, answered {answered}.",
+        "Question was: Which database?", act,
+        "You continued under the assumption: sqlite — judge yourself whether work has moved past the answered fork."])
+    assert "\n".join(str(message["content"]) for message in messages) == frame
+
+
+def test_a_secret_outcome_is_never_carried_down_its_askers_tree(tmp_path, monkeypatch, custody):
+    """A secret request's outcome is the host's metadata, not my human's words: its letter reaches the asker and
+    nothing of it reaches the asker's tree, even where its block holds a stored row."""
+    from ouroboros import question_answers as qa
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, drain_owner_entries
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    q, _state, _workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(q, "_task_drive_for_task", lambda _t, _tid: tmp_path)
+    write_task_result(tmp_path, "asker", STATUS_RUNNING, chat_id=1, root_task_id="asker")
+    stub, joined = _asker_tree(tmp_path, monkeypatch)
+    block = {"quiz_id": "sec-1", "state": "answered", "question": "Provide token", "options": [],
+             "secret_request": {"plugin": "demo", "pluginName": "Demo", "fields": [{"id": "api_key"}]},
+             "secret_outcome": {"event": "secret_filled", "pluginName": "Demo", "fields": ["api_key"]}}
+    stored = {"direction": "system", "source": "owner_quiz_answer", "type": "quiz_answer", "chat_id": 1,
+              "client_message_id": "quiz_answer:asker:sec-1", "ts": "2026-12-01T10:00:00+00:00", "quiz": dict(block),
+              "task_id": "asker", "text": "secret filled"}
+    block["delivery"] = {"kind": "answer", "state": "owed", "logical_id": "quiz_answer:asker:sec-1", "answer_row": stored}
+    patch_document(tmp_path, "asker", lambda row: {**row, "owner_quiz": {"sec-1": block}})
+    reading = {"id": "asker", "chat_id": 1, "drive_root": str(tmp_path), "root_task_id": "asker"}
+    assert qa.deliver_answer(tmp_path, "asker", "sec-1", block, lambda _tid: (reading, ""),
+                             lambda *a, **k: (True, "")) == (False, "awaiting_recipient_read")
+    assert not joined() and not _helper_mail(tmp_path) and stub.posts == []
+    [letter] = [e for e in drain_owner_entries(tmp_path, "asker", set()) if e.get("kind") == KIND_QUIZ_ANSWER]
+    assert letter["quiz_delivery"]["answer_snapshot"]["secret_outcome"] == block["secret_outcome"]
 
 
 def sleeping_asker(tmp_path, monkeypatch, hold=""):
