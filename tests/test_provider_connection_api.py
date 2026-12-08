@@ -111,6 +111,31 @@ def test_a_consent_is_saved_as_the_id_of_its_endpoint_and_read_back_as_the_admis
     assert saved["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] == "", "cleared, it is withdrawn"
 
 
+def test_an_ollama_keep_alive_is_one_of_its_choices_and_reads_back_as_saved(settings_client, monkeypatch, tmp_path):
+    """How long Ollama keeps the model loaded, on the built-in connection and on a named one: a choice is read back as
+    saved, blank gives it back to the server, and any other word is refused with nothing saved."""
+    from ouroboros import capability_evidence as ce
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    client, _on_disk, saved = settings_client
+    lab = {"kind": "openai-compatible", "name": "lab", "base_url": "http://lab.lan/v1"}
+
+    def save(flat, named):
+        return client.post("/api/settings", json={"OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE": flat,
+                                                  CONNECTIONS_KEY: [{**lab, "ollama_keep_alive": named}]})
+
+    def shown():
+        body = client.get("/api/settings").json()
+        return body["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"], body[CONNECTIONS_KEY][0]["ollama_keep_alive"]
+
+    assert save("15m", "30m").status_code == 200 and shown() == ("15m", "30m")
+    for flat, named, where in (("45m", "30m", "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"), ("15m", "45m", "ollama_keep_alive")):
+        refused = save(flat, named)
+        assert refused.status_code == 400 and f"{where} must be 15m or 30m" in refused.json()["error"]
+        assert shown() == ("15m", "30m")
+    assert save("", "").status_code == 200 and shown() == ("", "")
+
+
 def test_reposting_the_masked_rows_keeps_the_saved_key(settings_client):
     client, on_disk, saved = settings_client
     rows = client.get("/api/settings").json()[CONNECTIONS_KEY]

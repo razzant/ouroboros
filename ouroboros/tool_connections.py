@@ -237,16 +237,38 @@ def _ext_full_section(namespace: str, skill: str, items: List[Dict[str, Any]], t
 
 def _builtin_cold_section(items: List[Dict[str, Any]], *, helper: bool) -> List[str]:
     """Cold built-ins (outside the standing seed + install pins): full descriptions for integrating focuses (4B)."""
-    count = len(items)
     if helper:
-        names = ", ".join(s["function"]["name"] for s in items)
-        return [f"- Additional built-in tools ({count} tool{'' if count == 1 else 's'}, on demand): {names}"]
-    lines = ["", f"### Additional built-in tools ({count} tool{'' if count == 1 else 's'}, on demand)"]
-    for schema in items:
-        name = schema["function"]["name"]
-        text = _safe_block_b_text(str(schema["function"].get("description") or ""))
-        lines.append(f"- {name}" + (f": {text}" if text else ""))
-    return lines
+        return [f"- {_builtin_label(len(items))}: " + ", ".join(s["function"]["name"] for s in items)]
+    return ["", f"### {_builtin_label(len(items))}",
+            *(builtin_entry(schema["function"]["name"], schema["function"].get("description")) for schema in items)]
+
+
+def _builtin_label(count: int) -> str:
+    return f"Additional built-in tools ({count} tool{'' if count == 1 else 's'}, on demand)"
+
+
+def builtin_entry(name: str, description: Any) -> str:
+    """A cold built-in's entry as an integrating focus reads it in Block B; ``chronicle_lead`` proves by it too."""
+    text = _safe_block_b_text(str(description or ""))
+    return f"- {name}" + (f": {text}" if text else "")
+
+
+def builtin_entries(text: str) -> List[str]:
+    """The first line of each entry of the built-in subsection ``_builtin_cold_section`` rendered, read back from a
+    connections map's text: the map's first ``### `` heading must be that subsection's, and its entries are the
+    column-0 ``- `` lines under it, as many as it counts. Nothing else in the map opens such a line (MCP text is
+    ``_clean``, skill text ``_safe_block_b_text``-indented, skill names canonical). [] without that subsection."""
+    lines, head = text.split("\n"), "### " + _builtin_label(0).split("(")[0] + "("
+    at = next((i for i, line in enumerate(lines) if line.startswith("### ")), None)
+    count = lines[at][len(head):].split(" ")[0] if at is not None and lines[at].startswith(head) else ""
+    if not count.isdigit() or lines[at] != f"### {_builtin_label(int(count))}":
+        return []
+    entries: List[str] = []
+    for line in lines[at + 1:]:
+        if line.startswith("#") or len(entries) == int(count):
+            break
+        entries += [line] if line.startswith("- ") else []
+    return entries
 
 
 def connection_views(registry: Any, *, helper: bool, voice: bool = False) -> Tuple[str, str]:

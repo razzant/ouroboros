@@ -46,6 +46,7 @@ from ouroboros.provider_models import (
     resolve_zai_base_url,
     normalize_anthropic_model_id,
     normalize_model_identity,
+    ollama_keep_alive,
     claudexor_route,
     openai_api_surface,
     parse_claudexor_model,
@@ -57,7 +58,6 @@ from ouroboros.config import runtime_setting
 # Asks OpenRouter to report its upstream attempts, so a router's final status
 # cannot hide the cause an upstream returned (the attribution headers stay their own SSOT).
 OPENROUTER_METADATA_HEADERS = {"X-OpenRouter-Metadata": "enabled"}
-
 
 from ouroboros.openrouter_routing import OPENROUTER_PROVIDER_PRESETS as _OR_PROVIDER_PRESETS
 
@@ -491,7 +491,8 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         }
     if provider == "openai-compatible":
         from ouroboros.llm_ollama_guard import consent_token
-        consent = consent_token(get("continue_unconfirmed", ""))  # the id of the address it covers, never its text
+        chosen = {"continue_unconfirmed": consent_token(get("continue_unconfirmed", "")),  # an address's id, never its text
+                  "ollama_keep_alive": ollama_keep_alive(get("ollama_keep_alive", ""))}  # one of its choices, or none
         if connection:
             api_key, base_url = str(get("api_key", "") or "").strip(), str(get("base_url", "") or "").strip()
             keyless = not api_key
@@ -509,8 +510,7 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # (``llm_ollama.limit_compatible_send``): a redirect is then an error, never a carrier of either elsewhere.
         from ouroboros.server_window import private_host
         attributed = is_openrouter_endpoint(base_url)
-        return {"api_key": api_key, "base_url": base_url, "keyless": keyless,
-                **({"continue_unconfirmed": consent} if consent else {}),
+        return {"api_key": api_key, "base_url": base_url, "keyless": keyless, **{k: v for k, v in chosen.items() if v},
                 "default_headers": dict(OPENROUTER_APP_HEADERS) if attributed else {},
                 **({"follow_redirects": False}
                    if attributed or private_host(base_url) or is_go_chat_route(provider, base_url) else {}),
