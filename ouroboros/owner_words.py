@@ -22,7 +22,7 @@ the row. Every row carries the time the room accepted it, or ``received``, when 
 got it, or none: never an invented date. An answer travels with the card it answers, under
 the asking task's name; a press without words is their act (``OWNER_PRESS``), rendered as
 the host's record of it, never as their words. A room or a mark store that cannot be read is one gap line beside
-the rows that could, and so is one mark whose target cannot be read. A Main tree has no room term: Main's rows
+the rows that could, and so is one mark whose target read fails. A Main tree has no room term: Main's rows
 reach a work by the mind's relay.
 
 ``task_owner_words`` resolves a task scheduled before the field existed, for readers
@@ -978,7 +978,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
     room's and the global marks; Main's for a tree outside every Project). ``marks``: every room's acting marks
     the caller's one capture already holds (a helper's birth inside ``memory_view.capture_memory_view``), cut here
     as the store cuts them for the room, so the chronicle is not entered once more; None (a review subject, a
-    session's scheduling read) reads them from the store. Each store or mark target that cannot be read is one typed
+    session's scheduling read) reads them from the store. Each store read or mark target read that fails is one typed
     gap line, as is a room read that may lack rows (``room_appearances.read_gaps``); the rows that could be read stay,
     and nothing else is withheld. ``addressed`` (``project_words``): a chat row's words carry its chat address too."""
     from ouroboros.chat_chain import format_address, resolve_row, room_rows, row_address
@@ -1036,7 +1036,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         else:  # the store's own cut of every room's acting marks: this room's and the global ones
             marks = [mark for mark in marks if str(mark.get("room_id", "")) == key or mark.get("scope", "room") == "global"]
         for mark in marks:
-            try:  # one mark whose target cannot be read costs only itself
+            try:  # one mark whose target read fails costs only itself
                 target = _mapping(mark.get("target_ref"))
                 if target.get("kind") == "chat_row" and target.get("row_sha256"):
                     rows += words(resolve_row(drive_root, dict(target))[0], "marked", "marked_message")

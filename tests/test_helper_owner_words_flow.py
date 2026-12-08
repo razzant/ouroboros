@@ -553,12 +553,13 @@ def _carried_mail(tmp_path, task_id, row, address, *, went_to="", **passive):
 @pytest.mark.parametrize("standing", ["addressed", "reply", "context", "answered"])
 def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_a_context_row(tmp_path, monkeypatch, standing):
     """The delivery close reads a carried row: addressed, the final is held once and one round reads it, with the
-    corpus, its hash and the seal untouched; so it is for my human's Reply to the helper's work, mailed to its tree as
-    any row that reached the work. Context (a row that went to another work, or one the source room answered), nothing
-    holds. A sealed close leaves the row unread mail."""
+    corpus, its hash and the seal untouched; so it is for my human's Reply to the helper's work, which the work's own
+    drain mails to its tree as any row that reached it. Context (a row that went to another work, or one the source
+    room answered), nothing holds. A sealed close leaves the row unread mail."""
     import threading
     from ouroboros.loop_messages import owner_source_sha256
     from ouroboros.owner_relay import ROUTED_BY_HEAD
+    from ouroboros.task_results import write_task_result
     from tests.test_completion_hold_observation import holds, runner, sha
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     turn = runner(tmp_path, monkeypatch, task_id="helper")
@@ -567,11 +568,15 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
     turn.registry._ctx.owner_message_admission_lock = threading.Lock()
     turn.registry._ctx.owner_message_admission_agent = SimpleNamespace(_busy=True, _current_task_id="helper",
                                                                         _accepting_owner_messages=True)
-    if standing == "reply":  # my human's Reply on the root's card, as the door mails it down the root's tree
+    if standing == "reply":  # my human's Reply on the root's card, delivered to the root, whose drain mails its tree
         row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-10-04T06:10:00+00:00", "text": REPLIED,
                "client_message_id": "reply-2", "reply_to": {"address": "task:root", "work_task_id": "root"}}
         dialogue_store.append(tmp_path, "chat", row)
         address = format_address(row_address(row))
+        write_task_result(tmp_path, "helper", "running", chat_id=1, delegation_role="subagent", parent_task_id="root",
+                          root_task_id="root")
+        write_relay(tmp_path, "root", relay_id=f"work-reply:{address}", note="", chat_id=1, teller_task_id="",
+                    quotes=[owner_quote(tmp_path, row, address=address)], canonical_root=tmp_path, work_reply=True)
     else:
         row, address = _late_row(tmp_path)
     fact = {"context": {"went_to": "sibling"},
@@ -580,7 +585,10 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
 
     def first():
         hashes.append(owner_source_sha256(turn.registry._ctx))
-        _carried_mail(tmp_path, "helper", row, address, **fact)
+        if standing == "reply":  # the real producer: the root reads its Reply and carries it (``member_carriage``)
+            _drain(_root(tmp_path))
+        else:
+            _carried_mail(tmp_path, "helper", row, address, **fact)
         return {"role": "assistant", "content": "Initial draft"}
 
     text, _usage, _trace = turn.run([first, {"role": "assistant", "content": "Draft after reading"}])
