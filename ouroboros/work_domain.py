@@ -270,15 +270,7 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     try:
         try:
             out, err = communicate_or_stop(proc, timeout_sec, stop, end)
-        except subprocess.TimeoutExpired as exc:
-            end()
-            try:  # what arrived before the kill, as subprocess.run reads it; a descendant may still hold a pipe
-                exc.output, exc.stderr = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired as late:
-                exc.output = late.output if late.output is not None else exc.output
-                exc.stderr = late.stderr if late.stderr is not None else exc.stderr
-            except Exception:
-                log.debug("No output read after a work-domain deadline", exc_info=True)
+        except subprocess.TimeoutExpired as exc:  # the wait ran ``end``; what arrived before the kill rides on it
             if not settled:
                 # The same CompletedProcess every other writer of this error carries; the command's own exit is
                 # unknown (None), never the host's kill and never an invented zero.

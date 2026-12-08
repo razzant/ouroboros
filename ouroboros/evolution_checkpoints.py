@@ -145,12 +145,16 @@ def backfill_missing_cycle_outcomes(
     return written
 
 
-def build_solve_capability_digest(drive_root: pathlib.Path, *, max_entries: int = 200) -> str:
+def build_solve_capability_digest(
+    drive_root: pathlib.Path, *, max_entries: int = 200, whole_objectives: bool = False,
+) -> str:
     """Compact digest of which objectives actually improved the system.
 
     Joins task-done checkpoints with later ``cycle_outcome`` tags (last wins
-    per task) and renders absorbed vs abandoned/no_op history for the
-    promotion chooser. Returns "" when there is no usable history.
+    per task) and renders absorbed vs abandoned/no_op history. Returns "" when
+    there is no usable history. ``whole_objectives`` renders each objective
+    whole (the post-task chooser); otherwise an objective over 110 characters
+    is cut under an explicit marker (the manual evolution cycle's task text).
     """
     import json as _json
 
@@ -211,7 +215,7 @@ def build_solve_capability_digest(drive_root: pathlib.Path, *, max_entries: int 
         outcome = str(info.get("cycle_outcome") or "unknown")
         counts[outcome] = counts.get(outcome, 0) + 1
         objective = str(info.get("objective") or "").strip().replace("\n", " ")
-        if len(objective) > 110:
+        if len(objective) > 110 and not whole_objectives:
             # Explicit omission marker (no silent [:N] of cognitive artifacts);
             # the full objective stays in the ledger row.
             objective = objective[:110] + " …[truncated; full objective in the ledger]"
