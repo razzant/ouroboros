@@ -93,6 +93,7 @@ def test_the_compose_carrier_is_the_one_executable_recipe():
         assert env[key].startswith("/work/")
     # Files opens the work volume, not the image's code tree /app, as the managed image opens its work root.
     assert env.get("OUROBOROS_FILE_BROWSER_DEFAULT") == "/work"
+    assert sorted(image["volumes"]) == ["image-data:/data", "image-home:/home/ouroboros", "image-work:/work"]
     roots = [pathlib.PurePosixPath(env[key]) for key in (
         "OUROBOROS_DATA_DIR", "OUROBOROS_SUBAGENT_PROJECTS_ROOT", "OUROBOROS_SUBAGENT_WORKTREE_ROOT",
         "OUROBOROS_DELIVERABLES_ROOT", "HOME", "OUROBOROS_FILE_BROWSER_DEFAULT")]
@@ -108,30 +109,44 @@ def test_the_compose_carrier_is_the_one_executable_recipe():
 
 
 _DOORS = ("README.md", "Dockerfile", "docs/DEPLOYMENT.md", "site/index.html", "docs/index.html")
-_DOCKER_RUN = re.compile(r"\bdocker\s+(?:container\s+)?run\b")  # `docker compose ... run` is the recipe's own
-_OWN_PASSWORD = re.compile(r"(?:-e|--env)[ =]OUROBOROS_NETWORK_PASSWORD(?=\s|$)")
+# In a command position only (a line start after spaces, `#` or `$`; or after `&&`, `;`, `|`): prose naming it is quiet.
+_DOCKER_RUN = re.compile(r"(?:^[ \t]*(?:[#$][ \t]*)*|(?:&&|;|\|)[ \t]*)docker[ \t]+(?:container[ \t]+)?run\b", re.M)
+_REFUSES_UNSET = re.compile(r'OUROBOROS_NETWORK_PASSWORD="\$\{OUROBOROS_NETWORK_PASSWORD:\?')
+_PASSES_ON = re.compile(r"(?:-e|--env)[ =]OUROBOROS_NETWORK_PASSWORD(?=\s|$)")
 
 
 def _publications(text: str) -> list:
-    """(value, its line passes the person's own password) for each -p/--publish on a docker line, continuations
-    joined; a password printed in the text is every reader's, so only one taken from the environment counts."""
-    lines = text.replace("\\\n", " ").splitlines()
-    return [(value, bool(_OWN_PASSWORD.search(line))) for line in lines if "docker " in line
-            for value in re.findall(r"(?:^|\s)(?:-p|--publish)[ =](\S*\d\S*)", line)]
+    """(port mapping, protected) for each -p/--publish on a docker line, continuations joined. A mapping has a `:`
+    and ends in digits (quotes stripped), so compose's own `-p NAME` is none. Protected: the command refuses to start
+    without the person's own password (`:?`) and passes it on with a valueless `-e`; a printed one is every reader's."""
+    found = []
+    for line in text.replace("\\\n", " ").splitlines():
+        if "docker " in line:
+            protected = bool(_REFUSES_UNSET.search(line) and _PASSES_ON.search(line))
+            values = (raw.strip("'\"") for raw in re.findall(r"(?:^|\s)(?:-p|--publish)[ =](\S+)", line))
+            found += [(value, protected) for value in values
+                      if ":" in value and re.search(r"\d(?:/(?:tcp|udp|sctp))?$", value)]
+    return found
 
 
 def test_every_door_prints_the_recipe_and_publishes_on_loopback_or_behind_a_password():
-    """A door prints the Compose recipe, whose named volumes keep memory, settings and history, never a bare
-    `docker run`, whose container loses them; a publication off 127.0.0.1 passes a password of the person's own."""
+    """A door prints the Compose recipe, whose named volumes keep memory, settings and history, never a `docker run`
+    command, whose container loses them; a publication off 127.0.0.1 refuses to start without the person's password."""
     old = "docker run --rm -p 8765:8765 \\\n  -e OUROBOROS_NETWORK_PASSWORD='choose-a-password' \\\n  ouroboros-web"
     assert _DOCKER_RUN.search(old) and _publications(old) == [("8765:8765", False)]  # the old README door is caught
+    prose = "| 7.14.0 | **fix:** doors print the recipe; unlike a bare `docker run`, it keeps memory |"
+    assert not _DOCKER_RUN.search(prose)  # a changelog row or a sentence that names the command is no command
+    # A printed password protects nothing, compose's own `-p lab2` names a project, a quoted mapping loses its quotes.
+    printed = ("OUROBOROS_NETWORK_PASSWORD='shared' docker compose -p lab2 -f packaging/docker/compose.yaml run "
+               "-e OUROBOROS_NETWORK_PASSWORD -p \"127.0.0.1:8765:8765\" -p 192.168.1.20:8765:8765 image")
+    assert _publications(printed) == [("127.0.0.1:8765:8765", False), ("192.168.1.20:8765:8765", False)]
     doors = {door: html.unescape((REPO / door).read_text(encoding="utf-8")) for door in _DOORS}
     for door, text in doors.items():
         assert not _DOCKER_RUN.search(text), door
-        assert all(value.startswith("127.0.0.1:") or own for value, own in _publications(text)), door
-    for door in ("README.md", "site/index.html", "Dockerfile"):  # where a newcomer starts
+        assert all(value.startswith("127.0.0.1:") or protected for value, protected in _publications(text)), door
+    for door in ("README.md", "site/index.html", "docs/index.html", "Dockerfile"):  # where a newcomer starts
         assert "docker compose -f packaging/docker/compose.yaml --profile image up" in doors[door], door
-    published = [value for value, _own in _publications(doors["docs/DEPLOYMENT.md"])]
+    published = [value for value, _protected in _publications(doors["docs/DEPLOYMENT.md"])]
     assert any(not value.startswith("127.0.0.1:") for value in published), "Exposure publishes further, guarded"
 
 

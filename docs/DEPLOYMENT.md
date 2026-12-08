@@ -227,9 +227,10 @@ often hundreds of MB; deleting them, or the whole folder, is safe at any time.
 Two images, one recipe file: [`packaging/docker/compose.yaml`](../packaging/docker/compose.yaml)
 is the executable recipe for both, built from the repository root. Run one
 profile per volume set; never point two containers at one data volume. Without the
-Compose plugin, install it, or carry the `image` service over to the plain `docker`
-CLI by hand: its init, restart policy, loopback port, launch intent, data, work,
-Files and `HOME` variables, and its three named volumes.
+Compose plugin, install it, or carry the `image` service's keys over to the plain
+`docker` CLI by hand, naming its volumes as Compose does (`ouroboros_image-data`,
+`ouroboros_image-work`, `ouroboros_image-home`) so that a later switch to Compose reads
+the same data.
 
 | | Immutable image (`ouroboros-web`) | Managed body (`ouroboros-managed`) |
 |---|---|---|
@@ -257,17 +258,18 @@ a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
 `127.0.0.1`; set the password before publishing further, or keep the port
 unpublished. Packaging adds no stronger boundary of its own. To publish on another
-address, pass a password of your own: the shell refuses this command while the
-variable is unset or empty, and without `--service-ports` only its own `-p` applies.
+address, pass a password of your own and replace `192.168.1.20` with the server's own
+address: the shell refuses this command while the variable is unset or empty, and
+without `--service-ports` only its own `-p` applies.
 
 ```bash
 OUROBOROS_NETWORK_PASSWORD="${OUROBOROS_NETWORK_PASSWORD:?set your own password}" \
   docker compose -f packaging/docker/compose.yaml run --rm \
-  -e OUROBOROS_NETWORK_PASSWORD -p <host-address>:8765:8765 image
+  -e OUROBOROS_NETWORK_PASSWORD -p 192.168.1.20:8765:8765 image
 ```
 
 Or keep the loopback port and reach it from another machine through an SSH tunnel:
-`ssh -L 8765:127.0.0.1:8765 <host>`.
+`ssh -L 127.0.0.1:8765:127.0.0.1:8765 <host>`.
 
 **Managed body.** `docker build --target managed --build-context
 ouroboros-seed=<dir> .` takes a released seed, the `repo.bundle` and
@@ -471,7 +473,10 @@ docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
 `run` is a one-off session (no restart policy; memory stays in the recipe's volumes);
 for the background service, put the same mount and variable under `services.image` in
 a Compose override file passed as a second `-f`, with absolute paths (relative paths
-in an override resolve against the first file's directory).
+in an override resolve against the first file's directory). A Settings save during such
+a session keeps the certificate path, so a later start without the mount fails provider
+calls until Extra certificate bundle is cleared in Settings → Host computer → Advanced
+or the mount is back; a lasting service therefore takes the override file.
 
 On a desktop install the same key lives in Settings → Host computer → Advanced. It covers the
 provider calls (model requests, model catalogs, Provider Test, pricing and
