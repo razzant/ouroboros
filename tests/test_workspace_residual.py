@@ -336,13 +336,24 @@ def test_residual_safety_nested_repo_staged_index_detached_commit_and_fifo(tmp_p
     v_nested = wr.plain_copy_verdict(sw._record_at(h_nested.path, data), data, prepare=True)
     assert v_nested["remove"] is False and v_nested["residual_class"] == "nested_repository"
 
-    # FIFO stays held as capture_unproven.
+    # A FIFO has no bytes: a copy holding only one, or one inside an ignored folder, is released.
     if hasattr(os, "mkfifo"):
         h_fifo = sw.provision_worktree(repo_dir=repo, task_id="t-fifo", worktree_root=wtroot, data_dir=data)
         seed_result(data, "t-fifo", {"id": "t-fifo", "task_id": "t-fifo", "status": "completed"})
         os.mkfifo(Path(h_fifo.path) / "pipe.fifo")
         v_fifo = wr.plain_copy_verdict(sw._record_at(h_fifo.path, data), data, prepare=True)
-        assert v_fifo["remove"] is False
+        assert v_fifo["remove"] is True and v_fifo["reason"] == "no_unique_work"
+        h_ign = sw.provision_worktree(repo_dir=repo, task_id="t-fifo-ignored", worktree_root=wtroot, data_dir=data)
+        seed_result(data, "t-fifo-ignored", {"id": "t-fifo-ignored", "task_id": "t-fifo-ignored", "status": "completed"})
+        build = Path(h_ign.path) / "build"
+        build.mkdir()
+        (build / "out.o").write_bytes(b"object")
+        os.mkfifo(build / "pipe.fifo")
+        (Path(h_ign.path) / ".gitignore").write_text("build/\n", encoding="utf-8")
+        v_ign = wr.plain_copy_verdict(sw._record_at(h_ign.path, data), data, prepare=True)
+        assert v_ign["remove"] is True and v_ign["reason"] == "auto_captured_residual"
+        receipt = json.loads(tss.get_source_bytes(data, "t-fifo-ignored", v_ign["capture"]["receipt"]).decode("utf-8"))
+        assert {item["path"] for item in receipt["released_ignored"]} >= {"build/out.o"}
 
     # Staged version B + working tree restored to A preserves staged.patch independently.
     h_staged = sw.provision_worktree(repo_dir=repo, task_id="t-staged", worktree_root=wtroot, data_dir=data)
@@ -400,6 +411,56 @@ def test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_igno
     receipt = next(json.loads(tss.get_source_bytes(data, "t-body", s["path"]).decode("utf-8"))
                    for s in sources if s["path"].endswith("/residual_receipt.json"))
     assert receipt["released_ignored"] == [{"path": "private-notes.txt", "size": len(b"ignored notes\n")}]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is a POSIX special file")
+def test_body_candidate_captures_an_excluded_file_beside_a_named_pipe_and_goes(tmp_path):
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    data.mkdir()
+    cand = tmp_path / "body_cand"
+    _git(repo, "worktree", "add", "-b", "cand-fifo", str(cand))
+    (cand / "scratch.tmp").write_bytes(b"excluded but not ignored\n")
+    os.mkfifo(cand / "pipe.fifo")
+    seed_result(data, "t-body-fifo", {"id": "t-body-fifo", "task_id": "t-body-fifo", "status": "completed"})
+    row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body-fifo", "branch": "cand-fifo", "candidate_id": "c-fifo"}
+    verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
+    assert verdict["remove"] is True and verdict["reason"] == "no_unique_work"
+    blobs = {tss.get_source_bytes(data, "t-body-fifo", s["path"])
+             for s in tss.list_sources(data, "t-body-fifo", category="workspace_residual") if "/blobs/" in s["path"]}
+    assert b"excluded but not ignored\n" in blobs
+
+
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX directory modes; root lists every directory")
+def test_a_directory_git_cannot_list_holds_the_copy_until_it_can_be_captured(tmp_path):
+    """Git lists past a folder it cannot open with exit 0 and a warning: the copy stays until the folder can be read."""
+    data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    data.mkdir()
+    handle = sw.provision_worktree(repo_dir=repo, task_id="t-inbox", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-inbox", {"id": "t-inbox", "task_id": "t-inbox", "status": "completed"})
+    path = Path(handle.path)
+    (path / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+    inbox = path / "outputs" / "inbox"
+    inbox.mkdir(parents=True)
+    (path / "outputs" / "index.tmp").write_bytes(b"generated")
+    (inbox / "report.txt").write_bytes(b"the only report\n")
+    inbox.chmod(0o300)
+    try:
+        row = sw._record_at(handle.path, data)
+        assert wr.plain_copy_verdict(row, data, prepare=False)["remove"] is False
+        held = wr.plain_copy_verdict(row, data, prepare=True)
+        assert held["remove"] is False and held["residual_class"] == "capture_unproven"
+        assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 0
+    finally:
+        inbox.chmod(0o700)
+    assert (inbox / "report.txt").read_bytes() == b"the only report\n"
+    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 1
+    assert not path.exists()
+    blobs = {tss.get_source_bytes(data, "t-inbox", s["path"])
+             for s in tss.list_sources(data, "t-inbox", category="workspace_residual") if "/blobs/" in s["path"]}
+    assert b"the only report\n" in blobs
 
 
 def test_large_stream_capture_bounded_memory_and_prepare_false_no_writes(tmp_path):

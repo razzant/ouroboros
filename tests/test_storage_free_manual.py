@@ -106,17 +106,23 @@ def test_availability_says_how_each_listed_object_can_go(copies):  # noqa: F811
     assert {Path(row["path"]).name: row["reason"] for row in _page(owner, copies, "excluded")["items"]}["kept"] == "owner_keep"
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is the held special file")
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="a POSIX mode-000 file is unreadable only to a non-root user")
 def test_a_path_a_verified_file_result_holds_is_no_loss(copies):  # noqa: F811
     handle = _copy(copies)
     path = Path(handle.path)
     (path / "blob.bin").write_bytes(bytes(range(256)) * 8)
     _capture(copies, handle)
     (path / "scratch.txt").write_bytes(b"x")
-    os.mkfifo(path / "pipe")  # a special file among the paths to capture holds the copy
-    [row] = _page(_ready(copies), copies)["items"]
+    locked = path / "locked.bin"
+    locked.write_bytes(b"xy")
+    locked.chmod(0)  # a file the capture cannot read among the paths to capture holds the copy
+    try:
+        [row] = _page(_ready(copies), copies)["items"]
+    finally:
+        locked.chmod(0o600)
     assert row["reason"] == "capture_unproven"
-    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["scratch.txt"]
+    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["locked.bin", "scratch.txt"]
 
 
 @pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,

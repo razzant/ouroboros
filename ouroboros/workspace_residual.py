@@ -46,49 +46,6 @@ def _stat_of(path: pathlib.Path) -> Optional[List[int]]:
     return [seen.st_mode, seen.st_size, seen.st_dev, seen.st_ino, seen.st_mtime_ns, seen.st_ctime_ns]
 
 
-def _find_special_file(workspace_root: pathlib.Path, work: Mapping[str, Any]) -> Optional[str]:
-    """Return the relative path of a FIFO/socket/device or unreadable entry outside Git-ignored content.
-
-    Git-ignored files, and directories that hold only Git-ignored files, go with the folder, so the walk skips them;
-    an entry Git could not list (an unreadable directory, a special file) elsewhere is reported.
-    """
-    root = pathlib.Path(workspace_root)
-    ignored = {str(rel).rstrip("/") for rel in work.get("ignored") or ()}
-
-    def parents(paths: Any) -> set:
-        return {parent.as_posix() for rel in paths for parent in pathlib.PurePosixPath(str(rel)).parents if parent.as_posix() != "."}
-
-    captured = parents([*(work.get("tracked") or ()), *(work.get("untracked") or ())])
-    released = ignored | (parents(ignored) - captured)
-
-    def walk(cur: pathlib.Path) -> Optional[str]:
-        try:
-            with os.scandir(cur) as listing:
-                for entry in listing:
-                    if entry.name == ".git":
-                        continue
-                    ep = pathlib.Path(entry.path)
-                    rel = ep.relative_to(root).as_posix()
-                    if rel in released:
-                        continue
-                    try:
-                        st = ep.lstat()
-                    except OSError:
-                        return rel
-                    if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        if nested := walk(ep):
-                            return nested
-                        continue
-                    return rel
-        except OSError:
-            return "." if cur == root else cur.relative_to(root).as_posix()
-        return None
-
-    return walk(root)
-
-
 def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> bool:
     """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry): held, never released."""
     return os.path.lexists(pathlib.Path(workspace_root) / str(rel_path).rstrip("/") / ".git")
@@ -357,8 +314,6 @@ def capture_workspace_to_container(
     has_exp_override = "_expected_untracked" in work and set(exp_untracked or ()) != set(work.get("untracked") or ())
     before_work_fp = _work_fingerprint(path, work, git=git, index_bytes=before_idx) if has_exp_override else before_all_fp
     all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []))
-    if special := _find_special_file(path, work):
-        raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {special}")
     if held_gitlinks := work.get("held_gitlinks"):
         raise ResidualCaptureRefused("nested_repository", f"changed or populated gitlink cannot be captured: {held_gitlinks[0]}")
     staged_files: List[Tuple[str, pathlib.Path, str]] = []
@@ -472,8 +427,6 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         unique_paths = [*work["tracked"], *work["untracked"]]
         if capture_failed and (unique_paths or has_commits):
             return keep  # the task's own capture failed: its non-ignored work or commits wait for the owner's discard
-        if _find_special_file(path, work):
-            return {**keep, "residual_class": CAPTURE_UNPROVEN}
         if work.get("held_gitlinks"):
             return {**keep, "residual_class": "nested_repository"}
         if not unique_paths and not ignored and not has_commits and not kb:
