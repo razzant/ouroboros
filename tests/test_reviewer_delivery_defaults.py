@@ -653,6 +653,9 @@ def test_an_install_whose_saved_3_reads_as_not_set_hears_it_once(notice_world, m
     texts = [text for _chat, text, kw in notice_world.sent if kw["system_type"] == "model_cap_notice"]
     assert len(texts) == (1 if owed else 0) and ("model_cap_notified" in notice_world.state) is owed
     assert not owed or ("reads as not set" in texts[0] and "If 3 was your choice" in texts[0])
+    # Not set is one request at a time on every local engine, the person's own stated server too (review r6, М3).
+    assert not owed or ("the built-in local model and your own server, once it has said it is a local engine, take "
+                        "one request at a time") in texts[0]
 
 
 @pytest.mark.parametrize("document, view, owed", [
