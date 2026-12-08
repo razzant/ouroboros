@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import local_model, local_role_order, send_clock as sc, usage_accounting as ua
+from ouroboros import local_model, local_request_pages, local_role_order, send_clock as sc, usage_accounting as ua
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
 from ouroboros.llm import LLMClient
@@ -392,8 +392,9 @@ def test_only_a_refusal_before_generation_of_the_refused_shape_earns_one_more_se
     posts = _strict_v1(install_http, monkeypatch, (lambda n: answer) if answer else refusals[case],
                        base_url="https://compat.invalid/v1" if case == "public address" else V1)
     with pytest.raises(openai.APIStatusError) as refused:
-        if case == "no such shape":
-            with sc.MainSendClock(None).bound():
+        if case == "no such shape":  # no clock and no pages (``local_request_pages``): the one notice is one user turn
+            with sc.MainSendClock(None).bound(), monkeypatch.context() as one:
+                one.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
                 LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS,
                                  reasoning_effort="high", max_tokens=64, no_proxy=True)
         else:
@@ -2167,7 +2168,8 @@ def test_a_rebuilt_route_keeps_a_dated_fact_until_its_ordinary_request_is_taken(
     assert local_role_order.route_notes(route) == notes
     assert local_role_order.route_notes({**route, "model": "openai-compatible::another"}) == []
     posts = _strict_v1(install_http, monkeypatch, lambda n: None)  # the person served a template that takes it
-    with sc.MainSendClock(None).bound():
+    with sc.MainSendClock(None).bound(), monkeypatch.context() as one:  # no clock, no pages: one user turn
+        one.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
         LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
                          max_tokens=64, no_proxy=True)
     assert len(posts) == 1 and local_role_order.route_notes(route) == notes  # one user turn: no proof either way

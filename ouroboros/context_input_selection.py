@@ -154,6 +154,8 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
         from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
 
+        if "pieces" in (notice or {}):
+            return paged_matches(composed, rows)
         if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
             return False
         system, opened = rows[:2]
@@ -167,6 +169,27 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         return (same and system.get("role") == "system" and opened.get("role") == "user"
                 and texts[0].find("\n" + notice["end"], bounds[0] - 1) == bounds[1]  # a reader's end is the host's
                 and (after == "" if notice.get("part") == "alone" else after.startswith("\n\n")))
+
+    def paged_matches(composed, rows):
+        """Whether the sealed rows open with the paged projection of the composed message (``local_request_pages``)
+        its insertion fact ``notice`` names: the same system row, each page's message as the fact places it, and the
+        turn's message opening with the same notice under the same end line before the person's words."""
+        from ouroboros.llm_messages import project_local_system_prefix
+
+        last = notice.get("message")
+        if type(last) is not int or len(rows) <= last or not all(isinstance(row, dict) for row in rows[:last + 1]):
+            return False
+        sent, moved, placed = project_local_system_prefix([composed, {"role": "user", "content": ""}],
+                                                          end=notice["end"], layered=True)
+        if not moved or not placed or placed.get("pieces") != notice["pieces"] or len(sent) != last + 1:
+            return False
+        content, kept = rows[0].get("content"), sent[0]["content"]
+        same = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
+        texts = [block_texts(row.get("content"))[:1] for row in rows[1:last + 1]]
+        return (same and rows[0].get("role") == "system" and all(len(text) == 1 for text in texts)
+                and all(row.get("role") == "user" for row in rows[1:last + 1])
+                and [text[0] for text in texts[:-1]] == [row["content"] for row in sent[1:last]]
+                and texts[-1][0].startswith(sent[last]["content"]))
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)

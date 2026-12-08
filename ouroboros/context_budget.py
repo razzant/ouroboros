@@ -39,6 +39,7 @@ REPLY_CITATION_KIND = "reply_citation"  # Context immediately before the owner w
 PROGRAM_HISTORY_KIND = "program_history"  # Selected conversation memory, not an independently foldable turn.
 # The host's facts beside my human's words reaching running work (``return_facts``): one line of that run, never a word.
 RETURN_FACTS_KIND = "return_facts"
+QUOTE_HANDLES_KIND = "owner_quote_handles"  # the turn's held quote handles (``loop_round_limits``): host state
 
 # A host-produced state row (round facts, clock, roster) is bound to its visible text at
 # production. Only a row whose text still matches is retirable host state; a row written

@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import held_note_relay, task_pacing
 from ouroboros.context import build_incoming_user_content
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WHOLE_CATEGORY
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QUOTE_HANDLES_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
@@ -482,8 +482,8 @@ def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> 
             getattr(owner_ctx, "task_metadata", None) or {}).get("delegation_role") != "subagent":
         handles = list(owner_ctx._held_owner_messages)  # a helper has no verb that takes a handle: no list for it
         if handles != getattr(owner_ctx, "_quote_handles_shown", None):
-            _loop()._append_or_merge_user_message(messages,
-                "[Host fact: owner_quote_handles held by this turn]\n" + json.dumps(handles), slot=owner_ctx)
+            _loop()._append_or_merge_user_message(messages, "[Host fact: owner_quote_handles held by this turn]\n"
+                                                  + json.dumps(handles), slot=owner_ctx, bound=QUOTE_HANDLES_KIND)
             owner_ctx._quote_handles_shown = handles
 
 

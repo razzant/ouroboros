@@ -40,6 +40,7 @@ from ouroboros.llm_attempt import (
     _execute_candidate,
     _finalized_physical_candidate,
     is_size_refusal,
+    pages_fit,
 )
 from ouroboros.usage_accounting import UsageAccountingError
 from ouroboros.transport_custody import outcome_unknown_on_chain
@@ -277,7 +278,7 @@ class _LocalLaneMixin:
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],
         max_tokens: int, tool_choice: str, timeout: Optional[float] = None,
         processing_preference: Optional[str] = None,
-        base_url: Optional[str] = None, alternating: Optional[bool] = None,
+        base_url: Optional[str] = None, alternating: Optional[bool] = None, paged: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Prepare the complete local payload for sizing and actual dispatch.
 
@@ -285,20 +286,15 @@ class _LocalLaneMixin:
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server.
         ``alternating``: the folded copy whose turns a strict template accepts
-        (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``)."""
-        messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
-        clean_messages = normalize_replayed_tool_call_arguments(
-            self._strip_openrouter_roundtrip_metadata(
-                self._copy_messages_with_cache_policy(
-                    messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
-                )
-            )
-        )
-        # Our llama.cpp lane is launched without a vision handler: keep base64 out
-        # of the text prompt and name the lane, never the model.
-        clean_messages = self._replace_image_blocks_with_placeholder(clean_messages, "local llama.cpp")
+        (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``).
+        ``paged``: a send's (or its lookahead's) paged form (``local_request_pages``) where the send may take it
+        (``pages_allowed``) and the admission's own check passes it (``pages_fit``); its sender names the last
+        message to the server (``TURN_START_FIELD``), whose start the model's next turn shares
+        (``local_model_checkpoints``). Every count and fit prices the one notice."""
         from ouroboros.local_model import get_manager
-        from ouroboros.local_model_server import LOCAL_WIRE_MODEL
+        from ouroboros.local_model_server import LOCAL_WIRE_MODEL, TURN_START_FIELD
+        from ouroboros.local_request_pages import pages_allowed
+        from ouroboros.model_slots import resolve_processing_preference
 
         manager = get_manager()
         expected_port = _endpoint_port(base_url)
@@ -309,29 +305,6 @@ class _LocalLaneMixin:
         else:
             evidence = manager.serving_context_evidence() or {}
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
-        for index, msg in enumerate(clean_messages):
-            content = msg.get("content")
-            if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
-                strip_empty_sdk_fields(msg)
-                if content is None:
-                    msg["content"] = ""
-            if isinstance(content, list):
-                texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-                if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
-                        and len(texts[0]) == notice["chars"] + 2):
-                    texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
-                msg["content"] = "\n\n".join(texts)
-        clean_tools = None
-        if tools:
-            clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools]
-        kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
-        if clean_tools:
-            kwargs["tools"] = clean_tools
-            kwargs["tool_choice"] = tool_choice
-        if timeout and timeout > 0:
-            kwargs["timeout"] = float(timeout)
-
-        from ouroboros.model_slots import resolve_processing_preference
         preference = resolve_processing_preference(override=processing_preference)
         target = {"provider": "local", "resolved_model": LOCAL_WIRE_MODEL, "usage_model": LOCAL_WIRE_MODEL,
                   "processing_preference": preference, "context_window_tokens": evidence.get("context_window"),
@@ -339,8 +312,46 @@ class _LocalLaneMixin:
                   "window_instance_id": str(evidence.get("process_id") or "")}
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
+        strict = alternating_route(target, "local") if alternating is None else alternating
+        clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools] if tools else None
+
+        def projected(layered: bool):
+            projected, moved, notice = project_local_system_prefix(
+                self._normalize_system_message_placement(messages), layered=layered)  # before the count
+            clean = normalize_replayed_tool_call_arguments(self._strip_openrouter_roundtrip_metadata(
+                self._copy_messages_with_cache_policy(
+                    projected, allow_message_cache_control=False, flatten_tool_content_blocks=True)))
+            # Our llama.cpp lane is launched without a vision handler: keep base64 out
+            # of the text prompt and name the lane, never the model.
+            clean = self._replace_image_blocks_with_placeholder(clean, "local llama.cpp")
+            for index, msg in enumerate(clean):
+                content = msg.get("content")
+                if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
+                    strip_empty_sdk_fields(msg)
+                    if content is None:
+                        msg["content"] = ""
+                if isinstance(content, list):
+                    texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                    if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
+                            and len(texts[0]) == notice["chars"] + 2):
+                        texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
+                    msg["content"] = "\n\n".join(texts)
+            return clean, moved, notice
+
+        clean_messages, moved, notice = projected(paged and pages_allowed(strict))
+        if "pieces" in (notice or {}) and not pages_fit(
+                target, {"messages": clean_messages, "tools": clean_tools or [], "max_tokens": local_max}):
+            clean_messages, moved, notice = projected(False)
+        kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
+        if clean_tools:
+            kwargs["tools"] = clean_tools
+            kwargs["tool_choice"] = tool_choice
+        if timeout and timeout > 0:
+            kwargs["timeout"] = float(timeout)
+        if "pieces" in (notice or {}):
+            kwargs.setdefault("extra_body", {})[TURN_START_FIELD] = notice["message"]
         layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
-        if alternating_route(target, "local") if alternating is None else alternating:
+        if strict:
             kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
         if layout:
             target["wire_layout"] = layout
@@ -389,7 +400,8 @@ class _LocalLaneMixin:
         return _finalized_physical_candidate(target, payload, "chat.completions")
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                                  *, queued=False, base_url=None, held=False, alternating=None, model_role=""):
+                                  *, queued=False, base_url=None, held=False, alternating=None, model_role="",
+                                  paged=False):
         """The measured, sealed request shared by the built-in sender and its budget lookahead.
 
         ``queued`` is the sender's own preparation: its count is a request to the built-in server that waits on
@@ -402,8 +414,9 @@ class _LocalLaneMixin:
         no send names its copy (False: the ordinary one an estimate prices) and gets that copy's count alone, the
         record neither read nor written. The template switch is counted and sent alike (``carry_template_effort``;
         ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of Main's own
-        work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise."""
-        from ouroboros.send_clock import alternating_layout, stamp_clock_note
+        work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise. ``paged``: the send and
+        its lookahead take the paged form where it goes (``_build_local_candidate``); a count prices the one notice."""
+        from ouroboros.send_clock import alternating_layout, joined_tail_layout, stamp_clock_note
 
         if base_url is None and not queued:
             # The lookahead owns no SDK client: snapshot the built-in route URL from one port read, so the
@@ -413,10 +426,10 @@ class _LocalLaneMixin:
 
             base_url = built_in_route(local_dispatch_port())["base_url"]
 
-        def prepared(alternating=None):
+        def prepared(alternating=None, paged=paged):
             target, payload = self._build_local_candidate(messages, tools, max_tokens, tool_choice,
                                                           processing_preference=processing_preference,
-                                                          base_url=base_url, alternating=alternating)
+                                                          base_url=base_url, alternating=alternating, paged=paged)
             target["requested_reasoning_effort"] = reasoning_effort
             carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
             return target, payload
@@ -424,12 +437,22 @@ class _LocalLaneMixin:
         def counted_by(counted):
             return counted.get("local_count_process_id") or counted.get("window_instance_id")
 
+        def stamped(target, payload):  # the line where this copy's form puts it (``send_clock.stamp_clock_note``)
+            return stamp_clock_note(payload, alternating=alternating_layout(target), joined=joined_tail_layout(target),
+                                    fresh_source=True)
+
         target, payload = prepared(alternating)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with nullcontext(True) if held else measurement_slot(target, wait=queued) as admitted:
-            candidate = self._finalize_local_candidate(
-                target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True),
-                measure=admitted)
+            try:
+                candidate = self._finalize_local_candidate(target, stamped(target, payload), measure=admitted)
+            except LocalContextTooLargeError:
+                if "pieces" not in ((target.get("wire_layout") or {}).get("notice") or {}):
+                    raise
+                # The exact count left the paged copy's frames no room above the reply's floor: the one notice,
+                # counted again, before any memory is changed (``local_request_pages``).
+                target, payload = prepared(alternating, paged=False)
+                candidate = self._finalize_local_candidate(target, stamped(target, payload), measure=admitted)
             if alternating is not None:  # the copy its caller named, counted alone: no other copy, no record
                 return target, candidate
             # A formatter that refused the counted copy, whose turns a strict template refuses side by side: the
@@ -443,8 +466,7 @@ class _LocalLaneMixin:
                     # Another process answered the second count: both counts and the record bind to one
                     # instance, so its own ordinary copy is counted before the choice.
                     target, payload = prepared(alternating=False)
-                    candidate = self._finalize_local_candidate(
-                        target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True))
+                    candidate = self._finalize_local_candidate(target, stamped(target, payload))
                     if counted_by(strict_target) != counted_by(target) or not str(
                             target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed"):
                         return target, candidate
@@ -473,7 +495,7 @@ class _LocalLaneMixin:
         client_base_url = getattr(client, "base_url", None)
         local_target, candidate = self._prepared_local_candidate(
             messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-            queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role)
+            queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role, paged=True)
         # The SDK timeout is transport-only and is narrowed again after the slot wait.
         transport_timeout = float(timeout) if timeout and timeout > 0 else getattr(client, "timeout", None)
         clean_tools = candidate.get("tools")

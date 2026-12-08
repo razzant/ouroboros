@@ -574,22 +574,24 @@ def _prepare_durable_candidate(
     )
 
 
-def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: bool = False) -> Dict[str, Any]:
+def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: bool = False,
+                       joined: bool = False) -> Dict[str, Any]:
     """Refresh a NEW physical candidate without losing its canonical recovery source.
 
     Recognition precedes stamping: a projected custom-tool payload is not the
     source from which its effort/dialect actions were derived. Stamp the bound
     physical body and source with the same line. Same invocation rejoins never
-    enter this preparation seam. ``alternating``: the line's place in the copy a
-    strict template accepts (``send_clock.stamp_clock_note``).
+    enter this preparation seam. ``alternating``, ``joined``: the line's place in the copy a
+    strict template accepts or at the end of a paged form's last message (``send_clock.stamp_clock_note``).
     """
     from ouroboros.send_clock import stamp_clock_note
 
     registered = _registered(physical_candidate_sha256(payload))
     if registered is None:
-        return stamp_clock_note(payload, blocks=api_surface == "messages", alternating=alternating)
+        return stamp_clock_note(payload, blocks=api_surface == "messages", alternating=alternating, joined=joined)
     refreshed, source = rebind_clock_candidate(registered.candidate, target=registered.target,
-                                               source_payload=registered.source_payload, alternating=alternating)
+                                               source_payload=registered.source_payload, alternating=alternating,
+                                               joined=joined)
     if refreshed is registered.candidate:
         return payload  # no Main policy, or the clock sample is byte-identical
     register_wire_candidate(refreshed, source_payload=source, target=registered.target)
