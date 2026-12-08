@@ -295,9 +295,18 @@ def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_pa
     return str(res["sha256"]), int(res["size"])
 
 
+def _ignored_size(entry: pathlib.Path) -> int:
+    """One ``lstat``: a regular file's size or a link's own, 0 for anything else or an entry that cannot be read."""
+    try:
+        seen = entry.lstat()
+    except OSError:
+        return 0
+    return seen.st_size if stat.S_ISREG(seen.st_mode) or stat.S_ISLNK(seen.st_mode) else 0
+
+
 def _ignored_receipt_bytes(path: pathlib.Path, ignored: List[str]) -> bytes:
     receipt = {"schema": 1, "policy": "git_ignored_released", "path": str(path),
-               "released_ignored": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in ignored]}
+               "released_ignored": [{"path": rel, "size": _ignored_size(path / rel)} for rel in ignored]}
     return (utils.json_dumps_utf8(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 

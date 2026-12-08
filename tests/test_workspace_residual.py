@@ -279,6 +279,10 @@ def test_finished_copy_captures_its_work_releases_every_ignored_entry_listed_and
     # 1. Past retention and proven over: the tracked change and the new file are captured byte-exact, the copy goes
     # with every Git-ignored entry, and its receipt names each one with its size; the preview writes zero bytes.
     h1, p1, ignored = _ignored_copy(data, repo, wtroot, "t-ignored")
+    expected_sizes = {rel: len(raw) for rel, raw in ignored.items()}
+    if os.name != "nt":  # an ignored link to a folder: the receipt records the link's own size
+        os.symlink("lib", p1 / ".venv" / "current")
+        expected_sizes[".venv/current"] = len("lib")
     verdict_preview = wr.plain_copy_verdict(sw._record_at(h1.path, data), data, prepare=False)
     assert verdict_preview["remove"] is True and verdict_preview["reason"] == "auto_capture_ready"
     assert not tss.container_path_for_task(data, "t-ignored").exists()
@@ -287,7 +291,7 @@ def test_finished_copy_captures_its_work_releases_every_ignored_entry_listed_and
     sources = tss.list_sources(data, "t-ignored", category="workspace_residual")
     receipt = next(json.loads(tss.get_source_bytes(data, "t-ignored", s["path"]).decode("utf-8"))
                    for s in sources if s["path"].endswith("/residual_receipt.json"))
-    assert {item["path"]: item["size"] for item in receipt["released_ignored"]} == {rel: len(raw) for rel, raw in ignored.items()}
+    assert {item["path"]: item["size"] for item in receipt["released_ignored"]} == expected_sizes
     blobs = {tss.get_source_bytes(data, "t-ignored", s["path"]) for s in sources if "/blobs/" in s["path"]}
     assert {b"changed tracked\n", b"new work\n"} <= blobs
 
