@@ -223,6 +223,11 @@ def finalization_child_scope():
         _FINALIZATION_CHILDREN.reset(token)
 
 
+def finalization_pass_active() -> bool:
+    """Inside a synchronous finalization pass, where no model wait may begin (``finalization_child_scope``)."""
+    return _FINALIZATION_CHILDREN.get() is not None
+
+
 def cached_finalization_children(function):
     @functools.wraps(function)
     def children(drive_root, **kwargs):

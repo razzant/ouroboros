@@ -266,6 +266,12 @@ def patch_handoff(root: Any, task_id: str, kind: str, op_id: str,
         return None if updated is DELETE_ROW else updated
 
 
+def handoff_row(root: Any, task_id: str, op_id: str) -> Optional[Any]:
+    """One operation row as recorded (``patch_handoff``), None when absent; a read transaction, no body decoded."""
+    with open_store(root, write=False) as txn:
+        return txn.handoff(str(task_id), str(op_id))
+
+
 def put_handoffs(root: Any, task_id: str, kind: str, rows: Dict[str, Any], *, only_absent: bool = False) -> None:
     """Upsert several operation rows of one projection in one transaction (``LookupError`` as above).
     ``only_absent`` keeps a row already recorded, decided inside the same write."""
