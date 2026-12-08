@@ -174,6 +174,17 @@ def test_cloudru_requires_explicit_fx_rate(monkeypatch):
     request.assert_not_called()
 
 
+def test_a_relocated_builtin_cloudru_base_fills_no_public_catalog(monkeypatch):
+    """#5062: the one ``cloudru`` catalog every connection reads is the public endpoint's; a built-in connection moved
+    to another base prices only by what it reports, so it never fills that catalog (no request at all)."""
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "secret")
+    monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", "https://private.invalid/v1")
+    with patch("requests.get") as request:
+        assert fetch_cloudru_pricing(timeout_sec=5.0) == {}
+    request.assert_not_called()
+
+
 def test_cloudru_catalog_uses_exact_model_and_explicit_fx(monkeypatch):
     monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "secret")
     monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
