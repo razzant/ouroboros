@@ -7,7 +7,6 @@ import { loadVersion } from './modules/utils.js';
 import { bindScrollFade, replaceScrollFade } from './modules/scroll_fade.js';
 import { initChat, createChatInstance } from './modules/chat.js';
 import { bindChatSearchKeys } from './modules/chat_search.js';
-import { isFileDrag } from './modules/chat_activity.js';
 import { createStateSnapshotSequencer, heldProjectChatIds, readStateSnapshot } from './modules/state_snapshots.js';
 import { IDLE_SUMMARY, buildProjectActivityIndex, markWords, pictureOwner, reconcileProjectRooms } from './modules/project_activity.js';
 import { markView, paintStatusMark, syncMarkPhases } from './modules/status_mark.js';
@@ -1099,13 +1098,6 @@ projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim', 'proj
 // (launcher_window_chrome.py) would drag the window, and a second one zoom or minimize it.
 document.addEventListener('mousedown', (event) => {
     if (!navState.activeProjectId && projectPanel && !projectPanel.hidden) event.preventDefault();
-});
-// While a closed Project leaves, a file released where no room takes it (its scrim, or under a phone's card the Main
-// that waits for the exit) is refused, and the browser never opens it. Otherwise the browser keeps its own drop.
-for (const type of ['dragover', 'drop']) document.addEventListener(type, (event) => {
-    if (event.defaultPrevented || navState.activeProjectId || !projectPanel || projectPanel.hidden || !isFileDrag(event)) return;
-    event.preventDefault();
-    if (type === 'dragover' && event.dataTransfer) event.dataTransfer.dropEffect = 'none';
 });
 
 // The registry's list of every Project (Find a project, Show more: projects_nav.js): one that says it is complete

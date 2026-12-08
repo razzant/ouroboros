@@ -307,33 +307,35 @@ SCRIM_DROP = """(kind) => { const main = document.querySelector('#page-chat').ge
             armed: Boolean(r.querySelector('.drag-active')) }])) }; }"""
 
 
-@pytest.mark.parametrize("layout,phase,kind", [("desk-window", "leaving", "file"), ("desk-wide", "leaving", "file"),
-                                               ("phone", "leaving", "file"), ("desk-window", "leaving", "link"),
-                                               ("desk-window", "open", "file")])
-def test_a_file_dropped_on_the_scrim_while_a_project_leaves_is_refused(shell_ui, layout, phase, kind):
+@pytest.mark.parametrize("layout,kind", [("desk-window", "file"), ("desk-wide", "file"), ("phone", "file"),
+                                         ("desk-window", "link")])
+def test_a_file_dropped_while_a_project_leaves_never_reaches_it_or_the_browser(shell_ui, layout, kind):
     """The desk's scrim takes the pointer until the leaving Project is hidden, so a file released over the Main it still
-    covers reaches the scrim: the drop is cancelled (the browser never opens the file) and no room stages it or shows a
-    drop state. Only that: a link dropped there, and anything dropped on an open Project's scrim, keep the browser's
-    own drop, as before the exit held the scrim."""
+    covers reaches the scrim. The window's file drags have one owner (web/modules/window_file_drop.js): the drop is the
+    page's own (the browser never opens the file) and the leaving Project, inert, takes nothing. Over a desk's scrim
+    the file is Main's, as over an open Project's (Main beside a docked panel stays live); under a phone's card nobody
+    takes it while the covered Main waits for the exit. A link dropped there keeps the browser's own drop."""
     page, _transport, _sent, point, shape = _room(shell_ui, layout)
-    facts = {"engine": shell_ui["engine"], "layout": layout, "phase": phase, "kind": kind, **shape}
+    facts = {"engine": shell_ui["engine"], "layout": layout, "kind": kind, **shape}
     try:
-        if phase == "leaving":
-            page.evaluate(SLOW, EXIT_MS)
-            (page.touchscreen.tap if LAYOUTS[layout][2] else page.mouse.click)(*point)
-            page.wait_for_timeout(EXIT_MS / 3)
+        page.evaluate(SLOW, EXIT_MS)
+        (page.touchscreen.tap if LAYOUTS[layout][2] else page.mouse.click)(*point)
+        page.wait_for_timeout(EXIT_MS / 3)
         facts["drop"] = page.evaluate(SCRIM_DROP, kind)
     finally:
-        record(f"project-exit-scrim-drop-{layout}-{phase}-{kind}-{shell_ui['engine']}", facts)
+        record(f"project-exit-scrim-drop-{layout}-{kind}-{shell_ui['engine']}", facts)
         page.close()
     drop = facts["drop"]
     assert drop["panel"]["hidden"] is False, ("the case: the Project still shows", facts)
     if layout != "phone":  # a phone has no scrim: the card lets the point through to the Main that waits for the exit
         assert drop["reached"] == "project-panel-backdrop", ("the scrim takes the pointer over the Main it covers", facts)
-    refused = phase == "leaving" and kind == "file"
-    assert drop["cancelled"]["dragover"] == refused and drop["cancelled"]["drop"] == refused, (
-        "a leaving Project's scrim refuses a file, and only a file; an open one keeps the browser's drop", facts)
-    assert not any(each["staged"] or each["armed"] for each in drop["rooms"].values()), ("nobody stages it", facts)
+    page_own = kind == "file"
+    assert drop["cancelled"]["dragover"] == page_own and drop["cancelled"]["drop"] == page_own, (
+        "a file is the page's own drop, never the browser's; a link stays the browser's", facts)
+    taker = "page-chat" if page_own and layout != "phone" else None
+    assert {room: each["staged"] for room, each in drop["rooms"].items()} == {room: int(room == taker) for room in drop["rooms"]}, (
+        "the leaving Project takes nothing: a desk's Main takes the file, a phone's waits for the exit", facts)
+    assert not any(each["armed"] for each in drop["rooms"].values()), ("no field stays lit after the drop", facts)
 
 
 # What the page posted to the Mac window's title bar (tests/test_window_chrome_browser.py PORT).
