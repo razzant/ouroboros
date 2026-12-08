@@ -396,8 +396,9 @@ not hold the selected source is asked under its other repository root that does 
 body candidate is its author's `system_repo`, and the folder of a child started in it
 or inheriting it). Receipts keep the selector's words; a scheduled receiver is shown its
 own root and the exact address its own admission accepted (`read_as`, with `read_path`
-where that address is an alias of the stored source), in its first input, its work order
-and the retained `inputs.json`: its root names can stand over other bases.
+where that address is an alias of the stored source) and, where they differ, the
+selector's words beside it, in its first input, its work order and the retained
+`inputs.json`: its root names can stand over other bases.
 Both must admit read, copy and hash, including the receiver's project-journal scope
 and the retained focus-source catalogue's role restriction. `delegate_git_range` also checks fixed VCS
 scopes and introspection of exact historical entries. A receiver-relative protected

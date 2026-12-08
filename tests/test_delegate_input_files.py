@@ -457,7 +457,7 @@ def test_schedule_copies_the_selection_before_queueing_and_the_work_order_names_
     # A task drive is each task's own: the child is shown the parent's file by its exact path, which its own
     # task_drive (lineage included) resolves to the very file, not ``task_drive:brief.md`` in its own drive.
     assert row["read_as"] == "task_drive" and row["root"] == "task_drive"
-    assert "SELECTED INPUT FILES" in order and f"- task_drive:{row['source']}" in order
+    assert "SELECTED INPUT FILES" in order and f"- task_drive:{row['source']} (selected as task_drive:brief.md)" in order
     (drive / "brief.md").write_bytes(b"edited after queueing\n")
     assert pathlib.Path(row["local"]).read_bytes() == b"parent brief\n", "the queued copy is immutable"
 
@@ -2088,9 +2088,10 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
     assert pathlib.Path(named["local"]).read_bytes() == b"candidate\n" and named["root"] == "system_repo"
     # The child is told the place in its own words: its folder and the exact source, not ``system_repo:same.md``,
     # which in the child's world is the serving file; a selection both readers spell alike is shown exactly too.
-    assert named["read_as"] == "active_workspace" and selection_label(named) == f"active_workspace:{named['source']}"
+    assert named["read_as"] == "active_workspace"
+    assert selection_label(named) == f"active_workspace:{named['source']} (selected as system_repo:same.md)"
     assert pathlib.Path(named["source"]) == (candidate / "same.md").resolve()
-    assert selection_label(handed) == f"active_workspace:{handed['source']}"
+    assert selection_label(handed) == f"active_workspace:{handed['source']} (selected as active_workspace:same.md)"
     # A child none of whose roots holds the candidate is still refused before anything is retained: a parent working
     # in a project folder hands its children that folder, not its candidate.
     project = tmp_path / "project"
@@ -2132,7 +2133,9 @@ def test_the_child_reads_the_label_it_is_shown_as_the_very_source_it_received(tm
         [row] = schedule_selected_inputs(ctx, selection_entries([entry]), name, workspace_root=str(folder))
         assert pathlib.Path(row["local"]).read_text(encoding="utf-8") == expected + "\n", name
         assert row["read_as"] == own and row["root"] == entry.get("root", row["root"]), row
-        shown_root, shown_path = selection_label(row).split(":", 1)
+        shown, _, selected = selection_label(row).partition(" (selected as ")
+        assert selected == f"{row['root']}:{row['path']})", (name, row)  # and the parent's words, for what it named
+        shown_root, shown_path = shown.split(":", 1)
         reached = selected_read_binding(child, {"root": shown_root, "path": shown_path}).target_path
         assert reached == pathlib.Path(row["source"]) and pathlib.Path(shown_path).is_absolute(), (name, row)
         [manifest] = [item for item in json.loads((_retained_home(ctx) / f"scheduled-{name}" / "inputs.json").read_text(

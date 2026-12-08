@@ -760,12 +760,17 @@ def _write_manifest(root: pathlib.Path, lineage: List[Dict[str, Any]], receipt: 
 
 def selection_label(row):
     """A selection as its receiver reads it: a scheduled child's own root and the exact address its own admission
-    accepted (the source, unless that address was an alias of it); a direct start's or an older record's own words."""
+    accepted (the source, unless that address was an alias of it), with the parent's words beside it where they differ
+    (what the parent called it: a link's name, its own root name, a relative path); a direct start's or an older
+    record's own words."""
     if spec := row.get("git_range"):
         return (f"{row.get('read_as') or row['root']}:{row['source']} {spec['base']}..{spec['head']} "
                 f"{json.dumps(spec['path'])} -> {row['path']}")
-    return (f"{row['read_as']}:{row.get('read_path') or row['source']}" if row.get("read_as")
-            else f"{row['root']}:{row['path']}")
+    selected = f"{row['root']}:{row['path']}"
+    if not row.get("read_as"):
+        return selected
+    shown = f"{row['read_as']}:{row.get('read_path') or row['source']}"
+    return shown if shown == selected else f"{shown} (selected as {selected})"
 
 
 def _selection_rows(rows: List[Dict[str, Any]], scope: Optional[pathlib.Path] = None) -> str:
