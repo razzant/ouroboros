@@ -135,21 +135,22 @@ def test_a_parent_sleeps_cold_beside_running_and_queued_children_and_they_start(
     assert [task["id"] for task in sent] == ["kid-queued"], "the queued child starts while its parent sleeps"
     assert {"kid-queued", "kid-run"} <= set(workers.RUNNING)
     # Only what no live row of the tree carries still holds a cold sleep, and only the sleep that releases the
-    # tree's project lane: a top-level project sleeper's, held by an ENDED child's open handoff.
+    # tree's folder lane: a root's that holds one, held by an ENDED child's open handoff.
     _task(tmp_path, "other", project="other-room")
     _task(tmp_path, "other-kid", tree="other", status="failed", project="other-room",
           launch_handoffs={"op-1": {"tool": "x"}})
     other, _limit = _loop_ctx(tmp_path, "other")
     other.task_metadata = {"root_task_id": "other", "project_id": "other-room"}
+    other.workspace_root, other.workspace_mode = _folder(tmp_path), "external"  # the lane its cold sleep releases
     with pytest.raises(model_sleep.ColdSleepBlocked, match="member_custody other-kid"):
         model_sleep.request_sleep(other, model_sleep.selectors(other, wake_after_sec=60), model_sleep.MODE_COLD)
-    # A helper of that tree, or a root with no project, releases no lane: the sibling's leftover is the sibling's.
+    # A helper of that tree, or a root with no folder, releases no lane: the sibling's leftover is the sibling's.
     _task(tmp_path, "other-helper", tree="other", project="other-room")
     helper, _limit = _loop_ctx(tmp_path, "other-helper")
     helper.task_metadata = {"root_task_id": "other", "parent_task_id": "other", "project_id": "other-room"}
     assert model_sleep.request_sleep(helper, model_sleep.selectors(helper, wake_after_sec=60),
                                      model_sleep.MODE_COLD)["reason"] == "sleep_armed"
-    other.task_metadata = {"root_task_id": "other"}
+    other.workspace_root, other.workspace_mode = None, ""
     assert model_sleep.request_sleep(other, model_sleep.selectors(other, wake_after_sec=60),
                                      model_sleep.MODE_COLD)["reason"] == "sleep_armed"
 

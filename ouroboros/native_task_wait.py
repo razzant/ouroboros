@@ -150,9 +150,9 @@ def observe(ctx: Any, task_ids: Any) -> Tuple[Dict[str, Dict[str, Any]], Dict[st
 
 
 def lane_rows(ctx: Any, task_ids: Any) -> Dict[str, Dict[str, Any]]:
-    """The facts a project lane check reads of each selected id's effective row. A queued retry's or a
-    queue-only child's Project and tree can live only on its physical queue row; a store or queue that
-    cannot say keeps the sleep from arming, never a permissive absence."""
+    """The facts a folder lane check reads of each selected id's effective row: its status, who answers and its
+    tree. A queued retry's or a queue-only child's tree can live only on its physical queue row; a store that
+    cannot say keeps the sleep from arming, and so does a queue (``tree_folder_waits``), never a permissive absence."""
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
     from ouroboros.tools.control_task_results import _status_root
 
@@ -161,16 +161,11 @@ def lane_rows(ctx: Any, task_ids: Any) -> Dict[str, Dict[str, Any]]:
         raise contended
     facts: Dict[str, Dict[str, Any]] = {}
     for task_id, row in rows.items():
-        fact = {key: row.get(key) for key in ("status", "project_id", "root_task_id")}
+        fact = {key: row.get(key) for key in ("status", "root_task_id")}
         fact["task_id"] = str(row.get("task_id") or task_id)  # who answers: a retry successor for its original
-        if fact["status"] in {"requested", "scheduled"} and not (fact["project_id"] and fact["root_task_id"]):
-            status, queued = _queue_task_status(_load_queue_snapshot(_status_root(ctx)),
-                                                str(row.get("task_id") or task_id))
-            if status == "unknown" and not fact["project_id"]:
-                raise ValueError("the queue cannot be read to tell whether a selected task waits for this project "
-                                 "lane; wait in the slot or retry the sleep")
-            fact.update(project_id=fact["project_id"] or queued.get("project_id"),
-                        root_task_id=fact["root_task_id"] or queued.get("root_task_id"))
+        if fact["status"] in {"requested", "scheduled"} and not fact["root_task_id"]:  # unknown: its own tree
+            fact["root_task_id"] = _queue_task_status(_load_queue_snapshot(_status_root(ctx)), fact["task_id"])[1].get(
+                "root_task_id")
         facts[task_id] = fact
     return facts
 

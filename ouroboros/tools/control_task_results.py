@@ -1048,7 +1048,7 @@ def await_messages_entry() -> ToolEntry:
             "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
             "continuation and releases the process only after the body accepts custody of your bound external runs "
             "(its wake re-reads everything past the leading system items; local services need warm). Retained "
-            "external runs and live children keep your tree's project lane. A source already ready answers at once; "
+            "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
             "so does a named task, unseen by you, held by a stop or a lasting Project "
             "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
             "still applies. A settled task is not a successful one: read its result when you wake. mode=in_slot (and "

@@ -38,7 +38,7 @@ run (no capacity, a lease, money, an owner Pause or a Restart hold) stays
 recorded; readiness is never permission to bypass those.
 
 Warm sleep parks the SAME stack through the existing owner wait: a pooled
-worker lends its capacity and keeps its project lane; a direct turn keeps its
+worker lends its capacity and keeps its folder's lane; a direct turn keeps its
 actor. The sleep interval is not execution: it is folded into the one
 paused-interval carrier every finite-lifetime reader subtracts (live while
 parked), so overlapping exclusions count once and prior elapsed time is kept.
@@ -686,9 +686,9 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     Only exact bound ordinary external runs can be handed to the body. Local
     producers, services and unknown starts still keep the actor. A queued or running
     member of its tree never does: a sleep is this actor's wait, the member's own actor
-    watches its custody and the tree keeps its project lane (``project_lease.lane_holders``).
+    watches its custody and the tree keeps its folder's lane (``project_lease.lane_holders``).
     An ended member's open custody, which no queued row carries to that lane, still holds a
-    top-level project sleeper (the one whose cold sleep releases the lane), never a helper.
+    root that holds a folder's lane (the one whose cold sleep releases it), never a helper.
     Arming may propose a transfer; release needs its exact accepted pairs.
     ``gaps`` receives the damaged rows the tree census tied to no tree: named, never a blocker, and
     only once its custody and model-request links were read; until then such a row holds.
@@ -726,9 +726,9 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     blockers.extend({"kind": "service", "name": record.name} for record in records
                     if record.proc.poll() is None)
     # Only this actor's accepted external obligations transfer. An ended member's retained custody
-    # matters only to a top-level project sleeper: its cold sleep is the one that releases the tree's
-    # project lane, and no queued row of its tree carries that custody to the lane. A helper's (or a
-    # project-less root's) sleep releases no lane: a sibling's leftover run is that sibling's.
+    # matters only to a root that holds a folder's lane: its cold sleep is the one that releases it,
+    # and no queued row of its tree carries that custody to the lane. A helper's (or a folderless
+    # root's) sleep releases no lane: a sibling's leftover run is that sibling's.
     from ouroboros.owner_pause import (tree_member_results, tree_model_requests, current_tool_operation,
                                        _member_coordinates)
     from ouroboros.delegate_custody_current import tree_task_ids
@@ -736,8 +736,7 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
 
     root = _canonical_root(ctx)
     tree_id = _member_coordinates(ctx)[1]
-    lane = tree_id == str(ctx.task_id) and bool(str(getattr(ctx, "project_id", "") or (
-        getattr(ctx, "task_metadata", None) or {}).get("project_id") or ""))
+    lane = tree_id == str(ctx.task_id) and bool(_own_lane_folder(ctx))
     members, links_known = {str(ctx.task_id)}, True  # a row is unlinked only once every link source answered
     try:
         members.update(tree_task_ids(root, tree_id) if lane else ())  # the store answers or raises: unreadable holds
@@ -822,21 +821,29 @@ def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
     return rows, unread, ended
 
 
+def _own_lane_folder(ctx: Any) -> str:
+    """The folder whose lane this root's tree holds, as its own row records it (``project_lease.lane_folder``): its
+    recorded folder, or the serving checkout an explicit ``system_repo`` intent edits in place; ``""`` for none."""
+    from ouroboros.project_lease import lane_folder, note_serving_body
+
+    note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
+    return lane_folder({"workspace_root": str(getattr(ctx, "workspace_root", "") or ""),
+                        "workspace_mode": str(getattr(ctx, "workspace_mode", "") or ""),
+                        "metadata": getattr(ctx, "task_metadata", None) or {}})
+
+
 def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
     """What a cold sleep without accepted custody gives up with its process, said in its arming answer: a root's
-    recorded folder's turn (``project_lease.lane_folder``); a helper whose sleep names nothing and set no clock is
-    closed if its work ends while it sleeps (``supervisor.ended_work_helpers``), its saved words and files kept."""
+    folder's turn (``_own_lane_folder``); a helper whose sleep names nothing and set no clock is closed if its work
+    ends while it sleeps (``supervisor.ended_work_helpers``), its saved words and files kept."""
     from ouroboros.owner_pause import _member_coordinates
-    from ouroboros.project_lease import lane_folder
 
     if _member_coordinates(ctx)[1] != str(ctx.task_id):
         if chosen.get("wake_at") or any(chosen.get(key) for key in ("tasks", "senders", "runs", "services", "reviewer_slots")):
             return ""
         return (" If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
                 "name your parent's task or set a wake time to be woken instead.")
-    project_id = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
-    folder = lane_folder({"project_id": project_id, "workspace_root": getattr(ctx, "workspace_root", "") or "",
-                          "workspace_mode": getattr(ctx, "workspace_mode", "") or ""})
+    folder = _own_lane_folder(ctx)
     return (f" The turn in your folder {folder} goes with this process unless a helper of yours still runs: another "
             "work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
 
@@ -891,29 +898,25 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     if retains_lane:
         from ouroboros.task_results import load_task_result
 
-        project_id = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
         from ouroboros.owner_pause import _member_coordinates
         tree_id = _member_coordinates(ctx)[1]
         from ouroboros.native_task_wait import lane_rows, tree_folder_waits
 
         if isinstance(chosen.get("task_wait"), dict):  # who answers needs the lane: a queued retry too
-            selected_rows = lane_rows(ctx, chosen.get("tasks") or ()) if project_id else {}
+            selected_rows = lane_rows(ctx, chosen.get("tasks") or ())
         else:
             selected_rows = {selected: load_task_result(_canonical_root(ctx), selected, strict=True) or {}
                              for selected in named_tasks(chosen)}
         queued = {selected: str(row.get("task_id") or selected) for selected, row in selected_rows.items()
-                  if project_id and row.get("status") in {"requested", "scheduled"}
-                  and str(row.get("root_task_id") or selected) != tree_id}
-        # The tree also holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it:
-        # a root's own recorded folder, a helper's root's as the queue lists it.
-        own = (str(getattr(ctx, "workspace_root", "") or "") if getattr(ctx, "workspace_mode", "") == "external"
-               else "") if tree_id == str(ctx.task_id) else None
+                  if row.get("status") in {"requested", "scheduled"} and str(row.get("root_task_id") or selected) != tree_id}
+        # The tree holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it: a root's
+        # own, a helper's root's as the queue lists it.
+        own = _own_lane_folder(ctx) if tree_id == str(ctx.task_id) else None
         folder, waits = tree_folder_waits(ctx, tree_id, own, queued.values()) if queued else ("", {})
-        if any(selected_rows[selected].get("project_id") == project_id or folder and waits.get(answer) == folder
-               for selected, answer in queued.items()):
-            raise ValueError("this sleep retains the project lane (or its folder's) needed by the selected queued root, "
-                             "so it cannot start while you wait for it here: wait on another source or end this turn; a "
-                             "cold sleep releases the lane unless your bound external runs or live members keep it")
+        if folder and any(waits.get(answer) == folder for answer in queued.values()):
+            raise ValueError(f"this sleep keeps the lane of your folder {folder}, which the selected queued root waits "
+                             "for, so it cannot start while you wait for it here: wait on another source or end this "
+                             "turn; a cold sleep releases the lane unless your bound external runs or live members keep it")
     gaps: List[Dict[str, str]] = []
     if mode == MODE_COLD:
         blockers = cold_blockers(ctx, chosen=chosen, allow_transfer=True, gaps=gaps)

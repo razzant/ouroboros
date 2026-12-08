@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +36,7 @@ def _setup(tmp_path, monkeypatch, *, direct=False, access="workspace_write"):
     limit.messages = [{"role": "user", "content": "original intent"}]
     folder = tmp_path / "project-folder"  # the folder its runs write in: the lane its custody keeps
     folder.mkdir(exist_ok=True)
+    ctx.workspace_root, ctx.workspace_mode = str(folder), "external"  # as its row records it (#4538: the lane)
     task = {"id": "sleeper", "type": "task", "chat_id": 0, "root_task_id": "sleeper", "_attempt": 1,
             "project_id": "project", "workspace_root": str(folder), "workspace_mode": "external",
             "budget_drive_root": str(tmp_path), "_is_direct_chat": direct}
@@ -403,9 +405,13 @@ def test_retained_lane_dependency_blocks_cold_but_unencumbered_cold_survives(tmp
     from ouroboros import model_sleep, delegate_custody as custody
     from ouroboros.task_results import write_task_result
     env = _setup(tmp_path, monkeypatch)
+    folder = env.task["workspace_root"]  # the folder its retained custody keeps (#4538: a lane is a shared folder)
     write_task_result(tmp_path, "other-root", "scheduled", project_id="project", root_task_id="other-root")
+    other = {"id": "other-root", "root_task_id": "other-root", "workspace_root": folder, "workspace_mode": "external"}
+    (tmp_path / "state" / "queue_snapshot.json").write_text(json.dumps({"pending": [{"id": "other-root", "task": other}],
+                                                                       "running": []}))
     selected = model_sleep.selectors(env.ctx, tasks=["other-root"])
-    with pytest.raises(ValueError, match="retains the project lane"):
+    with pytest.raises(ValueError, match="keeps the lane of your folder"):
         model_sleep.request_sleep(env.ctx, selected, "cold")
     custody.emit(tmp_path, custody.SETTLED, {"run_id": "run-one", "task_id": "sleeper", "state": "succeeded"})
     assert model_sleep.request_sleep(env.ctx, selected, "cold")["reason"] == "sleep_armed"

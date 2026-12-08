@@ -528,7 +528,7 @@ def test_a_send_before_the_cold_park_retires_the_unentered_sleep_and_answers(tmp
     _child(tmp_path, "kid-b")  # a running child does not: its own actor watches it and the tree keeps its lane
     _child(tmp_path, "foreign", parent="foreign-root")
     ctx = _ctx(tmp_path)
-    ctx.task_metadata["project_id"] = "proj"  # a top-level project sleeper: its cold sleep releases the tree's lane
+    ctx.workspace_root, ctx.workspace_mode = str(tmp_path / "proj-folder"), "external"  # its cold sleep releases its folder lane
     assert "member_custody kid-a" in _wait_for_task(ctx, "foreign", sleep_mode="cold")
     assert not getattr(ctx, "_pending_task_wait", None) and not getattr(ctx, "_model_sleep", None)
     _child(tmp_path, "kid-a", "failed", launch_handoffs={})

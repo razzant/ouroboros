@@ -203,23 +203,28 @@ def test_a_queued_retry_in_the_same_project_keeps_the_lane_check_until_it_runs(t
     assert not load_task_result(host.root, retry["id"]).get("project_id")
     _child(host.root, "sleeper", parent="")
 
-    def sleeper(project):
+    def sleeper(project, folder=""):
         ctx = _ctx(host.root, "sleeper")
         ctx.project_id = project
+        if folder:  # a root holding this folder's lane (#4538: a lane is a shared folder)
+            ctx.workspace_root, ctx.workspace_mode = folder, "external"
         return ctx
 
-    same = sleeper(retry["project_id"])
+    folder = str(retry.get("workspace_root") or "")
+    assert folder, "the retry keeps its room's folder"
+    same = sleeper(retry["project_id"], folder)
     refused = _wait_for_task(same, "held", sleep_mode="warm")
-    assert "retains the project lane" in refused and not getattr(same, "_pending_task_wait", None)
+    assert "keeps the lane of your folder" in refused and not getattr(same, "_pending_task_wait", None)
     assert not getattr(same, "_model_sleep", None), "nothing sleeps on work only its own lane could admit"
-    reply = sleeper(retry["project_id"])  # a room's reply turn holds no lane, so the queued root can start
+    reply = sleeper(retry["project_id"], folder)  # a room's reply turn holds no lane, so the queued root can start
     reply.task_metadata["_execution_owner"] = {"kind": "direct", "lane": "conversation"}
     assert json.loads(_wait_for_task(reply, "held", sleep_mode="warm"))["reason"] == "sleep_armed"
-    plain = sleeper(retry["project_id"])
+    plain = sleeper(retry["project_id"], folder)
     assert model_sleep.request_sleep(plain, model_sleep.selectors(plain, tasks=["held"]), "warm")[
         "reason"] == "sleep_armed", "an ordinary sleep keeps its own selected row's lane read"
-    other = sleeper("another-room")
-    assert json.loads(_wait_for_task(other, "held", sleep_mode="warm"))["reason"] == "sleep_armed"
+    for other in (sleeper("another-room", str(tmp_path / "elsewhere")), sleeper(retry["project_id"])):
+        assert json.loads(_wait_for_task(other, "held", sleep_mode="warm"))["reason"] == "sleep_armed", (
+            "another folder, or the same Project with no folder: no shared lane")
     [running] = _assign(host, monkeypatch)
     assert running["id"] == retry["id"] and supervisor_queue.persist_queue_snapshot()
     # Now the caller is that restored physical retry. Its logical root no longer has a queue row.
@@ -234,7 +239,7 @@ def test_a_queued_retry_in_the_same_project_keeps_the_lane_check_until_it_runs(t
     caller.project_id = running["project_id"]
     caller.workspace_root, caller.workspace_mode = shared, "external"
     refused = _wait_for_task(caller, "neighbor", sleep_mode="warm")
-    assert "retains the project lane (or its folder's)" in refused, refused
+    assert "keeps the lane of your folder" in refused, refused
     assert not getattr(caller, "_model_sleep", None) and not getattr(caller, "_pending_task_wait", None)
     started = sleeper(retry["project_id"])
     assert json.loads(_wait_for_task(started, "held", sleep_mode="warm"))["reason"] == "sleep_armed", "it holds its slot"
@@ -248,34 +253,39 @@ def test_a_queued_retry_in_the_same_project_keeps_the_lane_check_until_it_runs(t
 def test_the_lane_and_cold_checks_read_who_answers_for_the_selected_id(tmp_path):
     from ouroboros.tools.control_task_results import _wait_for_task
 
-    def refusal(task_id, mode, project=""):
+    shared = str(tmp_path / "shared")
+
+    def refusal(task_id, mode, folder=""):
         ctx = _ctx(tmp_path)
-        if project:
-            ctx.project_id = project
+        if folder:  # a root holding this folder's lane (#4538: a lane is a shared folder)
+            ctx.workspace_root, ctx.workspace_mode = folder, "external"
         text = _wait_for_task(ctx, task_id, sleep_mode=mode)
         return text, getattr(ctx, "_model_sleep", None)
 
     _child(tmp_path, "parent", parent="")
-    _queue(tmp_path, {"id": "queued-root", "root_task_id": "queued-root", "project_id": "room"},
+    _queue(tmp_path, {"id": "queued-root", "root_task_id": "queued-root", "project_id": "room",
+                      "workspace_root": shared, "workspace_mode": "external"},
            {"id": "queued-kid", "parent_task_id": "parent", "root_task_id": "parent", "delegation_role": "subagent"},
            running=[{"id": "started-kid", "parent_task_id": "parent", "root_task_id": "parent"}])
     # A first result has not reached either queued row: the lane and cold checks still see them.
-    text, armed = refusal("queued-root", "warm", "room")
-    assert "retains the project lane" in text and armed is None
-    assert json.loads(refusal("queued-root", "warm", "another-room")[0])["reason"] == "sleep_armed"
-    assert json.loads(refusal("queued-kid", "warm", "room")[0])["reason"] == "sleep_armed", "its own tree holds no lane"
+    text, armed = refusal("queued-root", "warm", shared)
+    assert "keeps the lane of your folder" in text and armed is None
+    assert json.loads(refusal("queued-root", "warm", str(tmp_path / "other"))[0])["reason"] == "sleep_armed"
+    assert json.loads(refusal("queued-root", "warm")[0])["reason"] == "sleep_armed", "no folder, no lane"
+    assert json.loads(refusal("queued-kid", "warm", shared)[0])["reason"] == "sleep_armed", "its own tree holds no lane"
     # A cold sleep is this parent's own wait: no fence holds its queued, running or retried children, so
     # waiting for them never refuses it (the root sleep fence and its running/queued census are gone).
     _retried(tmp_path)
     for selected in ("queued-kid", "started-kid", "kid-a"):
         text, armed = refusal(selected, "cold")
         assert json.loads(text)["reason"] == "sleep_armed" and armed["mode"] == "cold", selected
-    # A foreign retry queued in this Project, by its own row and with no queue evidence for a row without a room.
+    # A foreign retry queued in this folder, read by who answers for it; an unreadable queue never authorizes.
     _retried(tmp_path, "root-a", "root-b", parent="", project_id="room")
-    assert "retains the project lane" in refusal("root-a", "warm", "room")[0]
+    _queue(tmp_path, {"id": "root-b", "root_task_id": "root-b", "workspace_root": shared, "workspace_mode": "external"})
+    assert "keeps the lane of your folder" in refusal("root-a", "warm", shared)[0]
     _child(tmp_path, "no-room", "scheduled", parent="")
     (tmp_path / "state" / "queue_snapshot.json").write_text("{torn")
-    text, armed = refusal("no-room", "warm", "room")
+    text, armed = refusal("no-room", "warm", shared)
     assert "the queue cannot be read" in text and armed is None, "an unreadable queue never authorizes the lane"
 
 
@@ -303,7 +313,7 @@ def test_a_root_never_sleeps_on_queued_work_that_waits_for_its_own_folder(tmp_pa
             "workspace_root": str(tmp_path / "other"), "workspace_mode": "external"})
     ctx = sleeper()
     text = _wait_for_task(ctx, "queued-b", sleep_mode="warm")
-    assert "retains the project lane (or its folder's)" in text and not getattr(ctx, "_model_sleep", None)
+    assert "keeps the lane of your folder" in text and not getattr(ctx, "_model_sleep", None)
     assert json.loads(_wait_for_task(sleeper(), "queued-c", sleep_mode="warm"))["reason"] == "sleep_armed"
     assert json.loads(_wait_for_task(sleeper(folder=""), "queued-b", sleep_mode="warm"))["reason"] == "sleep_armed"
     assert json.loads(_wait_for_task(sleeper(lane="conversation"), "queued-b", sleep_mode="warm"))[
@@ -369,7 +379,7 @@ def test_sleep_entry_uses_the_current_physical_roots_folder(tmp_path, actor, doo
 
     ctx, text = call("neighbor")
     if mode == "warm":
-        assert "retains the project lane (or its folder's)" in text, text
+        assert "keeps the lane of your folder" in text, text
         assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
     else:
         assert json.loads(text)["reason"] == "sleep_armed", text
@@ -392,7 +402,7 @@ def test_cold_custody_also_refuses_a_retry_waiting_for_its_own_folder(tmp_path, 
     monkeypatch.setattr(sleep_custody, "transferable_pairs", lambda *_: [("job", "run")])
     ctx = _folder_sleeper(tmp_path, "retry", shared, tree="root")
     text = _wait_for_task(ctx, "neighbor", sleep_mode="cold")
-    assert "retains the project lane (or its folder's)" in text, text
+    assert "keeps the lane of your folder" in text, text
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
 
 
@@ -416,7 +426,7 @@ def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder
            *([{**root_row, "_budget_pause": {"reason": "sleep"}}] if root_asleep else []),
            running=([kid_rows[1]] if root_asleep else [root_row, kid_rows[1]]))
     helper = _folder_sleeper(tmp_path, "kid", "", tree="root")
-    with pytest.raises(ValueError, match=r"retains the project lane \(or its folder's\)"):
+    with pytest.raises(ValueError, match=r"keeps the lane of your folder"):
         model_sleep.request_sleep(helper, model_sleep.selectors(helper, tasks=["queued-b"]), model_sleep.MODE_WARM)
     for selected in ("queued-kid",):
         same = _folder_sleeper(tmp_path, "kid", "", tree="root")
@@ -477,7 +487,7 @@ def test_a_root_never_sleeps_on_queued_work_whose_pending_move_selects_its_folde
         assert model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=["moved"]),
                                          model_sleep.MODE_WARM)["reason"] == "sleep_armed"
     else:
-        with pytest.raises(ValueError, match=r"retains the project lane \(or its folder's\)"):
+        with pytest.raises(ValueError, match=r"keeps the lane of your folder"):
             model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=["moved"]), model_sleep.MODE_WARM)
 
 
@@ -494,7 +504,7 @@ def test_a_root_never_sleeps_on_an_original_whose_queued_retry_waits_for_its_fol
            _queued_root("root-d", str(tmp_path / "other"), supersedes_task_id="root-c"))
     ctx = _folder_sleeper(tmp_path, "sleeper", shared)
     text = _wait_for_task(ctx, "root-a", sleep_mode="warm")
-    assert "retains the project lane (or its folder's)" in text and not getattr(ctx, "_model_sleep", None)
+    assert "keeps the lane of your folder" in text and not getattr(ctx, "_model_sleep", None)
     assert json.loads(_wait_for_task(_folder_sleeper(tmp_path, "sleeper", shared), "root-c", sleep_mode="warm"))[
         "reason"] == "sleep_armed", "its successor works in another folder"
     cold = json.loads(_wait_for_task(_folder_sleeper(tmp_path, "sleeper", shared), "root-a", sleep_mode="cold"))
