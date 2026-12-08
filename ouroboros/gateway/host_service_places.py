@@ -81,8 +81,8 @@ def presence_intake(ctx: Any, skill_name: str, admission: Any, event: Any, event
     ``on_dispatch(execution)`` runs only when a new ``PresenceTurnExecution`` is reserved and about to dispatch."""
     from ouroboros.conversation_lease import live_author
     from ouroboros.place_intake import (
-        ROUTE_TO_MIND, WAKE_IMPORT_PENDING, allowance_attention, author_hears, decide_attention, offer_arrival,
-        settle_heard,
+        COST_ACCOUNTING_UNAVAILABLE, ROUTE_TO_MIND, WAKE_IMPORT_PENDING, allowance_attention, author_hears,
+        decide_attention, offer_arrival, settle_heard,
     )
     from ouroboros.presence_admission import WakeImportPending, admit_captured_wakes
     from ouroboros.presence_carrier import dispatch_presence_turn
@@ -106,15 +106,16 @@ def presence_intake(ctx: Any, skill_name: str, admission: Any, event: Any, event
         started = live_author(event.conversation_key, drive_root=root) == turn_id
     admission = admit_captured_wakes(root, admission, event)
     if result is None and admission.place is not None and not started:
-        decision, allowance = decide_attention(root, admission, event)
+        # ``captured`` is the focus a wake would start: the total budget is asked for its route.
+        decision, allowance = decide_attention(root, admission, event, task=captured)
         # The conversation's current author, else its sole reading root, hears it first, wake or background,
-        # before any rate, reservation, slot or allowance; its final drain settles what it accepted.
+        # before any rate, reservation, slot, total budget or allowance; its final drain settles what it accepted.
         wake = author_hears(decision, allowance, event)
         handed, recipient = "", ""
         if wake is not None or allowance.get("reason") == WAKE_IMPORT_PENDING:
             handed, recipient = offer_arrival(root, captured, event, wake=wake)
         if handed == ROUTE_TO_MIND and decision == "silent":  # a pending wake still needs its publication
-            decision, allowance = allowance_attention(root)
+            decision, allowance = allowance_attention(root, task=captured)
         if handed and handed != ROUTE_TO_MIND:
             result = settle_heard(root, captured, event, handed, recipient=recipient)
         elif decision == "silent":
@@ -122,6 +123,9 @@ def presence_intake(ctx: Any, skill_name: str, admission: Any, event: Any, event
         elif decision == "retry":
             if allowance.get("reason") == WAKE_IMPORT_PENDING:
                 raise WakeImportPending()
+            if allowance.get("reason") == COST_ACCOUNTING_UNAVAILABLE:
+                raise PresenceIntakeRefused("Cost accounting cannot be read now; retry this event.", 503,
+                                            COST_ACCOUNTING_UNAVAILABLE, retry_after=allowance["retry_after"])
             raise PresenceIntakeRefused("Consciousness allowance is unavailable; retry this event.", 429,
                                         "consciousness_allowance_exhausted", retry_after=allowance["retry_after"])
         else:
@@ -281,7 +285,7 @@ def presence_disposition(exc: Exception) -> str:
     if code in {"places_unreadable", "chat_log_unwritable", "presence_result_missing", "presence_bindings_unreadable",
                 "presence_resources_unavailable", "presence_attempt_outcome_unknown",
                 "presence_result_unreadable", "presence_event_identity_unproven",
-                "presence_start_unwritable"}:
+                "presence_start_unwritable", "cost_accounting_unavailable"}:
         disposition = "retry"
     elif code in {"presence_attachment_admission_rejected", "presence_binding_wrong_transport",
                   "presence_conversation_key_required", "presence_admission_conversation_mismatch",
@@ -295,7 +299,7 @@ def presence_disposition(exc: Exception) -> str:
 def _presence_exception(exc: Exception, status: int) -> JSONResponse:
     code = str(getattr(exc, "code", "presence_admission_failed"))
     disposition = presence_disposition(exc)
-    if code == "places_unreadable":
+    if code in {"places_unreadable", "cost_accounting_unavailable"}:  # the door's own status for the same retry
         status = 503
     facts = {"field": getattr(exc, "field", "presence")}
     if getattr(exc, "turn_ref", ""):
