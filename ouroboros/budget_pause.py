@@ -677,8 +677,8 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
         "model_wait_quota_clock": (state.get("model_wait") or {}).get("quota_clock", {}),
     }
     if reason in (REASON_SLEEP, REASON_AUTHORITY):  # sent ordinary runs pass to the body's exact custody
-        from ouroboros.sleep_custody import request_fields, seen_interactions
-        row["project_id"] = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
+        from ouroboros.sleep_custody import custody_project, request_fields, seen_interactions
+        row["project_id"] = custody_project(ctx)
         try:
             transfer = request_fields(ctx, row)
         except ValueError as exc:  # an unbound or unknown sent run: ambiguous custody holds, never releases

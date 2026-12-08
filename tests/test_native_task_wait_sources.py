@@ -219,9 +219,10 @@ def test_a_queued_retry_in_the_same_project_keeps_the_lane_check_until_it_runs(t
     reply = sleeper(retry["project_id"], folder)  # a room's reply turn holds no lane, so the queued root can start
     reply.task_metadata["_execution_owner"] = {"kind": "direct", "lane": "conversation"}
     assert json.loads(_wait_for_task(reply, "held", sleep_mode="warm"))["reason"] == "sleep_armed"
-    plain = sleeper(retry["project_id"], folder)
-    assert model_sleep.request_sleep(plain, model_sleep.selectors(plain, tasks=["held"]), "warm")[
-        "reason"] == "sleep_armed", "an ordinary sleep keeps its own selected row's lane read"
+    plain = sleeper(retry["project_id"], folder)  # an ordinary sleep reads who answers for it, as a task wait does
+    with pytest.raises(ValueError, match="keeps the lane of your folder"):
+        model_sleep.request_sleep(plain, model_sleep.selectors(plain, tasks=["held"]), "warm")
+    assert not getattr(plain, "_model_sleep", None)
     for other in (sleeper("another-room", str(tmp_path / "elsewhere")), sleeper(retry["project_id"])):
         assert json.loads(_wait_for_task(other, "held", sleep_mode="warm"))["reason"] == "sleep_armed", (
             "another folder, or the same Project with no folder: no shared lane")
@@ -406,6 +407,30 @@ def test_cold_custody_also_refuses_a_retry_waiting_for_its_own_folder(tmp_path, 
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
 
 
+@pytest.mark.parametrize("project", ["room-a", ""], ids=["project", "unscoped"])
+def test_accepted_cold_custody_keeps_the_folder_only_for_work_with_a_project_as_its_custody_does(tmp_path, monkeypatch,
+                                                                                               project):
+    """A cold sleep's arming reads the lane its accepted custody keeps as that custody does (``sleep_custody``): work with
+    a Project keeps its folder, so waiting there on a queued root of that folder is refused; unscoped work's cold sleep
+    releases it, so it arms, saying the folder's turn goes with its process (Astra B2, Neon F5)."""
+    from ouroboros import sleep_custody
+    from ouroboros.tools.control_task_results import _wait_for_task
+
+    shared = str(tmp_path / "shared")
+    _child(tmp_path, "sleeper", parent="")
+    _child(tmp_path, "neighbor", "scheduled", parent="", project_id="room-b")
+    _queue(tmp_path, _queued_root("neighbor", shared))
+    monkeypatch.setattr(sleep_custody, "transferable_pairs", lambda *_a, **_k: [["run-1", "invocation-1"]])
+    ctx = _folder_sleeper(tmp_path, "sleeper", shared)
+    ctx.project_id = project
+    text = _wait_for_task(ctx, "neighbor", sleep_mode="cold")
+    if project:
+        assert "keeps the lane of your folder" in text and not getattr(ctx, "_model_sleep", None), text
+    else:
+        armed = json.loads(text)
+        assert armed["reason"] == "sleep_armed" and armed["gives_up"].startswith(f"The turn in your folder {shared}")
+
+
 @pytest.mark.parametrize("root_asleep", [False, True])
 def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder(tmp_path, root_asleep):
     """The tree holds its root's folder whatever copy a helper works in: the helper reads it from its root's queue row,
@@ -497,8 +522,10 @@ def test_a_root_never_sleeps_on_queued_work_whose_pending_move_selects_its_folde
 
 def test_a_root_never_sleeps_on_an_original_whose_queued_retry_waits_for_its_folder(tmp_path):
     """Who answers for the id selected (its retry successor) is who waits: its queue row's folder is compared, so the
-    original's id never hides it. A successor in another folder, and a cold sleep that keeps no custody, still sleep."""
-    from ouroboros.tools.control_task_results import _wait_for_task
+    original's id never hides it, through a task wait and an ordinary sleep alike (one reader: ``lane_rows``). A
+    successor in another folder, and a cold sleep that keeps no custody, still sleep; that cold sleep says the
+    folder's turn goes with its process, in the task wait's answer as in the ordinary one (``gives_up``)."""
+    from ouroboros.tools.control_task_results import _await_messages, _wait_for_task
 
     shared = str(tmp_path / "shared")
     _child(tmp_path, "sleeper", parent="")
@@ -506,13 +533,16 @@ def test_a_root_never_sleeps_on_an_original_whose_queued_retry_waits_for_its_fol
     _retried(tmp_path, "root-c", "root-d", parent="", project_id="room-b")
     _queue(tmp_path, _queued_root("root-b", shared, supersedes_task_id="root-a"),
            _queued_root("root-d", str(tmp_path / "other"), supersedes_task_id="root-c"))
-    ctx = _folder_sleeper(tmp_path, "sleeper", shared)
-    text = _wait_for_task(ctx, "root-a", sleep_mode="warm")
-    assert "keeps the lane of your folder" in text and not getattr(ctx, "_model_sleep", None)
-    assert json.loads(_wait_for_task(_folder_sleeper(tmp_path, "sleeper", shared), "root-c", sleep_mode="warm"))[
-        "reason"] == "sleep_armed", "its successor works in another folder"
-    cold = json.loads(_wait_for_task(_folder_sleeper(tmp_path, "sleeper", shared), "root-a", sleep_mode="cold"))
-    assert cold["reason"] == "sleep_armed" and cold["mode"] == "cold", "a cold sleep without custody releases the lanes"
+    for door in (lambda ctx, task_id, mode: _wait_for_task(ctx, task_id, sleep_mode=mode),
+                 lambda ctx, task_id, mode: _await_messages(ctx, mode=mode, tasks=[task_id])):
+        ctx = _folder_sleeper(tmp_path, "sleeper", shared)
+        text = door(ctx, "root-a", "warm")
+        assert "keeps the lane of your folder" in text and not getattr(ctx, "_model_sleep", None), text
+        assert json.loads(door(_folder_sleeper(tmp_path, "sleeper", shared), "root-c", "warm"))[
+            "reason"] == "sleep_armed", "its successor works in another folder"
+        cold = json.loads(door(_folder_sleeper(tmp_path, "sleeper", shared), "root-a", "cold"))
+        assert cold["reason"] == "sleep_armed" and cold["mode"] == "cold", "a cold sleep without custody releases lanes"
+        assert cold["gives_up"].startswith(f"The turn in your folder {shared} goes with this process"), cold
 
 
 def test_a_store_state_during_the_lane_or_cold_check_never_passes_as_no_dependency(tmp_path, monkeypatch):

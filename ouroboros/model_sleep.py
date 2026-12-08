@@ -688,7 +688,7 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     member of its tree never does: a sleep is this actor's wait, the member's own actor
     watches its custody and the tree keeps its folder's lane (``project_lease.lane_holders``).
     An ended member's open custody, which no queued row carries to that lane, still holds a
-    root that holds a folder's lane (the one whose cold sleep releases it), never a helper.
+    root (its retry too) that holds a folder's lane (the one whose cold sleep releases it), never a helper.
     Arming may propose a transfer; release needs its exact accepted pairs.
     ``gaps`` receives the damaged rows the tree census tied to no tree: named, never a blocker, and
     only once its custody and model-request links were read; until then such a row holds.
@@ -734,9 +734,11 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     from ouroboros.delegate_custody_current import tree_task_ids
     from ouroboros.task_status import SETTLED_STATUSES
 
+    from ouroboros.task_results import resolve_ctx_lineage
+
     root = _canonical_root(ctx)
     tree_id = _member_coordinates(ctx)[1]
-    lane = tree_id == str(ctx.task_id) and bool(_own_lane_folder(ctx))
+    lane = resolve_ctx_lineage(ctx)["is_root_task"] and bool(_own_lane_folder(ctx))  # a root's retry is a root
     members, links_known = {str(ctx.task_id)}, True  # a row is unlinked only once every link source answered
     try:
         members.update(tree_task_ids(root, tree_id) if lane else ())  # the store answers or raises: unreadable holds
@@ -833,18 +835,22 @@ def _own_lane_folder(ctx: Any) -> str:
 
 
 def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
-    """What a cold sleep without accepted custody gives up with its process, said in its arming answer: a root's
-    folder's turn (``_own_lane_folder``); a helper whose sleep names nothing and set no clock is closed if its work
-    ends while it sleeps (``supervisor.ended_work_helpers``), its saved words and files kept."""
-    from ouroboros.owner_pause import _member_coordinates
+    """What a cold sleep without accepted custody gives up with its process, said in every arming answer
+    (``gives_up``): a root's folder's turn (``_own_lane_folder``), a root's retry included, as its lineage tells a
+    root (``task_results.resolve_ctx_lineage``); a helper whose sleep names nothing and set no clock is closed if its
+    work ends while it sleeps (``supervisor.ended_work_helpers``, the same lineage test), its saved words and files
+    kept."""
+    from ouroboros.task_results import resolve_ctx_lineage
 
-    if _member_coordinates(ctx)[1] != str(ctx.task_id):
-        if chosen.get("wake_at") or any(chosen.get(key) for key in ("tasks", "senders", "runs", "services", "reviewer_slots")):
+    lineage = resolve_ctx_lineage(ctx)
+    if not lineage["is_root_task"]:
+        if not lineage["parent_task_id"] or chosen.get("wake_at") or any(
+                chosen.get(key) for key in ("tasks", "senders", "runs", "services", "reviewer_slots")):
             return ""
-        return (" If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
+        return ("If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
                 "name your parent's task or set a wake time to be woken instead.")
     folder = _own_lane_folder(ctx)
-    return (f" The turn in your folder {folder} goes with this process unless a helper of yours still runs: another "
+    return (f"The turn in your folder {folder} goes with this process unless a helper of yours still runs: another "
             "work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
 
 
@@ -856,8 +862,11 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     passed, owner input waiting): answered at once, nothing parks. A named task
     that already ended is told in the answer (``ended``) and left out of the
     saved sleep, which arms on what can still happen (its unread letter still
-    answers at once); only when nothing else is left to wait on does its end
-    answer at once. A named task held by a current stop this actor was not shown
+    answers at once); when nothing else named is left (a wake time is only a
+    safety net beside them) its end answers at once, as the effective result read
+    it, so an answer never lists as ended a task its sleep still waits on. A
+    cold sleep without accepted custody says what it gives up with its process
+    (``gives_up``, ``_cold_sleep_words``). A named task held by a current stop this actor was not shown
     yet, or a hold an earlier call of this batch returned, is answered the same way
     (``dependency_held``; its caller's ``hold_notice`` withdraws a sleep this
     batch armed): the mind sees it before any park; the same request then arms. A cold request proposes
@@ -871,11 +880,15 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     detach = is_detach(chosen)
     rows, unread, ended = ({}, None, []) if detach else _named_rows(ctx, chosen)
     told, seen, armed = ({"ended": ended} if ended else {}), (), chosen
-    live = [task_id for task_id in named_tasks(chosen) if task_id not in {row["task_id"] for row in ended}]
-    if ended and (live or any(chosen.get(key) for key in ("runs", "services", "reviewer_slots", "wake_at"))):
+    over = {row["task_id"] for row in ended}
+    live = [task_id for task_id in named_tasks(chosen) if task_id not in over]
+    rest = live or any(chosen.get(key) for key in ("runs", "services", "reviewer_slots"))  # a wake time is a net only
+    if ended and rest:
         seen = [f"task:{row['task_id']}" for row in ended]  # told now: its end wakes no sleep, its letter still does
         armed = {**{key: value for key, value in chosen.items() if key != "senders"}, "tasks": live}
     ready = wake_reason(ctx, chosen, seen=seen)
+    if ended and not rest and not ready:  # nothing named is left: the end the effective result read answers now
+        ready = f"task:{ended[0]['task_id']}:{ended[0]['status']}"
     if ready and (not detach or ready.startswith("control:")):
         questions = [] if ready.startswith("control:") else question_sources(ctx)
         return {"reason": "ready", "woke_by": ready, "slept": False, "mode": mode,
@@ -887,26 +900,22 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         if holds:
             return {"reason": "dependency_held", "slept": False, "mode": mode, "held": holds, "note": HOLD_NOTE, **told}
     chosen = armed
-    from ouroboros.sleep_custody import transferable_pairs
+    from ouroboros.sleep_custody import custody_project, transferable_pairs
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
     retains_lane = mode == MODE_WARM and execution_owner(ctx).get("lane") != LANE_CONVERSATION  # a turn holds none
-    if mode == MODE_COLD:  # its accepted custody keeps the lane until it wakes; members keep it only while they live
-        try:
-            retains_lane = bool(transferable_pairs(_canonical_root(ctx), str(ctx.task_id)))
+    if mode == MODE_COLD:  # accepted custody of work with a Project keeps the lane until it wakes (``sleep_custody``);
+        try:  # members keep it only while they live
+            retains_lane = bool(custody_project(ctx) and transferable_pairs(_canonical_root(ctx), str(ctx.task_id)))
         except Exception:
             retains_lane = False  # cold_blockers reports the actual unavailable custody
     if retains_lane:
-        from ouroboros.task_results import load_task_result
-
         from ouroboros.owner_pause import _member_coordinates
         tree_id = _member_coordinates(ctx)[1]
         from ouroboros.native_task_wait import lane_rows, tree_folder_waits
 
-        if isinstance(chosen.get("task_wait"), dict):  # who answers needs the lane: a queued retry too
-            selected_rows = lane_rows(ctx, chosen.get("tasks") or ())
-        else:
-            selected_rows = {selected: load_task_result(_canonical_root(ctx), selected, strict=True) or {}
-                             for selected in named_tasks(chosen)}
+        # Who answers for each named task (a queued retry for its original) is the work that needs the lane: one
+        # reader for a task wait and an ordinary sleep, as their end is one effective result.
+        selected_rows = lane_rows(ctx, named_tasks(chosen))
         queued = {selected: str(row.get("task_id") or selected) for selected, row in selected_rows.items()
                   if row.get("status") in {"requested", "scheduled"} and str(row.get("root_task_id") or selected) != tree_id}
         # The tree holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it: a root's
@@ -937,9 +946,9 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
                     + "; owner input and a new question from your own executors always wake you."
                     + (" The named tasks under ended had already ended: read their results; this sleep does not "
                        "wait for them." if ended else "")
-                    + given_up
                     + gap_words(unwatched, "This cold sleep does not watch"),
-            **({"membership_gaps": unwatched} if unwatched else {}), **told}
+            **({"gives_up": given_up} if given_up else {}), **({"membership_gaps": unwatched} if unwatched else {}),
+            **told}
 
 
 def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:

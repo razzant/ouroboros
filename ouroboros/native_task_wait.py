@@ -314,7 +314,7 @@ def request(ctx: Any, *, tool: str, task_ids: List[str], mode: str, sleep_mode: 
     return json.dumps({
         "reason": "sleep_armed", "sleep_id": outcome["sleep_id"], "mode": outcome["mode"], "slept": False,
         "task_wait": {"tool": tool, "task_ids": list(task_ids), "mode": mode}, **({"wake_at": wake_time} if wake_time else {}),
-        **{key: outcome[key] for key in ("kept_process", "membership_gaps") if outcome.get(key)},
+        **{key: outcome[key] for key in ("kept_process", "membership_gaps", "gives_up") if outcome.get(key)},
         "note": ("The sleep begins after this tool batch completes. You wake when this wait is satisfied, a waited "
                  "child raises an attention beacon, addressed mail or owner input arrives, an executor of yours asks a "
                  "question" + (" or your inspection time comes" if wake_time else "") + "; the wait's current result "

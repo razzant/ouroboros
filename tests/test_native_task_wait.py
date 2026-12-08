@@ -519,6 +519,29 @@ def test_stop_ends_a_faulted_delivery_hold_and_keeps_the_duty_unsent(tmp_path, m
     assert limit.accumulated_usage["budget_pause_hold"]["hold_reason"] == "native_task_wait_undelivered"
 
 
+def test_a_roots_retry_is_held_by_an_ended_childs_open_custody_as_its_root_is_and_a_helper_is_not(tmp_path):
+    """A restored retry of a root (a new physical id; its lineage says root) releases its folder's lane with a cold
+    sleep as the root would, so an ended child's open handoff, which no queued row carries to that lane, holds it; a
+    helper of that tree releases no lane and is not held by its sibling's leftover (Neon F4)."""
+    from ouroboros import model_sleep
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(tmp_path, "parent-2", "running", root_task_id="parent", original_task_id="parent",
+                      timeout_retry_from="parent", delegation_role="root", chat_id=0)
+    _child(tmp_path, "kid-a", "failed", launch_handoffs={"op-1": {"tool": "x"}})
+    _child(tmp_path, "kid-b")
+    chosen = {"tasks": [], "runs": [], "wake_at": "", "any_mail": True}
+    retry, helper = _ctx(tmp_path, "parent-2"), _ctx(tmp_path, "kid-b")
+    retry.root_task_id = helper.root_task_id = "parent"
+    retry.task_metadata = {"root_task_id": "parent", "delegation_role": "root", "original_task_id": "parent",
+                           "timeout_retry_from": "parent"}
+    helper.task_metadata = {"root_task_id": "parent", "parent_task_id": "parent", "delegation_role": "subagent"}
+    for ctx in (retry, helper):
+        ctx.workspace_root, ctx.workspace_mode = str(tmp_path / "proj-folder"), "external"
+    assert {"kind": "member_custody", "detail": "kid-a"} in model_sleep.cold_blockers(retry, chosen=chosen)
+    assert {"kind": "member_custody", "detail": "kid-a"} not in model_sleep.cold_blockers(helper, chosen=chosen)
+
+
 def test_a_send_before_the_cold_park_retires_the_unentered_sleep_and_answers(tmp_path):
     from ouroboros.native_task_wait import deliver_owed
     from ouroboros.tools.control_task_results import _wait_for_task

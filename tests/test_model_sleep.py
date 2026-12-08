@@ -215,8 +215,9 @@ def test_one_list_a_named_tasks_letter_end_or_host_notice_wakes_and_an_unnamed_t
 
 def test_a_named_task_already_ended_is_told_and_the_sleep_arms_on_what_can_still_happen(tmp_path):
     """#4536, the council's amendment: arming tells a named task that already ended (id and status) and leaves it out
-    of the saved sleep, which arms on what can still happen; only with nothing else left does its end answer at once,
-    as before. Its unread letter still answers at once. A native task wait keeps its own all/any rule."""
+    of the saved sleep, which arms on what can still happen; with nothing else named left (a wake time beside them is
+    only a net) its end answers at once, as before. Its unread letter still answers at once. A native task wait keeps
+    its own all/any rule."""
     from ouroboros import model_sleep
     from ouroboros.tools.control_task_results import _await_messages
 
@@ -236,9 +237,12 @@ def test_a_named_task_already_ended_is_told_and_the_sleep_arms_on_what_can_still
     assert model_sleep.wake_reason(ctx, ctx._model_sleep) == "", "an end it was told never wakes the sleep"
     _result(tmp_path, "live", "completed")
     assert model_sleep.wake_reason(ctx, ctx._model_sleep) == "task:live:completed", "an end while asleep wakes it"
-    timed = arm(tasks=["done"], wake_after_sec=600)  # a clock is something left to wait on
+    timed = arm(tasks=["done"], wake_after_sec=600)  # a clock beside the named tasks is a net, not something left
+    assert timed == {"reason": "ready", "woke_by": "task:done:completed", "slept": False, "mode": "warm",
+                     "ended": told[:1]} and not ctx._model_sleep
+    timed = arm(tasks=["done", "still"], wake_after_sec=600)
     assert timed["reason"] == "sleep_armed" and timed["ended"] == told[:1]
-    assert ctx._model_sleep["tasks"] == [] and ctx._model_sleep["wake_at"] and not ctx._model_sleep["any_mail"]
+    assert ctx._model_sleep["tasks"] == ["still"] and ctx._model_sleep["wake_at"] and not ctx._model_sleep["any_mail"]
     assert arm(tasks=["done", "lost"]) == {"reason": "ready", "woke_by": "task:done:completed", "slept": False,
                                            "mode": "warm", "ended": told}, "nothing left: the end answers at once"
     assert not ctx._model_sleep
@@ -251,11 +255,30 @@ def test_a_named_task_already_ended_is_told_and_the_sleep_arms_on_what_can_still
     assert armed["reason"] == "sleep_armed" and "ended" not in armed and waiter._model_sleep["tasks"] == ["lost", "still"]
 
 
+def test_every_named_task_ended_by_its_effective_result_answers_at_once_while_its_index_says_it_runs(tmp_path):
+    """#4536: when every named task has ended, the effective result that said so answers the sleep at once, also while
+    the indexed status still reads the canonical row (a child's settled replica over a row that says it runs): an answer
+    never lists a task as ended while the sleep it arms still waits on it (Astra B8, Fable F6)."""
+    from ouroboros.tools.control_task_results import _await_messages
+
+    child_drive = tmp_path / "state" / "headless_tasks" / "forked" / "data"
+    child_drive.mkdir(parents=True)
+    _result(tmp_path, "sleeper")
+    _result(tmp_path, "forked", "running", child_drive_root=str(child_drive))
+    _result(child_drive, "forked", "completed", result="settled in its own drive")
+    ctx = _ctx(tmp_path)
+    answer = json.loads(_await_messages(ctx, mode="warm", tasks=["forked"]))
+    assert answer == {"reason": "ready", "woke_by": "task:forked:completed", "slept": False, "mode": "warm",
+                      "ended": [{"task_id": "forked", "status": "completed"}]}, answer
+    assert not getattr(ctx, "_model_sleep", None)
+
+
 def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_gives_its_folders_turn_up(
         tmp_path, monkeypatch):
     """One wording (#4536): the armed answer says what wakes the sleep in the work line's clauses, a task named by the
     id the mind gave it ("Selected mail wakes you" is gone). A root's cold sleep says its recorded folder's turn goes
-    with its process; a warm sleep, a helper's sleep and a root without a recorded folder say nothing of it."""
+    with its process (``gives_up``), a root's retry too: its lineage, not its physical id, makes it a root; a warm
+    sleep, a helper's sleep and a root without a recorded folder say nothing of it."""
     from ouroboros import model_sleep
     from ouroboros.tools.control_task_results import _await_messages
 
@@ -268,7 +291,7 @@ def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_
         ctx._model_sleep, ctx._owner_wait_requested = None, ""
         armed = json.loads(_await_messages(ctx, **selected))
         assert armed["reason"] == "sleep_armed", armed
-        return armed["note"]
+        return armed["note"] + armed.get("gives_up", "")
 
     later = "2099-01-01T00:00:00+00:00"
     assert f"Sleeping until “named” writes or finishes or {later}; owner input" in note(mode="warm", tasks=["named"],
@@ -280,8 +303,16 @@ def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_
                    for mode in ("warm", "cold")), "no recorded folder: nothing to give up"
     ctx.project_id, ctx.workspace_root, ctx.workspace_mode = "room-a", str(tmp_path / "folder"), "external"
     assert folder in note(mode="cold", tasks=["named"]) and folder not in note(mode="warm", tasks=["named"])
-    ctx.root_task_id = ctx.task_metadata["root_task_id"] = "someone-else"  # a helper's tree holds its root's folder
-    assert folder not in note(mode="cold", tasks=["named"])
+    closed = "If your work ends while you sleep, you are closed with it"
+    ctx.task_id, ctx.root_task_id = "sleeper-2", "sleeper"  # a restored retry of the root: a new physical id
+    ctx.task_metadata.update(root_task_id="sleeper", delegation_role="root", original_task_id="sleeper",
+                             timeout_retry_from="sleeper")
+    _result(tmp_path, "sleeper-2")
+    retried = note(mode="cold")
+    assert folder in retried and closed not in retried, "a root's retry is a root"
+    ctx.task_metadata = {"root_task_id": "sleeper", "parent_task_id": "sleeper", "delegation_role": "subagent"}
+    assert folder not in note(mode="cold", tasks=["named"]), "a helper's tree holds its root's folder"
+    assert closed in note(mode="cold") and folder not in note(mode="cold"), "a helper that named nothing"
 
 
 def test_a_named_warm_sleep_saves_its_timeout_sec_and_that_time_wakes_the_park(tmp_path):

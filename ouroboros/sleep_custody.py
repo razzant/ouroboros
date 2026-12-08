@@ -61,6 +61,12 @@ def transferable_pairs(root: Any, task_id: str, *, panel_keeps_reviews: bool = F
     return sorted(pairs)
 
 
+def custody_project(ctx: Any) -> str:
+    """The Project a pause of this task records (``budget_pause``), which decides whether its accepted custody keeps
+    the tree's folder lane (``request_fields``): the sleep's arming answer reads the same fact."""
+    return str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
+
+
 def request_fields(ctx: Any, row: dict) -> dict:
     """Open custody of work with a Project keeps its tree's folder lane whatever a run may write
     (``project_lease.lane_holders``)."""

@@ -383,7 +383,7 @@ def test_a_helper_asleep_on_nothing_closes_with_its_ended_work_and_one_that_can_
     write_task_result(env.root, "elsewhere", "running", root_task_id="elsewhere", delegation_role="root")
     armed = _cold_sleeper(env, **selected)
     told = "If your work ends while you sleep, you are closed with it and your saved words and files are kept"
-    assert (told in armed["note"]) is (not selected), armed["note"]
+    assert (told in armed.get("gives_up", "")) is (not selected), armed
     if selected:
         assert _sweep(env) == ([], {})
         _retained(env, SLEEPER)
