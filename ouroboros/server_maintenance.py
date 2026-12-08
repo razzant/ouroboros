@@ -981,8 +981,9 @@ def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> None:
     """Cursor-driven pass: runs settled OUTSIDE a generation's reconcile outcomes (terminal-boundary
     settlements, earlier generations) never reappear in the orphan sweep, so their stored evidence
     would stay stale forever. Bounded to newly appended custody rows per tick; reads the same
-    live-owner source as both custody surfaces (a still-billing owner defers the heal). At BOOT it
-    runs AFTER the D1a backfill (``_startup_custody_sweep``), keeping its ``boot_backfill`` attribution.
+    live-owner source as both custody surfaces (a still-billing owner defers the heal). Its first run is
+    the first periodic pass, after the boot's D1a backfill (``_startup_custody_sweep``) kept its own
+    ``boot_backfill`` attribution.
     A failure reaches the periodic step's guard (a named row and its streak)."""
     from ouroboros.delegate_terminal import refresh_recently_settled_terminals
 
