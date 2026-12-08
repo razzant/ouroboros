@@ -993,3 +993,90 @@ test('the Total budget card says its own wake held by that budget, read again wh
     assert.equal(reads(), before + 1);
     assert.equal(said(), '', 'what holds the wake now is not the total budget');
 });
+
+// A selection's boundaries leave a node when the node is taken out of the document or its children or text are written
+// (the DOM's removing and replace steps), so a selection in a row outlives a read only where the read does none of these
+// to the row or its cells. The stub has no Range: this records each such step on one row and its cells.
+function selectionWitness(tbody, tr) {
+    const steps = [];
+    const watch = (node, name) => {
+        const remove = node.remove.bind(node);
+        node.remove = () => { steps.push(`${name} taken out`); remove(); };
+        for (const key of ['textContent', 'innerHTML']) {
+            const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), key);
+            Object.defineProperty(node, key, { configurable: true, get: () => own.get.call(node),
+                set: (value) => { steps.push(`${name} ${key} written`); own.set.call(node, value); } });
+        }
+    };
+    watch(tr, 'row');
+    tr.children.forEach((cell, at) => watch(cell, `cell ${at}`));
+    return () => [...steps, ...(tbody.children.includes(tr) ? [] : ['row no longer in the table'])];
+}
+
+test('a Costs breakdown row whose words stay keeps its nodes and place through an equal read, rows moving up and down around it and one entering', async (t) => {
+    const { mount, routes, window } = setup(t);
+    const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    // The server lists the buckets most costly first; the table shows eight before "Show all".
+    let costs = Object.fromEntries([9, 8, 7, 6, 5, 4, 3, 2, 1].map((cost, n) => [`Fixture model ${n}`, cost]));
+    const ranked = () => Object.entries(costs).sort((a, b) => b[1] - a[1]);
+    routes.set('/api/cost-breakdown', () => response({ total_calls: 18,
+        by_model: Object.fromEntries(ranked().map(([name, cost]) => [name, { cost, calls: 2 }])),
+        accounting: { available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 45, estimated_usd: 0,
+            reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 45, limit_usd: 100 } }));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 100 }));
+    routes.set('/api/consciousness', response({ error: 'busy' }, 503));
+    routes.set('/api/state', response({ error: 'busy' }, 503));
+    initCosts({ mount, state: { activePage: 'dashboard' }, openDashboardTab: async () => {} });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    const tbody = mount.querySelector('#cost-by-model').querySelector('tbody');
+    const shown = () => tbody.children.map((tr) => `${tr.children[0].textContent} ${tr.children[2].textContent}`);
+    const expected = () => ranked().slice(0, 8).map(([name, cost]) => `${name} ${costBucketPresentation({ cost, calls: 2 }).text}`);
+    const refresh = async (change) => {
+        costs = { ...costs, ...change };
+        await mount.querySelector('#btn-refresh-costs').fire('click');
+        await settle();
+    };
+    assert.deepEqual(shown(), expected());
+    const reader = tbody.children[3];
+    assert.equal(reader.children[0].textContent, 'Fixture model 3', 'the row whose words a reader selects');
+    const touched = selectionWitness(tbody, reader);
+    await refresh({});
+    assert.deepEqual(touched(), [], 'an equal read writes nothing in the row and takes nothing out');
+    await refresh({ 'Fixture model 6': 9.5 });
+    assert.deepEqual(shown().slice(0, 2), ['Fixture model 6 $9.50', 'Fixture model 0 $9.00'], 'a row whose cost rose moved up');
+    await refresh({ 'Fixture model 1': 1.5 });
+    assert.deepEqual(shown().slice(-2), ['Fixture model 7 $2.00', 'Fixture model 1 $1.50'], 'a row whose cost fell moved down');
+    await refresh({ 'Fixture model 8': 4.5 });
+    assert.equal(shown().includes('Fixture model 1 $1.50'), false, 'the ninth row left the eight shown');
+    assert.deepEqual(shown(), expected(), 'the table says each read in its order');
+    assert.deepEqual(touched(), [], 'rows moving, entering and leaving around it leave its nodes untouched and in the table');
+});
+
+test('a Costs breakdown row keeps its nodes and place when a neighbour passes it by a raw cost its cents do not show', async (t) => {
+    const { mount, routes, window } = setup(t);
+    const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    // The ledger orders the buckets by their raw cost, kept to six places (gateway/cost_breakdown.py); the cells say cents.
+    let costs = { Reader: 1.003, Neighbor: 1.001 };
+    routes.set('/api/cost-breakdown', () => response({ total_calls: 4,
+        by_model: Object.fromEntries(Object.entries(costs).sort((a, b) => b[1] - a[1]).map(([name, cost]) => [name, { cost, calls: 2 }])),
+        accounting: { available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 2, estimated_usd: 0,
+            reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 2, limit_usd: 100 } }));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 100 }));
+    routes.set('/api/consciousness', response({ error: 'busy' }, 503));
+    routes.set('/api/state', response({ error: 'busy' }, 503));
+    initCosts({ mount, state: { activePage: 'dashboard' }, openDashboardTab: async () => {} });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    const tbody = mount.querySelector('#cost-by-model').querySelector('tbody');
+    const shown = () => tbody.children.map((tr) => `${tr.children[0].textContent} ${tr.children[2].textContent}`);
+    assert.deepEqual(shown(), ['Reader $1.00', 'Neighbor $1.00']);
+    const touched = selectionWitness(tbody, tbody.children[0]);
+    costs = { ...costs, Neighbor: 1.004 };
+    await mount.querySelector('#btn-refresh-costs').fire('click');
+    await settle();
+    assert.deepEqual(shown(), ['Neighbor $1.00', 'Reader $1.00'], 'the neighbour whose raw cost rose is put first');
+    assert.deepEqual(touched(), [], 'the row whose bucket did not change is neither taken out nor written');
+});
