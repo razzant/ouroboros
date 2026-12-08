@@ -417,12 +417,17 @@ uv export --locked --no-dev --extra browser --no-emit-project --no-hashes --no-a
 
 ```bash
 docker build -t ouroboros-web .
-docker run --rm -p 8765:8765 \
-  -e OUROBOROS_NETWORK_PASSWORD='choose-a-password' \
-  -e OUROBOROS_FILE_BROWSER_DEFAULT=/workspace \
-  -v "$PWD:/workspace" \
-  ouroboros-web
+docker compose -f packaging/docker/compose.yaml --profile image up
 ```
+
+This runs the `image` service of the Compose recipe in the foreground: its logs stay in the terminal, Ctrl-C stops it, and the same command starts it again on the same volumes, so memory, settings and history are kept; add `-d` to keep it running in the background. To work on a folder of this computer instead (here the current one), with Files opening on it:
+
+```bash
+docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
+  -v "$PWD:/workspace" -e OUROBOROS_FILE_BROWSER_DEFAULT=/workspace image
+```
+
+`--rm` removes only this session's container; memory stays in the recipe's named volumes. The page is published on this machine only (`127.0.0.1:8765`); to reach it from another machine, use an SSH tunnel (`ssh -L 8765:127.0.0.1:8765 <host>`) or set your own `OUROBOROS_NETWORK_PASSWORD` and publish the port as [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) (Exposure) describes.
 
 Docker runs the web runtime, not the native desktop shell. Its Python is the same standalone build as the desktop packages (CPython 3.12.15, SQLite 3.53.1). The image bundles WebKit for the locked
 Playwright version and the pinned Chromium, and needs Docker's default BuildKit builder. It runs as root, where Chromium's sandbox cannot start, so browser tools refuse Chromium unless the administrator opts out (`OUROBOROS_CHROMIUM_SANDBOX=off`, [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)). Persistent volumes, the managed image whose body updates
