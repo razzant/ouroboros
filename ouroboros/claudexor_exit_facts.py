@@ -18,7 +18,7 @@ import re
 import threading
 from typing import Any
 
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import iter_jsonl_objects, utc_now_iso
 
 log = logging.getLogger(__name__)
 _RECENT_BYTES = 256_000  # Same bounded supervisor-log window as context health.
@@ -30,31 +30,16 @@ _ROUTE_HEALTH_MAX_BYTES = 262_144  # a read bound: a row with every route and th
 
 
 def _recent(root):
-    """The log's bounded tail, read once per file identity and shared with the context's health and vitals readers."""
-    from ouroboros.jsonl_tail import cached_tail_objects
-
-    return cached_tail_objects(pathlib.Path(root) / 'logs/supervisor.jsonl', _RECENT_BYTES)
-
-
-def _home_unchanged(row) -> bool:
-    """The owned home still holds the control descriptor the failed start began beside: no start published since."""
-    from ouroboros.claudexor_daemon import _descriptor_identity
-
-    held = _descriptor_identity()
-    return row.get('descriptor') == (list(held) if held else None)
+    return iter_jsonl_objects(pathlib.Path(root) / 'logs/supervisor.jsonl', tail_bytes=_RECENT_BYTES)
 
 
 def saved_facts(root) -> dict[str, Any]:
-    """Historical observations in the recent byte window; no daemon access. ``refusal`` is the newest start failure
-    row while its episode stands: it published no control, no live attach released it (its matched
-    ``claudexor_daemon_start_latch_cleared`` row by ``live_daemon_attached``) and no start has published control on
-    the owned home since; a later successful start or attach ends it. None otherwise."""
-    last, capacity, count, newest, released = None, None, 0, None, False
+    """Historical observations in the recent byte window; no daemon access."""
+    last, capacity, count = None, None, 0
     try:
         for row in _recent(root):
             if row.get('type') == 'claudexor_daemon_start_failed':
                 count += 1
-                newest, released = row, False
                 last = {
                     'phase': 'serving' if row.get('descriptor_written') else 'startup',
                     'classification': row.get('classification') or 'unclassified',
@@ -62,25 +47,11 @@ def saved_facts(root) -> dict[str, Any]:
                     'engine_version': row.get('pin_version') or None,
                     'observed_at': row.get('at') or row.get('ts') or None,
                 }
-            elif (row.get('type') == 'claudexor_daemon_start_latch_cleared' and newest is not None
-                  and row.get('cleared_by') == 'live_daemon_attached' and row.get('failed_at') == newest.get('at')):
-                released = True
             elif row.get('type') == 'claudexor_engine_capacity':
                 capacity = row
-        refusal = (newest if newest is not None and not released and not newest.get('descriptor_written')
-                   and _home_unchanged(newest) else None)
     except Exception:
         log.debug('Engine observation log unavailable', exc_info=True)
-        refusal = None
-    return {'last_exit': last, 'recent_exit_count': count, 'capacity': capacity, 'refusal': refusal}
-
-
-def floor_refusal(saved, pin) -> dict[str, Any] | None:
-    """``saved``'s standing refusal when it is ``pin``'s own start refused on data a newer engine used: the class
-    words Accounts, the mind's runtime facts and Main's row, and never selects a spawn, stop or retry."""
-    row = saved.get('refusal') if isinstance(saved, dict) else None
-    return row if (pin is not None and row and row.get('classification') == 'engine_floor'
-                   and row.get('pin_version') == pin.version) else None
+    return {'last_exit': last, 'recent_exit_count': count, 'capacity': capacity}
 
 
 def _bytes(value):
@@ -330,14 +301,15 @@ def refresh_route_health(open_gateway=None):
 
 def engine_status_facts(endpoint, version, build) -> dict[str, Any]:
     """Read engine measurements once; an absent endpoint stays offline. ``floor_refusal`` is this pin's standing start
-    refusal on newer engine data in the owner's words (``engine_pin_policy.floor_refusal_lines``), else None."""
+    refusal on newer engine data (``claudexor_served_engine.floor_refusal``: the durable episode) in the owner's words
+    (``engine_pin_policy.floor_refusal_lines``), else None."""
     from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.claudexor_served_engine import floor_refusal
     from ouroboros.config import DATA_DIR
     from ouroboros.engine_pin_policy import floor_refusal_lines
 
-    saved = saved_facts(DATA_DIR)
-    refused = floor_refusal(saved, getattr(get_runtime_manager(), 'pin', None))
-    facts = {'last_exit': saved['last_exit'], 'memory': None, **runtime_facts(None),
+    refused = floor_refusal(getattr(get_runtime_manager(), 'pin', None))
+    facts = {'last_exit': saved_facts(DATA_DIR)['last_exit'], 'memory': None, **runtime_facts(None),
              'floor_refusal': ' '.join(floor_refusal_lines(refused['pin_version'])) if refused else None}
     if endpoint is None:
         return facts

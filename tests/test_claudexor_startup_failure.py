@@ -435,7 +435,8 @@ def test_a_floor_refusal_tells_the_owner_once_and_only_when_no_mind_can_speak(mo
     per episode: a status read, the latch's refusals and the sweep's retries of that pin add none. When the Main chat
     runs elsewhere, or its route is unreadable, the mind's runtime facts carry it and the host writes nothing. The
     class only words it: the latch, spawn and retry stay exactly as for any other class. Without a descriptor the
-    status is ``not_provisioned`` and carries the refusal Accounts says (item 6: the Node lane's payload)."""
+    status is ``not_provisioned`` and carries the refusal Accounts says (item 6: the Node lane's payload). The row's
+    id names the durable episode, whose ``notice`` records that it was owed."""
     from supervisor.terminal_delivery import register_delivery
 
     stand = _floor_stand(monkeypatch, tmp_path, main=main)
@@ -447,11 +448,13 @@ def test_a_floor_refusal_tells_the_owner_once_and_only_when_no_mind_can_speak(mo
     assert status["floor_refusal"] == ("Claudexor 3.11.0, which this version pins, could not open its data: a newer "
                                        "Claudexor already used it. Nothing runs on this engine until an update to a "
                                        "version that pins a newer Claudexor.")
+    episode = _episode(stand)
+    assert (episode["pin_version"], episode["pin_build"], episode["ended_at"]) == ("3.11.0", "b" * 40, None)
     if main is not True:
-        assert _owed_floor_rows(stand.data_dir) == [] and events.empty()
+        assert _owed_floor_rows(stand.data_dir) == [] and events.empty() and episode["notice"] is None
         return
     [row] = _owed_floor_rows(stand.data_dir)
-    assert row["delivery_id"] == "engine_floor:3.11.0:" + "b" * 40 + ":none", "the episode: no descriptor beside it"
+    assert row["delivery_id"] == f"engine_floor:3.11.0:{'b' * 40}:{episode['episode']}" and episode["notice"] == "owed"
     assert (row["chat_id"], row["task_id"], row["role"], row["system_type"]) == (42, "", "system", "engine_floor_notice")
     assert row["text"] == ("Main cannot answer: Claudexor 3.11.0, which this version of Ouroboros uses, cannot open "
                            "data a newer Claudexor already used.")
@@ -471,30 +474,70 @@ def test_a_floor_refusal_tells_the_owner_once_and_only_when_no_mind_can_speak(mo
     assert len(stand.spawned) == 3 and _owed_floor_rows(stand.data_dir) == [] and events.empty()
 
 
-def test_a_later_outage_of_the_same_build_is_said_again_once_a_start_ended_the_episode(monkeypatch, tmp_path):
-    """Astra C7: the row's id names the episode, not the build. A start that published control ends it, and a later
-    refusal of the identical build is said again even while the earlier id is remembered as delivered; that later
-    episode's own retries stay silent, whatever the delivered registry has forgotten meanwhile."""
-    from supervisor import terminal_delivery
-    from supervisor.terminal_delivery import register_delivery
+def _episode(stand) -> dict:
+    from ouroboros.claudexor_served_engine import REFUSAL_FILE
+
+    return json.loads((stand.config_dir / REFUSAL_FILE).read_text(encoding="utf-8"))
+
+
+def _end_by_a_normal_handshake(stand, monkeypatch) -> None:
+    """Any process's authenticated normal-mode handshake of the owned engine (``record_served_engine``)."""
+    from ouroboros import claudexor_served_engine
+
+    monkeypatch.setattr(claudexor_served_engine, "_LOOKED", set())
+    monkeypatch.delenv("OUROBOROS_CLAUDEXOR_ATTACH_HOME", raising=False)
+    claudexor_served_engine.record_served_engine({"protocolMajor": 3, "servingMode": "normal",
+                                                  "engine": {"version": "6.6.4", "sha": "d" * 40}})
+    assert _episode(stand)["ended_at"]
+
+
+def test_an_outage_after_a_recorded_end_is_said_again_and_a_continuing_one_never(monkeypatch, tmp_path):
+    """Astra C7, B1, S1: the row's id names the episode, not the build. A normal handshake ends it; a later refusal of
+    the identical build is a new episode and says its row again, though the earlier id is remembered as delivered.
+    That episode's own retries owe nothing more, even once the bounded delivered registry has evicted its id (a real
+    eviction under a small cap) and whatever the control descriptor did meanwhile."""
+    from ouroboros import terminal_outbox
+    from supervisor.terminal_delivery import already_delivered, register_delivery
 
     stand = _floor_stand(monkeypatch, tmp_path)
     stand.fail_once()
     [first] = _owed_floor_rows(stand.data_dir)
     register_delivery(stand.data_dir, first["delivery_id"], emitted=stand.events.get_nowait())
-    descriptor = stand.config_dir / "daemon" / "control-api.json"  # a start published control: the episode ended
-    descriptor.parent.mkdir(parents=True, exist_ok=True)
-    descriptor.write_text("{}", encoding="utf-8")
+    _end_by_a_normal_handshake(stand, monkeypatch)
     assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
     stand.fail_once()  # the identical build refused again: a new episode
     [second] = _owed_floor_rows(stand.data_dir)
-    assert second["delivery_id"] != first["delivery_id"]
-    assert second["delivery_id"].startswith("engine_floor:3.11.0:" + "b" * 40 + ":")
+    assert second["delivery_id"] != first["delivery_id"] and second["delivery_id"].endswith(_episode(stand)["episode"])
     register_delivery(stand.data_dir, second["delivery_id"], emitted=stand.events.get_nowait())
-    monkeypatch.setattr(terminal_delivery, "already_delivered", lambda *_a, **_k: False)  # the registry forgot it
+    monkeypatch.setattr(terminal_outbox, "_REGISTRY_CAP", 2)
+    for other in range(2):
+        register_delivery(stand.data_dir, f"fixture:unrelated:{other}")
+    assert not already_delivered(stand.data_dir, second["delivery_id"]), "the registry forgot the delivered row"
+    descriptor = stand.config_dir / "daemon" / "control-api.json"
+    descriptor.parent.mkdir(parents=True, exist_ok=True)
+    descriptor.write_text("{}", encoding="utf-8")
+    descriptor.unlink()
     assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
     stand.fail_once()
     assert _owed_floor_rows(stand.data_dir) == [] and stand.events.empty(), "the episode's retry says nothing again"
+    assert _episode(stand)["notice"] == "owed" and not _episode(stand)["ended_at"]
+
+
+def test_a_notice_not_owed_at_the_first_refusal_is_owed_once_main_moves_onto_this_engine(monkeypatch, tmp_path):
+    """Astra S1: Main ran elsewhere at the episode's first refusal (no row: the mind could speak); the owner then puts
+    the Main chat on this engine, and the episode's next refusal owes its one row, then none again."""
+    from ouroboros import engine_pin_policy
+
+    stand = _floor_stand(monkeypatch, tmp_path, main=False)
+    stand.fail_once()
+    assert _owed_floor_rows(stand.data_dir) == [] and _episode(stand)["notice"] is None
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: True)
+    for _retry in range(2):
+        assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+        stand.fail_once()
+    [row] = _owed_floor_rows(stand.data_dir)
+    assert row["delivery_id"].endswith(_episode(stand)["episode"]) and _episode(stand)["notice"] == "owed"
+    assert [stand.events.get_nowait()["delivery_id"]] == [row["delivery_id"]] and stand.events.empty()
 
 
 def test_a_refusal_first_met_in_a_worker_goes_out_on_the_workers_own_bus(monkeypatch, tmp_path, caplog):

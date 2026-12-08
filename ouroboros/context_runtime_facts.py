@@ -753,11 +753,12 @@ def _route_health_line(root: pathlib.Path, today: Any) -> str:
 def _engine_pin_line(root: pathlib.Path) -> str:
     """This computer's engine off this version's pin, for every process and without an engine call
     (``claudexor_served_engine.off_pin_line``: this pin's standing start refusal on newer data, else the durable record
-    of a newer release that served this data); "" otherwise or unreadable."""
+    of a newer release that served this data, both kept in this installation's engine home, not under ``root``'s
+    logs); "" otherwise or unreadable."""
     try:
         from ouroboros.claudexor_served_engine import off_pin_line
 
-        return off_pin_line(root)
+        return off_pin_line()
     except Exception:
         log.debug("engine pin fact unreadable for the body fact", exc_info=True)
         return ""

@@ -958,8 +958,8 @@ class TestVitalsFact:
         """Item 28b/28d: the build recorded as having served this data (``claudexor_served_engine``) above this
         version's pin, and this pin's standing start refusal on that data, are runtime facts every process's mind
         reads, a fresh carrier that never handshook the engine included (DESIGN: a host fact goes to its carrier; the
-        mind decides whether and how to tell its owner); preparing the turn asks the engine nothing. A later start or
-        attach ends a refusal's episode, so a historical refusal never shadows the record."""
+        mind decides whether and how to tell its owner); preparing the turn asks the engine nothing. A normal handshake
+        ends a refusal's episode, so an ended refusal never shadows the record."""
         from types import SimpleNamespace
 
         from ouroboros import claudexor_daemon, claudexor_runtime, engine_pin_policy
@@ -1002,33 +1002,27 @@ class TestVitalsFact:
             served(version, major)
             assert "engine_pin" not in self._runtime(env)[1]["vitals"]
         served("6.6.4")
-        # This pin's start refused on that data: the trap sprung, read from the start-failure facts.
-        refused = {"ts": "2026-12-08T02:00:00+00:00", "at": "2026-12-08T02:00:00+00:00",
-                   "type": "claudexor_daemon_start_failed", "classification": "engine_floor", "pin_version": "6.6.3",
-                   "pin_build": "c" * 40, "latched": True, "descriptor_written": False, "descriptor": None}
-        self._journal(tmp_path, [refused])
+        # This pin's start refused on that data: the trap sprung, read from the refusal's durable episode.
+        from ouroboros.claudexor_served_engine import REFUSAL_FILE
+
+        def episode(**changes):
+            (home / REFUSAL_FILE).write_text(json.dumps({
+                "schema_version": 1, "episode": "e" * 32, "pin_version": "6.6.3", "pin_build": "c" * 40,
+                "classification": "engine_floor", "started_at": "2026-12-08T02:00:00+00:00", "ended_at": None,
+                "notice": None, **changes}), encoding="utf-8")
+
+        episode()
         line = self._runtime(env)[1]["vitals"]["engine_pin"]
         assert line.startswith("Claudexor 6.6.3, which this version pins, could not open its data: a newer Claudexor "
                                "already used it. Nothing runs on this engine until an update")
-        assert "Main runs on another route" in line and line.endswith("(start refused, observed 2026-12-08T02:00:00+00:00)")
-        # A later live attach ends that episode (its matched release): the refusal is history, the record speaks.
-        self._journal(tmp_path, [refused, {"ts": "2026-12-08T02:05:00+00:00", "type": "claudexor_daemon_start_latch_cleared",
-                                           "cleared_by": "live_daemon_attached", "classification": "engine_floor",
-                                           "pin_version": "6.6.3", "pin_build": "c" * 40,
-                                           "failed_at": "2026-12-08T02:00:00+00:00"}])
-        assert self._runtime(env)[1]["vitals"]["engine_pin"].startswith("Claudexor 6.6.4 served this computer's engine data")
-        # So does a start that published control since, in any process or generation (the sweep's retry is no end).
-        self._journal(tmp_path, [refused, {"ts": "2026-12-08T02:10:00+00:00", "type": "claudexor_daemon_start_latch_cleared",
-                                           "cleared_by": "supervisor_sweep", "classification": "engine_floor",
-                                           "pin_version": "6.6.3", "pin_build": "c" * 40,
-                                           "failed_at": "2026-12-08T02:00:00+00:00"}])
-        assert self._runtime(env)[1]["vitals"]["engine_pin"].startswith("Claudexor 6.6.3, which this version pins")
+        assert "Main runs on another route" in line and line.endswith("(start refused since 2026-12-08T02:00:00+00:00)")
         descriptor.parent.mkdir(parents=True)
-        descriptor.write_text("{}", encoding="utf-8")
-        assert self._runtime(env)[1]["vitals"]["engine_pin"].startswith("Claudexor 6.6.4 served this computer's engine data")
-        descriptor.unlink()
-        for row in ({"classification": "heap_exhausted"}, {"pin_version": "6.6.2"}):  # another class; an earlier pin's
-            self._journal(tmp_path, [{**refused, **row}])
+        descriptor.write_text("{}", encoding="utf-8")  # a descriptor ends nothing: only a normal handshake does
+        assert self._runtime(env)[1]["vitals"]["engine_pin"] == line
+        # An ended episode is history, the record speaks; so does another class's or an earlier pin's.
+        for changes in ({"ended_at": "2026-12-08T02:05:00+00:00"}, {"classification": "heap_exhausted"},
+                        {"pin_version": "6.6.2"}):
+            episode(**changes)
             assert self._runtime(env)[1]["vitals"]["engine_pin"].startswith("Claudexor 6.6.4 served")
 
     def test_an_unreadable_journal_or_a_failing_source_never_breaks_the_section(self, tmp_path, monkeypatch):

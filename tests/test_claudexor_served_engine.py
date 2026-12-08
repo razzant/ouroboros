@@ -1,6 +1,8 @@
-"""The durable record of the engine build that served this data (item 28, council r3 3.2): written only by an
+"""The durable records beside the engine's data (item 28, council r3 3.2). What served it: written only by an
 authenticated normal-mode handshake of this installation's own engine, only forward, once per build in a process;
-never in recovery-only or attach-only mode or for a foreign home; a failed write breaks no gateway call."""
+never in recovery-only or attach-only mode or for a foreign home; a failed write breaks no gateway call. The floor
+refusal's episode: opened by this pin's refusal, kept by its retries, ended by any process's normal handshake, never by
+journal traffic or descriptor churn; a refusal after that end is a new episode."""
 import json
 import logging
 from types import SimpleNamespace
@@ -137,3 +139,82 @@ def test_a_failed_write_is_logged_and_never_breaks_the_gateway_call(home, monkey
     with caplog.at_level(logging.WARNING):
         served.record_served_engine(_body())
     assert _record(home) is None and "was not written" in caplog.text
+
+
+# ---- The floor refusal's episode (Astra B1, S1; Neon SHOULD-FIX 3) ---------------------------------------------------
+
+def _episode(stand):
+    path = stand.config_dir / served.REFUSAL_FILE
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _normal_handshake_elsewhere(stand, monkeypatch, version="6.6.4"):
+    """Another process's metadata read of the serving engine: another manager, a fresh memo, a normal handshake."""
+    class Serving:
+        engine_version, engine_build_sha = version, "d" * 40
+
+        def __init__(self, _endpoint):
+            pass
+
+        def handshake(self, **_kw):
+            return _body(version=version, servingMode="normal")
+
+        def close(self):
+            pass
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_mod, "ClaudexorGateway", Serving)
+        patch.setattr("ouroboros.harness_program_facts.engine_ready", lambda _gateway: None)
+        patch.setattr(owned, "get_owned_daemon", lambda **_kw: owned.OwnedClaudexorDaemon())
+        patch.setattr(served, "_LOOKED", set())
+        owned.read_owned_gateway().close()
+
+
+def test_a_refusal_stands_through_journal_traffic_and_descriptor_churn_until_a_normal_handshake_ends_it(
+        tmp_path, monkeypatch):
+    """The mind and Accounts read one durable episode: 700 unrelated journal rows (past the log's bounded tail) and a
+    descriptor that appears and goes neither end nor reopen it; a normal metadata handshake by another process ends
+    it, and that end survives the descriptor's removal; a refusal of the identical build after it is a new episode."""
+    from ouroboros import context_runtime_facts
+    from tests.test_claudexor_startup_failure import _floor_stand
+
+    stand = _floor_stand(monkeypatch, tmp_path, main=False)
+    stand.runtime.pin.protocol_major = 3
+    monkeypatch.delenv("OUROBOROS_CLAUDEXOR_ATTACH_HOME", raising=False)
+    stand.fail_once()
+    first = _episode(stand)
+    assert (first["pin_version"], first["pin_build"], first["classification"]) == ("3.11.0", "b" * 40, "engine_floor")
+    assert first["ended_at"] is None and first["notice"] is None, "Main runs elsewhere: no row owed"
+
+    def mind():
+        return context_runtime_facts._engine_pin_line(stand.data_dir)
+
+    def accounts():
+        return stand.manager.status_dict()["floor_refusal"]
+
+    def refused():
+        return "could not open its data" in mind() and bool(accounts())
+
+    assert refused() and mind().endswith(f"(start refused since {first['started_at']})")
+    journal = stand.data_dir / "logs" / "supervisor.jsonl"
+    with journal.open("a", encoding="utf-8") as out:
+        for seq in range(700):
+            out.write(json.dumps({"type": "unrelated_activity", "seq": seq, "detail": "x" * 390}) + "\n")
+    assert journal.stat().st_size > 256_000 and refused(), "journal traffic never ends an episode"
+    descriptor = stand.config_dir / "daemon" / "control-api.json"
+    descriptor.parent.mkdir(parents=True, exist_ok=True)
+    descriptor.write_text("{}", encoding="utf-8")
+    assert refused(), "a descriptor alone proves no engine serving"
+    descriptor.unlink()
+    assert refused() and _episode(stand) == first
+    _normal_handshake_elsewhere(stand, monkeypatch)
+    ended = _episode(stand)
+    assert ended["episode"] == first["episode"] and ended["ended_at"]
+    assert not refused() and mind().startswith("Claudexor 6.6.4 served this computer's engine data")
+    descriptor.write_text("{}", encoding="utf-8")
+    descriptor.unlink()
+    assert _episode(stand) == ended and not refused(), "the end survives the descriptor's removal"
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep")
+    stand.fail_once()  # the identical build refused again after the recorded end
+    second = _episode(stand)
+    assert second["episode"] != first["episode"] and second["ended_at"] is None and refused()

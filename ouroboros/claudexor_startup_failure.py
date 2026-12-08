@@ -18,11 +18,11 @@ from text):
   the failure in the typed ``daemon_spawn_failed`` detail, in ``last_error``
   and in the durable supervisor row, and it never gates a spawn, a stop or a
   retry. ``engine_floor`` also words what people and the mind read (Accounts'
-  line, the mind's runtime facts, Main's one row: ``engine_pin_policy``), still
-  never a spawn, a stop or a retry. The markers are V8's fatal-heap banner and
-  the engine's own refusal texts (``packages/daemon/src/writer-lease.ts``
-  ``writerBusy``/``staleReplacementFailed``, ``root-authority.ts``
-  ``assertRootAuthorityAdmits``).
+  line, the mind's runtime facts, Main's one row: ``engine_pin_policy``; its
+  durable episode: ``claudexor_served_engine``), still never a spawn, a stop or
+  a retry. The markers are V8's fatal-heap banner and the engine's own refusal
+  texts (``packages/daemon/src/writer-lease.ts`` ``writerBusy``/
+  ``staleReplacementFailed``, ``root-authority.ts`` ``assertRootAuthorityAdmits``).
   The durable shape is an engine-emitted typed startup receipt (Claudexor
   #300); when it lands, the string half of this module retires.
 
@@ -172,15 +172,11 @@ def read_startup_log_interval(
 
 def build_start_failure_record(
     *, pin_version: str, pin_build: str, exit_status: ExitFact, log_path: str, at: str,
-    descriptor: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """The record taken at the first observation of the exit: typed, not yet read.
 
     ``classification``/``log_interval`` stay PENDING (``unclassified``/``None``)
     until ``classified_start_failure_record`` completes them; ``[]`` = read, unavailable.
-    ``descriptor`` is the identity of the control descriptor this spawn started beside (``None``: there was none):
-    while the home still holds it, no later start published control, so a refusal's episode stands
-    (``claudexor_exit_facts.saved_facts``).
     """
     return {
         "pin_version": pin_version,
@@ -188,7 +184,6 @@ def build_start_failure_record(
         "exit_code": exit_status.exit_code,
         "exit_signal": exit_status.signal,
         "descriptor_written": exit_status.descriptor_written,
-        "descriptor": list(descriptor) if descriptor else None,
         "classification": StartupFailureClass.UNCLASSIFIED.value,
         "log_path": log_path,
         "log_interval": None,

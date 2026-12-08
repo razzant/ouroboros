@@ -667,7 +667,7 @@ class OwnedClaudexorDaemon:
             pending = build_start_failure_record(
                 pin_version=str(attempt.get("version") or "unknown"),
                 pin_build=str(attempt.get("build_sha") or "unknown"), exit_status=exit_status,
-                log_path=str(owned_config_dir() / "daemon.log"), at=utc_now_iso(), descriptor=attempt.get("descriptor"),
+                log_path=str(owned_config_dir() / "daemon.log"), at=utc_now_iso(),
             )
             if exit_status.failed_without_control:
                 self._last_start_failure = pending

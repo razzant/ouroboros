@@ -128,42 +128,46 @@ def main_on_owned_engine() -> bool | None:
 
 
 def say_floor_refusal(record: dict) -> str:
-    """The owner's one Main row when this version's engine refused data a newer engine used (``record``: the classified
-    start failure, judged before its own row is written) and no mind can speak: the Main chat positively runs on this
-    engine (unknown or unreadable writes none; the mind's runtime facts still carry it). Once per episode: a refusal
-    that continues the standing one (``claudexor_exit_facts.saved_facts``: the same pin, build and control descriptor,
-    so the latch's ten-minute retries and other processes' refusals) adds none, and the delivery id names the episode,
-    so a later outage of the same build is said again once a start or attach ended this one. One typed notice
-    (``host_notice``: phrase, step, details) through the owed outbox, put on the worker's own bus in a worker process.
-    The diagnostic class decides only what is said, never a spawn, stop or retry. The outbox's word, "" when nothing
-    is said; never raises."""
+    """This version's engine refused data a newer engine used (``record``: the classified start failure as it
+    was harvested): its durable episode opens or continues (``claudexor_served_engine.record_refusal``), and
+    the owner's one Main row is owed when no mind can speak: the Main chat positively runs on this engine (unknown or
+    unreadable writes none; the mind's runtime facts still carry it). Once per episode: the episode's ``notice`` says
+    whether its row was owed, so the latch's ten-minute retries, other processes and a delivered registry that forgot
+    the id add none, while a refusal of the same episode after Main moved onto this engine owes the first; the delivery
+    id names the episode, so an outage after a recorded end is said again. One typed notice (``host_notice``: phrase,
+    step, details) through the owed outbox, put on the worker's own bus in a worker process. The diagnostic class
+    decides only what is said, never a spawn, stop or retry. The outbox's word, "" when nothing is said; never
+    raises."""
     try:
-        if record.get("classification") != "engine_floor" or main_on_owned_engine() is not True:
+        if record.get("classification") != "engine_floor":
             return ""
-        from ouroboros.claudexor_exit_facts import saved_facts
+        from ouroboros.claudexor_served_engine import note_notice, record_refusal
+
+        episode = record_refusal(record)
+        if episode is None or episode["notice"] is not None or main_on_owned_engine() is not True:
+            return ""
         from ouroboros.claudexor_startup_failure import start_failure_detail
         from ouroboros.config import DATA_DIR
         from ouroboros.deployment_policy import body_replacement_refusal
         from ouroboros.host_notice import phrase
         from supervisor import worker_chat_lane
         from supervisor.schedule_notes import owner_chat_id
-        from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
+        from supervisor.terminal_delivery import (
+            ENQUEUE_ALREADY_DELIVERED, ENQUEUE_QUEUED, ENQUEUE_QUEUED_UNREGISTERED, enqueue_terminal_delivery_outcome,
+        )
 
-        episode = (record["pin_version"], record["pin_build"], record.get("descriptor"))
-        standing = saved_facts(DATA_DIR)["refusal"] or {}
-        if standing.get("classification") == "engine_floor" and episode == (
-                standing.get("pin_version"), standing.get("pin_build"), standing.get("descriptor")):
-            return ""  # this episode already owed its row
         text, said = phrase("engine_floor_notice", "Main cannot answer: Claudexor {version}, which this version of "
                             "Ouroboros uses, cannot open data a newer Claudexor already used.",
                             step="deploy_newer_ouroboros" if body_replacement_refusal() else "update_ouroboros",
                             details=start_failure_detail(record), version=record["pin_version"])
-        published = ".".join(str(part) for part in record.get("descriptor") or ()) or "none"
-        return enqueue_terminal_delivery_outcome(DATA_DIR, {
+        word = enqueue_terminal_delivery_outcome(DATA_DIR, {
             "type": "send_message", "chat_id": owner_chat_id(DATA_DIR), "task_id": "", "text": text, "role": "system",
             "system_type": "engine_floor_notice", "progress_meta": said,
-            "delivery_id": f"engine_floor:{record['pin_version']}:{record['pin_build']}:{published}"},
+            "delivery_id": f"engine_floor:{episode['pin_version']}:{episode['pin_build']}:{episode['episode']}"},
             event_queue=worker_chat_lane._WORKER_BUS)  # None outside a worker: the server's own bus
+        if word in (ENQUEUE_QUEUED, ENQUEUE_QUEUED_UNREGISTERED, ENQUEUE_ALREADY_DELIVERED):
+            note_notice(episode["episode"], "delivered" if word == ENQUEUE_ALREADY_DELIVERED else "owed")
+        return word
     except Exception:
         log.warning("The engine floor notice was not queued", exc_info=True)
         return ""
