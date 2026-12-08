@@ -40,6 +40,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 
 log = logging.getLogger(__name__)
 
@@ -752,16 +753,24 @@ def judged(drive, uses, answers, *, live_task_ids=None, recoverable_handles=(), 
 
 
 _COLD = object()  # ``Bodies.get``: a body named under the route lock and not read yet
+_BODY_FACTS: dict = {}  # ``Bodies``: (resolved drive, a body's source) -> what it says about its folders
 
 
 class Bodies:
     """What the bodies of older START requests say about their folders (``_body_facts``), needed by a hold of
     ``workspace_lock`` and never read under it: named under the hold by their source (the request's content address
     and held heads), read once the lock went (``read``), and reused on reentry while that source stays the same. No body
-    itself is kept; ``None``: a body that cannot be read."""
+    itself is kept; ``None``: a body that cannot be read.
 
-    def __init__(self):
-        self.cold, self._read = {}, {}
+    A body read once says the same for as long as its source names it, so what it said is kept for the process
+    (``_BODY_FACTS``, per drive) and every later decision's ``read`` opens no file for it. Growth: one pair of short
+    strings per older START body that a live folder decision met, never an unreadable one (it is read again at the
+    next decision); the population only shrinks (a new start records ``registration_workspace`` and names no body);
+    removed with the process. ``shared=False`` (the historical walk, which can name far more bodies than the live
+    held set) neither reads from that memory nor adds to it."""
+
+    def __init__(self, *, shared: bool = True):
+        self.cold, self._read, self._shared = {}, {}, shared
 
     def get(self, request):
         key = json.dumps([request.get(key) for key in ("task_id", "request_ref", "held_heads", "held_heads_inline")],
@@ -773,12 +782,17 @@ class Bodies:
     def read(self, drive) -> None:
         from ouroboros.delegate_pending import request_body
 
+        root = os.path.realpath(drive)
         for key, request in self.cold.items():
-            try:
-                self._read[key] = _body_facts(request_body(drive, request))
-            except Exception:  # unreadable now: unknown for this release, never a non-use
-                log.debug("A start's request body could not be read", exc_info=True)
-                self._read[key] = None
+            facts = _BODY_FACTS.get((root, key)) if self._shared else None
+            if facts is None:
+                try:
+                    facts = _body_facts(request_body(drive, request))
+                except Exception:  # unreadable now: unknown for this release, never a non-use
+                    log.debug("A start's request body could not be read", exc_info=True)
+                if facts is not None and self._shared:
+                    _BODY_FACTS[(root, key)] = facts
+            self._read[key] = facts
         self.cold.clear()
 
 
