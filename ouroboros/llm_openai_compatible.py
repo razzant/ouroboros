@@ -27,6 +27,7 @@ from ouroboros.llm_messages import (
     strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.reasoning_artifacts import redundant_reasoning_text
+from ouroboros.local_request_pages import paged_route_system
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -168,7 +169,8 @@ def resolve_service_effort(effort: Any, model: str, use_local: bool) -> Any:
     return service_call_effort(model, use_local) if effort == SERVICE_EFFORT else effort
 
 
-def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], *,
+                         layered: bool = False) -> List[Dict[str, Any]]:
     """This route's send copy of a declared leading system message, for its builder and its fit alike.
 
     A local server (``local_server_route``) gets one system message and the notice before the task
@@ -180,11 +182,12 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
     that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
     folds its own copy (``llm_local``). The turn order a strict template accepts is joined later, on the send copy's
-    rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``)."""
+    rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``). ``layered``: the
+    local server's paged form (``local_request_pages.paged_route_system``); every count and fit prices the one notice."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
-    projected, moved_blocks, notice = project_local_system_prefix(messages)
+    projected, moved_blocks, notice = project_local_system_prefix(messages, layered=layered)
     layout = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice} if moved_blocks else {}
     if str(target.get("provider") or "").strip().lower() != "local":
         projected, spans, marks = _one_system_string(projected)
@@ -314,7 +317,7 @@ class _OpenAICompatibleLaneMixin:
         # Image blocks are encoded as received: whether this route gets pixels,
         # a caption or a marker was decided by the send policy (vision_routing),
         # never by this builder from a model name.
-        messages = project_route_system(target, messages)
+        messages = paged_route_system(target, messages, tools, max_tokens)
         if responses_route(target):  # the connection's own API: the same options in a Responses body
             return self._responses_kwargs(target, messages, max_tokens, tool_choice, temperature, tools,
                                           response_format, cache_affinity, stream)

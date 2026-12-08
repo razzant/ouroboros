@@ -108,17 +108,17 @@ class ViewFit:
         return mv.room_chars(self.snapshot, self.level, floor_note=self.note)
 
     def model_parts(self, opening_address: str) -> Tuple[str, str]:
-        """The room a send carries: its system part and program data (``model_room``), drawn once per opening note."""
+        """The room a send carries: its system part and program data (``model_room``), drawn once per opening note,
+        and where that part's closed pages of the record end (``room_pages``, read by ``capture_system_projection``)."""
         drawn = self.__dict__.setdefault("_model_parts", {})
         if opening_address not in drawn:
             from ouroboros.context_assembly_trace import RoomWitness
 
-            witness = RoomWitness(self.snapshot)
-            room, data = model_room(self.snapshot, self.level, floor_note=self.note,
-                                    opening_address=opening_address, observe=witness.observe, witness=witness.part)
-            drawn[opening_address] = (room, data, witness.pieces)
-        room, data, pieces = drawn[opening_address]
-        self.room_pieces = pieces
+            witness, pages = RoomWitness(self.snapshot), {}
+            room, data = model_room(self.snapshot, self.level, floor_note=self.note, opening_address=opening_address,
+                                    observe=witness.observe, witness=witness.part, pages=pages)
+            drawn[opening_address] = (room, data, witness.pieces, pages)
+        room, data, self.room_pieces, self.room_pages = drawn[opening_address]
         return room, data
 
 

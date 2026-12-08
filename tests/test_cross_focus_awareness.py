@@ -48,9 +48,11 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     assert events[0]["type"] == "task_focus_updated"
     # The reader's exact answer is RETAINED beside the focus: the pointer keeps
     # identifying its evidence after the author is dormant and the journal grows.
+    from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
+
     handle = stored["focus"]["source_handle"]
     assert set(handle) == {"kind", "root", "path", "size", "sha256"} and handle["root"] == "artifact_store"
-    retained = (tmp_path / "task_results" / "artifacts" / "root" / handle["path"]).read_bytes()
+    retained = read_retained_source_bytes(tmp_path, "root", handle)
     assert hashlib.sha256(retained).hexdigest() == handle["sha256"] and len(retained) == handle["size"]
     assert b"seam exact evidence" in retained
     from ouroboros.focus import compact_focus, focus_fingerprint
@@ -89,7 +91,8 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     later = _update_focus(ctx, "Second focus, new page", {"reader": "journal_read", "project_id": "alpha"})
     assert later.startswith("OK: focus[root]")
     current = json.loads(_get_task_result(peer, "root", include_focus_source=True, source_start_char=0, source_end_char=20))["focus_source"]
-    assert current["complete_sha256"] != handle["sha256"] and "later evidence" in (tmp_path / "task_results" / "artifacts" / "root" / read_result(tmp_path, "root")["focus"]["source_handle"]["path"]).read_text()
+    assert current["complete_sha256"] != handle["sha256"] and "later evidence" in read_retained_source_bytes(
+        tmp_path, "root", read_result(tmp_path, "root")["focus"]["source_handle"]).decode("utf-8")
     historical = json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"], source_start_char=0, source_end_char=20))["focus_source"]
     assert historical["complete_sha256"] == handle["sha256"] and historical["historical"] is True and historical["text"] == retained.decode("utf-8")[:20]
     assert json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256="0" * 64))["focus_source"]["reason"] == "source_unavailable"
@@ -99,7 +102,7 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     write_task_result(tmp_path, "root-retry", STATUS_RUNNING, result="Task is running.")
     via_retry = json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"]))["focus_source"]
     assert via_retry["complete_sha256"] == handle["sha256"]
-    (tmp_path / "task_results" / "artifacts" / "root" / handle["path"]).write_bytes(b"tampered")
+    corrupt_retained_source(tmp_path, "root", handle, b"tampered")
     tampered = _get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"])
     assert json.loads(tampered)["focus_source"]["reason"] == "source_identity_mismatch"
 

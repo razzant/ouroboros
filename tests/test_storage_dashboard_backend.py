@@ -385,6 +385,24 @@ def test_a_corrupt_or_foreign_file_is_no_count_yet(tmp_path, content):
     assert projection["count"] is None and projection["error"] is None and projection["counting"] is None
 
 
+def test_the_projection_carries_recorded_checkpoint_write_amplification_and_none_when_unknown(tmp_path):
+    """Passive: one small file read. Nothing recorded, or a record that is not numbers, is None, never zero."""
+    from ouroboros import artifacts
+    from ouroboros.task_source_store import WRITE_AMP_RELPATH
+
+    data = tmp_path / "data"
+    (data / "state").mkdir(parents=True)
+    assert StorageCounter().projection(data)["write_amplification"] is None
+    payload = b'{"checkpoint":1,"messages":["' + b"m" * 4096 + b'"]}'
+    artifacts.store_actor_source_bytes(data, "task-amp", category="context_checkpoints", source_id="ordinary-memory",
+                                       data=payload, extension="json")
+    amp = StorageCounter().projection(data)["write_amplification"]
+    assert amp["logical_bytes"] == len(payload) and amp["writes"] == 1 and amp["stored_bytes"] > 0
+    assert amp["ratio"] == round(amp["stored_bytes"] / amp["logical_bytes"], 4) > 0
+    (data / WRITE_AMP_RELPATH).write_text('{"writes": 1, "logical_bytes": "many", "stored_bytes": 1}', encoding="utf-8")
+    assert StorageCounter().projection(data)["write_amplification"] is None
+
+
 @pytest.mark.parametrize("previous", [{}, 7, {"finished_at": "2026-10-16T15:10:05Z", "bytes": 1, "files": 1, "unreadable": 0, "places": [{"id": 3}]}])
 def test_a_malformed_previous_loses_growth_never_the_count_or_the_reader(tmp_path, previous):
     """`previous` is validated like `latest`: a hand-edited or foreign summary is dropped, so the
@@ -486,7 +504,8 @@ def test_get_projection_is_passive_and_fresh_free_space_is_read_each_time(tmp_pa
         monkeypatch, data, lambda: [counter.projection(data) for _ in range(2)])
     for projection in projections:
         assert projection == {"counting": None, "error": None, "volume": projection["volume"], "retention_days": projection["retention_days"],
-                              "count": None, "free": projection["free"], "removers": projection["removers"]}
+                              "count": None, "free": projection["free"], "removers": projection["removers"],
+                              "write_amplification": None}
         assert projection["removers"]["app_state"][0] == {"id": "runtime_retirement", "state": "never", "at": None}
         assert projection["free"]["state"] == "idle"
         assert isinstance(projection["volume"]["free_bytes"], int) and isinstance(projection["retention_days"], int)
@@ -934,7 +953,8 @@ def test_mounted_storage_routes_read_passively_until_the_owner_measures(tmp_path
             assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
             body = response.json()
             assert body["count"] is None and body["counting"] is None and body["error"] is None
-            assert set(body) == {"count", "counting", "error", "volume", "retention_days", "free", "removers"}
+            assert set(body) == {"count", "counting", "error", "volume", "retention_days", "free", "removers",
+                                 "write_amplification"}
             assert body["free"]["state"] == "idle"
         assert listings == [], "a GET must not walk the data folder"
 
@@ -1007,7 +1027,8 @@ def test_a_storage_press_waits_for_its_owner_off_the_event_loop(tmp_path, monkey
     def answered(response):
         assert response.status_code == 202
         answer = response.json()
-        assert set(answer) == {"count", "counting", "error", "volume", "retention_days", "free", "removers", *extra}
+        assert set(answer) == {"count", "counting", "error", "volume", "retention_days", "free", "removers",
+                               "write_amplification", *extra}
         assert {key: answer[key] for key in extra} == extra
 
     def settle():

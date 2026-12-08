@@ -66,6 +66,7 @@ def test_row_stream_skips_blank_broken_and_a2a_rows_only(tmp_path):
 
 def test_retained_source_is_exact_and_readable_after_the_task(tmp_path):
     from ouroboros.artifacts import read_actor_source_bytes
+    from tests._source_store_helpers import read_retained_source_bytes
 
     data = "exact bytes ✓\n".encode("utf-8")
     ref = cc.retain_memory_source(SimpleNamespace(drive_root=tmp_path, task_id="task-1"), "probe", data, "jsonl")
@@ -74,7 +75,8 @@ def test_retained_source_is_exact_and_readable_after_the_task(tmp_path):
     arguments = ref["read"]["arguments"]
     assert ref["read"]["tool"] == "read_file" and arguments["root"] == "runtime_data"
     assert arguments["start_line"] == 1
-    assert (tmp_path.resolve() / arguments["path"]).read_bytes() == data
+    assert arguments["path"] == f"task_results/artifacts/task-1/{ref['path']}"
+    assert read_retained_source_bytes(tmp_path, "task-1", arguments["path"]) == data
     assert read_actor_source_bytes(tmp_path, "task-1", ref) == data
     default = cc.retain_memory_source(SimpleNamespace(drive_root=tmp_path, task_id=None), "probe", b"x")
     assert default["task_id"] == "consolidation" and default["path"].endswith(".md")

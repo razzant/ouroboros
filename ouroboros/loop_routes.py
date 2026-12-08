@@ -303,14 +303,26 @@ class _FirstContactHint:
             if accepted is not False and (sha := getattr(request, "candidate_raw_sha256", None)):
                 self.admitted[sha] = None
             return accepted
+        guarded.start_room = self.start_room  # what this seam keeps beside the reply, for a paged copy's choice
         return guarded
+
+    def start_room(self) -> Optional[int]:
+        """The work's room the send seam keeps beside the whole reply for a Max this call prepared on my ask
+        (``max_unfit``), None without one: a local paged copy goes only where its frames leave that room too
+        (``llm_attempt.pages_fit``), so they never keep out a Max its one notice would bring back."""
+        unsent = getattr(self.ctx, "unsent_max", None)
+        return None if unsent is None else int(unsent.work or 0)
 
     def for_low(self, predicate: Any, trial: Optional[UnsentMax]) -> Any:
         """Bind retirement to this preparation's admitted Low bytes, not the last candidate checked by this call."""
         if isinstance(predicate, partial) and predicate.func == self._admit_low:
             predicate = predicate.args[0]  # a reprepare replaces its old report but keeps the same admission checks
         reports = tuple(trial.reprepared_low_retired) if trial is not None else ()
-        return partial(self._admit_low, predicate, (trial, reports)) if reports else predicate
+        if not reports:
+            return predicate
+        low = partial(self._admit_low, predicate, (trial, reports))
+        low.start_room = self.start_room
+        return low
 
     def _admit_low(self, predicate: Any, retirement: tuple, request: Any) -> Any:
         accepted = predicate(request) if predicate is not None else True
