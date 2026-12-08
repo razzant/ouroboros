@@ -177,7 +177,9 @@ On a local route only the send's insertion fact in the sealed manifest
 item and whose rest sits inside the notice gets the same two ranges, and the
 first turn the notice opened is located by that fact alone, never by text that
 reads like a notice. The person's own server, the built-in model, native
-Ollama, GigaChat and direct DeepSeek are sent the system item as one string;
+Ollama, GigaChat and direct DeepSeek are sent the system item as one string
+(native Ollama sends a system message that mixes in another part as separate
+rows, and nothing is folded there);
 the ranges its sender gave each block in it, each
 with the block's role (`system_spans`: A, D, B or C, kept in that manifest),
 locate each block at its own range and only in its own role (a range with no
