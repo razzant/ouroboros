@@ -2147,6 +2147,29 @@ def test_a_raised_assembly_exception_is_owned_by_the_assembly_block(
     )
 
 
+def test_a_timed_out_gate_command_is_named_as_the_gate_failing_not_as_a_test(
+    tmp_path, two_pass_env, stub_passes, monkeypatch
+):
+    """A command of the gate's own that outruns its budget reaches the author as the gate
+    not completing, with that command named; no pass ran, so no test result is claimed."""
+    from ouroboros import preflight_runner
+    from ouroboros.preflight_runner import run_hermetic_pytest
+
+    repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n"})
+    events = stub_passes([])
+
+    def _stuck(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["git", "worktree", "prune"], timeout=30)
+
+    monkeypatch.setattr(preflight_runner, "run_node_tests", _stuck)
+
+    result = run_hermetic_pytest(repo, timeout=120)
+
+    assert result and "the gate could not complete: Command '['git', 'worktree', 'prune']' timed out after 30" in result
+    assert "not a test)" in result and "pytest timed out" not in result, result
+    assert [event[0] for event in events].count("pass") == 0
+
+
 def test_a_staged_change_reverted_in_the_worktree_lands_as_head_content(
     tmp_path, two_pass_env, stub_passes, monkeypatch
 ):

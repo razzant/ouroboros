@@ -334,10 +334,11 @@ def _reconcile_and_clear_review_roster(ctx: ToolContext) -> None:
 
 
 def _tests_preflight_block_message(managed_needs_proof: bool, test_err: str) -> str:
-    """The red-preflight block text. Managed merges get the honest mandate
-    wording: the env/skip escapes the ordinary text offers do NOT lift the
-    managed requirement — they only defer the same mandatory suite to the
-    post-commit gate, which would commit and then roll the merge back on red."""
+    """The red-preflight block text: what blocked, and that the candidate was neither
+    reviewed nor committed. Managed merges get the mandate wording: skip_tests and
+    OUROBOROS_PRE_PUSH_TESTS do NOT lift the managed requirement — they only defer the
+    same mandatory suite to the post-commit gate, which would commit and then roll the
+    merge back on red."""
     if managed_needs_proof:
         return (
             "⚠️ TESTS_PREFLIGHT_BLOCKED: The full hermetic suite is MANDATORY for a "
@@ -349,10 +350,8 @@ def _tests_preflight_block_message(managed_needs_proof: bool, test_err: str) -> 
             f"{test_err}"
         )
     return (
-        "⚠️ TESTS_PREFLIGHT_BLOCKED: Tests must pass before the review panel runs and before Git.\n"
-        "Fix the failures below, then re-run commit_reviewed "
-        "(skip_tests=True for intentionally incomplete work).\n"
-        "Set OUROBOROS_PRE_PUSH_TESTS=0 to skip tests entirely.\n\n"
+        "⚠️ TESTS_PREFLIGHT_BLOCKED: The tests preflight did not pass, so this candidate was "
+        "neither reviewed nor committed. What blocked it:\n\n"
         f"{test_err}"
     )
 
@@ -1433,7 +1432,7 @@ def get_tools() -> List[ToolEntry]:
         "root": {"type": "string", "enum": ["system_repo"], "default": "system_repo", "description": "The reviewed commit lands in Ouroboros's own body only; review any other root with review_change and commit it with ordinary git."},
         "commit_message": {"type": "string"},
         "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths. Omitted computes candidates (with author_disposition: the reviewed paths); empty never stages the whole tree."},
-        "skip_tests": {"type": "boolean", "default": False, "description": "Skip pre-commit tests."},
+        "skip_tests": {"type": "boolean", "default": False, "description": "Do not start the gate's own tests for this call, pre-commit or post-commit (a managed resolution and evolution still run theirs). Reviewers are told the gate did not run them and are shown your test_reason and any recorded scripts/safe_test.py runs of this task."},
         "review_rebuttal": {"type": "string", "default": "", "description": "A NEW content-hashed counter-argument buys one paid re-review within capacity; every later code review of this task reads it, whichever copy or checkout it reviews."},
         "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle; a review-pool member or not) for an early informational look at the worktree before the panel, a new look is bought only when the paid review allowance covers it beside a new panel wave; unknown or disabled, or named beside skip_advisory_review=True or an author continuation, is TOOL_ARG_ERROR before anything is staged."},
         "reviewers": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Enabled catalog ids/handles. Omitted means the whole pool; outside Cyber Pro name at least one ticked reviewer. Cyber Pro composes freely. Unticked advisers are heard, not counted; unknown or disabled is TOOL_ARG_ERROR."},

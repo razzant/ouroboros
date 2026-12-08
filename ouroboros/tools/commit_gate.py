@@ -983,6 +983,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
+    from ouroboros.preflight_receipts import exhibit_summary
     from ouroboros.review_continuation import record_with_continuation_candidates
     from ouroboros.tools.review_collection import offered_now, shown_field
 
@@ -1027,6 +1028,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
             **({"seat_verdicts": seats} if seats else {}),
+            "tests_exhibit": exhibit_summary(getattr(ctx, "_preflight_execution", None)),
             "review_outcome": asdict(row) if row is not None else {}, **offers,
             **allowance_field(ctx, resolve_root_task_id(ctx), _current_review_tool_name(ctx))},
             ensure_ascii=False, default=str))

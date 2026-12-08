@@ -138,8 +138,10 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # One review history per work (31f085d86): review_rebuttal, which both aliases share, adds that every later code
     # review of this task reads it, whichever copy or checkout it reviews. That description is the only change from
     # 5b923344….
+    # skip_tests says it starts neither of the gate's runs and what reviewers are shown instead; that description is
+    # the only change from c3337f71….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "c3337f718e93904aec0499b2f6d6740796bf1870c74ce02e51fb22649afa7578"
+        "3f412886026d19899039770696993831e083420e5b1f42b35e4982cee29078c8"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

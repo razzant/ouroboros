@@ -1396,7 +1396,7 @@ def _run_hermetic_pytest(
         return None
     except subprocess.TimeoutExpired as exc:  # a command of the gate's own; the lanes report their budget themselves
         evidence["block_cause"] = "gate_command_timeout"
-        failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest timed out after {exc.timeout:g} seconds"
+        failure = f"⚠️ PRE_PUSH_TEST_ERROR: the gate could not complete: {exc} (the gate's own command, not a test)"
     except FileNotFoundError:
         evidence["block_cause"] = "unavailable_file"
         failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest not available via interpreter: {agent_python}"

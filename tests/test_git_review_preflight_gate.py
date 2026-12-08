@@ -883,6 +883,9 @@ def test_a_failed_suite_blocks_every_commit_before_any_look(candidate, monkeypat
     result = _gate(candidate, **choice)
     assert result["block_reason"] == "tests_preflight_blocked" and calls == ["tests"]
     assert candidate._commit_preflight["status"] == status
+    # The refusal carries the failures; it offers no way around the gate.
+    assert "failed targeted suite" in result["message"]
+    assert "skip_tests" not in result["message"] and "OUROBOROS_PRE_PUSH_TESTS" not in result["message"]
 
 
 def _recorded_run(ctx, command, *, at, returncode=0, reports=(), without_worktree=False):
@@ -915,7 +918,7 @@ def test_a_skipped_gate_shows_this_works_runs_by_their_bytes_beside_the_authors_
     reads this task's own recorded runs, each related to the staged candidate (same bytes, other bytes,
     unverified), red shown red, with the author's request as the author's words. Locations and credentials
     of the record are masked; no observation becomes a proof, a tests fact or a receipt."""
-    from ouroboros.preflight_receipts import execution_section
+    from ouroboros.preflight_receipts import execution_section, exhibit_summary
 
     calls = []
     _suite(monkeypatch, calls)
@@ -953,6 +956,13 @@ def test_a_skipped_gate_shows_this_works_runs_by_their_bytes_beside_the_authors_
     assert "relation to this candidate is unverified" in section and "reason: no reason given" in section
     assert commit_gate._review_tests_facts(candidate, None) == {"policy": "NOT_RUN", "result": "unknown"}
     assert not (candidate.drive_root / "state" / "preflight_receipts").exists()
+    # The author's result carries the same facts in brief; a skip never looked a durable receipt up.
+    assert exhibit_summary(exhibit) == {
+        "status": "not_run", "reason": "skipped by the author (skip_tests)", "observed_runs": 3, "observed": [
+            {"source": "host_test_run", "relation": relation, "outcome": "exited", **exit_code}
+            for relation, exit_code in (("same_bytes", {"exit": 0}), ("other_bytes", {"exit": 1}),
+                                        ("unverified", {"exit": 0}))],
+        "skip_left_passing_proof": "not_looked_up"}
 
     # A lookup that fails is a named gap, never "no runs".
     parent = same["evidence"].rsplit("/", 1)[0]
@@ -1065,9 +1075,13 @@ def test_a_performed_preflight_of_the_same_tree_never_answers_the_commit_panel(c
     assert preflight["fingerprints"]["reuse_key"] != gate["fingerprints"]["reuse_key"]
     assert gate["preflight"] == fact and result["status"] == "reviewed"  # the panel's PASS returns before Git
     # The handback says who answered what, in the record's own per-seat words.
-    seats = json.loads(result["message"].split("\n", 1)[1])["seat_verdicts"]
+    handback = json.loads(result["message"].split("\n", 1)[1])
+    seats = handback["seat_verdicts"]
     assert {seat["seat_id"]: seat["verdict"] for seat in seats} == gate["verdict"]["per_row"]
     assert set(gate["verdict"]["per_row"].values()) == {"PASS"} and len(seats) == len(_panel_rows())
+    # And what the seats were shown about tests, in brief: the gate's own status, no skip fact on a run that ran.
+    assert handback["tests_exhibit"]["status"] == gate["preflight_execution"]["status"] == "not_run"
+    assert handback["tests_exhibit"]["observed_runs"] == 0 and "skip_left_passing_proof" not in handback["tests_exhibit"]
 
 
 def test_the_last_wave_of_the_allowance_goes_to_the_panel_and_the_look_is_said_not_performed(candidate, monkeypatch):

@@ -933,6 +933,23 @@ def with_author_request(exhibit: dict, request: Any, *, skip_tests: bool) -> dic
     return {**exhibit, "author_request": stated} if any(stated.values()) else exhibit
 
 
+def exhibit_summary(exhibit: Any) -> dict:
+    """The frozen exhibit in brief for the author's ``commit_reviewed`` result: the gate's status and reason, each
+    observed run's source, relation and outcome, and on a skip whether a passing proof of this candidate went
+    unused: ``no`` when the process held one (the status then says ``passed``), else ``not_looked_up`` (a skip
+    computes no durable receipt identity, so whether one exists is unknown)."""
+    exhibit = exhibit if isinstance(exhibit, dict) else {}
+    observed = [entry for entry in exhibit.get("observed") or () if isinstance(entry, dict)]
+    summary = {"status": exhibit.get("status") or "unobserved", "observed_runs": len(observed),
+               "observed": [{key: entry[key] for key in ("source", "relation", "outcome", "exit") if key in entry}
+                            for entry in observed]}
+    if exhibit.get("reason"):
+        summary["reason"] = exhibit["reason"]
+    if (exhibit.get("author_request") or {}).get("skip_tests"):
+        summary["skip_left_passing_proof"] = "no" if exhibit.get("status") == "passed" else "not_looked_up"
+    return summary
+
+
 def _request_lines(request: Any) -> list:
     if not isinstance(request, dict) or not request:
         return []
