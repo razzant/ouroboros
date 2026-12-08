@@ -62,11 +62,12 @@ test('a late row takes its state and line from the work; rows that are not parke
     const late = { title: 'Audit the release', answered_at: '' };
     const unknown = liveActivityRowHtml(census('budget_paused', { late_work: late }), 0, slot, false,
         work('unknown', 'none', unconfirmed('run-leaf'), STOP));
-    assert.match(unknown, /Remaining work status unknown · answer delivered · You paused it · [^·<]+ · 1 external run may still be running/);
+    // The work's line is already said in the owner's language (work_status.js): the page overlay never reads it again.
+    assert.match(unknown, /Remaining work status unknown · answer delivered · <span data-i18n-skip>You paused it · [^·<]+ · 1 external run may still be running<\/span>/);
     assert.doesNotMatch(unknown, /Remaining work paused/);
     const live = liveActivityRowHtml(census('budget_pausing', { late_work: late }), 0, slot, false,
         work('working', 'pausing', running, STOP));
-    assert.match(live, /Remaining work pausing · answer delivered · You paused it · [^·<]+ · 1 external run still working/);
+    assert.match(live, /Remaining work pausing · answer delivered · <span data-i18n-skip>You paused it · [^·<]+ · 1 external run still working<\/span>/);
     // A working direct turn is no parked guess: its census words stand, its work beside it unchanged.
     const turn = liveActivityRowHtml({ activity_id: 'turn', kind: 'direct_chat', phase: 'working', started_at: 0 }, 0,
         null, false, { ...work('working', 'none', running, STOP), episode: { task_id: 'turn', live: true } });
@@ -180,4 +181,94 @@ test('Activity rechecks each work control against accepted state before queue re
     };
     await pressDuringRefresh('pause', []);
     await pressDuringRefresh('stop_now', ['/api/tasks/prior-two/cancel', '/api/tasks/prior-one/cancel']);
+});
+
+test('Activity uses only its own numbered wake title, without renaming a neighbour or a Continue', async (t) => {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    const { applyPayload, currentPayload } = await import('../modules/i18n.js');
+    const setDictionary = (payload) => {
+        const dom = globalThis.document;
+        try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }
+    };
+    const previous = currentPayload();
+    let activity;
+    t.after(() => { try { activity?.destroy(); } finally { setDictionary(previous); } });
+    setDictionary({ language: 'ru', entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
+    const { mount, routes, ws } = setup(t);
+    const response = (data) => ({ ok: true, status: 200, json: async () => data });
+    const queueTask = (id, attempt, suggested_name, metadata) => ({ id, attempt, type: 'task',
+        task: { id, suggested_name, metadata } });
+    const peer = queueTask('literal', 1, 'Own time');
+    const next = queueTask('successor', 1, 'Continue: Own time',
+        { continuation: { work_id: 'predecessor', work_name: 'Own time' } });
+    const projected = { text: 'Own time', task_attempt: 1, own_time_title: true };
+    const activityRow = (id, fields = {}) => census('working', { activity_id: id, task_attempt: 1,
+        status: 'running', ...fields });
+    routes.set('/api/schedules', response({ tasks: [] }));
+    routes.set('/api/services/kept', response({ services: [], complete: true }));
+    activity = initActivity({ mount, ws });
+    const row = (id) => mount.querySelector(`[data-row-key="${id}"]`);
+    const name = (id) => row(id).querySelector('.activity-name').textContent;
+    const paint = async (attempt, changed = {}) => {
+        routes.set('/api/tasks?queue_only=1', response({ queue: {
+            running: [queueTask('wake', attempt, 'Wake order'), peer, next], pending: [],
+        } }));
+        routes.set('/api/state', response({ bg_consciousness_enabled: false, works: [], works_complete: true,
+            active_chat_activities: [activityRow('wake', { run_title: projected, ...changed }),
+                activityRow('literal'), activityRow('successor', { run_title: projected })],
+            active_chat_activities_complete: true }));
+        await activity.refresh();
+    };
+
+    await paint(1);
+    assert.deepEqual(['wake', 'literal', 'successor'].map(name), ['Своё время', 'Own time', 'Own time']);
+    const neighbourControl = row('literal').querySelector('[data-act="task-control"]');
+    assert.equal(neighbourControl.getAttribute('data-id'), 'literal');
+    assert.equal(row('literal').querySelector('.activity-name').hasAttribute('data-i18n-authored'), true);
+    for (const attempt of [2, undefined]) {
+        await paint(attempt);
+        assert.equal(name('wake'), 'Wake order');
+    }
+    await paint(1, { run_title: { text: 'Own time', task_attempt: 1 } });
+    assert.equal(name('wake'), 'Own time');
+    assert.equal(name('literal'), 'Own time');
+    assert.ok(row('literal').querySelector('[data-act="task-control"]') === neighbourControl);
+});
+
+test('Background shows a wake reason as a value, never in the text the page overlay offers', async (t) => {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    let activity;
+    t.after(() => activity?.destroy());
+    const { mount, routes, ws } = setup(t);
+    const response = (data) => ({ ok: true, status: 200, json: async () => data });
+    routes.set('/api/tasks?queue_only=1', response({ queue: { running: [], pending: [] } }));
+    routes.set('/api/schedules', response({ tasks: [] }));
+    routes.set('/api/services/kept', response({ services: [], complete: true }));
+    activity = initActivity({ mount, ws });
+    const reason = 'Pebble gate', error = 'Teapot ledger offline', time = '14:20';
+    const sub = () => mount.querySelector('[data-activity-section="background"]').querySelector('.activity-sub');
+    // What the overlay reads: everything outside [data-i18n-skip] (i18n.js EXCLUDE_SELECTOR).
+    const offered = (node) => [...node.querySelectorAll('[data-i18n-skip]')]
+        .filter((el) => !el.parentElement.closest('[data-i18n-skip]'))
+        .reduce((text, el) => text.replace(el.textContent, ''), node.textContent);
+    for (const [bg, value] of [
+        [{ status: 'wake_rejected', last_wake_outcome: `rejected:${reason}`,
+            detail: `The last wake-up was refused (${reason}); next attempt at ${time}.`,
+            detail_notice: { code: 'wake_rejected', template: 'The last wake-up was refused ({reason}); next attempt at {time}.',
+                values: { reason, time } } }, reason],
+        [{ status: 'allowance_unknown', last_wake_outcome: 'skipped:allowance_unknown',
+            detail: `The usage ledger could not be read (${error}); retry at ${time}.`,
+            detail_notice: { code: 'allowance_unknown', template: 'The usage ledger could not be read ({reason}); retry at {time}.',
+                values: { reason: error, time } } }, error],
+        // A server without the notice: its English is shown as it is, still never offered.
+        [{ status: 'owner_chat_unknown', last_wake_outcome: 'skipped:owner_chat_unknown',
+            detail: `The owner chat could not be read (${error}); retry at ${time}.` }, error],
+    ]) {
+        routes.set('/api/state', response({ bg_consciousness_enabled: true, works: [], works_complete: true,
+            active_chat_activities: [], active_chat_activities_complete: true,
+            bg_consciousness_state: { position: 'Also on its own and in places', last_wake_at: '2026-12-06T10:00:00Z', ...bg } }));
+        await activity.refresh();
+        assert.ok(sub().textContent.includes(value), `${bg.status}: the reason is shown`);
+        assert.ok(!offered(sub()).includes(value), `${bg.status}: the overlay is never offered it`);
+    }
 });
