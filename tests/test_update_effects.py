@@ -317,14 +317,13 @@ def test_remote_impact_carries_the_engine_apart_from_connected_computers(scene, 
     assert "engine" not in answer and (answer["supported"], answer["lines"]) == (not remote_lines, remote_lines)
 
 
-def test_an_inspection_tells_a_fresh_home_an_unexaminable_one_and_a_refusal_already_given_apart(tmp_path, monkeypatch):
+def test_an_inspection_tells_a_fresh_home_from_one_that_could_not_be_examined(tmp_path, monkeypatch):
     """Astra B3, at the production seams: the real provisioning helper over a descriptor whose stat fails says the
-    effect could not be checked, never "no engine data"; a floor refusal this engine data already gave (the durable
-    episode, no descriptor written) says the known consequence for the target's pin; a fresh home stays quiet; the
-    HTTP endpoint says a named target whose rev-parse fails. Each answer is lines only: Restore and the tool go on."""
+    effect could not be checked, never "no engine data"; a fresh home stays quiet; the HTTP endpoint says a named
+    target whose rev-parse fails. Each answer is lines only: Restore and the tool go on."""
     from types import SimpleNamespace
 
-    from ouroboros import claudexor_served_engine, config, remote_engines
+    from ouroboros import config, remote_engines
     from ouroboros.gateway import engine_connections
 
     repo = _repo(tmp_path)
@@ -332,11 +331,8 @@ def test_an_inspection_tells_a_fresh_home_an_unexaminable_one_and_a_refusal_alre
     pin = json.loads(pin_file.read_text(encoding="utf-8"))
     pin["release"].update(version="3.10.0", build_sha="a" * 40)
     older = _commit(repo, "older", {"ouroboros/claudexor_runtime_pin.json": json.dumps(pin)})
-    pin["release"].update(version="3.12.0", build_sha="c" * 40)
-    newer = _commit(repo, "newer", {"ouroboros/claudexor_runtime_pin.json": json.dumps(pin)})
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")  # the real home: DATA_DIR/claudexor
     (tmp_path / "data" / "claudexor").mkdir(parents=True)  # a spawn made it: no descriptor yet
-    monkeypatch.setattr(claudexor_served_engine, "_LOOKED", set())
     monkeypatch.delenv("OUROBOROS_CLAUDEXOR_ATTACH_HOME", raising=False)
     monkeypatch.setattr(config, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
@@ -358,27 +354,14 @@ def test_an_inspection_tells_a_fresh_home_an_unexaminable_one_and_a_refusal_alre
     assert impact["lines"][0].startswith("The engine effect of this change could not be checked: this computer's "
                                          "engine could not be read.") and "could not be examined" in impact["error"]
     assert not descriptor.exists()
-    refused = {"classification": "engine_floor", "pin_version": "3.11.0", "pin_build": "b" * 40, "at": "T0"}
-    assert claudexor_served_engine.record_refusal(refused)["ended_at"] is None
-    assert update_impact.engine_impact(repo, older)["lines"] == [
-        "Claudexor 3.11.0 could not open this computer's engine data: a newer Claudexor already used it. The selected "
-        "version pins 3.10.0, which cannot open it either: nothing runs on this engine until an update to a version "
-        "that pins a newer Claudexor."]
-    assert update_impact.engine_impact(repo, newer)["lines"][0].endswith(
-        "Whether 3.12.0, which the selected version pins, can open it could not be checked.")
-    monkeypatch.setattr(git_ops, "git_capture", lambda *_a, **_k: (128, "", "fatal: a temporary Git read failure"))
-    answer = json.loads(asyncio.run(engine_connections.api_update_remote_impact(
-        SimpleNamespace(query_params={"target": older, "engine": "1"}))).body)
-    assert answer["engine"]["source_sha"] == "" and "temporary Git read failure" in answer["engine"]["error"]
-    assert answer["engine"]["lines"][0].endswith("Whether the selected version's Claudexor can open it could not be "
-                                                 "checked.")
-    claudexor_served_engine.record_served_engine({"protocolMajor": 3, "engine": {"version": "6.6.4", "sha": "d" * 40}})
-    assert claudexor_served_engine.standing_refusal() is None, "a normal handshake ended the refusal"
     descriptor.parent.mkdir(parents=True, exist_ok=True)
     descriptor.write_text("{}", encoding="utf-8")  # provisioned now; still no pin to compare, so no handshake
-    unresolved = engine_connections._remote_impact(older, engine=True)["engine"]
-    assert unresolved["lines"][0].startswith("The engine effect of this change could not be checked: the selected "
-                                             "version could not be resolved.")
+    monkeypatch.setattr(git_ops, "git_capture", lambda *_a, **_k: (128, "", "fatal: a temporary Git read failure"))
+    answer = json.loads(asyncio.run(engine_connections.api_update_remote_impact(
+        SimpleNamespace(query_params={"target": older, "engine": "1"}))).body)["engine"]
+    assert answer["source_sha"] == "" and "temporary Git read failure" in answer["error"]
+    assert answer["lines"][0].startswith("The engine effect of this change could not be checked: the selected "
+                                         "version could not be resolved.")
 
 
 def test_an_engine_effect_that_could_not_be_checked_is_said_and_never_blocks(scene, monkeypatch):

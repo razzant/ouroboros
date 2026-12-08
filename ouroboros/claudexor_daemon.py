@@ -67,7 +67,6 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_label,
     start_failure_row,
 )
-from ouroboros.claudexor_served_engine import record_served_engine
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
@@ -500,7 +499,6 @@ class OwnedClaudexorDaemon:
             self._proven_engine_version = str(gateway.engine_version or "")
             engine = handshake.get("engine") if isinstance(handshake.get("engine"), dict) else {}
             self._engine_build_sha = str(engine.get("sha") or "")
-            record_served_engine(handshake)  # the build that served this data, for every process (normal mode only)
             # Reachable-recovering is still "running" (the handshake proves identity and
             # liveness); admission is the attaching caller's later question on this same gateway.
             if sink is not None:
@@ -638,15 +636,14 @@ class OwnedClaudexorDaemon:
         # loser, or a crash after publishing control — is reaped and ROWED
         # here (Popen.poll reaps it); it never latches against this attach,
         # because a live authenticated daemon (started by anyone) is exactly
-        # the fact the latch waited for, so the attach clears it right after;
-        # nor is it told as a refusal: this call's outcome is a live engine.
-        self._settle_exited_child(live=True)
+        # the fact the latch waited for, so the attach clears it right after.
+        self._settle_exited_child()
         with self._lock:
             self._last_error = ""
         self.clear_start_failure_latch(cleared_by="live_daemon_attached")
         return endpoint
 
-    def _settle_exited_child(self, *, live: bool = False) -> Optional[Dict[str, Any]]:
+    def _settle_exited_child(self) -> Optional[Dict[str, Any]]:
         """Reap this manager's own EXITED child once and harvest its exit fact (#844).
 
         Called at every spawn decision and at attach, not only when a caller's
@@ -659,7 +656,6 @@ class OwnedClaudexorDaemon:
         (descriptor identity sampled right here), so a second caller in the
         read/classify/row window that follows already meets the latch, never a
         free spawn slot; the classification completes the record afterwards.
-        ``live``: the caller attaches a live endpoint in this same call.
         """
         from ouroboros.utils import utc_now_iso
 
@@ -678,7 +674,7 @@ class OwnedClaudexorDaemon:
             )
             if exit_status.failed_without_control:
                 self._last_start_failure = pending
-        return self._record_start_failure(attempt, exit_status, pending, live=live)
+        return self._record_start_failure(attempt, exit_status, pending)
 
     def clear_start_failure_latch(self, *, cleared_by: str) -> bool:
         """Release the spawn latch; True when one was set (a durable row names who released it).
@@ -874,16 +870,14 @@ class OwnedClaudexorDaemon:
         )
 
     def _record_start_failure(self, attempt: Dict[str, Any], exit_status: ExitFact,
-                              pending: Dict[str, Any], *, live: bool = False) -> Dict[str, Any]:
+                              pending: Dict[str, Any]) -> Dict[str, Any]:
         """Complete the harvested record: classify (diagnostic), row it, finalize the latch (#844).
 
         Only this manager's own exited child carries an exit fact; a joined
         peer startup that vanished leaves nothing to classify and never latches.
         The latch, if any, was taken with ``pending`` under the lock; it is
         replaced by the classified record only while it is still that object —
-        a sweep that released it meanwhile is never re-latched. A refusal on
-        newer data is told (its episode, Main's row) once the call's outcome is
-        known: never when ``live``, the attach this call makes to a live engine.
+        a sweep that released it meanwhile is never re-latched.
         """
         interval, written = read_startup_log_interval(
             pathlib.Path(pending["log_path"]), start=int(attempt["log_start"]),
@@ -895,10 +889,6 @@ class OwnedClaudexorDaemon:
             if latched and self._last_start_failure is pending:
                 self._last_start_failure = record
         log.warning("Owned Claudexor start failed (latched=%s): %s", latched, start_failure_detail(record))
-        if latched and not live:  # a refusal on newer data: its episode and Main's row (said, never selected)
-            from ouroboros.engine_pin_policy import say_floor_refusal
-
-            say_floor_refusal(record)
         self._supervisor_row(start_failure_row(record, latched=latched))
         return record
 
@@ -1329,7 +1319,6 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
             engine_ready(gateway)
         if home is None:
             get_owned_daemon()._remember_stop_targets(endpoint)
-            record_served_engine(body)
     except Exception:
         gateway.close()
         raise
@@ -1466,7 +1455,6 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     if home is not None:  # the proven version feeds request-shape floors; host engine settings stay untouched
         daemon._proven_engine_version = str(gateway.engine_version or "")
         return gateway
-    record_served_engine(body)  # admitted: the build that served this data, past any recovery-only wait
     daemon.reconcile_rotation(gateway)
     return gateway
 

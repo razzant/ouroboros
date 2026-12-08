@@ -300,17 +300,10 @@ def refresh_route_health(open_gateway=None):
 
 
 def engine_status_facts(endpoint, version, build) -> dict[str, Any]:
-    """Read engine measurements once; an absent endpoint stays offline. ``floor_refusal`` is this pin's standing start
-    refusal on newer engine data (``claudexor_served_engine.floor_refusal``: the durable episode) in the owner's words
-    (``engine_pin_policy.floor_refusal_lines``), else None."""
-    from ouroboros.claudexor_runtime import get_runtime_manager
-    from ouroboros.claudexor_served_engine import floor_refusal
+    """Read engine measurements once; an absent endpoint stays offline."""
     from ouroboros.config import DATA_DIR
-    from ouroboros.engine_pin_policy import floor_refusal_lines
 
-    refused = floor_refusal(getattr(get_runtime_manager(), 'pin', None))
-    facts = {'last_exit': saved_facts(DATA_DIR)['last_exit'], 'memory': None, **runtime_facts(None),
-             'floor_refusal': ' '.join(floor_refusal_lines(refused['pin_version'])) if refused else None}
+    facts = {'last_exit': saved_facts(DATA_DIR)['last_exit'], 'memory': None, **runtime_facts(None)}
     if endpoint is None:
         return facts
     try:

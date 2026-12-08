@@ -189,7 +189,7 @@ def test_an_older_policy_module_on_disk_skips_neither_the_remote_check_nor_the_s
 
 def test_a_kept_newer_engine_is_logged_and_never_messaged_to_the_owner(planned, monkeypatch, caplog):
     """docs/development/07-managed-update-rule.md: after-update facts reach panel and mind; the host never messages
-    the owner. The kept engine is the log's line here; Accounts and the mind's runtime facts carry it."""
+    the owner. The kept engine is the log's line here; Accounts carries it."""
     import supervisor.message_bus as bus
 
     monkeypatch.setattr(bus, "send_with_budget", lambda *_a, **_k: pytest.fail("no Main message from the restart seam"))

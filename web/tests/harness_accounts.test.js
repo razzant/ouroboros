@@ -4,12 +4,14 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
+    STATUS_FACETS,
     accountLoginConfirmed,
     accountRows,
     createClaudexorStatusStore,
     statusUnavailableNote,
 } from '../modules/claudexor_status_store.js';
 import {
+    READ_FACETS,
     accountRowFacts,
     bareRowStatusText,
     daemonAnswered,
@@ -1727,6 +1729,16 @@ test('Settings explicit Connect recreates a cached controller disposed by recove
 // generation bookkeeping the old panel needed is now structural.
 // ---------------------------------------------------------------------------
 
+test('READ_FACETS mirrors the store facet list, so the parity literal cannot drift', () => {
+    // The store's STATUS_FACETS is the literal the backend parity test greps
+    // (tests/test_gateway_parity.py ↔ ClaudexorStatusReads); READ_FACETS is
+    // this module's restatement, welded here so it inherits that transitively;
+    // the store's STATUS_FACETS is the one runtime reader. This pin welds the
+    // two spellings together.
+    assert.deepEqual(READ_FACETS, ['catalog', 'accounts', 'quota']);
+    assert.deepEqual(READ_FACETS, [...STATUS_FACETS]);
+});
+
 test('a daemon that answered some reads is not called dead by the aggregate', () => {
     // The partial refusal this whole surface exists for: quota times out while
     // the catalog and the account store both land, and the backend still
@@ -1819,8 +1831,7 @@ test('a lower pin under a newer engine is never promised to activate', () => {
     const line = daemonStatusLine(read, {});
     assert.equal(line.tone, 'warn');
     assert.match(line.text, /^Engine 4\.3\.1 keeps serving; this Ouroboros version pins older Claudexor 4\.3\.0\./);
-    // The consequence and the way out in the words Restore's dialog and the mind read (engine_pin_policy.py).
-    assert.match(line.text, /Once it stops \(Quit, Restart Claudexor, Panic or an engine exit\), 4\.3\.0 cannot start with the data 4\.3\.1 used until an update to a version that pins 4\.3\.1 or newer\./);
+    assert.match(line.text, /After Quit, Restart Claudexor, Panic or an engine exit, 4\.3\.0 may refuse data a newer engine served\./);
     assert.ok(!/activate|staged|ready/.test(line.text), line.text);
     // A facet gap: the serving claim yields to the facets; the pin fact stays.
     const gap = daemonStatusLine({ ...read, reads: { catalog: 'ok', accounts: 'failed', quota: 'ok' } }, {});
@@ -1848,7 +1859,7 @@ test('the displayed lower-pin banner keeps the warning beside failed facets', as
         try {
             const line = serviceBannerLine(store);
             assert.match(line.text, /pins older Claudexor 4\.3\.0/);
-            assert.match(line.text, /4\.3\.0 cannot start with the data 4\.3\.1 used/);
+            assert.match(line.text, /4\.3\.0 may refuse data a newer engine served/);
             assert.match(line.text, /Last observed engine 4\.3\.1/);
             assert.doesNotMatch(line.text, /keeps serving|activate|Claudexor ready/);
             assert.equal(line.text.match(/pins older Claudexor/g)?.length, 1);
@@ -1883,7 +1894,7 @@ test('a failed request keeps the last observed lower-pin warning without claimin
         assert.match(line.text, /network unavailable/);
         assert.match(line.text, /Last observed engine 4\.3\.1/);
         assert.match(line.text, /pins older Claudexor 4\.3\.0/);
-        assert.match(line.text, /cannot start with the data 4\.3\.1 used until an update/);
+        assert.match(line.text, /may refuse data a newer engine served/);
         assert.doesNotMatch(line.text, /keeps serving|activate|Claudexor ready/);
         assert.equal(line.tone, 'error');
     } finally { store.dispose(); }
@@ -2303,35 +2314,6 @@ test('daemon status appends observed stop and measured heap without changing rea
     // The host writes utc_now_iso(), i.e. an explicit +00:00 offset.
     payload.daemon.last_exit.observed_at = '2026-10-08T13:55:07.625130+00:00';
     assert.match(daemonStatusLine(payload).text, /seen 2026-10-08 13:55 UTC/);
-});
-
-test('a start this pin lost to newer engine data outranks setup and automatic-start copy, without a descriptor too', () => {
-    // Item 28d (Astra C6): the server's standing refusal of this pin (`floor_refusal`, ouroboros/claudexor_exit_facts.py,
-    // worded by engine_pin_policy.py) is why nothing runs, whatever liveness says. The payload is the one the
-    // no-descriptor stand of tests/test_claudexor_startup_failure.py produces: `not_provisioned`, a runtime without a state.
-    const refusal = 'Claudexor 3.11.0, which this version pins, could not open its data: a newer Claudexor already used it. '
-        + 'Nothing runs on this engine until an update to a version that pins a newer Claudexor.';
-    const lastExit = { classification: 'engine_floor', phase: 'startup', exit_code: 1, exit_signal: null,
-        engine_version: '3.11.0', observed_at: '2026-12-08T02:00:00+00:00' };
-    const payload = (state, { daemon = {}, runtime = {} } = {}) => ({ daemon: { state, engine_version: '', ownership_problem: null,
-        runtime: { source: 'download', version: '3.11.0', build_sha: 'b'.repeat(40), ...runtime },
-        last_exit: lastExit, floor_refusal: refusal, ...daemon } });
-    for (const state of ['not_provisioned', 'stale', 'unreachable', 'foreign_daemon']) {
-        const line = daemonStatusLine(payload(state));
-        assert.equal(line.tone, 'error', state);
-        assert.ok(line.text.startsWith(refusal), `${state}: ${line.text}`);
-        assert.doesNotMatch(line.text, /Connect|starts automatically|restarts our own daemon/, state);
-        assert.match(line.text, /Last stop: engine floor during startup \(exit code 1\) · engine 3\.11\.0/);
-    }
-    // Where none stands, a new install keeps its Connect and an idle home its automatic start; a serving engine is
-    // never told it cannot start, and no comparison of absent versions makes one up.
-    const none = { floor_refusal: null };
-    assert.match(daemonStatusLine(payload('not_provisioned', { daemon: { ...none, last_exit: null }, runtime: { state: 'ready' } })).text,
-        /^Claudexor 3\.11\.0 is ready\. Connect an account to start/);
-    assert.match(daemonStatusLine(payload('stale', { daemon: none })).text, /starts automatically on the next login or delegated run/);
-    assert.match(daemonStatusLine(payload('stale', { daemon: { ...none, last_exit: { ...lastExit, engine_version: undefined } },
-        runtime: { version: undefined } })).text, /starts automatically/);
-    assert.equal(daemonStatusLine(payload('running', { runtime: { state: 'ready' } })).text.startsWith('Claudexor ready'), true);
 });
 
 // ---------------------------------------------------------------------------

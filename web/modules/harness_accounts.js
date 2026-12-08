@@ -287,6 +287,13 @@ export function runtimeActionLabel(payload) {
     return 'Connect';
 }
 
+// The facets the status contract declares, restated here for this module's
+// own iteration order. The AUTHORITY is the store's `STATUS_FACETS` — that is
+// the literal tests/test_gateway_parity.py greps and compares with
+// `ClaudexorStatusReads` — and a node pin welds this spelling to the store's,
+// so the two cannot drift and this list inherits the contract transitively.
+export const READ_FACETS = ['catalog', 'accounts', 'quota'];
+
 export function unreadFacets(payload) {
     // Which facets did NOT answer, in contract order. Empty means everything
     // this payload promises was actually read. Derived through the STORE's one
@@ -475,12 +482,12 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
         return { tone: 'warn', text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. Claudexor ${target} is staged and activates after the daemon next restarts.` };
     }
-    // A LOWER pin never activates: planned restarts keep the newer engine, and after it stops the older one
-    // cannot start on the data it used (the words of ouroboros/engine_pin_policy.py, with the way out). The
+    // A LOWER pin never activates: planned restarts keep the newer engine, and
+    // after it stops the older one may refuse data the newer one served. The
     // same facet gate decides whether the line may say what is serving.
     if (runtimeState === 'newer_serving') {
         const pinned = runtime.target_version || '?';
-        const refusal = `Once it stops (Quit, Restart Claudexor, Panic or an engine exit), ${pinned} cannot start with the data ${daemon.engine_version || '?'} used until an update to a version that pins ${daemon.engine_version || '?'} or newer.`;
+        const refusal = `After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
         if (!unread.length) {
             return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving; this Ouroboros version pins older Claudexor ${pinned}. ${refusal}` };
         }
@@ -507,9 +514,6 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
             version: `engine ${daemon.engine_version || '?'}` };
     }
     const version = runtime.version ? ` ${runtime.version}` : '';
-    // This pin's standing start refusal on newer engine data (the server's sentence, `floor_refusal`) is why nothing
-    // runs, whatever liveness says: it outranks the setup and automatic-start copy below.
-    if (daemon.floor_refusal) return { tone: 'error', explainsUnread: true, text: String(daemon.floor_refusal) };
     if (status === 'not_provisioned') {
         if (runtimeState === 'ready') {
             return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is ready. Connect an account to start Ouroboros’s own agent daemon.` };

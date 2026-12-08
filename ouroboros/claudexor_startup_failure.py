@@ -17,10 +17,7 @@ from text):
   closed vocabulary (``StartupFailureClass``). It is DIAGNOSTIC ONLY: it names
   the failure in the typed ``daemon_spawn_failed`` detail, in ``last_error``
   and in the durable supervisor row, and it never gates a spawn, a stop or a
-  retry. ``engine_floor`` also words what people and the mind read (Accounts'
-  line, the mind's runtime facts, Main's one row: ``engine_pin_policy``; its
-  durable episode: ``claudexor_served_engine``), still never a spawn, a stop or
-  a retry. The markers are V8's fatal-heap banner and the engine's own refusal
+  retry. The markers are V8's fatal-heap banner and the engine's own refusal
   texts (``packages/daemon/src/writer-lease.ts`` ``writerBusy``/
   ``staleReplacementFailed``, ``root-authority.ts`` ``assertRootAuthorityAdmits``).
   The durable shape is an engine-emitted typed startup receipt (Claudexor
