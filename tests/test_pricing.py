@@ -69,6 +69,18 @@ def test_manual_pricing_prices_a_catalog_less_route():
     assert cached is not None and abs(cached - (0.03 + 0.009)) < 1e-9
 
 
+def test_manual_pricing_survives_an_unobserved_processing_mode():
+    # The settlement path passes processing_mode="unknown" for endpoints whose processing receipt is
+    # unobserved; that mode must not block the owner's manual tariff on a non-openrouter route.
+    table = json.dumps({"qwen4-35b-a3b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}})
+    with patch("ouroboros.pricing.runtime_setting", return_value=table):
+        cost = estimate_cost_optional(
+            "openai-compatible/qwen4-35b-a3b", 1_000_000, 1_000_000, provider="openai-compatible",
+            processing_mode="unknown",
+        )
+        assert cost is not None and abs(cost - (0.06 + 0.36)) < 1e-9
+
+
 def test_manual_pricing_reads_an_explicit_settings_dict_and_full_route_keys():
     from ouroboros.pricing import price_source
 

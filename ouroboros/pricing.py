@@ -652,18 +652,29 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
     from ouroboros.llm_pricing import openrouter_endpoint_slug
 
     mode = _POOL_MODES.get(processing_mode)
-    if (route != "openrouter" or not openrouter_endpoint_slug(raw_model)
-            or (mode is None and processing_mode != "ordinary")):
+    pool_applies = (route == "openrouter" and openrouter_endpoint_slug(raw_model)
+                    and (mode is not None or processing_mode == "ordinary"))
+    if pool_applies:
+        endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
+        if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
+            return None
+        rows = list(endpoints.values())
+        if mode is None:
+            return rows, lambda _prompt: _ordinary_pool(rows), True
+        pinned = bool(endpoints) and (_routing_pinned(raw_model, flex=mode == "economy")
+                                      if routing_pinned is None else routing_pinned)
+        return rows, lambda prompt: processing_pool(endpoints, mode, prompt_tokens=prompt, pinned=pinned), True
+    # The pool path prices only a public OpenRouter slug. Elsewhere an owner-set manual tariff is the
+    # route's own price source: fall through to the catalogue/manual estimate below instead of unknown.
+    if route == "openrouter" or not _manual_pricing(raw_model):
         return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
-    endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
-    if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
+    fresh = {"require_fresh": True} if require_fresh else {}
+    pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch, **fresh).get(
+        normalize_model_identity(raw_model))
+    pricing = pricing or _manual_pricing(raw_model)
+    if not pricing:
         return None
-    rows = list(endpoints.values())
-    if mode is None:
-        return rows, lambda _prompt: _ordinary_pool(rows), True
-    pinned = bool(endpoints) and (_routing_pinned(raw_model, flex=mode == "economy")
-                                  if routing_pinned is None else routing_pinned)
-    return rows, lambda prompt: processing_pool(endpoints, mode, prompt_tokens=prompt, pinned=pinned), True
+    return [pricing], lambda _prompt: [pricing], False
 
 
 def zero_tariff(model: str, *, provider: Optional[str] = None, processing_mode: str = "",

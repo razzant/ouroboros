@@ -505,7 +505,8 @@ A consciousness wake reads the 24-hour view once and carries its cache writes as
 fact row of its message (`consciousness_view.cache_writes_text`): the calls that wrote,
 their tokens, the writes' share of recorded cost and every class in this view's order,
 without its detail. Dollars appear where the install holds a price list for the call's
-route (`pricing.display_tariffs`); any other call is counted as unsplit, and a route
+route (`pricing.display_tariffs`, or the owner's manual tariff `OUROBOROS_MANUAL_PRICING`
+via `pricing._manual_pricing` when the catalog is empty); any other call is counted as unsplit, and a route
 that reports no write count leaves no row. It is a fact for the mind's own judgment;
 nothing decides by it.
 The tariff is read without a fetch: what the process holds, else the install's

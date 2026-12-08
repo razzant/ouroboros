@@ -86,7 +86,7 @@ def _read(data_dir: pathlib.Path, take: Any) -> Any:
 
 def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = None) -> Dict[str, Any]:
     """The period's models (cost, calls, tokens and money by class) and its cache writes by what they followed."""
-    from ouroboros.pricing import display_tariffs, write_lifetimes
+    from ouroboros.pricing import display_tariffs, write_lifetimes, _manual_pricing
     from ouroboros.provider_models import normalize_model_identity, provider_for_model
     from ouroboros.transcript_prefix import prefix_class
 
@@ -95,6 +95,7 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
     since_iso = _dt.datetime.fromtimestamp(since, _dt.timezone.utc).isoformat()
     first, end = _read(data_dir, lambda txn: txn.period_bounds(since))
     catalogs: Dict[str, Tuple[Dict[str, tuple], str]] = {}
+    manuals: Dict[str, Optional[tuple]] = {}
     models: Dict[str, Dict[str, Any]] = {}
     causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
     uncached_causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -110,7 +111,14 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
                 return None
         if route not in catalogs:
             catalogs[route] = display_tariffs(route)  # read once per route of a period
-        return catalogs[route][0].get(normalize_model_identity(model)) or None
+        priced = catalogs[route][0].get(normalize_model_identity(model))
+        if priced:
+            return priced
+        # A route no catalogue prices can still carry the owner's own tariff: the same four-class tuple
+        # divides the recorded total by class instead of leaving the whole call unshared.
+        if model not in manuals:
+            manuals[model] = _manual_pricing(model)
+        return manuals[model]
 
     def entry(model: str) -> Dict[str, Any]:
         return models.setdefault(model or "unattributed", {

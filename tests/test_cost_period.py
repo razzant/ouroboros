@@ -1107,3 +1107,14 @@ def test_project_days_reads_only_a_recent_index_range(root, monkeypatch):
     work.clear()
     assert cost_period.project_days(root, "unassigned", "7", now=now) == before
     assert len(work) <= baseline + 2, "reading a seven-day slice must seek past the cold history"
+def test_manual_tariff_divides_a_catalog_less_route(root, monkeypatch):
+    # A route no catalog prices can still carry the owner's manual tariff (OUROBOROS_MANUAL_PRICING):
+    # the recorded total divides by token class instead of leaving the whole call unshared.
+    monkeypatch.setattr(pricing, "runtime_setting",
+                        lambda key, *a, **k: json.dumps(
+                            {"qwen4-35b-a3b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}}))
+    _call(root, model="qwen4-35b-a3b", provider="openai-compatible", prompt=1_000_000, cost=0.42)
+    view = cost_period.cost_period(root, "24h")
+    model = view["models"][0]
+    assert model["unshared_cost"] == 0 and model["by_class"] is not None
+    assert sum(model["by_class"].values()) == pytest.approx(0.42)
