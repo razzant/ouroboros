@@ -944,7 +944,8 @@ def test_a_skipped_gate_shows_this_works_runs_on_its_bytes_and_counts_the_rest(c
     assert "cases" not in same
     assert same["tested"]["tree"] == _staged(repo)[1]
     assert same["evidence"].startswith("task_results/artifacts/inline-task/source_handles/test-evidence/run-")
-    assert others == {"source": "host_test_runs", "outcome": "counted", "runs": 2, "nonzero_exit": 1, "unrelated": 1}
+    assert others == {"source": "host_test_runs", "outcome": "counted", "runs": 2, "nonzero_exit": 1, "unrelated": 1,
+                      "unreadable": 0}
     assert "<repository>" in same["command"] and str(repo) not in json.dumps(exhibit)
     assert "hunter2secret" not in json.dumps(exhibit)
     assert exhibit["author_request"] == {"skip_tests": True, "extra_tests": [], "full_tests": False, "test_reason": ""}
@@ -1010,6 +1011,48 @@ def test_a_run_is_shown_by_what_its_record_states(candidate, monkeypatch):
     assert silent["exit"] == 0 and "containment" not in silent
     section = execution_section(candidate._preflight_execution)
     assert "exit 2" not in section and "the command did not start" in section
+
+
+def test_a_command_keeps_its_arguments_and_hides_a_secret_flags_value(candidate, monkeypatch):
+    """A command is shown element by element: an ordinary ``tests/test_x.py -k name`` reaches the seats, a
+    ``--password VALUE`` or ``--token=VALUE`` value never does, and a path under the data root is a marker. The
+    author's reason passes the same masker."""
+    _suite(monkeypatch, [])
+    interpreter = str(candidate.drive_root / "venv" / "bin" / "python")
+    _recorded_run(candidate, [interpreter, "scripts/run_tests.py", "--password", "plainvalue42", "--token=othervalue42",
+                              "tests/test_x.py", "-k", "name"], at=1_000)
+    candidate._commit_test_request = {"extra_tests": [], "full_tests": False,
+                                      "test_reason": f"ran {candidate.repo_dir}/tests/test_x.py"}
+    _gate(candidate, skip_tests=True, staged=_staged(candidate.repo_dir))
+    exhibit = candidate._preflight_execution
+    [run] = exhibit["observed"]
+    assert "plainvalue42" not in json.dumps(exhibit) and "othervalue42" not in json.dumps(exhibit)
+    assert run["command"].startswith("'<data root>/venv/bin/python' scripts/run_tests.py --password ")
+    assert run["command"].endswith(" tests/test_x.py -k name") and "<data root>" in run["masked_locations"]
+    assert exhibit["author_request"]["test_reason"] == "ran <repository>/tests/test_x.py"
+    assert str(candidate.repo_dir) not in json.dumps(exhibit)
+
+
+def test_a_record_of_an_unexpected_shape_is_counted_and_never_hides_the_others(candidate, monkeypatch):
+    """A source record whose working tree is not an object, or a run whose records name no command, is one
+    "could not be read" count; the gate goes on and the run on these bytes is still shown."""
+    from ouroboros import test_evidence
+    from ouroboros.preflight_receipts import execution_section
+
+    _suite(monkeypatch, [])
+    command = ["python", "-m", "pytest"]
+    _recorded_run(candidate, command, at=1_000)
+    damaged = _recorded_run(candidate, command, at=2_000)
+    record = json.loads((damaged / "source" / "source.json").read_text(encoding="utf-8"))
+    test_evidence.write_record(damaged / "source" / "source.json", {**record, "worktree": "not an object"})
+    nameless = _recorded_run(candidate, command, at=3_000)
+    (nameless / "owner.json").write_text("{", encoding="utf-8")
+    (nameless / "result.json").write_text("[]", encoding="utf-8")
+    assert _gate(candidate, skip_tests=True, staged=_staged(candidate.repo_dir)) is None
+    shown, counted = candidate._preflight_execution["observed"]
+    assert shown["relation"] == "same_bytes"
+    assert (counted["runs"], counted["unreadable"]) == (0, 2)
+    assert "2 could not be read" in execution_section(candidate._preflight_execution)
 
 
 @pytest.mark.parametrize("enabled, selector", [(True, "api-scout"), (False, "api-scout"), (None, "nobody")])

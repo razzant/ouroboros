@@ -429,12 +429,13 @@ class GateReceipt:
 # already bounds its diagnosis (``max_output``, tail kept), so no second cut drops
 # the failing test it names; the run's result.json keeps the unredacted text. Unless
 # the run's own record names a post-commit run, the seat-visible text of a run shows
-# the run's known locations as markers (``_PRIVATE``) and says so; nothing else is masked.
+# the run's known locations as markers (``_PRIVATE``) and says so, and a command hides the value of a flag
+# named like a secret (``_argv_text``); nothing else is masked.
 EXHIBIT_KEY = "preflight_execution"
 UNOBSERVED = {"status": "unobserved"}
 _LISTED_FAILED = 10
-_PRIVATE = {"<test evidence>": "the run's evidence folder", "<test scratch>": "the gate's disposable test root",
-            "<repository>": "the author's checkout"}
+_PRIVATE = {"<test evidence>": "the run's evidence folder", "<test scratch>": "the run's disposable test root",
+            "<repository>": "the author's checkout", "<data root>": "the installation's data root"}
 _READING_CLASSES = ("leak", "worker_lost", "collection_error", "failed", "in_flight", "not_run")
 _FAILURES = {"failed": ("failed_tests", "failed_listed"), "worker_lost": ("worker_lost_tests", "worker_lost_listed"),
              "unclassified": ("unclassified_failed", "unclassified_listed")}
@@ -695,8 +696,9 @@ def _host_runs(ctx: Any, staged: Optional[tuple]) -> list:
     differs, the bound copy's owner (``body_candidate``: its record's task, the root task); a run is shown once.
     A run on this candidate's bytes is one entry, its command and diagnoses credential-redacted with the run's
     locations as markers and its evidence addressed under the data root; every other run is counted in one
-    ``host_test_runs`` entry: how many, how many exited non-zero, how many could not be related. Without
-    ``staged`` (no commit gate) nothing is read. A lookup that fails is one named gap, never "no runs"."""
+    ``host_test_runs`` entry: how many, how many exited non-zero, how many could not be related or read (a
+    record of an unexpected shape never hides the others). Without ``staged`` (no commit gate) nothing is read.
+    A lookup that fails is one named gap, never "no runs"."""
     from ouroboros import body_candidate, test_evidence
     from ouroboros.task_custody import canonical_owner_root
 
@@ -713,26 +715,56 @@ def _host_runs(ctx: Any, staged: Optional[tuple]) -> list:
                 runs.setdefault(found["run"].resolve(), found)
     except Exception as exc:
         return [{"source": "host_test_runs", "outcome": "unreadable", "why": type(exc).__name__}]
-    observed, others = [], {"runs": 0, "nonzero_exit": 0, "unrelated": 0}
+    observed, others = [], {"runs": 0, "nonzero_exit": 0, "unrelated": 0, "unreadable": 0}
     for found in runs.values():
-        facts, source = dict(found), found.get("source") or {}
-        relation = test_evidence.run_relation(source, *staged)
-        if relation["relation"] != "same_bytes":
-            others["runs"] += 1
-            others["nonzero_exit"] += found.get("exit", 0) != 0
-            others["unrelated"] += relation["relation"] == "unverified"
-            continue
-        mask, used = _masker([(found["run"], "<test evidence>"), (source.get("repository"), "<repository>"),
-                              (found.get("scratch"), "<test scratch>")])
-        facts.update({key: _redacted(mask(str(facts[key]))) for key in ("launch_error", "containment") if key in facts},
-                     command=_redacted(mask(" ".join(map(str, found["command"])))))
-        observed.append({**{key: value for key, value in facts.items() if key not in ("run", "scratch", "source")},
-                         "source": "host_test_run", "runner": "scripts/safe_test.py", **relation,
-                         "evidence": found["run"].relative_to(canonical_owner_root(drive)).as_posix(),
-                         **({"masked_locations": [marker for marker in _PRIVATE if marker in used]} if used else {})})
-    if others["runs"]:
+        try:  # one record of an unexpected shape is counted as unreadable; it never hides the others
+            observed.extend(_host_run(found, staged, canonical_owner_root(drive), others))
+        except Exception:
+            others["unreadable"] += 1
+    if others["runs"] or others["unreadable"]:
         observed.append({"source": "host_test_runs", "outcome": "counted", **others})
     return observed
+
+
+def _host_run(found: dict, staged: tuple, data_root: Any, others: dict) -> list:
+    """One recorded run: its entry when it is on the candidate's bytes, else counted in ``others``."""
+    from ouroboros import test_evidence
+
+    if found.get("unreadable"):
+        raise ValueError(found["unreadable"])
+    facts, source = dict(found), found.get("source") or {}
+    relation = test_evidence.run_relation(source, *staged)
+    if relation["relation"] != "same_bytes":
+        others["runs"] += 1
+        others["nonzero_exit"] += found.get("exit", 0) != 0
+        others["unrelated"] += relation["relation"] == "unverified"
+        return []
+    mask, used = _masker([(found["run"], "<test evidence>"), (source.get("repository"), "<repository>"),
+                          (found.get("scratch"), "<test scratch>"), (data_root, "<data root>")])
+    facts.update({key: _redacted(mask(str(facts[key]))) for key in ("launch_error", "containment") if key in facts},
+                 command=_argv_text(found["command"], mask))
+    return [{**{key: value for key, value in facts.items() if key not in ("run", "scratch", "source")},
+             "source": "host_test_run", "runner": "scripts/safe_test.py", **relation,
+             "evidence": found["run"].relative_to(data_root).as_posix(),
+             **({"masked_locations": [marker for marker in _PRIVATE if marker in used]} if used else {})}]
+
+
+def _argv_text(argv: list, mask: Callable[[str], str]) -> str:
+    """A command from its argv elements, boundaries kept (``shlex.join``): each element's private roots masked,
+    the value of a flag whose name is a secret's (``--token VALUE``, ``--token=VALUE``) hidden, then credentials
+    redacted."""
+    import shlex
+
+    from ouroboros.redaction import _is_secret_key_name
+
+    words, hide = [], False
+    for word in map(str, argv):
+        name, equals, _value = word.lstrip("-").partition("=")
+        secret = word.startswith("-") and _is_secret_key_name(name)
+        words.append("***REDACTED***" if hide else f"{word.partition('=')[0]}=***REDACTED***" if secret and equals
+                     else mask(word))
+        hide = secret and not equals and not hide
+    return _redacted(shlex.join(words))
 
 
 def with_preparation_finding(exhibit: Any, message: str, *, continued_under: str) -> dict:
@@ -853,7 +885,8 @@ def _observation_lines(entry: dict) -> list:
     if entry.get("source") == "host_test_runs" and entry.get("outcome") == "counted":
         return [f"- Other recorded runs of this work's own (scripts/safe_test.py), not on this candidate's bytes or not "
                 f"related to them, so not listed: {_count(entry, 'runs')} in all; {_count(entry, 'nonzero_exit')} of "
-                f"them exited non-zero; {_count(entry, 'unrelated')} could not be related to this candidate."]
+                f"them exited non-zero; {_count(entry, 'unrelated')} could not be related to this candidate; "
+                f"{_count(entry, 'unreadable')} could not be read."]
     if entry.get("source") == "host_test_runs":
         return [f"- This work's own recorded test runs could not be read ({entry.get('why') or 'unknown'}): none is "
                 "shown, which does not mean none ran."]
@@ -941,13 +974,24 @@ def _failure_lines(entry: dict) -> list:
     return lines
 
 
-def with_author_request(exhibit: dict, request: Any, *, skip_tests: bool) -> dict:
+def with_author_request(exhibit: dict, ctx: Any, *, skip_tests: bool) -> dict:
     """The frozen exhibit plus the author's own test request to ``commit_reviewed`` (``skip_tests``, then the
-    ``extra_tests``/``full_tests``/``test_reason`` the gate binds), kept as the author's words; nothing is checked."""
+    ``extra_tests``/``full_tests``/``test_reason`` the gate binds), kept as the author's words; nothing is checked.
+    The words pass the run masker (the checkout and the data root as markers) and credential redaction."""
+    from ouroboros.task_custody import canonical_owner_root
+
+    request = getattr(ctx, "_commit_test_request", None)
     request = request if isinstance(request, dict) else {}
-    stated = {"skip_tests": bool(skip_tests), "extra_tests": [str(path) for path in request.get("extra_tests") or ()],
-              "full_tests": bool(request.get("full_tests")), "test_reason": _redacted(request.get("test_reason"))}
-    return {**exhibit, "author_request": stated} if any(stated.values()) else exhibit
+    drive = getattr(ctx, "drive_root", "") or ""
+    mask, used = _masker([(getattr(ctx, "repo_dir", None), "<repository>"),
+                          *([(canonical_owner_root(drive), "<data root>")] if drive else [])])
+    stated = {"skip_tests": bool(skip_tests), "extra_tests": [_redacted(mask(str(path)))
+                                                              for path in request.get("extra_tests") or ()],
+              "full_tests": bool(request.get("full_tests")), "test_reason": _redacted(mask(str(request.get("test_reason") or "")))}
+    if not any(stated.values()):
+        return exhibit
+    return {**exhibit, "author_request": {**stated, **({"masked_locations": [marker for marker in _PRIVATE if marker in used]}
+                                                       if used else {})}}
 
 
 def exhibit_summary(exhibit: Any) -> dict:
@@ -974,7 +1018,9 @@ def _request_lines(request: Any) -> list:
     return [f"The author's test request (the author's statement, not a host fact): skip_tests "
             f"{json.dumps(bool(request.get('skip_tests')))}, extra_tests {json.dumps(request.get('extra_tests') or [])}, "
             f"full_tests {json.dumps(bool(request.get('full_tests')))}; reason: "
-            f"{json.dumps(reason) if reason else 'no reason given'}."]
+            f"{json.dumps(reason) if reason else 'no reason given'}."
+            + "".join(f" {marker} is {_PRIVATE[marker]}." for marker in request.get("masked_locations") or ()
+                      if marker in _PRIVATE)]
 
 
 def execution_section(exhibit: Any) -> str:
@@ -1053,7 +1099,8 @@ def execution_material() -> list:
                   for outcome in ("exited", "stopped", "not_started", "no_terminal", "⟨other⟩")
                   for relation in ("same_bytes", "⟨other⟩") for containment in ("clean", "⟨error⟩")),
                 {"source": "host_test_run"}, {"source": "host_test_run", "outcome": "not_started"},
-                {"source": "host_test_runs", "outcome": "counted", "runs": 1, "nonzero_exit": 1, "unrelated": 1},
+                {"source": "host_test_runs", "outcome": "counted", "runs": 1, "nonzero_exit": 1, "unrelated": 1,
+                 "unreadable": 1},
                 {"source": "host_test_runs", "outcome": "counted"}, {"source": "host_test_runs", "why": "⟨why⟩"}]
     passed = [{"status": "passed", "evidence": evidence, "tested": tested, "receipt": "⟨receipt⟩",
                "receipt_origin": {"⟨key⟩": "⟨value⟩"}, "lanes": lanes, "empty_lanes": ["⟨lane⟩"], "tier": "selected",

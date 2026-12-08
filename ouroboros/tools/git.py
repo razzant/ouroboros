@@ -490,8 +490,7 @@ def _preflight_and_tests_gate(
     else:
         exhibit = execution_exhibit(ctx, staged=staged, otherwise="tests preflight did not pass" if reason == (
             "tests_preflight_blocked") else "skipped by the author (skip_tests)" if skip_tests and not _managed_needs_proof else "")
-    ctx._preflight_execution = with_author_request(exhibit, getattr(ctx, "_commit_test_request", None),
-                                                   skip_tests=skip_tests)
+    ctx._preflight_execution = with_author_request(exhibit, ctx, skip_tests=skip_tests)
     if message and cyber_review_authority():
         from ouroboros.tools.review import _handle_review_block_or_warning
 

@@ -352,8 +352,9 @@ def _run_facts(run: Path, command: list, result) -> dict:
 def recorded_runs(parent) -> list[dict]:
     """The command runs ``scripts/safe_test.py`` recorded directly beneath ``parent`` (one task's evidence), in
     the order they started: each run's folder, command and terminal facts (``_run_facts``) and
-    ``source/source.json`` (``None`` when unreadable). Runs of other
-    owners (the hermetic gate's record a verdict, not a command) and runs nested inside a run are not read.
+    ``source/source.json`` (``None`` when unreadable). A run of ``safe_test`` (it wrote ``owner.json``) whose
+    records name no command is ``{"run", "unreadable"}``, never dropped. Runs of other owners (the hermetic
+    gate's record a verdict, not a command) and runs nested inside a run are not read.
     A parent that cannot be listed raises ``OSError``."""
     try:
         folders = [path for path in Path(parent).iterdir() if path.name.startswith("run-")]
@@ -362,13 +363,17 @@ def recorded_runs(parent) -> list[dict]:
     runs = []
     for run in folders:
         owner, result = _record_or_none(run / "owner.json"), _record_or_none(run / "result.json")
-        if isinstance(command := (result or owner or {}).get("command"), list):
-            try:
-                started = (run / "owner.json").stat().st_mtime
-            except OSError:
-                started = 0.0
-            runs.append((started, run.name, {**_run_facts(run, command, result),
-                                              "source": _record_or_none(run / "source" / "source.json")}))
+        command = next((record["command"] for record in (result, owner)
+                        if record and isinstance(record.get("command"), list)), None)
+        try:
+            started = (run / "owner.json").stat().st_mtime
+        except OSError:
+            started = None
+        if command is not None:
+            runs.append((started or 0.0, run.name, {**_run_facts(run, command, result),
+                                                     "source": _record_or_none(run / "source" / "source.json")}))
+        elif started is not None:
+            runs.append((started, run.name, {"run": run, "unreadable": "its records name no command"}))
     return [found for _started, _name, found in sorted(runs, key=lambda item: item[:2])]
 
 
