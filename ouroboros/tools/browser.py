@@ -31,7 +31,7 @@ except ImportError:
     _HAS_STEALTH = False
 
 from ouroboros import browser_policy, chromium_runtime
-from ouroboros.tools import browser_download, browser_session
+from ouroboros.tools import browser_download, browser_session, browser_view
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import (
     LegacyTextResultAdapter, ToolResult, _compose_execute_result, _publish_tool_result,
@@ -83,6 +83,16 @@ def _bound_browser_call(fn):
 
 
 _runtime_mode_for_browser = browser_policy.browser_runtime_mode  # one owner for every browser surface
+
+
+def _bound_browser_tool(fn):
+    @functools.wraps(fn)
+    def bound(ctx, *args, **kwargs):
+        with browser_view.agent_call(ctx) as admitted:
+            if not admitted:
+                return "⚠️ BROWSER_OWNER_CONTROL: " + browser_view.OWNED
+            return fn(ctx, *args, **kwargs)
+    return bound
 
 
 def _normalize_browser_engine(engine: str = "") -> str:
@@ -673,6 +683,8 @@ def _ensure_browser(ctx: ToolContext, *, engine: str = "chromium", device: str =
         else:
             call.generation = fresh
         raise
+    if ctx.browser_state is bs:
+        browser_view.discover(ctx)
     return bs.page, bs
 
 
@@ -700,6 +712,15 @@ async def _open_session(ctx: ToolContext, bs: Any, owner: Any, engine: str, requ
 
     bs.page.set_default_timeout(30000)
     browser_download.watch_document(bs.page, bs)
+    bs.view_navigation = 0
+
+    page = bs.page
+
+    def view_navigated(frame):
+        if frame == page.main_frame:
+            bs.view_navigation += 1
+
+    bs.page.on("framenavigated", view_navigated)
     # Requests exposed by Playwright share the target decision, between calls too.
     # Native HTTP redirect hops can bypass route callbacks and are checked after
     # navigation; that check withholds content, not the already-sent request.
@@ -834,6 +855,7 @@ def _detach_browser(ctx: ToolContext, expected: Any = None) -> tuple[Any, Any]:
             return None, None
         ctx.browser_state = fresh
         setattr(retired, "_retired", True)
+        browser_view.detach(ctx)
         rows = list(getattr(ctx, "_retired_browser_generations", []))
         rows.append(retired)
         setattr(ctx, "_retired_browser_generations", rows)
@@ -1169,6 +1191,7 @@ def _first_url_block(targets: List[str], ctx: ToolContext, restricted: bool) -> 
     return ""
 
 
+@_bound_browser_tool
 @_bound_browser_call
 def _browse_page(ctx: ToolContext, url: str, output: str = "text",
                  wait_for: str = "", timeout: int = 30000,
@@ -1315,6 +1338,7 @@ async def _apply_viewport(page: Any, viewport: str) -> None:
         log.warning("Invalid viewport '%s', expected WxH (e.g. '375x812')", viewport)
 
 
+@_bound_browser_tool
 @_bound_browser_call
 def _browser_action(ctx: ToolContext, action: str, selector: str = "",
                     value: str = "", timeout: int = 5000,

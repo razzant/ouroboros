@@ -24,6 +24,17 @@ export function liveConversationSocket(path) {
     return new WebSocket(url.href);
 }
 
+
+/** A single-use owner ticket is sent in the first frame, outside the URL and its access log. */
+export async function openBrowserView(task, room, signal) {
+    const { ticket } = await fetchJson('/api/owner/browser-view', { method: 'POST', signal });
+    const url = new URL('/ws/browser-view', window.location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(url);
+    socket.addEventListener('open', () => socket.send(JSON.stringify({ ticket, task, room })), { once: true });
+    return socket;
+}
+
 /** How long one `/api/state` read may take, request and body together: an engineering tolerance, not a target. */
 export const STATE_READ_LIFETIME_MS = 60_000;
 

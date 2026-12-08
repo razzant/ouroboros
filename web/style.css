@@ -13522,3 +13522,61 @@ html[data-telegram-fullscreen="active"] #page-dashboard .logs-kinds { margin: 0;
 /* A return always restores focus. Its input determines whether that cursor is visible. */
 :root [data-return-focus="keyboard"]:focus { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 :root [data-return-focus="pointer"]:focus { outline: none; }
+
+.task-browser-preview.btn {
+    --control-h: auto;
+    --control-radius: var(--radius-object);
+    --control-pad-x: var(--space-2);
+    --control-pad-y: var(--space-2);
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+    width: min(calc(100% - 40px), 248px);
+    margin: var(--space-2) 20px;
+}
+.task-browser-preview[hidden] { display: none; }
+.task-browser-preview img {
+    width: 100%;
+    aspect-ratio: 3 / 2;
+    object-fit: contain;
+    border-radius: var(--radius-inner);
+}
+.task-browser-viewer.ui-modal {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-sizing: border-box;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+}
+.task-browser-viewer .ui-modal-head {
+    flex-wrap: wrap;
+    row-gap: var(--space-2);
+}
+.task-browser-viewer .ui-modal-actions { padding: 0; }
+.task-browser-viewer [data-browser-control] { min-inline-size: 8.5rem; }
+.task-browser-heading { min-inline-size: 0; overflow-wrap: anywhere; }
+.task-browser-heading h3 { margin: 0; font-size: var(--type-section); }
+.task-browser-status {
+    font-size: var(--type-body);
+    color: var(--text-secondary);
+}
+.task-browser-screen {
+    flex: 1;
+    min-height: 0;
+    padding: var(--space-2);
+    border-radius: var(--radius-inner);
+}
+.task-browser-screen:focus { outline: none; }
+.task-browser-screen:focus-visible { outline: 2px solid var(--focus-accent-border); }
+.task-browser-screen img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+.task-browser-screen img:not([src]) { visibility: hidden; }

@@ -27,6 +27,11 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import Literal, NotRequired, Required, TypedDict  # type: ignore[assignment]
 
 
+class BrowserViewTicket(TypedDict):
+    """Single-use, short-lived ticket for the owner browser-view socket."""
+    ticket: str
+
+
 class ServedUiState(TypedDict):
     """The main interface THIS server generation serves at ``/`` and ``/static``: the applied
     selection (fixed until the core restarts), not the requested value and not an asset digest.

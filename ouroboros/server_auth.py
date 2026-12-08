@@ -701,6 +701,12 @@ class NetworkAuthGate:
                 await _handle_logout(scope, receive, send)
             return
 
+        from ouroboros.gateway.browser_view import browser_view_path
+
+        if browser_view_path(path):
+            scope["browser_view_owner"] = is_loopback_host(_scope_client_host(scope)) or (
+                bool(password) and _is_authenticated(scope, password)
+            )
         if not active:
             await self.app(scope, receive, send)
             return

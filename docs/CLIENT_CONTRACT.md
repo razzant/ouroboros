@@ -422,6 +422,14 @@ Dictation hides during a call and returns without losing the draft. Browser
 capture uses shared audio/visual leases and releases them on End, Panic,
 hidden room or contribution disposal.
 
+### Live task browser
+
+The visible work card can show JPEG frames of its current built-in Playwright tab. Opening the preview expands that same view. The owner may take control and return it without reopening or navigating the tab. Closing the view releases any control on its socket. A missing, finished, paused or stopped browser has no live frame.
+
+`POST /api/owner/browser-view` issues a one-use ticket lasting 15 seconds. The route and `/ws/browser-view` require a same-origin owner request. Loopback uses core's trusted local boundary. A non-loopback client needs the configured network password or its session cookie. Unrelated or cross-origin origins cannot redeem the ticket. Browser-view frames and input use this socket alone and never enter chat history. Task and room must match the browser's worker binding.
+
+The first JSON message is `{ticket, task, room}`; an accepted socket answers `{state:"ready"}`. Each subsequent request yields one JSON reply. A reply with `frame:true` is followed by one binary JPEG. Send `{op:"frame"}` to read. A live frame has `generation`, `document`, `navigation`, `mode` (agent, owner or other) and a `lease` only for its owner. `take` echoes the frame's document address and returns `taken` with a lease, or `busy` while an admitted agent call or another viewer controls the tab. `input` echoes that address and lease, with a strictly increasing `seq` and an `event`: `{kind:"click", x, y}`, `{kind:"scroll", x, y, delta}`, `{kind:"text", text}` or `{kind:"key", key}`. Coordinates are viewport fractions. Text is plain and keys are a limited editing/navigation set. `return` releases the exact socket lease. Stale input is discarded. A renewed frame keeps control while the view is connected. Disconnect, a missing renewal, lifecycle revocation or browser replacement ends the grant. Clients keep at most one frame request in flight and never retry an input automatically.
+
 ### History rows
 
 In a Main or Project response, `window.latest_message` names the latest eligible non-owner standalone message by stored arrival (card content excluded, and in Main a Project's question copy and a started or handed-over Project's portal row, which have no message of their own there), not necessarily the last row by timestamp; null means unknown, and its `out_of_order` flag says it sorts above earlier arrivals or lies before the recent read. With a null message, older pages continue the bounded search below the chat offset `window.latest_before`; `window.latest_absent` means the search reached the chat's start without a gap and found no eligible message below the frozen upper bound, not that the chat has no stored rows. These are search observations, not a client's read acknowledgement.

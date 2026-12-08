@@ -324,6 +324,8 @@ ouroboros server
 
 Then open `http://127.0.0.1:8765` in your browser. The setup wizard will guide you through API key configuration.
 
+When a task uses the built-in browser, its live card shows the tab. Open the preview for fullscreen, choose **Take control** to work in the tab yourself, and choose **Return control** when Ouroboros should continue. [Client behavior](docs/CLIENT_CONTRACT.md#live-task-browser).
+
 #### Google Colab
 
 Use [`notebooks/colab_quickstart.py`](notebooks/colab_quickstart.py) as a Colab-compatible cell script when you need a source-mode runtime without the desktop UI. It keeps runtime data on Google Drive and preserves the original Colab path without making it the primary installation flow.

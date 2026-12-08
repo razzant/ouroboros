@@ -246,7 +246,10 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
     import weakref
     from functools import partial
 
+    from ouroboros.browser_view_transport import WorkerView
+
     parent, child = socket.socketpair()
+    view_parent, view_child = ctx.Pipe()
     try:
         parent.setblocking(False)
         # The transport policy is the spawner's explicit fact, stated to EVERY child: a forked child
@@ -259,19 +262,31 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
         no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
         # Only a child of the start an assisted update owns is told its base; every other starts exactly as before.
-        proc = (ctx.Process(target=worker_main, args=args, kwargs={"preload_base": preload_base}) if preload_base
-                else ctx.Process(target=worker_main, args=args))
+        proc = ctx.Process(target=_worker_with_browser_view, args=(view_child, worker_main, args, preload_base))
         proc.daemon = True
         proc.start()
     except BaseException:
         parent.close()
+        view_parent.close()
         raise
     finally:
         child.close()
+        view_child.close()
+    proc._ouroboros_browser_view = WorkerView(view_parent)
     proc._ouroboros_stop_socket = parent
     proc._ouroboros_stop_request = partial(request_worker_stop, weakref.proxy(proc))
     weakref.finalize(proc, parent.close)  # fallback for failed/abandoned pool installation
     return proc
+
+
+def _worker_with_browser_view(pipe, entry, args, preload_base):
+    from ouroboros.browser_view_transport import start_worker_view
+
+    start_worker_view(pipe)
+    if preload_base:
+        entry(*args, preload_base=preload_base)
+    else:
+        entry(*args)
 
 
 def request_worker_stop(proc):
@@ -327,6 +342,8 @@ def close_worker_stop_channel(proc):
     channel = getattr(proc, "_ouroboros_stop_socket", None)
     if channel is not None:
         channel.close()
+    if view := getattr(proc, "_ouroboros_browser_view", None):
+        view.close()
     backstop = getattr(proc, "_ouroboros_stop_backstop", None)
     if backstop is not None and proc.exitcode is not None:
         backstop.cancel()
