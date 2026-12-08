@@ -57,6 +57,148 @@ def test_lazy_creation_and_roundtrip_integrity(tmp_path):
         tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/large.bin")
 
 
+_JOURNAL_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def _sidecars(db_path):
+    return [suffix for suffix in _JOURNAL_SIDECARS if Path(f"{db_path}{suffix}").exists()]
+
+
+def test_a_new_container_uses_the_rollback_journal_and_a_read_leaves_no_wal_files(tmp_path):
+    data = tmp_path / "data"
+    rel = "source_handles/context_checkpoints/a.json"
+    tss.put_source(data, "task-journal", rel, b'{"a":1}', category="context_checkpoints", source_id="a")
+    db_path = tss.container_path_for_task(data, "task-journal")
+    assert db_path.read_bytes()[18:20] == b"\x01\x01"  # the header's rollback-journal (DELETE) mode
+    assert tss.get_source_bytes(data, "task-journal", rel) == b'{"a":1}'
+    assert [row["path"] for row in tss.list_sources(data, "task-journal")] == [rel]
+    assert _sidecars(db_path) == []
+
+
+def _wal_container(data, task_id):
+    """A container as a step 1 body left it: rows written, then the file switched to WAL by plain sqlite3."""
+    rows = {f"source_handles/context_checkpoints/c{i}.json": (b'{"c":%d,"pad":"' % i) + b"x," * (3000 * (i + 1)) + b'"}'
+            for i in range(3)}
+    for rel, raw in rows.items():
+        tss.put_source(data, task_id, rel, raw, category="context_checkpoints", source_id=rel)
+    db_path = tss.container_path_for_task(data, task_id)
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        assert conn.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+    assert db_path.read_bytes()[18:20] == b"\x02\x02"
+    return db_path, rows
+
+
+def test_a_container_left_in_wal_mode_is_converted_by_its_first_open_and_reads_byte_exact(tmp_path):
+    data = tmp_path / "data"
+    db_path, rows = _wal_container(data, "task-wal")
+    assert sorted(row["path"] for row in tss.list_sources(data, "task-wal")) == sorted(rows)  # a read converts it
+    assert db_path.read_bytes()[18:20] == b"\x01\x01" and _sidecars(db_path) == []
+    for rel, raw in rows.items():
+        assert tss.get_source_bytes(data, "task-wal", rel) == raw
+
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:  # a write converts it as well
+        conn.execute("PRAGMA journal_mode = WAL")
+    tss.put_source(data, "task-wal", "source_handles/context_checkpoints/new.json", b'{"new":1}',
+                   category="context_checkpoints", source_id="new")
+    assert db_path.read_bytes()[18:20] == b"\x01\x01" and _sidecars(db_path) == []
+    assert tss.get_source_bytes(data, "task-wal", "source_handles/context_checkpoints/new.json") == b'{"new":1}'
+    for rel, raw in rows.items():
+        assert tss.get_source_bytes(data, "task-wal", rel) == raw
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="the platform or uid cannot make a directory read-only")
+def test_a_container_in_a_read_only_directory_reads_without_writing(tmp_path):
+    data = tmp_path / "data"
+    rel = "source_handles/context_checkpoints/ro.json"
+    tss.put_source(data, "task-ro", rel, b'{"ro":1}', category="context_checkpoints", source_id="ro")
+    db_path = tss.container_path_for_task(data, "task-ro")
+    wal_path, wal_rows = _wal_container(data, "task-ro-wal")
+    try:
+        db_path.parent.chmod(0o555)
+        wal_path.parent.chmod(0o555)
+        assert tss.get_source_bytes(data, "task-ro", rel) == b'{"ro":1}'
+        for wal_rel, raw in wal_rows.items():  # a WAL header with no log reads as it is, unconverted
+            assert tss.get_source_bytes(data, "task-ro-wal", wal_rel) == raw
+        assert _sidecars(db_path) == [] and _sidecars(wal_path) == []
+        assert wal_path.read_bytes()[18:20] == b"\x02\x02"
+    finally:
+        db_path.parent.chmod(0o755)
+        wal_path.parent.chmod(0o755)
+
+    with contextlib.closing(sqlite3.connect(str(wal_path), isolation_level=None)) as holder:
+        holder.execute("PRAGMA wal_autocheckpoint = 0")
+        holder.execute("INSERT INTO meta(key, value) VALUES ('probe', '1')")  # a committed frame stays in the log
+        assert Path(f"{wal_path}-wal").stat().st_size > 0
+        try:
+            wal_path.parent.chmod(0o555)
+            with pytest.raises(tss.SourceContainerUnreadable):
+                tss.get_source_bytes(data, "task-ro-wal", next(iter(wal_rows)))
+        finally:
+            wal_path.parent.chmod(0o755)
+
+
+def _put_rows_in_turn(root, task_id, prefix, count):
+    for index in range(count):
+        tss.put_source(root, task_id, f"source_handles/context_checkpoints/{prefix}-{index}.json",
+                       _row_bytes(prefix, index), category="context_checkpoints", source_id=f"{prefix}-{index}")
+
+
+def _row_bytes(prefix, index):
+    return (f'{{"{prefix}":{index},"pad":"' + "p," * (400 * (index + 1)) + '"}').encode("utf-8")
+
+
+def _read_rows_until(root, task_id, stop, problems):
+    import hashlib
+
+    while not stop.is_set():
+        try:
+            for row in tss.list_sources(root, task_id):
+                raw = tss.get_source_bytes(root, task_id, row["path"])
+                if raw is None or hashlib.sha256(raw).hexdigest() != row["sha256"]:
+                    problems.put(f"read {row['path']}")
+        except Exception as exc:  # every failure is the test's finding
+            problems.put(repr(exc))
+
+
+def test_two_processes_writing_one_container_while_a_third_reads_lose_nothing(tmp_path):
+    import multiprocessing
+    import queue
+
+    data = tmp_path / "data"
+    tid = "task-concurrent"
+    tss.put_source(data, tid, "source_handles/context_checkpoints/seed.json", b"{}", category="context_checkpoints",
+                   source_id="seed")
+    ctx = multiprocessing.get_context("spawn")
+    stop, problems = ctx.Event(), ctx.Queue()
+    writers = [ctx.Process(target=_put_rows_in_turn, args=(data, tid, prefix, 10)) for prefix in ("a", "b")]
+    reader = ctx.Process(target=_read_rows_until, args=(data, tid, stop, problems))
+    try:
+        reader.start()
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(180)
+            assert writer.exitcode == 0
+    finally:
+        stop.set()
+        reader.join(60)
+        for process in (*writers, reader):
+            if process.is_alive():
+                process.terminate()
+                process.join(10)
+    found = []
+    with contextlib.suppress(queue.Empty):
+        while True:
+            found.append(problems.get(timeout=0.5))
+    assert found == []
+    for prefix in ("a", "b"):
+        for index in range(10):
+            rel = f"source_handles/context_checkpoints/{prefix}-{index}.json"
+            assert tss.get_source_bytes(data, tid, rel) == _row_bytes(prefix, index)
+    assert len(tss.list_sources(data, tid)) == 21
+
+
 def test_growing_checkpoints_store_about_the_new_bytes_each_time(tmp_path):
     """P2 invariant: 10 growing checkpoint writes stay linearly bounded via Anchor-CDC dedup."""
     data = tmp_path / "data"
@@ -473,9 +615,6 @@ def test_anchored_read_reads_the_container_in_place(tmp_path, monkeypatch):
     small = b'{"row":"three"}\n'
     ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp-a", data=small, extension="json")
     tss.put_source(data, tid, "workspace_residual/big.bin", os.urandom(3 << 20), category="workspace_residual", source_id="big")
-    snapshots: list = []
-    real_snapshot = tsv._confined_snapshot_handle
-    monkeypatch.setattr(tsv, "_confined_snapshot_handle", lambda *a, **k: (snapshots.append(a), real_snapshot(*a, **k))[1])
 
     def _enospc(*_a, **_k):
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -493,21 +632,20 @@ def test_anchored_read_reads_the_container_in_place(tmp_path, monkeypatch):
     finally:
         writer.execute("ROLLBACK")
         writer.close()
-    assert snapshots == []
     outside = tmp_path / "other_anchor"
     outside.mkdir()
     with pytest.raises(PermissionError, match="escapes"):
         tsv.confined_container_handle(outside, data, tid, ref["path"])
 
-    if os.name != "nt" and os.geteuid() != 0:  # read-only directory on a lock-less volume: the snapshot path answers
+    if os.name != "nt" and os.geteuid() != 0:  # a read-only directory on a lock-less volume is read in place too
         sh_dir = tss.container_path_for_task(data, tid).parent
         monkeypatch.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
         sh_dir.chmod(0o555)
         try:
             assert tsv.confined_container_handle(data, data, tid, ref["path"]) == small
+            assert _sidecars(tss.container_path_for_task(data, tid)) == []
         finally:
             sh_dir.chmod(0o755)
-        assert len(snapshots) == 1
 
 
 def test_corrupt_shared_chunk_repair_and_streaming_memory(tmp_path):
@@ -1107,13 +1245,14 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     assert tse.merge_child_container(canonical, child, tid_ret) == 0
     assert tss.get_source_bytes(canonical, tid_ret, cp2) is None
 
-    # 3. New deep container syncs its new folders and propagates fsync EIO.
+    # 3. A new task folder's entry is synced when it is created (SQLite syncs the journal's directory itself on the
+    #    first commit), and an fsync EIO propagates.
     synced: list[Path] = []
     real_fsync = tss.fsync_folder
     with monkeypatch.context() as mp:
         mp.setattr(tss, "fsync_folder", lambda p: (synced.append(Path(p)), real_fsync(p)))
         tss.put_source(canonical, "t-ancestors", "workspace_residual/a/b.txt", b"ok", category="workspace_residual", source_id="anc")
-    assert any(p.name == "source_handles" for p in synced) and any(p.name == "t-ancestors" for p in synced)
+    assert any(p.name == "t-ancestors" for p in synced)
     with monkeypatch.context() as mp:
         def _fail_eio(p):
             raise OSError(errno.EIO, "simulated disk error", str(p))
@@ -1234,7 +1373,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     import errno
     import hashlib
     import os
-    from ouroboros import confined_files as cf, evidence_packs, store, store_switch, task_source_export as tse, task_source_views as tsv
+    from ouroboros import confined_files as cf, evidence_packs, store, task_source_export as tse, task_source_views as tsv
 
     # 1. Pre-existing mismatching container row is repaired by store_checkpoint_if_absent / store_actor_source_bytes;
     #    filename-digest mismatches are rejected both locally and during child merge.
@@ -1265,7 +1404,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     with pytest.raises(ValueError, match="digest"):
         tse.merge_child_container(data, child_drv, tid)
 
-    # 2. A symlinked task artifact dir is followed for read, write and seal; a container file that is a broken symlink is refused.
+    # 2. A symlinked task artifact dir is followed for read and write; a container file that is a broken symlink is refused.
     if hasattr(os, "symlink"):
         outside_task = tmp_path / "outside_task_art"
         outside_sh = outside_task / "source_handles"
@@ -1280,16 +1419,15 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         assert tss.get_source_bytes(data, sym_tid, "workspace_residual/o/a.txt") == b"out"
         tss.put_source(data, sym_tid, "workspace_residual/o/b.txt", b"new", category="workspace_residual", source_id="n")
         assert [r["path"] for r in tss.list_sources(data, sym_tid)] == ["workspace_residual/o/a.txt", "workspace_residual/o/b.txt"]
-        tss.seal_container(tss.container_path_for_task(data, sym_tid), strict=True)
         assert tss.get_source_bytes(None, "t-out", "workspace_residual/o/b.txt", container_path=outside_db) == b"new"
 
-        broken_db = data / "task_results" / "artifacts" / "t-broken-seal" / "source_handles" / tss.SOURCE_CONTAINER_NAME
+        broken_db = data / "task_results" / "artifacts" / "t-broken-link" / "source_handles" / tss.SOURCE_CONTAINER_NAME
         broken_db.parent.mkdir(parents=True, exist_ok=True)
         broken_db.symlink_to(tmp_path / "missing_target.sqlite")
         with pytest.raises(ValueError, match="symlink"):
-            tss.seal_container(broken_db, strict=True)
+            tss.get_source_info(data, "t-broken-link", "workspace_residual/o/a.txt")
 
-    # 3. POSIX-symlinked DATA_DIR succeeds on writes, reads, WAL sealing export, and rollback materialization.
+    # 3. POSIX-symlinked DATA_DIR succeeds on writes, reads, a WAL container's conversion, and rollback materialization.
     if hasattr(os, "symlink"):
         real_root = tmp_path / "real_sym_root"
         real_root.mkdir()
@@ -1305,8 +1443,8 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
             wal_conn.commit()
         assert store.wal_file(sym_db)
         assert tss.get_source_info(str(sym_root), sym_export_tid, "workspace_residual/t/note.txt") is not None
-        assert _export_task(sym_root, sym_export_tid) == 1
         assert not store.wal_file(sym_db)
+        assert _export_task(sym_root, sym_export_tid) == 1
         loose_note = sym_root / "task_results" / "artifacts" / sym_export_tid / "workspace_residual" / "t" / "note.txt"
         assert loose_note.read_bytes() == b"sym-root-body\n"
         loose_note.unlink()
@@ -1360,7 +1498,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         assert _export_task(res_root, res_tid) == 0
         assert sync_calls > 1
 
-    # 7. Schema version mismatch, readonly WAL refusal on DELETE runtime, busy WAL container skipped at handoff.
+    # 7. Schema version mismatch is refused; a WAL container another connection holds reads and writes as it is.
     bad_ver_db = tss.container_path_for_task(data, "t-bad-schema")
     tss.put_source(data, "t-bad-schema", "workspace_residual/v/a.txt", b"v1", category="workspace_residual", source_id="v")
     with contextlib.closing(sqlite3.connect(str(bad_ver_db))) as conn:
@@ -1379,18 +1517,15 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         reader.execute("PRAGMA journal_mode = WAL")
         reader.execute("BEGIN")
         reader.execute("SELECT COUNT(*) FROM source").fetchone()
-        with monkeypatch.context() as mp:
-            mp.setattr(tss, "_desired_journal_mode", lambda *_a, **_k: "DELETE")
-            with pytest.raises(tss.SourceContainerError, match="WAL"):
-                tss.get_source_info(wal_root, "t-wal", "workspace_residual/w/a.txt")
-            with pytest.raises((tss.SourceContainerError, sqlite3.OperationalError)):
-                tss.put_source(wal_root, "t-wal", "workspace_residual/w/b.txt", b"wal2", category="workspace_residual", source_id="w2")
-        assert store_switch._hand_off_stores(wal_root) == ""  # a container it cannot seal is skipped and recorded
-        assert "source_containers_export_failed" in (wal_root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
+        assert tss.get_source_info(wal_root, "t-wal", "workspace_residual/w/a.txt")["size"] == 3
+        tss.put_source(wal_root, "t-wal", "workspace_residual/w/b.txt", b"wal2", category="workspace_residual", source_id="w2")
+        assert store.wal_file(wal_db)  # the conversion was refused while the reader held the file
     finally:
         with contextlib.suppress(sqlite3.Error):
             reader.execute("ROLLBACK")
         reader.close()
+    assert tss.get_source_bytes(wal_root, "t-wal", "workspace_residual/w/b.txt") == b"wal2"
+    assert not store.wal_file(wal_db)
 
     # 8. A torn retired_copies.jsonl line is skipped by child merge; post-downgrade retired checkpoint hidden across all views.
     ret_root = tmp_path / "retired_views_root"
@@ -1432,10 +1567,10 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     )
 
     # 1. task_source_views no longer re-exports task_source_export symbols.
-    for sym in ("merge_child_container", "seal_all_containers", "materialize_containers_for_older_body"):
+    for sym in ("merge_child_container", "materialize_containers_for_older_body"):
         assert not hasattr(tsv, sym)
 
-    # 2. TIER_NAME routes _open_sqlite through unix-none/win32-none with timeout=0.0 across write, read, and seal.
+    # 2. TIER_NAME routes _open_sqlite through unix-none/win32-none with timeout=0.0 across write and read.
     name_root = tmp_path / "name_root"
     seen_opens: list[tuple[str, bool, float]] = []
     real_counted = store.counted_connect
@@ -1449,38 +1584,10 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
         mp.setattr(store, "counted_connect", _spy_counted)
         tss.put_source(name_root, "t-name", "workspace_residual/a.txt", b"tier-name-payload", category="workspace_residual", source_id="n1")
         assert tss.get_source_bytes(name_root, "t-name", "workspace_residual/a.txt") == b"tier-name-payload"
-        tss.seal_container(tss.container_path_for_task(name_root, "t-name"), strict=True, anchor=name_root)
     vfs_tok = "vfs=win32-none" if os.name == "nt" else "vfs=unix-none"
     assert seen_opens and all(u and t == 0.0 and vfs_tok in tgt for tgt, u, t in seen_opens)
 
-    # 3. Quiescent WAL auto-seals on DELETE runtime; read-only WAL refuses preflight; busy WAL fails fast.
-    q_root = tmp_path / "wal_auto_seal"
-    tss.put_source(q_root, "t-qwal", "workspace_residual/q.txt", b"quiescent", category="workspace_residual", source_id="q1")
-    q_db = tss.container_path_for_task(q_root, "t-qwal")
-    with contextlib.closing(sqlite3.connect(str(q_db), isolation_level=None)) as wc:
-        wc.execute("PRAGMA journal_mode = WAL")
-        wc.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('q', '1')")
-    with monkeypatch.context() as mp:
-        mp.setattr(tss, "_desired_journal_mode", lambda *_a, **_k: "DELETE")
-        assert tss.get_source_bytes(q_root, "t-qwal", "workspace_residual/q.txt") == b"quiescent"
-    with contextlib.closing(sqlite3.connect(str(q_db))) as ck:
-        assert str(ck.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "delete"
-
-    if os.name != "nt" and os.geteuid() != 0:
-        ro_wal_root = tmp_path / "ro_wal"
-        tss.put_source(ro_wal_root, "t-rowal", "workspace_residual/r.txt", b"ro", category="workspace_residual", source_id="r1")
-        ro_db = tss.container_path_for_task(ro_wal_root, "t-rowal")
-        with contextlib.closing(sqlite3.connect(str(ro_db), isolation_level=None)) as rwc:
-            rwc.execute("PRAGMA journal_mode = WAL")
-        ro_db.parent.chmod(0o555)
-        try:
-            with monkeypatch.context() as mp:
-                mp.setattr(tss, "_desired_journal_mode", lambda *_a, **_k: "DELETE")
-                with pytest.raises(tss.SourceContainerError, match="sealing"):
-                    tss.get_source_info(ro_wal_root, "t-rowal", "workspace_residual/r.txt")
-        finally:
-            ro_db.parent.chmod(0o755)
-
+    # 3. A conversion another connection refuses returns at once: the read answers from the WAL file as it is.
     busy_root = tmp_path / "busy_wal_fast"
     tss.put_source(busy_root, "t-bwal", "workspace_residual/b.txt", b"busy", category="workspace_residual", source_id="b1")
     b_db = tss.container_path_for_task(busy_root, "t-bwal")
@@ -1490,9 +1597,8 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
         b_reader.execute("BEGIN")
         b_reader.execute("SELECT COUNT(*) FROM source").fetchone()
         t0 = time.monotonic()
-        with pytest.raises(sqlite3.OperationalError):
-            tss.seal_container(b_db, strict=True, anchor=busy_root)
-        assert (time.monotonic() - t0) < 5.0
+        assert tss.get_source_bytes(busy_root, "t-bwal", "workspace_residual/b.txt") == b"busy"
+        assert (time.monotonic() - t0) < 5.0 and store.wal_file(b_db)
     finally:
         with contextlib.suppress(sqlite3.Error):
             b_reader.execute("ROLLBACK")
@@ -1569,7 +1675,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
                 lcd.write_atomic_stream("b.txt", ".tmp-d", lambda out: out.write(b"fuse-dup"), replace=False)
     assert (linkless_dir / "a.txt").read_bytes() == b"first" and (linkless_dir / "b.txt").read_bytes() == b"fuse"
 
-    # 3. container_has_packable_rows uses _ro_conn on TIER_NAME; unwritable dir fails closed (EvidenceUnavailable).
+    # 3. container_has_packable_rows uses _ro_conn on TIER_NAME; an unwritable dir reads without the lock.
     tier_root = tmp_path / "tier_name_packable"
     tss.put_source(tier_root, "t-tnp", "workspace_residual/r.txt", b"x", category="workspace_residual", source_id="s1")
     ro_hits = []
@@ -1590,9 +1696,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
             pdir = tss.container_path_for_task(tier_root, "t-tnp").parent
             pdir.chmod(0o555)
             try:
-                with pytest.raises(evidence_packs.EvidenceUnavailable) as exc_info:
-                    tsv.container_handle_info(tier_root, "t-tnp", "workspace_residual/r.txt")
-                assert exc_info.value.reason == "unreadable"
+                assert tsv.container_handle_info(tier_root, "t-tnp", "workspace_residual/r.txt")["size"] == 1
             finally:
                 pdir.chmod(0o755)
 
@@ -1619,9 +1723,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
     assert tss._connect(race_db, create=False, readonly=False) is None
     assert not race_db.exists()
     tr_l = tsv._translate_container_error(tss.ContainerLockBusy(errno.EAGAIN, "busy"), "x")
-    tr_w = tsv._translate_container_error(tss.SourceContainerBusy("wal busy"), "x")
     assert isinstance(tr_l, evidence_packs.EvidenceUnavailable) and tr_l.reason == "busy"
-    assert isinstance(tr_w, evidence_packs.EvidenceUnavailable) and tr_w.reason == "busy"
 
     # 6. search_container_sources respects deadline under contended TIER_NAME lock.
     s_root = tmp_path / "search_deadline"
@@ -1727,10 +1829,8 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
         wro_db.chmod(0o444)
         wro_db.parent.chmod(0o555)
         try:
-            with monkeypatch.context() as mp:
-                mp.setattr(store, "_journal_mode", lambda *_a, **_k: "DELETE")
-                with pytest.raises(tss.SourceContainerUnreadable):
-                    tss.get_source_bytes(wal_ro_root, "t-wro", "workspace_residual/w.txt")
+            with pytest.raises(tss.SourceContainerUnreadable):
+                tss.get_source_bytes(wal_ro_root, "t-wro", "workspace_residual/w.txt")
             tr_ro = tsv._translate_container_error(tss.SourceContainerUnreadable("ro wal"), "x")
             assert isinstance(tr_ro, evidence_packs.EvidenceUnavailable) and tr_ro.reason == "unreadable"
         finally:

@@ -9,9 +9,7 @@ import logging
 import os
 import pathlib
 import re
-import shutil
 import sqlite3
-import tempfile
 import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -102,7 +100,7 @@ def _translate_container_error(exc: BaseException, label: str) -> BaseException:
 
     if isinstance(exc, (EvidenceCorrupt, EvidenceUnavailable)):
         return exc
-    if isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)):
+    if isinstance(exc, tss.ContainerLockBusy):
         return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
     if isinstance(exc, (OSError, tss.SourceContainerUnreadable)):
         return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
@@ -417,25 +415,13 @@ def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] 
     return None
 
 
-def _fstat_key(st: Any) -> Tuple[int, int]:
-    return (int(st.st_size), int(getattr(st, "st_mtime_ns", 0)))
-
-
-def _wal_identity_or_none(directory: Any, name: str) -> Any:
-    try:
-        return directory.identity(name)
-    except FileNotFoundError:
-        return None
-
-
 def confined_container_handle(
     anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False,
 ) -> Any:
     """Read/inspect ``rel_path`` in the ``sources.sqlite`` of ``root``, which must lie inside ``anchor``.
 
-    The container is read in place through the ordinary read-only path: nothing is copied or written. Only when
-    that path is refused because the container's directory gives no writable lock (a read-only directory on a
-    lock-less volume) is a verified snapshot of the container read instead.
+    The container is read in place through the ordinary read path, a read-only directory included: nothing is
+    copied.
     """
     try:
         pathlib.Path(root).resolve().relative_to(pathlib.Path(anchor).resolve())
@@ -448,79 +434,8 @@ def confined_container_handle(
         if info_only:
             return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
         return tss.get_source_bytes(root, task_id, rel_path)
-    except PermissionError as exc:
-        db_dir = tss.container_path_for_task(root, task_id).parent
-        if exc.errno != errno.EACCES or os.access(db_dir, os.W_OK | os.X_OK):
-            raise _translate_container_error(exc, rel_path) from exc
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise _translate_container_error(exc, rel_path) from exc
-    return _confined_snapshot_handle(anchor, root, task_id, rel_path, info_only=info_only)
-
-
-def _confined_snapshot_handle(anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False) -> Any:
-    """Query a verified copy of a container whose directory cannot hold a lock, through ``confined_files``."""
-    from ouroboros.confined_files import confined_directory
-    from ouroboros.evidence_packs import EvidenceUnavailable
-
-    try:
-        rel_parts = pathlib.Path(root).relative_to(anchor).parts
-    except ValueError as exc:
-        raise PermissionError(f"root escapes anchor: {root}") from exc
-    dir_parts = (*rel_parts, "task_results", "artifacts", task_id, "source_handles")
-    journal_name, wal_name = f"{tss.SOURCE_CONTAINER_NAME}-journal", f"{tss.SOURCE_CONTAINER_NAME}-wal"
-    try:
-        with confined_directory(anchor, dir_parts) as directory:
-            for attempt in range(6):
-                if _wal_identity_or_none(directory, journal_name) is not None:
-                    if attempt == 5:
-                        raise EvidenceUnavailable(f"evidence_unavailable: container journal active: {rel_path}", reason="busy")
-                    time.sleep(0.01 * (attempt + 1))
-                    continue
-                handle, st_before = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
-                wal_handle, wal_before = None, None
-                try:
-                    with contextlib.suppress(FileNotFoundError):
-                        wal_handle, wal_before = directory.open_for_read(wal_name)
-                    with tempfile.TemporaryDirectory(prefix="ob_csrc_") as tmp_dir:
-                        snap_db = pathlib.Path(tmp_dir) / tss.SOURCE_CONTAINER_NAME
-                        with open(snap_db, "wb") as dst:
-                            shutil.copyfileobj(handle, dst, 1 << 20)
-                        if wal_handle is not None:
-                            with open(pathlib.Path(tmp_dir) / wal_name, "wb") as wdst:
-                                shutil.copyfileobj(wal_handle, wdst, 1 << 20)
-                        st_after = os.fstat(handle.fileno())
-                        wal_after = os.fstat(wal_handle.fileno()) if wal_handle is not None else None
-                        db_same = directory.identity(tss.SOURCE_CONTAINER_NAME) == directory.identity(held=handle)
-                        wal_live = _wal_identity_or_none(directory, wal_name)
-                        wal_same = (
-                            (wal_before is None and wal_live is None)
-                            or (wal_before is not None and wal_after is not None and wal_live == directory.identity(held=wal_handle)
-                                and _fstat_key(wal_before) == _fstat_key(wal_after))
-                        )
-                        journal_live = _wal_identity_or_none(directory, journal_name) is not None
-                        if journal_live or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
-                            if attempt == 5:
-                                raise EvidenceUnavailable(f"evidence_unavailable: container busy: {rel_path}", reason="busy")
-                            time.sleep(0.01 * (attempt + 1))
-                            continue
-                        try:
-                            retired = retired_keys(root, task_id)
-                            info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
-                            if info is None or row_retired(retired, rel_path, info["sha256"]):
-                                return None
-                            if info_only:
-                                return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
-                            return tss.get_source_bytes(None, task_id, rel_path, container_path=snap_db)
-                        except (OSError, sqlite3.Error, ValueError) as exc:
-                            raise _translate_container_error(exc, rel_path) from exc
-                finally:
-                    with contextlib.suppress(OSError):
-                        handle.close()
-                    if wal_handle is not None:
-                        with contextlib.suppress(OSError):
-                            wal_handle.close()
-    except FileNotFoundError:
-        return None
 
 
 def container_worked_copies(
@@ -705,7 +620,7 @@ def search_container_sources(
             rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
         except (OSError, sqlite3.Error, ValueError) as exc:
             if (
-                (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
+                (isinstance(exc, tss.ContainerLockBusy)
                  or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
                 and deadline is not None and time.monotonic() + 0.005 >= deadline
             ):
@@ -755,7 +670,7 @@ def search_container_sources(
                 continue
             except (OSError, sqlite3.Error, ValueError) as exc:
                 if (
-                    (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
+                    (isinstance(exc, tss.ContainerLockBusy)
                      or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
                     and deadline is not None and time.monotonic() + 0.005 >= deadline
                 ):

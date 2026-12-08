@@ -1,4 +1,4 @@
-"""Export, loose materialization, container sealing, and child merge for ``sources.sqlite``."""
+"""Export, loose materialization, and child merge for ``sources.sqlite``."""
 
 from __future__ import annotations
 
@@ -54,9 +54,9 @@ def validate_container_namespace(
 def _iter_task_containers(
     roots: Iterable[Any], *, deadline: Optional[float] = None, strict: bool = False,
 ) -> Iterator[Tuple[pathlib.Path, str, pathlib.Path]]:
-    """Every task container under ``roots``, directory links followed. ``strict`` (the rollback export and its
-    seal) raises on an unreadable artifacts folder and yields every container entry, a readable file or not (or one
-    whose task folder cannot be entered), so the caller skips and records the one it cannot open (``_skip_record``)."""
+    """Every task container under ``roots``, directory links followed. ``strict`` (the rollback export) raises on an
+    unreadable artifacts folder and yields every container entry, a readable file or not (or one whose task folder
+    cannot be entered), so the caller skips and records the one it cannot open (``_skip_record``)."""
     for root in roots:
         if deadline is not None and time.monotonic() > deadline:
             return
@@ -85,27 +85,15 @@ def _iter_task_containers(
 
 
 def _container_errors() -> Tuple[type, ...]:
-    """What one container can raise when it cannot be read, locked or sealed (``ContainerLockBusy`` is an ``OSError``)."""
+    """What one container can raise when it cannot be read or locked (``ContainerLockBusy`` is an ``OSError``)."""
     from ouroboros.evidence_packs import EvidenceCorrupt
     from ouroboros.store import StoreError
 
-    return (EvidenceCorrupt, tss.SourceContainerBusy, sqlite3.Error, OSError, ValueError, StoreError)
+    return (EvidenceCorrupt, sqlite3.Error, OSError, ValueError, StoreError)
 
 
 def _skip_record(task_id: str, db_path: pathlib.Path, exc: BaseException) -> Dict[str, str]:
     return {"task_id": str(task_id), "container": str(db_path), "error": f"{type(exc).__name__}: {exc}"}
-
-
-def seal_all_containers(drive_root: Any, *, strict: bool = False, wal_only: bool = False) -> List[Dict[str, str]]:
-    """Seal every ``sources.sqlite`` under ``drive_root`` before a body handoff. A container that cannot be sealed is
-    skipped and returned (``_skip_record``); the others are sealed."""
-    skipped: List[Dict[str, str]] = []
-    for root, task_id, db_path in _iter_task_containers((drive_root,), strict=strict):
-        try:
-            tss.seal_container(db_path, strict=strict, anchor=root, wal_only=wal_only)
-        except _container_errors() as exc:
-            skipped.append(_skip_record(task_id, db_path, exc))
-    return skipped
 
 
 def _confined_parts(base: pathlib.Path, rel: str, error_cls: Any, prefix: str = "") -> List[str]:
@@ -264,7 +252,6 @@ def _materialize_container_rows(
     with tss._container_lock(db_path, create_parent=False) as locked:
         if not locked:
             return
-        tss._seal_container_unlocked(db_path, strict=True)
         _export_rows_locked(  # confined from the task's own folder: a linked task_results or task folder is followed
             root, tid, db_path, db_path.parent.parent, "",
             categories, EvidenceCorrupt, prefix="evidence_corrupt: ", report=report,
@@ -313,7 +300,7 @@ def container_restore_checkpoint_handles(roots: Iterable[Any], report: Dict[str,
 
 def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str, Any]) -> None:
     """Write the checkpoint rows of every container back as loose files before rolling back (no older body reads
-    ``workspace_residual`` rows). A container that cannot be read, locked or sealed is skipped and listed in
+    ``workspace_residual`` rows). A container that cannot be read or locked is skipped and listed in
     ``report["skipped_containers"]``; the others are exported and its bytes stay on disk."""
     for root, task_id, db_path in _iter_task_containers(roots, strict=True):
         try:
@@ -348,7 +335,7 @@ def child_container_error_reason(exc: Exception) -> str:
     """Classify a child container exception into a ``task_custody`` retention reason."""
     from ouroboros import store as _store
 
-    if isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy, _store.StoreBusy)) or (
+    if isinstance(exc, (tss.ContainerLockBusy, _store.StoreBusy)) or (
         isinstance(exc, sqlite3.OperationalError) and _store.busy(exc)
     ):
         return "store_busy"
@@ -512,7 +499,6 @@ def _merge_child_container_inner(
             return 0
         fence_publication()
         retired_ledger = tsv.retired_keys(canonical, task_id) | tsv.retired_keys(drive, task_id)
-        tss._seal_container_unlocked(child_db, strict=True)
         rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
         merged = 0
         residual_groups: Dict[Tuple[str, ...], List[Tuple[Dict[str, Any], List[str]]]] = {}

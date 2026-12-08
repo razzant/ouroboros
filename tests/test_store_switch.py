@@ -1195,7 +1195,7 @@ def test_rollback_export_skips_and_records_a_container_it_cannot_read(target_rep
     assert bad_db.read_bytes() == before
     rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     assert any(row.get("type") == "source_containers_export_failed" and row.get("skipped_containers") for row in rows)
-    assert store_switch._hand_off_stores(root, strict_containers=True) == ""  # the seal skips and records it too
+    assert store_switch._hand_off_stores(root) == ""  # a damaged container never refuses a hand-off
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a POSIX mode-000 folder is the folder that cannot be entered")
@@ -1318,35 +1318,31 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
     repo, _old, new = target_repo
     git(repo, "checkout", "-q", "--detach", new)
 
-    # 1. A forward handoff seals nothing (read-only containers, a held container lock, a WAL reader); a handoff to a
-    #    body without the container reader seals strictly, skipping and recording a container it cannot seal.
+    # 1. A hand-off touches no container: read-only containers, a held container lock and a WAL reader leave it as it is
+    #    and never refuse it (a container is a rollback-journal file, and every body with the reader reads WAL as is).
     root = _bound_root(tmp_path / "fwd-handoff")
     artifacts.store_actor_source_bytes(root, "t-fwd", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
     fwd_db = tss.container_path_for_task(root, "t-fwd")
-    tss.seal_container(fwd_db, strict=True, anchor=root)
-    assert store_switch._hand_off_stores(root, strict_containers=False) == ""
+    assert store_switch._hand_off_stores(root) == ""
     if os.name != "nt" and os.geteuid() != 0:
         fwd_db.chmod(0o444)
         fwd_db.parent.chmod(0o555)
         try:
-            assert store_switch._hand_off_stores(root, strict_containers=False) == ""
+            assert store_switch._hand_off_stores(root) == ""
         finally:
             fwd_db.parent.chmod(0o755)
             fwd_db.chmod(0o644)
 
-    with monkeypatch.context() as mp, tss._container_lock(fwd_db) as held:
+    with tss._container_lock(fwd_db) as held:
         assert held
-        mp.setattr(store_switch.task_source_export, "seal_all_containers",
-                   lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("a forward handoff sealed a container")))
-        assert store_switch._hand_off_stores(root, strict_containers=False) == ""
+        assert store_switch._hand_off_stores(root) == ""
 
     wal_reader = sqlite3.connect(str(fwd_db), isolation_level=None)
     try:
         wal_reader.execute("PRAGMA journal_mode = WAL")
         wal_reader.execute("BEGIN")
         wal_reader.execute("SELECT COUNT(*) FROM source").fetchone()
-        assert store_switch._hand_off_stores(root, strict_containers=False) == ""
-        assert store_switch._hand_off_stores(root, strict_containers=True) == ""  # skipped and recorded, never refused
+        assert store_switch._hand_off_stores(root) == ""
     finally:
         with contextlib.suppress(sqlite3.Error):
             wal_reader.execute("ROLLBACK")

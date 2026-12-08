@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, os, pathlib, sqlite3, stat, threading, time, uuid, weakref, zlib
+import contextlib, errno, hashlib, os, pathlib, sqlite3, stat, threading, time, weakref, zlib
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -29,10 +29,10 @@ class SourceContainerError(ValueError):
     """Raised when an existing SQLite file is not a valid Ouroboros source container."""
 
 class SourceContainerBusy(SourceContainerError):
-    """Raised when WAL conversion or container validation encounters active contention."""
+    """Named by callers that classify container contention; the rollback-journal container itself no longer raises it."""
 
 class SourceContainerUnreadable(SourceContainerError):
-    """Raised when a read-only container requires WAL sealing that this runtime cannot perform."""
+    """Raised when a container in a directory this process cannot write still holds a WAL log."""
 
 class SourceSizeExceeded(ValueError):
     """Raised when a container read exceeds a caller-provided ``max_bytes`` budget."""
@@ -223,15 +223,6 @@ def _storage_tier(db_path: pathlib.Path, drive_root: Any = None) -> str:
         return "enforced"
 
 
-def _desired_journal_mode(db_path: pathlib.Path, drive_root: Any = None, tier: Optional[str] = None) -> str:
-    """Use WAL only when core store certifies this runtime + filesystem for safe WAL, else DELETE."""
-    try:
-        from ouroboros import store
-        return "WAL" if store._journal_mode(db_path, tier or _storage_tier(db_path, drive_root)) == "WAL" else "DELETE"
-    except Exception:
-        return "DELETE"
-
-
 def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path) -> None:
     app_id = conn.execute("PRAGMA application_id").fetchone()
     if not app_id or int(app_id[0]) != _CONTAINER_APP_ID:
@@ -243,31 +234,6 @@ def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path) 
     if ver is None or str(ver[0]).strip() != str(SCHEMA_VERSION):
         got = ver[0] if ver is not None else None
         raise SourceContainerError(f"unsupported schema_version {got!r} in Ouroboros source container: {db_path}")
-
-
-def _enforce_delete_journal(conn: sqlite3.Connection, db_path: pathlib.Path, *, error_cls: Any = SourceContainerError) -> None:
-    from ouroboros import store
-    busy_cls = SourceContainerBusy if error_cls is SourceContainerError else error_cls
-    prev_busy = conn.execute("PRAGMA busy_timeout").fetchone()
-    conn.execute("PRAGMA busy_timeout = 0")
-    try:
-        mode = conn.execute("PRAGMA journal_mode").fetchone()
-        if mode and str(mode[0]).lower() == "wal":
-            ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            if ckpt and int(ckpt[0]) != 0:
-                raise busy_cls(f"database is locked: source container WAL checkpoint busy: {db_path}")
-        actual = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
-        if not actual or str(actual[0]).lower() != "delete":
-            got = actual[0] if actual else None
-            cls = busy_cls if str(got or "").lower() == "wal" else error_cls
-            raise cls(f"database is locked: source container WAL journal remained {got!r}: {db_path}"
-                      if cls is busy_cls else f"source container journal remained {got!r} instead of DELETE: {db_path}")
-    except sqlite3.OperationalError as exc:
-        cls = busy_cls if store.busy(exc) else error_cls
-        raise cls(f"source container WAL conversion failed ({exc}): {db_path}") from exc
-    finally:
-        with contextlib.suppress(sqlite3.Error):
-            conn.execute(f"PRAGMA busy_timeout = {int(prev_busy[0]) if prev_busy else _BUSY_TIMEOUT_MS}")
 
 
 def _remaining_timeout(deadline: Optional[float]) -> float:
@@ -320,73 +286,50 @@ def _init_container_schema(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
 
-def _unlink_partial_container(db_path: pathlib.Path, *, sidecars_only: bool = False) -> None:
-    for p in (*(() if sidecars_only else (db_path,)), *(pathlib.Path(f"{db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
-        with contextlib.suppress(OSError):
-            os.unlink(p)
-
-
 def _file_uri(db_path: pathlib.Path, mode: str) -> str:
     return f"{pathlib.Path(os.path.abspath(str(db_path))).as_uri()}?mode={mode}"
 
 
-def _open_verified_rw(
-    db_path: pathlib.Path, *, tier: str, desired: str, create: bool, deadline: Optional[float] = None,
-) -> Optional[sqlite3.Connection]:
+def _convert_from_wal(conn: sqlite3.Connection) -> None:
+    """A container a step 1 body left in WAL mode becomes a rollback-journal file: checkpoint, then
+    ``journal_mode=DELETE``, run under the container lock. A file another connection holds refuses it at once;
+    SQLite then reads and writes it as it is, and a later open converts it."""
+    busy_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    conn.execute("PRAGMA busy_timeout = 0")
     try:
-        conn = _open_configured(_file_uri(db_path, "rw"), db_path, uri=True, readonly=False, tier=tier,
-                                timeout_sec=_remaining_timeout(deadline))
-    except sqlite3.OperationalError:
-        if not create and not os.path.lexists(db_path):
-            return None
-        raise
-    try:
-        _verify_container_identity(conn, db_path)
-        if desired == "DELETE":
-            _enforce_delete_journal(conn, db_path)
-        elif create:
-            with contextlib.suppress(sqlite3.Error):
-                conn.execute("PRAGMA journal_mode = WAL")
-        return conn
-    except Exception:
-        conn.close()
-        raise
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA journal_mode = DELETE")
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
 
 
-def _open_ro_db(
-    db_path: pathlib.Path, *, tier: str, desired: str, drive_root: Any, deadline: Optional[float] = None,
-) -> Optional[sqlite3.Connection]:
+def _open_read_only(db_path: pathlib.Path, *, tier: str, deadline: Optional[float] = None) -> sqlite3.Connection:
+    """Open a container in a directory this process cannot write: a rollback-journal file ``mode=ro``; a WAL header
+    with no log, or an empty one, as immutable (nothing can write here); a WAL header with a log is unreadable."""
     from ouroboros import store
-    has_wal = store.wal_file(db_path) or os.path.lexists(f"{db_path}-wal")
-    can_write = os.access(db_path.parent, os.W_OK | os.X_OK) and os.access(db_path, os.W_OK)
-    if desired == "DELETE" and has_wal:
-        if not can_write:
-            raise SourceContainerUnreadable(f"WAL source container requires sealing on DELETE-only runtime: {db_path}")
-        return _open_verified_rw(db_path, tier=tier, desired=desired, create=False, deadline=deadline)
-    conn: Optional[sqlite3.Connection] = None
-    try:
-        conn = _open_configured(_file_uri(db_path, "ro"), db_path, uri=True, readonly=True, tier=tier,
-                                timeout_sec=_remaining_timeout(deadline))
-        _verify_container_identity(conn, db_path)
-        return conn
-    except sqlite3.OperationalError as exc:
-        if conn is not None:
-            conn.close()
-        if not os.path.lexists(db_path):
-            return None
-        if not can_write or store.busy(exc) or (deadline is not None and time.monotonic() >= deadline):
-            raise
-        return _open_verified_rw(db_path, tier=tier, desired=desired, create=False, deadline=deadline)
-    except Exception:
-        if conn is not None:
-            conn.close()
-        raise
+
+    mode = "ro"
+    if store.wal_file(db_path):
+        with contextlib.suppress(FileNotFoundError):
+            if os.lstat(f"{db_path}-wal").st_size > 0:
+                raise SourceContainerUnreadable(f"WAL source container with a log in a read-only directory: {db_path}")
+        mode = "ro&immutable=1"
+    return _open_configured(_file_uri(db_path, mode), db_path, uri=True, readonly=True, tier=tier,
+                            timeout_sec=_remaining_timeout(deadline))
 
 
 def _connect(
     db_path: pathlib.Path, *, create: bool, readonly: bool = False, drive_root: Any = None, deadline: Optional[float] = None,
 ) -> Optional[sqlite3.Connection]:
-    """Open ``db_path``; return None when absent (or 0-byte) and ``create`` is False."""
+    """Open ``db_path``; return None when absent (or 0-byte) and ``create`` is False.
+
+    Where this process can write the container's directory the connection is read-write: SQLite rolls back a
+    crashed writer's journal itself, the first write open creates the schema of an empty file, and a container whose
+    header still says WAL is converted (``_convert_from_wal``; the caller holds the container lock). Elsewhere it
+    is read-only (``_open_read_only``)."""
+    from ouroboros import store
+
     if not create:
         try:
             st = db_path.lstat()
@@ -401,27 +344,24 @@ def _connect(
     if _is_link_or_junction(db_path):
         raise ValueError(f"source container may not be a symlink: {db_path}")
     tier = _storage_tier(db_path, drive_root)
-    desired = _desired_journal_mode(db_path, drive_root, tier)
+    writable = create or (os.access(db_path.parent, os.W_OK | os.X_OK) and os.access(db_path, os.W_OK))
     if create:
         _mkdir_and_sync_ancestors(db_path.parent)
-        if not (db_path.is_file() and db_path.stat().st_size > 0):
-            tmp = db_path.with_name(f".{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
-            tmp_conn = _open_configured(str(tmp), tmp, readonly=False, tier=tier, timeout_sec=_remaining_timeout(deadline))
-            try:
-                _init_container_schema(tmp_conn)
-                tmp_conn.close()
-                _unlink_partial_container(tmp, sidecars_only=True)
-                os.replace(tmp, db_path)
-            except Exception:
-                with contextlib.suppress(sqlite3.Error):
-                    tmp_conn.close()
-                _unlink_partial_container(tmp)
-                raise
-            fsync_folder(db_path.parent)
-        return _open_verified_rw(db_path, tier=tier, desired=desired, create=True, deadline=deadline)
-    if readonly:
-        return _open_ro_db(db_path, tier=tier, desired=desired, drive_root=drive_root, deadline=deadline)
-    return _open_verified_rw(db_path, tier=tier, desired=desired, create=False, deadline=deadline)
+    if writable:
+        conn = _open_configured(_file_uri(db_path, "rwc" if create else "rw"), db_path, uri=True, readonly=readonly,
+                                tier=tier, timeout_sec=_remaining_timeout(deadline))
+    else:
+        conn = _open_read_only(db_path, tier=tier, deadline=deadline)
+    try:
+        if create and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+            _init_container_schema(conn)
+        _verify_container_identity(conn, db_path)
+        if writable and store.wal_file(db_path):
+            _convert_from_wal(conn)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _find_anchor(haystack: Any, mv: memoryview, scan: int, limit: int) -> int:
@@ -636,10 +576,10 @@ def _ro_conn(
         yield None, db_path, norm_rel
         return
     tier = _storage_tier(db_path, drive_root)
-    desired = _desired_journal_mode(db_path, drive_root, tier)
-    has_wal = store.wal_file(db_path) or os.path.lexists(f"{db_path}-wal")
-    need_wal_seal_lock = desired == "DELETE" and has_wal and os.access(db_path.parent, os.W_OK | os.X_OK)
-    need_proc_lock = tier == store.TIER_NAME or need_wal_seal_lock
+    # A lock-less volume serializes every open by the container lock, and a step 1 container still in WAL mode is
+    # converted under it; a directory this process cannot write holds no lock and nothing writes there.
+    writable = os.access(db_path.parent, os.W_OK | os.X_OK)
+    need_proc_lock = writable and (tier == store.TIER_NAME or store.wal_file(db_path))
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     lock_cm = _container_lock(db_path, create_parent=False, timeout_sec=_remaining_timeout(deadline))
     with (lock_cm if need_proc_lock else contextlib.nullcontext(True)) as locked:
@@ -748,11 +688,6 @@ def verify_source_sha256(
 def _vacuum_container(conn: sqlite3.Connection, *, max_pages: int = 4096) -> bool:
     conn.executescript(f"PRAGMA incremental_vacuum({max(1, int(max_pages))});")
     rem = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-    mode = conn.execute("PRAGMA journal_mode").fetchone()
-    is_wal = bool(mode and str(mode[0]).lower() == "wal")
-    if is_wal:
-        with contextlib.suppress(sqlite3.Error):
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     had = conn.execute("SELECT 1 FROM meta WHERE key = 'vacuum_pending' AND value = '1'").fetchone() is not None
     if (rem > 0) != had:
         with _rollback_on_error(conn):
@@ -760,9 +695,6 @@ def _vacuum_container(conn: sqlite3.Connection, *, max_pages: int = 4096) -> boo
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', '1')")
             else:
                 conn.execute("DELETE FROM meta WHERE key = 'vacuum_pending'")
-        if is_wal:
-            with contextlib.suppress(sqlite3.Error):
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return rem == 0
 
 
@@ -827,43 +759,7 @@ def _unlink_with_retry(path: pathlib.Path, *, attempts: int = 5) -> bool:
     return not path.exists()
 
 
-def _seal_container_unlocked(target: pathlib.Path, *, strict: bool = False, anchor: Any = None, wal_only: bool = False) -> None:
-    from ouroboros import store
-    if _is_link_or_junction(target):
-        raise ValueError(f"source container may not be a symlink: {target}")
-    if not target.is_file() or target.stat().st_size == 0:
-        return
-    if wal_only and not (store.wal_file(target) or os.path.lexists(f"{target}-wal")):
-        return
-    tier = _storage_tier(target, anchor)
-    try:
-        with contextlib.closing(_open_configured(_file_uri(target, "rw"), target, uri=True, readonly=False, tier=tier)) as conn:
-            _verify_container_identity(conn, target)
-            _enforce_delete_journal(conn, target, error_cls=sqlite3.OperationalError)
-    except (sqlite3.Error, ValueError):
-        if strict:
-            raise
-
-
-def seal_container(db_path: pathlib.Path, *, strict: bool = False, anchor: Any = None, wal_only: bool = False) -> None:
-    """Checkpoint WAL (if present) and convert ``db_path`` to standalone DELETE mode."""
-    from ouroboros import store
-    target = pathlib.Path(db_path)
-    if _is_link_or_junction(target):
-        raise ValueError(f"source container may not be a symlink: {target}")
-    if not target.is_file() or (wal_only and not (store.wal_file(target) or os.path.lexists(f"{target}-wal"))):
-        return
-    with _container_lock(target, create_parent=False) as locked:
-        if not locked:
-            return
-        _seal_container_unlocked(target, strict=strict, anchor=anchor, wal_only=wal_only)
-
-
 def _unlink_container_unlocked(target: pathlib.Path) -> bool:
-    try:
-        _seal_container_unlocked(target, strict=True)
-    except sqlite3.Error:
-        return False
     if target.exists() and not _unlink_with_retry(target):
         return False
     return all(not (p.exists() and not _unlink_with_retry(p)) for p in (pathlib.Path(f"{target}{s}") for s in ("-wal", "-shm", "-journal")))

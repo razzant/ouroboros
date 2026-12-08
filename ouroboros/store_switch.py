@@ -62,7 +62,6 @@ RECEIPT_REL = pathlib.Path("state/switch_receipt.json")
 PROGRESS_REL = pathlib.Path("state/switch_progress.json")
 DOORS = ("ui_rollback", "vcs_rollback", "boot_smoke_rollback", "update_replace")
 _NOTICE_PHASES = ("refused", "switch_failed", "switch_not_performed")
-_HANDOFF_STRICT_CONTAINERS: ContextVar[bool] = ContextVar("handoff_strict_containers", default=True)
 Owner = Callable[[Dict[str, Any]], Tuple[bool, str]]
 
 
@@ -442,12 +441,7 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
             _abandon_bindings(root, bindings_out)
             return UnappliedSwitch(False, f"switch refused: source containers could not be restored ({type(exc).__name__}: {exc})", False)
     handoff = handoff if handoff is not None else current_history_handoff()
-    strict_tok = _HANDOFF_STRICT_CONTAINERS.set(needs_container_export)
-    try:
-        handoff_refusal = handoff.prepare(root) or _hand_off_stores(root)
-    finally:
-        _HANDOFF_STRICT_CONTAINERS.reset(strict_tok)
-    if refusal := handoff_refusal:
+    if refusal := handoff.prepare(root) or _hand_off_stores(root):
         handoff.resume_inline(restored=True)  # the checkout never ran
         _abandon_bindings(root, bindings_out)
         return UnappliedSwitch(False, f"switch refused: a store could not be handed off ({refusal})", False)
@@ -531,18 +525,15 @@ def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
         return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _hand_off_stores(root: pathlib.Path, *, strict_containers: Optional[bool] = None) -> str:
+def _hand_off_stores(root: pathlib.Path) -> str:
     """Return the root and its retained drives to compatible journal and Project lock formats."""
     try:
         from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal
 
-        strict = _HANDOFF_STRICT_CONTAINERS.get() if strict_containers is None else bool(strict_containers)
         for drive in (root, *store_import.descendant_drives(root)):
             project_registry_recovery.hand_off(drive)
             store.hand_off(drive)
             dialogue_store.hand_off(drive)
-            if strict:  # a body without the container reader gets no WAL file; a newer body reads WAL as is
-                _record_skipped(root, "seal", task_source_export.seal_all_containers(drive, strict=True))
             store_journal.prepare_evidence_index(drive, handoff=True)  # a rebuildable cache: never refuses
             if drive != root:
                 evidence_packer.enroll_observed_child(drive, canonical=root)
@@ -857,11 +848,7 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
         with store.open_store(drive, write=True, service=True) as txn:
             txn.set_meta("export", receipt["export"])
     _write_receipt(root, receipt)
-    strict_tok = _HANDOFF_STRICT_CONTAINERS.set(needs_container_export)
-    try:
-        refusal = _hand_off_stores(root)  # the older body also gets no WAL file (``switch_or_reset``)
-    finally:
-        _HANDOFF_STRICT_CONTAINERS.reset(strict_tok)
+    refusal = _hand_off_stores(root)
     if refusal:
         return _refuse(root, intent, receipt, f"store hand-off: {refusal}")
     after_switch = _prepare_remote_switch(root, repo_dir, intent["target_sha"], intent["door"])
