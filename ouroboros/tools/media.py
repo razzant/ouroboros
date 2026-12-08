@@ -374,11 +374,19 @@ def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = ""
     scratch = (getattr(ctx, "task_metadata", None) or {}).get("native_episode_scratch")
     frames_root = ((pathlib.Path(scratch) if scratch else resource_root_path(ctx, "artifact_store"))
                    / "video_frames").resolve(strict=False)
-    frames_root.mkdir(parents=True, exist_ok=True)
-    # One new directory per call: repeating a video and its timestamps never
-    # overwrites the frames an earlier call returned.
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", fp.stem)[:60] or "video"
-    out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{stem}_", dir=frames_root))
+    try:  # an episode's scratch is never re-created: a call that outlived its episode writes nothing
+        frames_root.mkdir(parents=not scratch, exist_ok=True)
+        # One new directory per call: repeating a video and its timestamps never
+        # overwrites the frames an earlier call returned.
+        out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{stem}_", dir=frames_root))
+    except FileNotFoundError:
+        if not scratch:
+            raise
+        return ("⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: the review episode this call belongs to has ended and its "
+                "scratch is gone; no frames were written.")
+    # A native seat's network is off: what a playlist input names opens only as a local file (or inline data).
+    limit = ["-protocol_whitelist", "file,crypto,data"] if scratch else []
     written: list[str] = []
     errors: list[str] = []
     for idx, ts in enumerate(raw_times, start=1):
@@ -390,7 +398,8 @@ def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = ""
             errors.append(f"invalid timestamp {ts!r}")
             continue
         out = out_dir / f"frame_{idx:02d}_{ts}s.jpg"
-        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", ts, "-i", str(fp), "-frames:v", "1", "-n", str(out)]
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", ts, *limit, "-i", str(fp), "-frames:v", "1", "-n",
+               str(out)]
         try:
             from ouroboros.tools.shell import _tracked_subprocess_run
 

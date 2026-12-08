@@ -290,8 +290,7 @@ def native_material(surface: str, output_contract: str) -> list:
         native_paged_prompt(pointer, output_contract))), _FOCUS_GUIDANCE, _CONTINUE_READING, *_INSPECTION_TOOL_NAMES]
 
 
-def inspection_registry(root: str, drive_root: Any, task_id: str = "", *,
-                        scratch: Any = "") -> tuple[Any, Any, List[Dict[str, Any]]]:
+def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[Any, Any, List[Dict[str, Any]]]:
     """A fresh read-only registry with ``root`` as its active subject and the
     installed repository as ``system_repo`` for canonical governance reads.
 
@@ -309,10 +308,7 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "", *,
     ``policy["native_data_root"]`` (a stored paged source or skill index
     resolves there; deep self-review exposes the runtime root while its
     memory whitelist arrives inline) — the read-only constraint applies to
-    it exactly as to the repository. ``scratch``, the episode's own folder
-    (removed when it ends), is recorded as ``native_episode_scratch``: the
-    frame cutter writes there and view_image reads there, so a seat's frames
-    never enter the reviewed task's store, whose files are its deliverables.
+    it exactly as to the repository.
     """
     import pathlib as _pathlib
 
@@ -345,8 +341,6 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "", *,
                              "budget_drive_root": str(scope.drive_root or drive_root)}
         ctx.task_lifecycle_bound = True
     ctx.task_metadata["native_data_root"] = str(drive_root)
-    if scratch:
-        ctx.task_metadata["native_episode_scratch"] = str(scratch)
     registry.set_context(ctx)
     schemas = [schema for schema in (registry.get_schema_by_name(name) for name in _INSPECTION_TOOL_NAMES) if schema]
     if not schemas:
@@ -407,7 +401,6 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._tool_receipts: List[Dict[str, Any]] = []
         self._pending_staged_reads: list = []
         self._inspection_ctx: Any = None  # the registry's context: the reader stamps `last_read_view` on it
-        self._episode_scratch = ""  # this episode's own folder, removed when it ends
         self._tool_calls_total = 0
         self._rounds_used = 0
         self._episode_deltas: List[Dict[str, Any]] = []
@@ -700,7 +693,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             raise
         return self._verdict_result()
 
-    def _inspection_registry(self, root: str, drive_root: Any) -> tuple[Any, List[Dict[str, Any]]]:
+    def _inspection_registry(self, root: str, drive_root: Any, scratch: Any = "") -> tuple[Any, List[Dict[str, Any]]]:
         """``inspection_registry`` pinned to ``root``, read-only, over ``drive_root`` (scratch, or the
         surface's ``policy["native_data_root"]``: a stored paged source or skill index resolves there;
         deep self-review exposes the runtime root while its memory whitelist arrives inline). A body
@@ -708,11 +701,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         task keeps its own folder, ``plan_ask.planning_roots``) becomes the context's workspace edge, the
         one a candidate author's child records (``tool_access_reads.inherited_read_roots``): its absolute
         paths READ as ``active_workspace``; subject, governance, writes and path class are unchanged.
+        ``scratch``, this episode's own folder (removed when it ends), is ``native_episode_scratch``: the frame
+        cutter writes there and view_image reads there, so a seat's frames never enter the reviewed task's store.
         """
         registry, self._inspection_ctx, schemas = inspection_registry(
-            root, drive_root, str(self.assignment.request.task_id or "review"), scratch=self._episode_scratch)
+            root, drive_root, str(self.assignment.request.task_id or "review"))
         if candidate := str((self.assignment.request.policy or {}).get("native_candidate_root") or ""):
             self._inspection_ctx.task_metadata["parent_workspace"] = {"root": candidate, "mode": "", "source": "system_repo"}
+        if scratch:
+            self._inspection_ctx.task_metadata["native_episode_scratch"] = str(scratch)
         return registry, schemas
 
     def _reprepare_model_call(self, values: dict, *, messages: list) -> dict:
@@ -773,8 +770,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
 
         try:
             end_reason = "registry_unavailable"
-            self._episode_scratch = scratch  # where its frame cutter writes, whatever the data root
-            registry, schemas, messages, transcript_chars = self._open_episode(root, data_root or scratch)
+            registry, schemas, messages, transcript_chars = self._open_episode(root, data_root or scratch, scratch)
             end_reason = "running"
             logical_deadline = getattr(self, "_logical_deadline_monotonic", None)
             while True:
@@ -1009,14 +1005,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             })
         self._raw_transcript = final_answer
 
-    def _open_episode(self, root: str, drive_root: Any) -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
-        """Complete the assignment before declaring its stable cache prefix."""
+    def _open_episode(self, root: str, drive_root: Any,
+                      scratch: Any = "") -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
+        """Complete the assignment before declaring its stable cache prefix (``scratch``: ``_inspection_registry``)."""
         if not root:
             raise ReviewRouteUnavailable(
                 "native tool-round slot has no session root: the surface must name "
                 "the repository root the reviewer episode runs in",
                 code="session_root_missing")
-        registry, schemas = self._inspection_registry(root, drive_root)
+        registry, schemas = self._inspection_registry(root, drive_root, scratch)
         policy = self.assignment.request.policy or {}
         required = policy.get("native_required_sources")
         ref = None if required is None else (

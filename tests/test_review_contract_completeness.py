@@ -588,7 +588,7 @@ def test_what_each_seat_is_told_of_its_means_and_readers_is_inside_its_contract(
                   "its copy could not be read (⟨error⟩), no excerpt; exact copy: ⟨copy⟩"):
         assert words in text, words
     material = review_native_episode.native_material("multi_model_review", "⟨contract⟩")
-    assert {"extract_pdf_text", "read_archive"} <= set(material) and '"not seen"' in material[0]
+    assert {"extract_pdf_text", "read_archive", "extract_video_frames"} <= set(material) and '"not seen"' in material[0]
     result, change = rr.result_contract_fingerprint(), commit_review_contract_fingerprint()
     for owner in ("_PACKET_MEANS", "_REMOTE_COPIES"):
         with monkeypatch.context() as patch:
@@ -596,5 +596,6 @@ def test_what_each_seat_is_told_of_its_means_and_readers_is_inside_its_contract(
             assert rr.result_contract_fingerprint() != result, owner
     with monkeypatch.context() as patch:
         patch.setattr(review_native_episode, "_INSPECTION_TOOL_NAMES", tuple(
-            name for name in review_native_episode._INSPECTION_TOOL_NAMES if name not in {"extract_pdf_text", "read_archive"}))
+            name for name in review_native_episode._INSPECTION_TOOL_NAMES
+            if name not in {"extract_pdf_text", "read_archive", "extract_video_frames"}))
         assert commit_review_contract_fingerprint() != change, "the readers are inside the native contract"

@@ -86,15 +86,19 @@ def test_extract_video_frames_accepts_space_separated_timestamps(tmp_path, monke
 def test_frames_go_to_a_native_review_episodes_own_scratch_and_nowhere_else(tmp_path, monkeypatch):
     """K14: the frame cutter's destination is a fact of its context: a native review episode's own scratch
     (``native_episode_scratch``, removed when the episode ends) when the context carries one, else the task's
-    artifact_store/video_frames, as for every author and child."""
+    artifact_store/video_frames, as for every author and child. A call that outlives its episode never re-creates the
+    removed scratch (a typed error, nothing written), and only a native seat's ffmpeg is limited to local protocols
+    for what a playlist input names; the author's store is created as before and its command is unchanged."""
     import pathlib
 
     from ouroboros.tools.registry import ToolContext
 
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"fake-video")
+    commands = []
 
     def fake_run(cmd, **_kwargs):
+        commands.append(cmd)
         pathlib.Path(cmd[-1]).write_bytes(b"jpg")
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -103,12 +107,25 @@ def test_frames_go_to_a_native_review_episodes_own_scratch_and_nowhere_else(tmp_
     monkeypatch.setattr("ouroboros.tool_access.resource_root_path", lambda ctx, root: tmp_path / "store")
     monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", fake_run)
     scratch = tmp_path / "episode"
+    scratch.mkdir()  # an episode makes its scratch before its first tool call
     reviewer = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t",
                            task_metadata={"native_episode_scratch": str(scratch)})
     author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t")
     for ctx, root in ((reviewer, scratch), (author, tmp_path / "store")):
         frame = pathlib.Path(media._extract_video_frames(ctx, "clip.mp4", timestamps="0").splitlines()[1])
         assert frame.parent.parent == (root / "video_frames").resolve(), frame
+    native, authored = commands
+    limit = native.index("-protocol_whitelist")
+    assert native[limit + 1] == "file,crypto,data" and limit < native.index("-i"), native
+    assert "-protocol_whitelist" not in authored and authored[:7] == [
+        "/fake/ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", "0", "-i"], authored
+
+    ended = tmp_path / "ended-episode"  # removed by its episode before this late call created its folder
+    late = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t",
+                       task_metadata={"native_episode_scratch": str(ended)})
+    said = media._extract_video_frames(late, "clip.mp4", timestamps="0")
+    assert said.startswith("⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: the review episode this call belongs to has ended")
+    assert not ended.exists() and len(commands) == 2, "nothing re-created, ffmpeg never started"
 
 
 def test_extract_json_array_handles_nested():

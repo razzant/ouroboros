@@ -813,9 +813,9 @@ def get_tools() -> List[ToolEntry]:
                     "about it directly (vision-capable models). Resource class: local_file_to_model — it "
                     "reads a local file and attaches it into your context; it is NOT a web tool and works "
                     "even when web/network access is disabled. LOCAL PATHS ONLY (inside the task workspace, "
-                    "uploads dir, or the task's artifact_store/task_drive — e.g. frames from "
-                    "extract_video_frames under artifact_store/video_frames, or staged attachments under "
-                    "artifact_store/attachments); no URLs. Typical flow: after list_files reveals an image file "
+                    "uploads dir, or the task's artifact_store/task_drive — e.g. staged attachments under "
+                    "artifact_store/attachments — and the frames extract_video_frames returns); no URLs. "
+                    "Typical flow: after list_files reveals an image file "
                     "(.png/.jpg/.jpeg/.gif/.webp) — including one you rendered yourself, e.g. a chart or a "
                     "rendered toolpath — call view_image(path) and then analyze it inline. Prefer this over "
                     "vlm_query when you need to reason about the image yourself rather than ask a separate model."
@@ -825,7 +825,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Local image path: relative to the active workspace (list_files' default root), or absolute inside the workspace, uploads dir, the skill-state tree (data/state/skills) or the task's artifact_store/task_drive (e.g. a frame path extract_video_frames returned).",
+                            "description": "Local image path: relative to the active workspace (list_files' default root), or absolute inside the workspace, uploads dir, the skill-state tree (data/state/skills) or the task's artifact_store/task_drive, or a frame path extract_video_frames returned.",
                         },
                     },
                     "required": ["path"],
