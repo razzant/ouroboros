@@ -45,34 +45,34 @@ STANDARD_STANDING_SCHEMA_TOKENS = 42_500
 # Stands in Low and Max where the work can start an external coding session itself (owner 6 Dec 2026, "2a. A");
 # everywhere else it stays on demand: mapped in Block B, callable through call_tool, its schema shown by enable_tools.
 SESSION_STANDING_TOOL = "delegate_start"
-_SESSIONS_READ: tuple[Any, bool] = (None, True)  # (the work's task-start settings snapshot, its answer)
 
 
 def agent_sessions_configured() -> bool:
     """Whether this work can start an external coding session itself: the subagent catalog its task-start settings
-    hold (Settings → Agents, read by ``subagent_runtime.runtime_subagent_settings``) configures an agent-session route,
-    whether its switches are on or off. Answered once for the settings snapshot the work binds and kept with it, so
-    its ``tools[]`` and Block B stay the same from round to round; a catalog saved later reaches the next work. A
-    catalog that cannot be read or parsed is unknown, not none: the tool stands and its own result names why a start
-    cannot run."""
-    global _SESSIONS_READ
+    hold (Settings → Agents, read by ``subagent_runtime.runtime_subagent_settings``) is switched on and holds a
+    switched-on agent-session row, the switches a start checks before it runs. The room's Subagents choice is not
+    read, so every room of an install shares the answer. A catalog that cannot be read or parsed is unknown, not
+    none: the tool stands and its own result names why a start cannot run. A work answers once and keeps the answer
+    on its task-start settings (``TaskSettingsSnapshot.answers``), the same in every thread and copied context, so
+    its ``tools[]`` and Block B stay the same from round to round; a catalog saved later reaches the next work.
+    Outside a work it is read afresh."""
     from ouroboros.settings_integrity import _TASK_SETTINGS
 
     work = _TASK_SETTINGS.get()
-    if work is not None and _SESSIONS_READ[0] is work:
-        return _SESSIONS_READ[1]
+    if work is not None and SESSION_STANDING_TOOL in work.answers:
+        return work.answers[SESSION_STANDING_TOOL]
     try:
         from ouroboros.configured_subagents import SOURCE_INVALID, resolve_configured_subagents
         from ouroboros.subagent_runtime import runtime_subagent_settings
 
         resolution = resolve_configured_subagents(runtime_subagent_settings())
-        answer = resolution.source == SOURCE_INVALID or any(
-            row.route.is_session for row in getattr(resolution.config, "items", ()))
+        config = resolution.config
+        answer = resolution.source == SOURCE_INVALID or bool(config is not None and config.enabled and any(
+            row.enabled and row.route.is_session for row in config.items))
     except Exception:  # subagent_catalog_unknown, or any other catalog that could not be read
         answer = True
-    if work is not None:
-        _SESSIONS_READ = (work, answer)
-    return answer
+    # The first answer kept wins, so two threads of one work that read at once still agree.
+    return answer if work is None else work.answers.setdefault(SESSION_STANDING_TOOL, answer)
 
 
 def parse_standing_tools(raw: Any) -> tuple[str, ...]:

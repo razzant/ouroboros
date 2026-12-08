@@ -89,11 +89,12 @@ def test_standing_seeds_are_exact_valid_and_within_token_budgets(tmp_path):
 
 def test_delegate_start_stands_where_the_work_can_start_a_session_and_stays_on_demand_elsewhere(tmp_path,
                                                                                               monkeypatch):
-    """A room starts an external coding session itself where its work's catalog configures an agent-session route,
-    switched on or off (owner 6 Dec 2026, "2a. A"): delegate_start then stands in Low and Max and leaves Block B's
-    cold list; Nano keeps its floor. Without one it stays on demand, mapped there with its description and callable
-    through call_tool. An unreadable catalog is unknown, which keeps it standing. The answer is read once per work
-    from its task-start settings, so the work's tools[] and Block B do not move between its rounds."""
+    """A room starts an external coding session itself where its work's catalog is switched on and holds a switched-on
+    agent-session row (owner 6 Dec 2026): delegate_start then stands in Low and Max and leaves Block B's cold list;
+    Nano keeps its floor. Elsewhere, a list or row switched off included (a start there refuses), it stays on demand,
+    mapped there with its description and callable through call_tool. An invalid catalog is unknown, which keeps it
+    standing. The answer is read once per work from its task-start settings, so the work's tools[] and Block B do not
+    move between its rounds."""
     from ouroboros import subagent_runtime
     from ouroboros.settings_integrity import task_settings_scope
 
@@ -107,16 +108,17 @@ def test_delegate_start_stands_where_the_work_can_start_a_session_and_stays_on_d
     def cold():
         return "\n- delegate_start: " in connection_views(reg, helper=False)[0]
 
-    for catalog in ({"enabled": True, "items": [_SESSION_ROW]},
-                    {"enabled": False, "items": [_API_ROW, {**_SESSION_ROW, "enabled": False}]},
+    for catalog in ({"enabled": True, "items": [_API_ROW, _SESSION_ROW]},
                     {"enabled": "yes", "items": []}):  # invalid: unknown, never "no sessions"
         with task_settings_scope(_work(catalog)):
             assert standing("max") and standing("low") and not standing("nano") and not cold(), catalog
-    for catalog in ({"enabled": True, "items": [_API_ROW]}, ""):
+    for catalog in ({"enabled": True, "items": [_API_ROW]}, "",
+                    {"enabled": False, "items": [_SESSION_ROW]},  # the list switched off
+                    {"enabled": True, "items": [_API_ROW, {**_SESSION_ROW, "enabled": False}]}):  # its row off
         with task_settings_scope(_work(catalog)):
             assert not standing("max") and not standing("low") and cold(), catalog
             assert "delegate_start" in _names(reg.schemas())
-    assert len(reads) == 5  # once per work, however many selections it makes
+    assert len(reads) == 6  # once per work, however many selections it makes
 
     with task_settings_scope(_work({"enabled": True, "items": [_SESSION_ROW]})):
         rounds = []
@@ -124,6 +126,39 @@ def test_delegate_start_stands_where_the_work_can_start_a_session_and_stays_on_d
             rounds.append((_names(initial_tool_schemas(reg, context_mode="max")), connection_views(reg, helper=False)))
             monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **kw: {})
     assert rounds[0] == rounds[1] and "delegate_start" in rounds[0][0]
+
+
+def test_a_works_answer_stays_with_its_task_start_settings_however_works_interleave(tmp_path, monkeypatch):
+    """A catalog that cannot be read at a work's first selection is unknown, so delegate_start stands. The work keeps
+    that answer for its whole life: in a copied context, after another work selected between its rounds, and once
+    the document reads again without an agent-session row. Each work answers for itself."""
+    import contextvars
+
+    from ouroboros import subagent_runtime
+    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
+
+    reg = _make_registry(tmp_path)
+    unreadable = [subagent_runtime.SubagentSelectionError("subagent_catalog_unknown", "the document cannot be read")]
+
+    def reader(**_kw):  # unreadable once, then a readable catalog with no agent-session row
+        if unreadable:
+            raise unreadable.pop()
+        return {"OUROBOROS_SUBAGENTS": {"enabled": True, "items": [_API_ROW]}}
+
+    monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", reader)
+
+    def selection():
+        return _names(initial_tool_schemas(reg, context_mode="max")), connection_views(reg, helper=False)
+
+    work_a = task_settings_snapshot({}, {})  # its task-start reload kept no catalog, so its reads go to the document
+    with task_settings_scope(work_a):
+        first = contextvars.copy_context().run(selection)  # its first round, in a copied context
+    with task_settings_scope(_work({"enabled": True, "items": [_API_ROW]})):
+        between = selection()
+    with task_settings_scope(work_a):
+        again = selection()
+    assert "delegate_start" in first[0] and first == again
+    assert "delegate_start" not in between[0] and "\n- delegate_start: " in between[1][0]
 
 
 def test_paired_reads_stand_in_low_and_max_and_stay_mapped_on_demand_in_nano(tmp_path):
