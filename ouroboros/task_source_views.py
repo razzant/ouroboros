@@ -825,7 +825,8 @@ def merge_virtual_search(rg_result: Any, search_root: pathlib.Path, query: str, 
     remaining = max(0, max_results - len(rg_result.matches))
     v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True)
     selected = (rg_result.files_selected or 0) + v_files if rg_result.files_selected is not None or v_files else None
-    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped, rg_result.deadline_hit or v_dead, selected)
+    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped, rg_result.deadline_hit or v_dead, selected,
+                          python_regex_files=v_files if regex else 0)
 
 
 def append_fallback_virtual_matches(matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str, *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]]) -> Tuple[int, bool, bool, bool]:

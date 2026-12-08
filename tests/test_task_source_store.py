@@ -164,6 +164,28 @@ def test_unreadable_container_is_not_packable_and_a_readable_one_is(tmp_path):
     assert tsv.has_packable_container(data / "task_results" / "artifacts" / "task-broken") is False
 
 
+def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monkeypatch):
+    from ouroboros import code_search_rg
+
+    data, repo, tid = tmp_path / "data", tmp_path / "repo", "task-dialect"
+    repo.mkdir()
+    art_root = artifacts.task_artifacts_dir(data, tid, create=True)
+    (art_root / "loose_note.txt").write_text("sample 47\n", encoding="utf-8")
+    tss.put_source(data, tid, "workspace_residual/w/row.txt", b"sample 47\n", category="workspace_residual", source_id="w")
+    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=tid)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    try:
+        code_search_rg._rg_binary()
+    except Exception:
+        pytest.skip("ripgrep is not available on this host")
+    regex_out = core._code_search(ctx, "[[:digit:]]+", root="artifact_store", regex=True)
+    assert "loose_note.txt:1:" in regex_out
+    assert "1 container/packed source(s) searched with Python regex" in regex_out
+    literal_out = core._code_search(ctx, "sample 47", root="artifact_store")
+    assert "loose_note.txt:1:" in literal_out and "workspace_residual/w/row.txt:1:" in literal_out
+    assert "Python regex" not in literal_out and "(ripgrep)" in literal_out
+
+
 def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tmp_path, monkeypatch):
     data = tmp_path / "data"
     repo = tmp_path / "repo"
