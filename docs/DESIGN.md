@@ -3780,7 +3780,7 @@ query; the shell reads it through the same door. It never moves the columns; it
 decides how a room over Main sits. Where the primary input is a finger (a tablet,
 a phone held sideways, a Mini App on a tablet) a docked Project takes the whole
 content column in Main's place, dressed as the phone's room: no scrim to tap by
-mistake, no shadow or edge over the sidebar, which stays beside it and live, no
+mistake (while it leaves, a clear one holds the column), no shadow or edge over the sidebar, which stays beside it and live, no
 width handle of its own (it fills the column), and the same bar with its ×. A
 desk with a mouse or a trackpad keeps the panel beside Main.
 
@@ -3941,8 +3941,8 @@ phone's card, a finger's docked column), behind another page or in a hidden wind
 moving between destinations stays instant, and a section's page arrives beside its list on `--motion-fade`; the Project panel comes in from the window's right edge
 once its room or its saved text (History edges) has painted (or after a read's 300 ms bound, with its loading row)
 and goes back there whole, only its scrim fading (owner 20.10, Q2 A). A leaving Project keeps its place until it has
-gone: nothing on it acts, and the room it uncovers waits for the exit to end (owner 2026-12-08, 1A); a press after
-the exit meets what is then there, in a narrow bar Main's Panic (owner 2026-12-08, 2A). A dismissed
+gone: the place takes no press (in the Mac window not as its title bar either), and the room it uncovers waits for the
+exit to end; a press after the exit meets what is then there, in a narrow bar Main's Panic, which sends at once. A dismissed
 toast fades where it stood while the ones that stay glide into its place. Moving
 status marks share one document phase while keeping their three-dot delay
 (`web/modules/status_mark.js`); repainting an unchanged mark does not restart it,

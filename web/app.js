@@ -7,6 +7,7 @@ import { loadVersion } from './modules/utils.js';
 import { bindScrollFade, replaceScrollFade } from './modules/scroll_fade.js';
 import { initChat, createChatInstance } from './modules/chat.js';
 import { bindChatSearchKeys } from './modules/chat_search.js';
+import { isFileDrag } from './modules/chat_activity.js';
 import { createStateSnapshotSequencer, heldProjectChatIds, readStateSnapshot } from './modules/state_snapshots.js';
 import { IDLE_SUMMARY, buildProjectActivityIndex, markWords, pictureOwner, reconcileProjectRooms } from './modules/project_activity.js';
 import { markView, paintStatusMark, syncMarkPhases } from './modules/status_mark.js';
@@ -206,6 +207,7 @@ document.addEventListener('focusin', (event) => {
 // The place the last navigation sync showed: the room a handover leaves (shell_motion.js).
 let lastScene = { page: 'chat', project: null };
 let panelExits = 0;  // the latest close of the Project panel; a reopen voids an older one's put-away
+let panelExit = null;  // the running exit of a closed Project's panel: every sync during it waits for this one motion
 let releaseMobileKeyboardForDrawer = () => {};
 
 // The room on screen when the chat page shows: the open Project's, else Main.
@@ -438,22 +440,29 @@ function syncNavigationState() {
     if (projectPanel) {
         if (activeProjectId) {
             panelExits += 1;
+            panelExit = null;
             projectPanel.hidden = false;
             if (projectPanelBackdrop) projectPanelBackdrop.hidden = false;
-            requestAnimationFrame(() => projectPanelBackdrop?.classList.add('open'));
+            // A frame later the scrim shows, if the Project is still the one open (a close in between keeps it clear).
+            requestAnimationFrame(() => navState.activeProjectId === activeProjectId && projectPanelBackdrop?.classList.add('open'));
             arrived = arrivePanel(activeProjectId, performance.now());
         } else if (!projectPanel.hidden) {
             // The panel leaves with its room in it and is hidden once its own motion has run (motion.js): docked it
-            // slides home, on a phone or with reduced motion it fades.
-            const closing = ++panelExits;
+            // slides home, on a phone or with reduced motion it fades. A sync during the exit waits for that same
+            // motion: a wait armed again on a property that has already ended would run out its whole duration.
             leaving = true;
-            projectPanel.classList.remove('open');
-            projectPanelBackdrop?.classList.remove('open');
-            exit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(projectPanel, { property }).done)).then(() => {
-                if (closing !== panelExits || navState.activeProjectId) return;
-                projectPanel.hidden = true;
-                if (projectPanelBackdrop) projectPanelBackdrop.hidden = true;
-            });
+            if (!panelExit) {
+                const closing = ++panelExits;
+                projectPanel.classList.remove('open');
+                projectPanelBackdrop?.classList.remove('open');
+                panelExit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(projectPanel, { property }).done)).then(() => {
+                    if (closing !== panelExits || navState.activeProjectId) return;
+                    panelExit = null;
+                    projectPanel.hidden = true;
+                    if (projectPanelBackdrop) projectPanelBackdrop.hidden = true;
+                });
+            }
+            exit = panelExit;
         }
         document.body.classList.toggle('project-panel-open', Boolean(activeProjectId));
     }
@@ -1086,10 +1095,17 @@ async function acknowledgeProjectAfterPaint(project, instance = null, { forcePai
 // Close and the scrim dismiss the Project's own layer and nothing else: pressed again while it leaves, they do nothing.
 document.getElementById('project-panel-close')?.addEventListener('click', () => layers.back('control', 'project'));
 projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim', 'project'));
-// The scrim is nobody's room: a file dragged over it is refused, and the browser never opens it.
+// A leaving Project's place is no title bar either: in the Mac window an unclaimed plain press there would reach the
+// window's own band (launcher_window_chrome.py), and its second press would zoom or minimize the window.
+for (const place of [projectPanel, projectPanelBackdrop]) place?.addEventListener('mousedown', (event) => {
+    if (!navState.activeProjectId) event.preventDefault();
+});
+// While a closed Project leaves, its scrim is nobody's room: a file dragged over it is refused, and the browser never
+// opens it. An open Project's scrim keeps the browser's own drop.
 for (const type of ['dragover', 'drop']) projectPanelBackdrop?.addEventListener(type, (event) => {
+    if (navState.activeProjectId || !isFileDrag(event)) return;
     event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+    if (type === 'dragover' && event.dataTransfer) event.dataTransfer.dropEffect = 'none';
 });
 
 // The registry's list of every Project (Find a project, Show more: projects_nav.js): one that says it is complete

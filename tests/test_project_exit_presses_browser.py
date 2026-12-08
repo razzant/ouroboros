@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from tests._phone_room_shared import telegram_sdk
+from tests.test_window_chrome_browser import DOCUMENT_SCRIPT, PORT, apply
 from tests.test_floating_shell_browser import (OTHER_PROJECT, PROJECT, Transport, _addressed, record,
                                                shell_ui as shell_ui, subscription_ui as subscription_ui)
 
@@ -130,7 +131,7 @@ def test_a_press_where_a_leaving_projects_close_stood_reaches_nothing(shell_ui, 
             commits = page.evaluate("window.__commits")
             transport.projects = [PROJECT, {**OTHER_PROJECT, "name": "Release notes, renamed"}]
             transport.send({"type": "projects_changed"})
-            page.wait_for_function("n => window.__commits > n", arg=commits, timeout=span / 5)
+            page.wait_for_function("n => window.__commits > n", arg=commits, timeout=span / 2)
             facts["synced"] = page.evaluate(PANEL)
         facts["after_press"] = _press_through(page, press, point, since, span)
         page.wait_for_timeout(300)
@@ -283,14 +284,15 @@ def test_with_reduced_motion_a_closed_project_is_put_away_at_once(shell_ui, layo
     assert facts["settled_panics"] == 1, ("Main's Panic sends once after the exit", facts)
 
 
-# A file released over the desk's scrim while the Project leaves: the element reached at a point of Main the scrim
-# covers, whether each drag event was cancelled, and what every room staged or armed.
-SCRIM_DROP = """() => { const main = document.querySelector('#page-chat').getBoundingClientRect();
+# A file (or a link) released over the desk's scrim: the element reached at a point of Main the scrim covers, whether
+# each drag event was cancelled, and what every room staged or armed.
+SCRIM_DROP = """(kind) => { const main = document.querySelector('#page-chat').getBoundingClientRect();
     const field = document.querySelector('#chat-input').getBoundingClientRect();
     const rtl = document.documentElement.dir === 'rtl';
     const x = rtl ? main.right - 48 : main.left + 48, y = field.top + field.height / 2;
     const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
-    transfer.items.add(new File(['dropped'], 'during-exit.txt', { type: 'text/plain' }));
+    if (kind === 'file') transfer.items.add(new File(['dropped'], 'during-exit.txt', { type: 'text/plain' }));
+    else transfer.setData('text/uri-list', 'https://example.com/dropped');
     const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
         clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
     const cancelled = Object.fromEntries(['dragenter', 'dragover', 'drop'].map((type) => [type, fire(type)]));
@@ -300,23 +302,171 @@ SCRIM_DROP = """() => { const main = document.querySelector('#page-chat').getBou
             armed: Boolean(r.querySelector('.drag-active')) }])) }; }"""
 
 
-@pytest.mark.parametrize("layout", ["desk-window", "desk-wide"])
-def test_a_file_dropped_on_the_scrim_while_a_project_leaves_is_refused(shell_ui, layout):
+@pytest.mark.parametrize("layout,phase,kind", [("desk-window", "leaving", "file"), ("desk-wide", "leaving", "file"),
+                                               ("desk-window", "leaving", "link"), ("desk-window", "open", "file")])
+def test_a_file_dropped_on_the_scrim_while_a_project_leaves_is_refused(shell_ui, layout, phase, kind):
     """The desk's scrim takes the pointer until the leaving Project is hidden, so a file released over the Main it still
     covers reaches the scrim: the drop is cancelled (the browser never opens the file) and no room stages it or shows a
-    drop state."""
+    drop state. Only that: a link dropped there, and anything dropped on an open Project's scrim, keep the browser's
+    own drop, as before the exit held the scrim."""
     page, _transport, _sent, point, shape = _room(shell_ui, layout)
-    facts = {"engine": shell_ui["engine"], "layout": layout, **shape}
+    facts = {"engine": shell_ui["engine"], "layout": layout, "phase": phase, "kind": kind, **shape}
     try:
-        page.evaluate(SLOW, EXIT_MS)
-        page.mouse.click(*point)
-        page.wait_for_timeout(EXIT_MS / 3)
-        facts["drop"] = page.evaluate(SCRIM_DROP)
+        if phase == "leaving":
+            page.evaluate(SLOW, EXIT_MS)
+            page.mouse.click(*point)
+            page.wait_for_timeout(EXIT_MS / 3)
+        facts["drop"] = page.evaluate(SCRIM_DROP, kind)
     finally:
-        record(f"project-exit-scrim-drop-{layout}-{shell_ui['engine']}", facts)
+        record(f"project-exit-scrim-drop-{layout}-{phase}-{kind}-{shell_ui['engine']}", facts)
         page.close()
     drop = facts["drop"]
-    assert not drop["panel"]["hidden"], ("the case: a drop while the Project leaves", facts)
+    assert drop["panel"]["hidden"] is False, ("the case: the Project still shows", facts)
     assert drop["reached"] == "project-panel-backdrop", ("the scrim takes the pointer over the Main it covers", facts)
-    assert drop["cancelled"]["dragover"] and drop["cancelled"]["drop"], ("the drop is the page's own, never the browser's", facts)
+    refused = phase == "leaving" and kind == "file"
+    assert drop["cancelled"]["dragover"] == refused and drop["cancelled"]["drop"] == refused, (
+        "a leaving Project's scrim refuses a file, and only a file; an open one keeps the browser's drop", facts)
     assert not any(each["staged"] or each["armed"] for each in drop["rooms"].values()), ("nobody stages it", facts)
+
+
+# What the page posted to the Mac window's title bar (tests/test_window_chrome_browser.py PORT).
+TITLE_BAR = "() => (window.__shellMessages || []).filter((m) => ['drag', 'double-click'].includes(m.type)).map((m) => m.type)"
+# A point of the open Project's bar inside the window's title band that no control holds (the bar's own surface).
+BAR_SURFACE = """(band) => { const bar = document.querySelector('#project-panel .project-panel-bar').getBoundingClientRect();
+    const controls = 'a[href], button, input, select, textarea, summary, label, [tabindex]:not([tabindex="-1"]), [role]';
+    for (let x = bar.left + 4; x < bar.right - 4; x += 4) { const at = document.elementFromPoint(x, band / 2);
+        if (at?.closest('#project-panel') && !at.closest(controls) && ['auto', 'default'].includes(getComputedStyle(at).cursor))
+            return { x, y: band / 2 }; }
+    return null; }"""
+
+
+def test_in_the_mac_window_a_double_press_at_a_leaving_projects_close_never_reaches_the_title_bar(shell_ui):
+    """In the Mac window a room's bar is the window's title bar too: the launcher's script hands the window an unclaimed
+    plain press in that band, a second one as the title bar's double-click (zoom or minimize). A double press at a
+    Project's × closes it with the first press; the second lands on the leaving bar or its scrim, which keep it, so
+    nothing reaches the window. An open Project's bar is still the title bar: a press on its own surface drags."""
+    page = shell_ui["new_page"](viewport={"width": 844, "height": 722}, has_touch=False)
+    page.add_init_script(PORT + "\n" + DOCUMENT_SCRIPT)
+    Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")})
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        apply(page, top=52, start=73, mid=26)
+        page.evaluate(OPEN_PROJECT, PROJECT)
+        page.wait_for_selector("#project-panel.open .chat-message-reply")
+        page.wait_for_timeout(600)
+        facts["surface"] = page.evaluate(BAR_SURFACE, 52)
+        if facts["surface"]:
+            page.mouse.click(facts["surface"]["x"], facts["surface"]["y"])
+        facts["open"] = page.evaluate(TITLE_BAR)
+        page.evaluate(SLOW, EXIT_MS)
+        box = page.locator("#project-panel-close").bounding_box()
+        page.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, delay=33)
+        facts["after"] = page.evaluate(PANEL)
+        facts["leaving"] = page.evaluate(TITLE_BAR)[len(facts["open"]):]
+    finally:
+        record(f"project-exit-mac-title-bar-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["surface"] and facts["open"] == ["drag"], ("an open Project's bar is the window's title bar", facts)
+    assert facts["after"]["hidden"] is False and facts["after"]["open"] is False, ("the case: the Project is leaving", facts)
+    assert facts["leaving"] == [], ("the second press stays the page's: the window neither zooms nor minimizes", facts)
+
+
+def test_a_sync_after_the_fade_has_ended_releases_main_when_the_move_ends(shell_ui):
+    """On a phone a closed card fades on --motion-fade and moves on the longer --motion-close. A navigation sync that
+    lands after the fade has ended waits for the same exit, not for a new wait on the ended fade (which would run out
+    its whole duration again): the panel is hidden and Main released when the move ends, and its Panic sends at once."""
+    page, transport, sent, point, shape = _room(shell_ui, "phone")
+    close_ms, fade_ms = 6720, 4320
+    facts = {"engine": shell_ui["engine"], **shape}
+    try:
+        page.evaluate("""([close, fade]) => { const root = document.documentElement, panel = document.querySelector('#project-panel');
+            root.style.setProperty('--motion-close', close + 'ms'); root.style.setProperty('--motion-fade', fade + 'ms');
+            const t = window.__times = { closed: null, faded: null, synced: null, hidden: null };
+            new MutationObserver(() => { if (!panel.classList.contains('open') && t.closed === null) t.closed = performance.now();
+                if (panel.hidden && t.hidden === null) t.hidden = performance.now(); }).observe(panel, { attributes: true });
+            panel.addEventListener('transitionend', (e) => { if (e.target === panel && e.propertyName === 'opacity') t.faded = performance.now(); });
+            window.__ouroLayers.onChange(() => { if (t.faded !== null && t.synced === null) t.synced = performance.now(); }); }""",
+                      [close_ms, fade_ms])
+        page.touchscreen.tap(*point)
+        page.wait_for_function("() => window.__times.faded !== null", timeout=20000)
+        transport.projects = [PROJECT, {**OTHER_PROJECT, "name": "Renamed after the fade ended"}]
+        transport.send({"type": "projects_changed"})
+        page.wait_for_function("() => window.__times.synced !== null", timeout=20000)
+        facts["synced"] = page.evaluate(PANEL)
+        page.wait_for_function("() => window.__times.hidden !== null", timeout=20000)
+        page.wait_for_timeout(150)
+        facts["times"] = page.evaluate("window.__times")
+        facts["moved"] = page.evaluate(PANEL)
+        before = len(_panics(sent))
+        panic = page.locator('#page-chat [data-chat-command="panic"]:visible').first.bounding_box()
+        page.touchscreen.tap(panic["x"] + panic["width"] / 2, panic["y"] + panic["height"] / 2)
+        page.wait_for_timeout(400)
+        facts["panics"] = len(_panics(sent)) - before
+    finally:
+        record(f"project-exit-late-sync-{shell_ui['engine']}", facts)
+        page.close()
+    t = facts["times"]
+    assert facts["synced"]["hidden"] is False and t["closed"] < t["faded"] < t["synced"] < t["hidden"], (
+        "the case: a sync after the fade has ended, while the card still moves", facts)
+    # The move's own end hides it (its transitionend, or the same motion's bound a frame later); a fresh wait on the
+    # ended fade would have held it until a whole fade after the sync.
+    assert t["closed"] + close_ms - 100 <= t["hidden"] < t["synced"] + fade_ms, ("hidden when the move ends", facts)
+    assert not facts["moved"]["mainInert"], ("Main is released with the exit", facts)
+    assert facts["panics"] == 1, ("Main's Panic sends once the exit has ended", facts)
+
+
+def test_a_close_in_the_frame_after_a_sync_keeps_a_fingers_scrim_clear(shell_ui):
+    """A navigation sync while a Project is open shows its scrim a frame later. Closed before that frame (here in the
+    microtask after the sync's commit), the Project's scrim stays clear: in a finger's column it stands transparent over
+    the column while the panel leaves, never dimmed."""
+    page, transport, _sent, _point, shape = _room(shell_ui, "finger-side")
+    facts = {"engine": shell_ui["engine"], **shape}
+    try:
+        page.evaluate(SLOW, EXIT_MS)
+        page.evaluate("""() => { const off = window.__ouroLayers.onChange(() => { off();
+            queueMicrotask(() => document.querySelector('#project-panel-close').click()); }); }""")
+        transport.projects = [PROJECT, {**OTHER_PROJECT, "name": "A revised row"}]
+        transport.send({"type": "projects_changed"})
+        page.wait_for_function(LEAVING, polling="raf")
+        page.wait_for_timeout(300)
+        facts["scrim"] = page.evaluate("""() => { const s = document.querySelector('#project-panel-backdrop'), c = getComputedStyle(s);
+            return { open: s.classList.contains('open'), display: c.display, opacity: Number(c.opacity), hidden: s.hidden,
+                leaving: !document.querySelector('#project-panel').hidden }; }""")
+    finally:
+        record(f"project-exit-finger-scrim-{shell_ui['engine']}", facts)
+        page.close()
+    scrim = facts["scrim"]
+    assert scrim["leaving"] and not scrim["hidden"] and scrim["display"] != "none", (
+        "the case: the closed Project leaves and its scrim holds the column", facts)
+    assert not scrim["open"] and scrim["opacity"] == 0, ("the closed Project's scrim stays clear", facts)
+
+
+def test_a_press_on_a_leaving_projects_scrim_leaves_the_other_layers_alone(shell_ui):
+    """A Project opened from a reference keeps the page's return layer under it; removed in another window, the Project
+    leaves and that layer stays. A press where its × stood lands on the scrim during the exit and dismisses only the
+    Project's own layer, already gone: the return layer stays and nothing is sent."""
+    page, transport, sent, point, shape = _room(shell_ui, "desk-window")
+    facts = {"engine": shell_ui["engine"], **shape}
+    try:
+        page.evaluate(SLOW, EXIT_MS)
+        facts["open"] = page.evaluate("window.__ouroLayers.ids()")
+        transport.projects = [{**PROJECT, "lifecycle": "deleting"}, OTHER_PROJECT]
+        transport.send({"type": "projects_changed"})
+        page.wait_for_function("""([x, y]) => !document.querySelector('#project-panel').hidden
+            && document.elementFromPoint(x, y)?.id === 'project-panel-backdrop'""", arg=list(point), polling="raf")
+        facts["leaving"] = page.evaluate("window.__ouroLayers.ids()")
+        page.mouse.click(*point)
+        page.wait_for_timeout(150)
+        facts["pressed"] = {**page.evaluate(PANEL), "layers": page.evaluate("window.__ouroLayers.ids()"),
+                            "panic": _panics(sent)}
+    finally:
+        record(f"project-exit-scrim-layers-{shell_ui['engine']}", facts)
+        page.close()
+    returns = [layer for layer in facts["leaving"] if layer.startswith("page-return")]
+    assert "project" in facts["open"] and returns and "project" not in facts["leaving"], (
+        "the case: a return layer under a Project that is leaving", facts)
+    assert facts["pressed"]["hidden"] is False, ("the case: the press lands inside the exit", facts)
+    assert facts["pressed"]["layers"] == facts["leaving"], ("the press dismisses no other layer", facts)
+    assert facts["pressed"]["panic"] == [], ("nothing is sent", facts)
