@@ -510,7 +510,6 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
         if _shutdown_event.is_set():
             return None
         _agent_start, proc = _SPAWNING, None
-    _start_output = None  # until this start's own copy runs: an earlier start's output is never shown for it
     try:  # hidden-window flags: the server starts without a console window (CREATE_NO_WINDOW on Windows)
         proc = _hidden_popen([EMBEDDED_PYTHON, str(server_py)], **popen_kwargs)
     finally:
@@ -726,9 +725,10 @@ def _kill_orphaned_children(reason: str = "window_close") -> None:
 
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
     """Start/monitor agent; restart on code 42 or bounded crashes."""
-    global _external_host_result, _generation_port
+    global _external_host_result, _generation_port, _start_output
     crash_times: list[float] = []
     while not _shutdown_event.is_set():
+        _start_output = None  # until this generation's own copy runs: a failure before it shows no earlier output
         unresolved = _pre_generation_cleanup()
         if unresolved:
             # Starting now could put a second generation on the same data directory: a known

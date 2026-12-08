@@ -16,6 +16,7 @@ import pytest
 from ouroboros import launcher_startup_failure as failure_page
 from ouroboros.launcher_startup_failure import FailurePageApi, StartOutput, StartupFailure, log_hint
 from ouroboros.process_logging import OUTPUT_TAIL_BYTES, copy_capped_output
+from tests.test_launcher_handoff_stop import native_guard as native_guard
 
 SECRET = "sk-ant-api03-" + "A" * 90  # a provider key's shape the redaction rules mask
 
@@ -49,6 +50,69 @@ def test_only_this_starts_own_output_is_shown_never_an_earlier_starts(tmp_path):
     assert "earlier start" not in failure.details and "earlier start" not in failure.page
     assert (tmp_path / "agent_stdout.log").read_bytes() == (
         b"an earlier start: KeyError\nthis start: ModuleNotFoundError: No module named 'x'\n")
+
+
+@pytest.mark.parametrize("recycled", [False, True], ids=["first-child-exits", "successor-fails-before-spawn"])
+def test_the_page_reports_only_the_generation_it_names(native_guard, tmp_path, monkeypatch, recycled):
+    """The real lifecycle loop and ``start_agent`` over a fake child. A first child that exits before serving keeps
+    its exit code and its own output. A healthy child recycled (the first-run settings recycle) whose successor's
+    preparation fails before its spawn leaves no output and no exit code: the healthy generation's lines are never
+    attributed to a start that never ran."""
+    import launcher
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "server.py").write_text("print('server')\n", encoding="utf-8")
+    (tmp_path / "logs").mkdir()
+    spawned = []
+
+    class Child:
+        pid = 4242
+        returncode = 0 if recycled else 3
+
+        def __init__(self):
+            self.stdout = io.BytesIO(b"generation 1: serving\n" if recycled else
+                                     b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'x'\n")
+
+        def wait(self):  # the owner's recycle of a serving child, or a child that died before serving
+            (launcher._agent_restart_requested if recycled else launcher._shutdown_event).set()
+            return self.returncode
+
+    def load_settings():
+        if spawned:  # the successor's settings read: an integrity refusal before its spawn
+            raise ValueError("fixture: the saved settings failed their integrity check")
+        return {}
+
+    for name, value in {
+        "IS_WINDOWS": False, "DATA_DIR": tmp_path, "REPO_DIR": repo, "EMBEDDED_PYTHON": sys.executable,
+        "_shutdown_event": threading.Event(), "_agent_exit_before_ready": threading.Event(),
+        "_agent_restart_requested": threading.Event(), "_agent_proc": None, "_agent_start": None,
+        "_start_output": None, "_generation_port": None, "_external_host_result": {},
+        "_pre_generation_cleanup": lambda: [], "automatic_launch_allowed": lambda *a: True,
+        "_clear_port_file": lambda: True, "update_external_host": lambda *a: {},
+        "_shell_facts": lambda: {"bundle_version": ""}, "_load_settings": load_settings,
+        "_apply_settings_to_env": lambda settings: None, "subprocess_new_group_kwargs": lambda *, suspended: {},
+        "_hidden_popen": lambda cmd, **kwargs: spawned.append(cmd) or Child(),
+        "_write_server_process_record": lambda *a, **kw: None, "_await_generation_endpoint": lambda *a, **kw: 1,
+        "_update_server_process_record_port": lambda *a: None, "_wait_for_server": lambda *a, **kw: recycled,
+        "_retire_agent": lambda *a: None,
+    }.items():
+        monkeypatch.setattr(launcher, name, value)
+    monkeypatch.setattr(launcher.time, "sleep", lambda *a: None)
+    if recycled:
+        with pytest.raises(ValueError, match="integrity"):
+            launcher.agent_lifecycle_loop(1)
+    else:
+        launcher.agent_lifecycle_loop(1)
+    assert len(spawned) == 1, "one child ran: the successor never reached its spawn"
+    failure = StartupFailure.of(launcher._start_output, launcher._agent_exit_before_ready.is_set(), "1.2.3", tmp_path)
+    if recycled:
+        assert failure.output == "" and "generation 1" not in failure.details and "Last output" not in failure.details
+        assert failure.what_failed == "The local agent server did not become ready."
+    else:
+        assert failure.what_failed == "The local agent server exited with code 3 before it became ready."
+        assert failure.output == "Traceback (most recent call last):\nModuleNotFoundError: No module named 'x'"
+    assert f"Launcher log: {tmp_path / 'launcher.log'}" in failure.details
 
 
 def test_the_excerpt_is_the_last_lines_and_a_line_the_tail_cut_is_dropped(tmp_path):
