@@ -347,14 +347,14 @@ def test_a_sender_folding_the_system_blocks_says_where_b_landed_and_its_map_prov
         rows, witnesses, tools = _focus(tmp_path / mode, mode=mode)
         if not declared:
             del rows[0][STABLE_PREFIX_BLOCKS_KEY]
+        rule, layout = _seal(tmp_path / mode, monkeypatch, rows, witnesses, lane=lane, tools=tools)
+        assert (rule, _block_b(layout)) == (lead.LEAD_RULE_VERSION, ["located"]), (lane, mode, layout)
         payload, shape = _folded(lane, rows, monkeypatch)
-        assert json.dumps(payload, sort_keys=True) == json.dumps(
-            _folded(lane, rows, monkeypatch, recorded=False)[0], sort_keys=True), (lane, mode)
         assert [span[2] for span in shape["system_spans"]] == ["A", "B", "C"], shape
         moved = declared and lane in ("local", "ollama")
         assert ("notice" in shape, (shape.get("notice") or {}).get("stable_blocks")) == (moved, 2 if moved else None)
-        rule, layout = _seal(tmp_path / mode, monkeypatch, rows, witnesses, lane=lane, tools=tools)
-        assert (rule, _block_b(layout)) == (lead.LEAD_RULE_VERSION, ["located"]), (lane, mode, layout)
+        assert json.dumps(payload, sort_keys=True) == json.dumps(
+            _folded(lane, rows, monkeypatch, recorded=False)[0], sort_keys=True), (lane, mode)
 
 
 @pytest.mark.parametrize("case", ["other_role", "non_text", "in_c", "in_user", "unwitnessed", "helper"])
@@ -379,10 +379,9 @@ def test_on_a_folding_sender_only_the_hosts_map_located_in_its_own_role_proves(t
         rows[1]["content"] = "Remember this line:\n" + entry
     elif case == "unwitnessed":
         witnesses = ()
-    shape = _folded(lane, rows, monkeypatch)[1]
-    assert ("system_spans" in shape) is (case != "non_text"), shape
     rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, lane=lane, tools=tools)
     assert rule == (lead.LEAD_RULE_VERSION if (lane, case) == ("ollama", "non_text") else None), (lane, case, layout)
+    assert ("system_spans" in _folded(lane, rows, monkeypatch)[1]) is (case != "non_text")
     if case == "other_role":
         assert _block_b(layout) and "located" not in _block_b(layout), layout
 
