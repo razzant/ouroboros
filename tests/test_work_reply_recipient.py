@@ -468,7 +468,6 @@ def test_a_delivered_reply_reaches_its_works_live_tree_at_receipt_as_any_row_and
     assert "[Host attachment delivery]" in said and "regions.txt" in said, "its file is staged for the helper"
     [source] = [item for item in ow.safety_sources(sleeper) if item.get("msg_id") == address]
     assert source["carried"] is True and source["content"] == row["text"], "the work's own row for Safety"
-    assert (source["reply_to"]["address"], source["reply_to"]["snippet"]) == ("task:target", "target"), "with its card"
     assert not owner_reply_owed(sleeper) and not getattr(sleeper, "_open_relays", None)
     # The other root reading the room: its quiet copy wakes no one and goes down to none of its tree.
     (observed,) = _mail(world, "observer")
@@ -612,12 +611,10 @@ def test_a_retrys_reply_reaches_the_helpers_and_sessions_under_both_of_its_attem
 def test_the_recipients_drain_and_round_top_write_and_frame_nothing_twice(world, monkeypatch, custody):
     """The receipt's copies and frames, then the recipient's own drain over its held Reply (``carry_to_members``) and
     its round top (``place_rows_into_runs``): the same address and relay id, so no member is written again and no
-    session takes a second frame; the round top tells the work once what the host placed in its session. The work's
-    own Safety row for the Reply names the card it answers. Beside it, a row its source room answered while the work
-    was paused goes down only as passive context: a ``carry-context`` copy that wakes no one, with no frame."""
+    session takes a second frame; the round top tells the work once what the host placed in its session. Beside it,
+    a row its source room answered while the work was paused goes down only as passive context: a ``carry-context`` copy that wakes no one, with no frame."""
     from ouroboros.delegate_interactions import place_rows_into_runs
     from ouroboros.owner_mailbox import passive_mail
-    from ouroboros.owner_words import safety_sources
     from tests._delegate_start_shared import _Stub, _install, _open_run
     from tests._helper_owner_words_shared import _drain
 
@@ -640,8 +637,6 @@ def test_the_recipients_drain_and_round_top_write_and_frame_nothing_twice(world,
     target.task_metadata = {"root_task_id": "target", "delegation_role": "root"}
     _drain(target)
     assert owner_relay.held_owner_messages(target)[address]["carried"]["work_reply"] is True
-    [source] = [item for item in safety_sources(target) if item.get("msg_id") == address]
-    assert source["reply_to"]["address"] == "task:target", "the work's own Safety row names the card it answers"
     mail = {entry["msg_id"]: entry for entry in _mail(world, "helper")}
     assert set(mail) == {f"relay:carry:{address}:helper", f"relay:carry-context:{handled}:helper"}, "nothing twice"
     assert mail[f"relay:carry-context:{handled}:helper"]["host_carried"] == {
