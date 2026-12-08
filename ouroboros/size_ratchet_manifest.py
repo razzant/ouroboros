@@ -347,6 +347,7 @@ BAND_PATHS = {
     "web/modules/update_status.js": "Entered the band from 1000 lines with #4076 and nearby UI composition: preflightEvidenceRows (exactPostMergeAttemptUrl and unsettled runs), updateAttemptView, attemptMoment/newerAttempt ordering, and the pill/dismissal lifecycle share one update-status owner.",
     "web/modules/updates.js": "Installation progress and the update description share one status controller. The pure letter projection from requestView through updateLetterView can split out without moving that lifecycle.",
     "web/modules/widgets.js": "Shrank into the band from 1600 lines: the declarative renderer moved to widget_render.js, whose second consumer is message cards; the page host, its mounts and the card lifecycle stay together.",
+    "web/modules/work_status.js": "Entered the band from 992 lines when the work list's one reducer and reason reader took two facts the server owns: the census row's run title kept per activity for room_work.js verifiedRunTitle and dropped with the read that brought it, and the closed hold labels of gateway/work_status.py _SHARED_CODE_TEXTS as the one JSON literal tests/test_work_projection_web_fixture.py compares, so a Project hold's other labels ask by their own text while any other sentence stays as said. The reason and sleep wording tables (COUNTED_REASONS, SLEEP_CLAUSES, tailWords) are the split candidate on the next structural touch.",
 }
 
 BYTE_BASELINE_DEBT = {

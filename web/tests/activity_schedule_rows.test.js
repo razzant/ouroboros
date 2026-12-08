@@ -119,7 +119,7 @@ test('the one task door opens the settled run in its own room, independent of th
         .includes(`last run: ran · no message ${door}</span>`));
     const refused = { ...run, state: 'failed', quiet: false, notice: true, line: 'Report not confirmed: refused.' };
     assert.ok(scheduleRowHtml({ ...standing, destination: { chat_id: 1 }, outcome: refused })
-        .includes(`last run: failed · notice: Report not confirmed: refused. ${door}</span>`));
+        .includes(`last run: failed · <span data-i18n-skip>notice: Report not confirmed: refused.</span> ${door}</span>`));
     assert.ok(scheduleRowHtml({ ...standing, destination: { chat_id: 424242 }, outcome: run }).includes(door));
     assert.match(scheduleRowHtml({ ...standing, destination: { chat_id: 1 }, outcome: { ...run, chat_id: 4132 } }),
         /data-open-task="r&lt;1&gt;" data-task-chat="4132">Open run ↗/);
@@ -137,7 +137,7 @@ test('a quiet completion shows the run\'s own sentence after ran · no message; 
     assert.match(scheduleRowHtml({ ...standing, outcome: { ...quiet, line: '' } }), /last run: ran · no message<\/span>/);
     const notice = scheduleRowHtml({ ...standing,
         outcome: { ...quiet, quiet: false, notice: true, line: 'Unsettled <review>' } });
-    assert.match(notice, /last run: completed · notice: Unsettled &lt;review&gt;<\/span>/);
+    assert.match(notice, /last run: completed · <span data-i18n-skip>notice: Unsettled &lt;review&gt;<\/span><\/span>/);
     assert.doesNotMatch(notice, /no message|delivered|data-i18n-authored>Unsettled/);
     const failed = scheduleRowHtml({ ...standing, outcome: { ...quiet, state: 'failed' } });
     assert.match(failed, /last run: failed/);
