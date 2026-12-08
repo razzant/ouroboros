@@ -30,7 +30,6 @@ _LEAVES = (shell_process, shell_outputs, shell_effects)
 _MOVED_OWNERS = {
     "_RUN_SHELL_DEFAULT_TIMEOUT_SEC": shell_process,
     "_active_subprocesses": shell_process,
-    "_describe_returncode": shell_process,
     "_executor_can_run_cwd": shell_process,
     "_format_process_output": shell_process,
     "_kill_process_group": shell_process,
@@ -50,7 +49,6 @@ _MOVED_OWNERS = {
     "_sensitive_output_component_reason": shell_outputs,
     "_snapshot_declared_outputs": shell_outputs,
     "_get_changed_files": shell_effects,
-    "_get_diff_stat": shell_effects,
     "_record_scratch_fingerprints": shell_effects,
     "_resolve_git_root": shell_effects,
     "_resolve_scratch_abs": shell_effects,

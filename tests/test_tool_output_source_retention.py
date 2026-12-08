@@ -688,7 +688,7 @@ def test_a_timeout_whose_wait_returned_no_stream_says_its_output_is_unknown(regi
     from ouroboros.tools import shell
 
     def timed_out(cmd, **_kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)  # as the Stop-aware wait and Windows raise it: neither stream attached
+        raise subprocess.TimeoutExpired(cmd, 5)  # as a wait whose reads returned neither stream raises it
 
     monkeypatch.setattr(shell, "_tracked_subprocess_run", timed_out)
     _errors, content, _row = _run(registry, tmp_path, "verify_and_record", {"contract_kind": "explicit_command", "check": ["true"]})
@@ -697,6 +697,26 @@ def test_a_timeout_whose_wait_returned_no_stream_says_its_output_is_unknown(regi
     for text in (content, receipt["summary"]):  # unknown, never "nothing captured"
         assert "whether it wrote any is unknown" in text and "No captured output" not in text
     assert "read_file(" not in content and not {"output_source", "output_source_unavailable"} & set(receipt)
+
+
+@pytest.mark.parametrize("tool", ["run_command", "run_script"])
+@pytest.mark.parametrize("read", [False, True], ids=["no-stream-read", "streams-read-empty"])
+def test_a_timed_out_command_calls_its_output_unknown_only_when_no_stream_was_read(registry, tmp_path, monkeypatch, tool,
+                                                                                    read):
+    """A wait whose reads returned neither stream is not "no output": the result says whether the command wrote
+    anything is unknown. Streams that were read and are empty show as empty, never as unknown."""
+    import subprocess
+
+    from ouroboros.tools import shell
+
+    def timed_out(cmd, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd, 5, output=b"" if read else None, stderr=b"" if read else None)
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", timed_out)
+    args = {"cmd": ["true"]} if tool == "run_command" else {"script": "print(1)", "interpreter": sys.executable}
+    _errors, content, _row = _run(registry, tmp_path, tool, args)
+    assert content.startswith(f"⚠️ TOOL_TIMEOUT ({tool}): command exceeded the per-command timeout"), content
+    assert ("whether it wrote any is unknown" in content) is not read and ("STDOUT:\n(empty)" in content) is read, content
 
 
 @pytest.mark.parametrize("ending", ["timeout", "stop"])

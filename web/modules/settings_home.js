@@ -7,7 +7,8 @@
  * snapshot, the shared accounts store as it stands, and the status reads of tool servers, skills, places, updates,
  * storage and start at sign-in, none of which starts anything. Showing the home starts no daemon, no provider call,
  * no catalogue read and no disk walk; a fact that was not read says so. Ouroboros's card lists what waits for the
- * owner here (`needRows`), in its voice; search matches the words on screen and the words they replaced
+ * owner here (`needRows`), in its voice, a page module that stopped or is held in this page among it (the page's own
+ * runtime, host_modules.js, followed as it changes); search matches the words on screen and the words they replaced
  * (`searchSettings`), and its last line hands the words to Ouroboros as an unsent draft in Main. */
 
 import { apiClient, fetchJson, withinRequestLifetime } from './api_client.js';
@@ -22,6 +23,7 @@ import { consciousnessMark } from './consciousness_words.js';
 import { getContributions } from './contributions.js';
 import { refreshActionKind, verificationBadge } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
+import { getHostModules, pageModuleCases } from './host_modules.js';
 import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, mcpStatusSeen, refreshStatus } from './mcp_settings.js';
@@ -29,6 +31,7 @@ import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { ownSourceMark } from './model_source_mark.js';
 import { readNotifyPrefs } from './notifications.js';
 import { PAGE_ICONS, SHELL_ICONS, controlIcon, fluentIcon } from './page_icons.js';
+import { openSkillsFor } from './place_sheet.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
 import { extensionsPageOf, isDoorId, settingsDoorName, settingsPageFor } from './settings_pages.js';
 import { policyValueLabel } from './settings_policy.js';
@@ -39,7 +42,8 @@ import { readStateSnapshot } from './state_snapshots.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { formatBytes } from './storage_format.js';
 import { availableSubagentsLoadValue } from './subagents_settings.js';
-import { updateVerdict } from './updates.js';
+import { afterChannelSave, channelRowSaved, heldStatusOutranks, overUnreadStatus, shareStatusRead, updateReadTicket } from './update_status.js';
+import { updateRowAnswer, updateVerdict } from './updates.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 export { isDoorId };
@@ -61,9 +65,10 @@ const needsSignIn = (row) => row.enabled !== false && verificationBadge(row).ton
 const serverName = (server) => String(server?.name || server?.label || server?.id || server?.slug || '');
 
 /**
- * What waits for the owner here, one row each: `{ kind, id, text, note, owner, action, open | run }`. `facts` holds what
- * was read (`undefined`: not read yet, nothing is said; `null`: the read failed): `accounts` `{ read, rows, kind }`
- * from the shared accounts store, `tools` the tool servers' status, `settings` the settings document. An account row
+ * What waits for the owner here, one row each: `{ kind, id, text, note, owner, action, open | run | skill | start }`.
+ * `facts` holds what was read (`undefined`: not read yet, nothing is said; `null`: the read failed): `accounts`
+ * `{ read, rows, kind }` from the shared accounts store, `tools` the tool servers' status, `settings` the settings
+ * document, `pageModules` this page's page-module facts (one row per case: Start it in place, or Open its skill). An account row
  * stands only over an accounts facet that was really read. The list never says that nothing waits, and never what
  * was not read: that is the answer of the row it concerns.
  */
@@ -92,6 +97,10 @@ export function needRows(facts = {}) {
         rows.push({ kind: 'tool-sign-in', id: String(server.id ?? serverName(server)), owner: true, action: 'Open',
             open: `tools/${encodeURIComponent(String(server.id ?? serverName(server)))}`,
             text: fmt('MCP server {name} needs sign-in', { name: serverName(server) }) });
+    }
+    for (const item of pageModuleCases(facts.pageModules || {})) {
+        rows.push({ kind: 'page-module', id: item.id, owner: true, action: item.label, text: item.text, note: item.note,
+            ...(item.action === 'start' ? { start: item } : { skill: item.skill }) });
     }
     const restart = settings?._meta?.restart_state;
     if (restart?.restart_required || restart?.restart_source_unknown_keys?.length) {
@@ -160,24 +169,21 @@ function toolsWords(tools) {
         owner: servers.some(mcpNeedsSignIn) };
 }
 
-/** Extensions' one door: its skills and its MCP servers, with independent read outcomes; sign-in is the owner's move. */
-function extensionsWords(skills, tools) {
+/** Extensions' one door: its skills and its MCP servers, with independent read outcomes, then how many page-module
+ *  cases wait in this page; a sign-in and a case are the owner's move. */
+function extensionsWords(skills, tools, pageModules) {
     const parts = [];
     if (skills !== undefined) parts.push(Array.isArray(skills?.skills) ? count(skills.skills.length, '{n} skill', '{n} skills') : fmt(NOT_CHECKED));
     const servers = tools ? toolsWords(tools) : tools === null ? fmt('MCP status unavailable') : undefined;
     if (servers !== undefined) parts.push(typeof servers === 'string' ? servers : servers.text);
+    const waiting = pageModuleCases(pageModules || {}).length;
+    if (waiting) parts.push(count(waiting, '{n} needs you', '{n} need you'));
     if (!parts.length) return undefined;
-    return { text: parts.join(' · '), owner: Boolean(servers?.owner) };
+    return { text: parts.join(' · '), owner: Boolean(servers?.owner) || waiting > 0 };
 }
 
 function updateWords(update) {
-    const verdict = updateVerdict(update);
-    const words = { unchecked: NOT_CHECKED, check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' }[verdict.state];
-    const waits = ['available', 'available_unsafe'].includes(verdict.state);
-    // An update that waits says what it brings (`163 new changes`, `7.10.2 → 7.11.0`): the row's name says Updates and
-    // its mark that it waits, so a list's one line keeps the number whole.
-    const headline = String(verdict.headline || '').replace(/\.$/, '');
-    return { text: words ? fmt(words) : waits ? headline.replace(/^Update available:\s*/, '') : headline, owner: waits };
+    return updateRowAnswer(updateVerdict(update));
 }
 
 const START_WORDS = { on: 'Starts at sign-in', off: 'Starts by hand', other_copy: 'Another copy starts at sign-in', disabled_by_os: 'Start at sign-in is off in the system' };
@@ -208,7 +214,7 @@ function modelsAnswer(s) {
 }
 
 export function homeAnswers(facts = {}) {
-    const { settings, state, accounts, tools, skills, places, update, storage, autostart, device = {} } = facts;
+    const { settings, state, accounts, tools, skills, places, update, storage, autostart, pageModules, device = {} } = facts;
     const out = {};
     const say = (to, fact, words) => {
         if (fact === undefined) return;
@@ -224,7 +230,8 @@ export function homeAnswers(facts = {}) {
         const owner = consciousnessMark(snapshot).hue === 'owner';
         // A row holds one line: the position's short words when a linked Ouroboros makes the whole longer.
         const position = snapshot.positionShort ? tr(snapshot.positionShort, snapshot.positionShort) : headline.position;
-        return { text: owner || !position ? headline.text : position, owner };
+        const showDetail = owner || !position;
+        return { text: showDetail ? headline.text : position, owner, ...(showDetail && headline.composed ? { composed: true } : {}) };
     });
     say('dashboard:evolution', state, (s) => fmt(s.evolution_enabled === true ? 'On' : s.evolution_enabled === false ? 'Off' : 'State unknown'));
     say('page:circles', places, (p) => (Array.isArray(p.places) ? count(p.places.length, '{n} place', '{n} places') : fmt(NOT_CHECKED)));
@@ -241,7 +248,7 @@ export function homeAnswers(facts = {}) {
         const n = computersFromSettings(s)?.engines.length || 0;
         return n ? count(n, 'This computer and {n} server engine', 'This computer and {n} server engines') : fmt('This computer');
     });
-    const extensions = extensionsWords(skills, tools);
+    const extensions = extensionsWords(skills, tools, pageModules);
     if (extensions !== undefined) out['page:skills'] = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
@@ -414,9 +421,10 @@ export const homeFactsSeen = () => seenFacts || {};
  * hide(), stateApplied(data), dispose() }`: `mark` names the row whose page is shown beside the home; `search` puts words
  * into the search field and shows their results, until the first press on them (words the owner typed stay);
  * `refresh(names)` says the home is on screen, reads those sources (all of them when it comes on screen) and repaints;
- * `hide` says it is not; `stateApplied` takes each snapshot the page's sequencer applied.
+ * `hide` says it is not; `stateApplied` takes each snapshot the page's sequencer applied. `modules` is the page's
+ * page-module runtime (host_modules.js), whose facts the card and the Extensions row follow as they change.
  */
-export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatus, ask = openConfirmDialog } = {}) {
+export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatus, ask = openConfirmDialog, modules = getHostModules() } = {}) {
     root.innerHTML = `<div class="settings-column settings-home-column">
         <section class="ui-card settings-being settings-voice" data-settings-card aria-label="Ouroboros">
             <span class="settings-being-avatar" aria-hidden="true"></span>
@@ -447,7 +455,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         const sources = modelCatalog.catalog()?.model_sources;
         return Array.isArray(sources) ? sources : [];
     };
-    const facts = { device: {} };
+    const facts = { device: {}, pageModules: modules?.pageModuleFacts?.() };
     facts.modelSources = heldModelSources();
     seenFacts = facts;
     let current = '';
@@ -457,6 +465,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     let busy = '';
     let needsHtml = '';
     let hidden = true;          // off screen until the shell shows it (`refresh`); off screen it starts no read
+    let updateTicket = 0;       // the issue order of the update status `facts.update` holds (updateReadTicket)
     const flights = new Map();  // a source -> its read in flight: `{ controller, again }`
 
     // The card's readiness, by the header's own reducer: a body that states nothing (or a failed read) keeps what the
@@ -519,12 +528,12 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         const glyphs = liveGlyphs(facts);
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => {
             const to = row.dataset.settingsOpen;
-            const answer = answers[to];
-            if (answer) {
-                const words = row.querySelector('[data-settings-answer]');
-                if (words.textContent !== answer.text) words.textContent = answer.text;
-                paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
-            }
+            // A row whose fact is not read yet keeps what it shows. Extensions alone says nothing then: its last
+            // page-module case can go before its own reads settle, and its count must go with it.
+            const answer = answers[to] || (to === 'page:skills' ? { text: '', owner: false } : null);
+            const words = answer && row.querySelector('[data-settings-answer]');
+            if (words && words.textContent !== answer.text) words.textContent = answer.text;
+            if (answer) paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
             paintRowMark(row, glyphs);
             if (to === current) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');
         });
@@ -556,7 +565,18 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         tools: () => refreshStatus({ join: true }),
         skills: (signal) => readSkills({ signal }),
         places: (signal) => fetchJson('/api/places', { cache: 'no-store', signal }),
-        update: (signal) => apiClient.updateStatus({ signal }),
+        // The update status is the version row's and the Updates page's too (update_status.js shareStatusRead): the home's
+        // own answer is ordered like theirs (heldStatusOutranks; a save of the channel counts as a reading), and one the
+        // server could not read leaves the check the home knew (overUnreadStatus). A read that failed outright is no
+        // reading: it leaves what the home holds and outranks no answer asked before it ("Not checked" where none stood).
+        update: async (signal) => {
+            const ticket = updateReadTicket();
+            const status = await apiClient.updateStatus({ signal }).catch(() => null);
+            if (!status || signal?.aborted || heldStatusOutranks(facts.update, updateTicket, status, ticket)) return facts.update;
+            updateTicket = ticket;
+            shareStatusRead(status, ticket, 'home');
+            return overUnreadStatus(facts.update, status);
+        },
         storage: (signal) => fetchJson('/api/storage', { cache: 'no-store', signal }),
         autostart: (signal) => apiClient.desktopAutostart({ signal }),
         // The roster and the windows the engine last observed, as Costs reads them: it starts and refreshes nothing.
@@ -622,6 +642,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         paintCard();
         try {
             if (row.run === 'restart') await confirmAndSendRestart({ openConfirmDialog: ask, ws: ctx.ws });
+            else if (row.start) modules?.startHeldModule?.(row.start.key, row.start.revision);  // its facts repaint the home
             else if (row.run) await read(row.run);
         } finally {
             busy = '';
@@ -643,6 +664,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (need) {
             const row = needs.find((each) => each.kind === need.dataset.needs && each.id === need.dataset.needId);
             if (row?.open) open(row.open, { opener: hit('[data-need-action]') });
+            else if (row?.skill) openSkillsFor({ skill: row.skill });
             else if (row) void runNeed(row);
             return;
         }
@@ -667,6 +689,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     // with the other sources of its page's row (an entry's write names its row, not its page).
     const onSaved = (event) => {
         const { page, row } = event.detail || {};
+        // A new update channel: nothing the left one said stands here either (afterChannelSave), and no read asked before it.
+        if (channelRowSaved(event.detail)) { facts.update &&= afterChannelSave(facts.update); updateTicket = updateReadTicket(); }
         renew(['settings', ...(rowAt(page ?? [...ROWS, ...HAND_WRITTEN].find((each) => each.id === row)?.page)?.reads || [])]);
     };
     // Where the owner is in Settings. A door leaves Settings before its destination is shown, so its source is not
@@ -680,6 +704,13 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (left) renew(left.reads);
     };
     const onPlaces = () => renew(['places']);
+    // Another surface's whole read of the update status speaks here as the home's own would (heldStatusOutranks).
+    const onUpdateRead = ({ detail = {} }) => {
+        if (detail.source === 'home' || heldStatusOutranks(facts.update, updateTicket, detail.status, detail.ticket)) return;
+        facts.update = detail.status;
+        updateTicket = detail.ticket;
+        if (!hidden) paint();
+    };
     const onTools = (event) => {
         if (hidden || !root.getClientRects?.().length) return;
         facts.tools = event.detail;
@@ -695,6 +726,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         paintRows();
     };
     const offStore = store.subscribe((view) => { readAccounts(view); paintCard(); paintRows(); }, { visible: () => false });
+    // A page module that stops, is held or is started again, while the home or the card is on screen or not.
+    const offModules = modules?.onFactsChange?.(() => { facts.pageModules = modules.pageModuleFacts(); paint(); });
     const offCatalog = watchModelCatalog((catalog) => {
         facts.modelSources = Array.isArray(catalog?.model_sources) ? catalog.model_sources : [];
         if (!hidden) paintMarks();
@@ -714,6 +747,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     searchEl.addEventListener('input', onType);
     globalThis.window?.addEventListener?.('ouro:settings-updated', onSaved);
     globalThis.window?.addEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
+    globalThis.window?.addEventListener?.('ouro:update-status-read', onUpdateRead);
     globalThis.window?.addEventListener?.('ouro:mcp-status-updated', onTools);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onWhere);
     const DEVICE_EVENTS = ['click', 'keydown', 'change'];
@@ -743,6 +777,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         dispose() {
             hide();
             offStore();
+            offModules?.();
             offCatalog();
             offs.forEach((off) => off?.());
             root.removeEventListener('click', onClick);
@@ -750,6 +785,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             searchEl.removeEventListener('input', onType);
             globalThis.window?.removeEventListener?.('ouro:settings-updated', onSaved);
             globalThis.window?.removeEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
+            globalThis.window?.removeEventListener?.('ouro:update-status-read', onUpdateRead);
             globalThis.window?.removeEventListener?.('ouro:mcp-status-updated', onTools);
             globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onWhere);
             DEVICE_EVENTS.forEach((type) => globalThis.window?.removeEventListener?.(type, onDevice));

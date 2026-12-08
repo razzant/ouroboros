@@ -543,6 +543,11 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
         if keyless is None:
             keyless = _keyless_client_classes[client] = _keyless_client_class(client, async_client)
         client = keyless
+    else:
+        from ouroboros.qwencloud import is_qwencloud_target, qwencloud_client_class
+
+        if is_qwencloud_target(target):
+            client = qwencloud_client_class(client)  # its own key and headers alone, nothing from the SDK's environment
     return _queried_client_class(client) if _keeps_query_after_path(target) else client
 
 

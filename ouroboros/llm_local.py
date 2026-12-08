@@ -23,8 +23,8 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
-    project_local_system_prefix, strip_empty_sdk_fields,
+    ALTERNATING_TURNS_KEY, DISPLAY_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    normalize_replayed_tool_call_arguments, project_local_system_prefix, strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.local_role_order import (
     COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
@@ -270,6 +270,9 @@ def _code_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
+_PART_JOIN = "\n\n"  # the blank line a message's text parts are joined with for the built-in model
+
+
 class _LocalLaneMixin:
     """The local chat request."""
 
@@ -286,7 +289,12 @@ class _LocalLaneMixin:
         listening elsewhere stays uncertain rather than describing another server.
         ``alternating``: the folded copy whose turns a strict template accepts
         (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``)."""
-        messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
+        normalized = self._normalize_system_message_placement(messages)
+        messages, moved, notice = project_local_system_prefix(normalized)  # before the count
+        # Ranges before the copy strips the roles, only for the shape the join below takes whole: every block typed text.
+        head = messages[0].get("content") if messages and isinstance(messages[0], dict) else None
+        whole = isinstance(head, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in head)
+        spans = system_spans(messages[0], _PART_JOIN) if whole else []
         clean_messages = normalize_replayed_tool_call_arguments(
             self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
@@ -320,7 +328,7 @@ class _LocalLaneMixin:
                 if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
                         and len(texts[0]) == notice["chars"] + 2):
                     texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
-                msg["content"] = "\n\n".join(texts)
+                msg["content"] = _PART_JOIN.join(texts)
         clean_tools = None
         if tools:
             clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools]
@@ -340,6 +348,10 @@ class _LocalLaneMixin:
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
         layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+        if spans:  # where the join above put each system block; C's head, if any, the range after the stable ones
+            layout["system_spans"] = spans
+            if notice is not None:
+                notice["stable_blocks"] = int(normalized[0][STABLE_PREFIX_BLOCKS_KEY])
         if alternating_route(target, "local") if alternating is None else alternating:
             kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
         if layout:

@@ -922,3 +922,499 @@ def test_a_card_whose_rows_are_all_left_out_hides_after_a_reconnect_read_as_afte
     capture(page, f"3469-card-{page.context.browser.browser_type.name}-after-reconnect")
     assert page.evaluate(state) == [True, True, 0], ("the reconnect read left the row out and its card stood", page.evaluate(state))
     page.close()
+
+
+def test_dashboard_rail_follows_panel_reads_without_visiting_settings(ui):
+    from playwright.sync_api import expect
+
+    width = 1360
+    page, saves = _open(ui, width=width)
+    paid = {"spent": 13}
+    present = {"size": None, "version": "7.13.3", "storage_failed": True}
+    storage_reads = []
+    ui["settings"]["TOTAL_BUDGET"] = 100
+    ui["settings"]["_meta"]["tokens"]["TOTAL_BUDGET"] = "initial-budget"
+
+    def breakdown(route):
+        if urlparse(route.request.url).query:
+            route.fallback()
+            return
+        limit_fields = paid.get("limit_fields", {"limit_usd": ui["settings"]["TOTAL_BUDGET"]})
+        route.fulfill(json={"total_calls": 69, "accounting": {"settled_usd": paid["spent"],
+            **limit_fields, "confirmed_usd": paid["spent"], "estimated_usd": 0, "reserved_usd": 0,
+            "unresolved_upper_bound_usd": 0, "unknown_unmetered": 0, "cost_final": True}})
+
+    def storage(route):
+        storage_reads.append(route.request.url)
+        if present["storage_failed"]:
+            route.fulfill(status=503, json={"error": "Fixture Storage read refused"})
+            return
+        size = present["size"]
+        count = None if size is None else {"finished_at": "2026-11-29T10:00:00Z", "bytes": size, "places": [], "folders": []}
+        route.fulfill(json={"volume": VOLUME, "retention_days": 7, "count": count})
+
+    page.route("**/api/state", lambda route: route.fulfill(json={"supervisor_ready": True, "projects": [],
+        "active_chat_activities": [], "version": "7.13.2", "spent_usd": 18, "budget_limit": 100,
+        "accounting": {"available": True}}))
+    page.route("**/api/cost-breakdown*", breakdown)
+    page.route("**/api/storage*", storage)
+    page.route("**/api/update/status*", lambda route: route.fulfill(json={"current_version": "7.13.2",
+        "latest_version": present["version"], "checked_at": "2026-11-29T17:00:00Z", "available": True,
+        "safe_to_apply": True, "behind": 7, "local_changes": "absent"}))
+
+    def tab(name):
+        page.get_by_role("tab").and_(page.locator(f'[data-dashboard-tab="{name}"]')).click()
+        page.locator(f"#dashboard-panel-{name}").wait_for()
+
+    def answer(name):
+        return page.locator(f'[data-dashboard-tab="{name}"] [data-dashboard-answer]')
+
+    def total(spent, limit):
+        expect(page.locator("#cost-spent")).to_have_text(f"${spent}")
+        expect(page.locator("#cost-of")).to_have_text(f"of ${limit}")
+        expect(answer("costs")).to_have_text(f"${spent} of ${limit}")
+
+    page.reload()  # The header's ordinary boot status read now sees the fixture, without opening Settings.
+    _nav(page, "dashboard", width)
+    expect(answer("updates")).to_have_text("7.13.2 → 7.13.3")
+    expect(answer("storage")).to_be_empty()
+    assert not storage_reads, "the list must not start a hidden Storage read"
+    tab("costs")
+    total(13, 100)
+    paid["spent"] = 23
+    page.locator("#btn-refresh-costs").click()
+    total(23, 100)
+    field = page.locator('[data-setting-row="TOTAL_BUDGET"] input')
+    expect(field).to_have_value("100")
+    field.fill("180")
+    field.press("Enter")
+    total(23, 180)
+    assert saves == [{"TOTAL_BUDGET": 180}]
+    for limit_fields in ({"limit_usd": 0}, {}, {"limit_usd": None}, {"limit_usd": "unreadable"}):
+        paid.update(spent=paid["spent"] + 1, limit_fields=limit_fields)
+        page.locator("#btn-refresh-costs").click()
+        expect(page.locator("#cost-spent")).to_have_text(f"${paid['spent']}")
+        expect(page.locator("#cost-of")).to_be_empty()
+        expect(answer("costs")).to_have_text(f"${paid['spent']}")
+    tab("storage")
+    expect(page.locator(".storage-total")).to_have_text("Could not be read")
+    expect(answer("storage")).to_have_text("Could not be read")
+    present["storage_failed"] = False
+    tab("activity")
+    tab("storage")
+    expect(page.locator(".storage-total")).to_have_text("Not measured yet")
+    expect(answer("storage")).to_have_text("Not measured yet")
+    present["size"] = 24_000_000_000
+    tab("activity")
+    tab("storage")
+    expect(page.locator(".storage-total")).to_have_text("24 GB")
+    expect(answer("storage")).to_have_text("24 GB")
+    _nav(page, "chat", width)
+    present.update(size=31_000_000_000, version="7.13.4")
+    _nav(page, "dashboard", width)
+    tab("storage")
+    expect(page.locator(".storage-total")).to_have_text("31 GB")
+    expect(answer("storage")).to_have_text("31 GB")
+    tab("updates")
+    expect(page.locator("#updates-summary")).to_have_text("Update available: 7.13.2 → 7.13.4")
+    expect(answer("updates")).to_have_text("7.13.2 → 7.13.4")
+
+
+# A real selection of a row's words (a DOM Range over its name cell) and whether it still selects those words, in that
+# same cell, after a read: the engine's own answer, not a node identity.
+_SELECT_ROW = """(name) => {
+    const cell = [...document.querySelectorAll('#cost-by-model tbody .cost-cell-name')].find((td) => td.textContent === name);
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    window.readerCell = cell;
+    return getSelection().toString().trim();
+}"""
+_SELECTED = """() => { const selection = getSelection(), cell = window.readerCell;
+    return { text: selection.toString().trim(), collapsed: selection.isCollapsed, inCell: cell.isConnected
+        && selection.rangeCount === 1 && cell.contains(selection.getRangeAt(0).commonAncestorContainer) }; }"""
+
+
+def _breakdown(costs):
+    """GET /api/cost-breakdown as the ledger answers: every bucket, most costly first; the period card's reads fall back."""
+    def answer(route):
+        if urlparse(route.request.url).query:
+            route.fallback()
+            return
+        ranked = sorted(costs.items(), key=lambda item: -item[1])
+        route.fulfill(json={"total_calls": 2 * len(ranked), "by_model": {name: {"cost": cost, "calls": 2} for name, cost in ranked},
+            "accounting": {"settled_usd": sum(costs.values()), "limit_usd": 100, "confirmed_usd": sum(costs.values()),
+                           "estimated_usd": 0, "reserved_usd": 0, "unresolved_upper_bound_usd": 0, "unknown_unmetered": 0,
+                           "cost_final": True}})
+    return answer
+
+
+def test_a_selection_in_an_unchanged_costs_row_outlives_reads_that_change_move_and_replace_other_rows(ui):
+    from playwright.sync_api import expect
+
+    width = 1360
+    page, _ = _open(ui, width=width)
+    # The reader's raw cost has places its cents do not show (the ledger orders by six, gateway/cost_breakdown.py).
+    costs = {f"Fixture model {n}": cost for n, cost in enumerate([9, 8, 7, 6.003, 5, 4, 3, 2, 1])}
+    room_today = 10
+    first_charge = None
+    model_breakdown = _breakdown(costs)
+
+    def breakdown(route):
+        if not urlparse(route.request.url).query.startswith("view=project_days&"):
+            model_breakdown(route)
+            return
+        rows = [{"day": day, "settled_usd": value, "confirmed_usd": value}
+                for day, value in [("2026-09-21", room_today), ("2026-09-20", 5), ("2026-09-19", first_charge)]
+                if value is not None]
+        room_total = sum(row["settled_usd"] for row in rows)
+        route.fulfill(json={"project_days": {"available": True, "selector": "main", "days": 7,
+            "since": "2026-09-15T00:00:00Z", "until": "2026-09-21T12:00:00Z", "rows": rows,
+            "total": {"settled_usd": room_total, "confirmed_usd": room_total}}})
+
+    page.route("**/api/cost-breakdown*", breakdown)
+    totals = _answers("/api/cost-breakdown")
+    _nav(page, "dashboard", width)
+    with page.expect_response(lambda r: totals(r) and not urlparse(r.url).query) as read:
+        page.locator('[data-dashboard-tab="costs"]').click()
+    _applied(page, read)
+    names = page.locator("#cost-by-model tbody .cost-cell-name")
+    expect(names).to_have_count(8)
+    assert page.evaluate(_SELECT_ROW, "Fixture model 3") == "Fixture model 3"
+    for change, what in [({}, "the same answer"), ({"Fixture model 6": 9.5}, "a row moving up"),
+                         ({"Fixture model 1": 1.5}, "a row moving down"), ({"Fixture model 8": 4.5}, "a row entering, one leaving"),
+                         ({"Fixture model 4": 6.001}, "a neighbour reaching its cents"),
+                         ({"Fixture model 4": 6.004}, "a neighbour passing it by a raw cost its cents do not show")]:
+        costs.update(change)
+        with page.expect_response(lambda r: totals(r) and not urlparse(r.url).query) as read:
+            # The control's own click, as a key press gives it: a pointer press is a selection gesture of the engine's.
+            page.locator("#btn-refresh-costs").evaluate("button => button.click()")
+        _applied(page, read)
+        held = page.evaluate(_SELECTED)
+        assert held == {"text": "Fixture model 3", "collapsed": False, "inCell": True}, (what, held)
+    expect(names).to_have_text([name for name, _ in sorted(costs.items(), key=lambda item: -item[1])[:8]])
+
+    days = page.locator(".costs-room-day")
+    yesterday = days.filter(has=page.get_by_text("$5.00", exact=True))
+    bar = yesterday.locator('.costs-room-bar > [data-part="confirmed"]')
+    expect(bar).to_have_css("flex-basis", "50%")
+    amount = yesterday.locator(".costs-room-amount")
+    amount.evaluate(_SELECT)
+    assert page.evaluate(_HELD) == ["$5.00", True, True, True]
+
+    room_today = 20
+    with page.expect_response(lambda r: totals(r) and urlparse(r.url).query.startswith("view=project_days&")) as read:
+        # Dispatch the existing action without a pointer gesture that clears native selection.
+        page.locator("#btn-refresh-costs").evaluate("button => button.click()")
+    _applied(page, read)
+    expect(days.first.locator(".costs-room-amount")).to_have_text("$20.00")
+    expect(bar).to_have_css("flex-basis", "25%")
+    assert amount.evaluate("node => node === window.readerCell")
+    assert page.evaluate(_HELD) == ["$5.00", True, True, True]
+
+    # First records replace the quiet indication with a bar and amount; the date's Text must stay selected.
+    day = days.and_(page.locator('[data-row-key="day:2026-09-19"]'))
+    expect(day.locator('.costs-room-none')).to_have_text('No records')
+    date = day.locator('.costs-room-date')
+    selected = date.evaluate("""node => {
+        const text = document.createTreeWalker(node, NodeFilter.SHOW_TEXT).nextNode();
+        const selection = getSelection();
+        window.readerCell = node;
+        window.readerDateText = text;
+        selection.setBaseAndExtent(text, text.length, text, 0);
+        return selection.toString();
+    }""")
+    assert selected and selected == date.inner_text()
+    first_charge = 2
+    with page.expect_response(lambda r: totals(r) and urlparse(r.url).query.startswith("view=project_days&")) as read:
+        page.locator("#btn-refresh-costs").evaluate("button => button.click()")
+    _applied(page, read)
+    expect(day.locator('.costs-room-amount')).to_have_text('$2.00')
+    assert page.evaluate(_HELD) == [selected, True, True, True]
+    assert page.evaluate("""() => { const selection = getSelection(), text = window.readerDateText;
+        return selection.anchorNode === text && selection.focusNode === text && selection.anchorOffset > selection.focusOffset;
+    }""")
+
+
+# The engine's own selection: its words, and whether both its ends stand in the one cell that was selected.
+_SELECT = """(cell) => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    window.readerCell = cell;
+}"""
+_HELD = """() => { const selection = getSelection(), cell = window.readerCell;
+    const range = selection.rangeCount === 1 ? selection.getRangeAt(0) : null;
+    return [selection.toString().trim(), cell.isConnected && !!range && !range.collapsed,
+        !!range && cell.contains(range.startContainer), !!range && cell.contains(range.endContainer)]; }"""
+
+
+def test_a_selected_model_name_outlives_a_read_that_moves_its_own_row_and_changes_its_cost(ui):
+    from playwright.sync_api import expect
+
+    width = 1360
+    page, _ = _open(ui, width=width)
+    costs = {"Model A": 9, "Model B": 8, "Model C": 7, "Model D": 6}
+    page.route("**/api/cost-breakdown*", _breakdown(costs))
+    totals = _answers("/api/cost-breakdown")
+    _nav(page, "dashboard", width)
+    with page.expect_response(lambda r: totals(r) and not urlparse(r.url).query) as read:
+        page.locator('[data-dashboard-tab="costs"]').click()
+    _applied(page, read)
+    rows = page.locator("#cost-by-model tbody tr")
+    expect(rows).to_have_count(4)
+    rows.nth(1).locator(".cost-cell-name").evaluate(_SELECT)
+    for cost, what in [(12, "its row moving up"), (6.5, "its row moving down"), (6.75, "its number alone"), (20, "to the top")]:
+        costs["Model B"] = cost
+        with page.expect_response(lambda r: totals(r) and not urlparse(r.url).query) as read:
+            page.locator("#btn-refresh-costs").evaluate("button => button.click()")
+        _applied(page, read)
+        assert page.evaluate(_HELD) == ["Model B", True, True, True], what
+        ranked = sorted(costs.items(), key=lambda item: -item[1])
+        expect(rows.locator(".cost-cell-name")).to_have_text([name for name, _ in ranked])
+        expect(rows.filter(has_text="Model B").locator("td").nth(2)).to_have_text(f"${cost:.2f}")
+
+
+def test_a_selection_in_the_period_card_outlives_refresh_in_its_cache_writes_and_its_models(ui):
+    from playwright.sync_api import expect
+
+    width = 1360
+    page, _ = _open(ui, width=width)
+    tokens = {"cache_write": 100, "cache_read": 50, "output": 10, "uncached_input": 5}
+    model = lambda name, cost: {"model": name, "calls": 2, "cost": cost, "open_rows": 0, "unpriced_rows": 0, "unshared_cost": 0,
+                                "tokens": tokens, "tokens_shared": tokens, "write_price_in_reads": None,
+                                "by_class": {"cache_write": cost, "cache_read": 0, "output": 0, "uncached_input": 0},
+                                "by_upstream": [{"provider": provider, "calls": 1, "cost": cost / 2}
+                                                for provider in ("Provider A", "Provider B")]}
+    write = lambda name, calls: {"class": name, "detail": "", "calls": calls, "write_tokens": 1000, "shared_write_tokens": 1000,
+                                 "write_cost": 1, "unshared_calls": 0}
+    view = {"available": True, "period": "24h", "models": [model("Model A", 3), model("Model B", 2)],
+            "cache_writes": [write("first_request", 3), write("append", 2)]}
+    costs = {"Model A": 3, "Model B": 2}
+    totals = _breakdown(costs)
+
+    def period(route):
+        query = urlparse(route.request.url).query
+        if query.startswith("period="):
+            route.fulfill(json={"period": view})
+        else:
+            totals(route)
+
+    page.route("**/api/cost-breakdown*", period)
+    read_back = lambda r: urlparse(r.url).path == "/api/cost-breakdown" and urlparse(r.url).query.startswith("period=")
+
+    def refresh(press):
+        with page.expect_response(read_back) as read:
+            press()
+        _applied(page, read)
+        expect(page.locator(".costs-period-status")).to_be_empty()
+
+    again = lambda: refresh(lambda: page.locator("#btn-refresh-costs").evaluate("button => button.click()"))
+    _nav(page, "dashboard", width)
+    refresh(lambda: page.locator('[data-dashboard-tab="costs"]').click())
+    label = page.locator(".costs-period-writes tbody td").filter(has_text="Next request of the task")
+    words = label.inner_text()
+    label.evaluate(_SELECT)
+    again()
+    assert page.evaluate(_HELD) == [words, True, True, True], "the same answer"
+    view["cache_writes"] = [write("append", 9), write("first_request", 3)]
+    again()
+    assert page.evaluate(_HELD) == [words, True, True, True], "its row moved and its count changed"
+    expect(page.locator(".costs-period-writes tbody tr").first.locator("td").nth(1)).to_have_text("9")
+    page.locator(".costs-period-name").filter(has_text="Model B").evaluate(_SELECT)
+    again()
+    view["models"] = [model("Model B", 8), model("Model A", 3)]
+    again()
+    assert page.evaluate(_HELD) == ["Model B", True, True, True], "its model moved up and its cost changed"
+    sums = page.locator(".costs-period-sum")
+    expect(sums).to_have_text(["$8.00 · 2 calls", "$3.00 · 2 calls"])
+
+    fold = page.locator('[data-cost-upstreams="Model B"]')
+    summary = fold.locator("summary")
+    page.evaluate("() => getSelection().removeAllRanges()")
+    summary.evaluate("node => { window.costReaderSummary = node; node.focus({ preventScroll: true }); }")
+    expect(summary).to_be_focused()
+    view["models"] = [model("Model A", 9), model("Model B", 7)]
+    again()
+    expect(sums).to_have_text(["$9.00 · 2 calls", "$7.00 · 2 calls"])
+    assert summary.evaluate("node => node === window.costReaderSummary && node === document.activeElement")
+    page.keyboard.press("Enter")  # Do not focus the summary again on the test's behalf.
+    expect(fold).to_have_attribute("open", "")
+
+    # The focused B and the selected A now cross; neither the original fold nor the native range may disappear.
+    page.locator(".costs-period-name").filter(has_text="Model A").evaluate(_SELECT)
+    expect(summary).to_be_focused()
+    view["models"] = [model("Model B", 12), model("Model A", 11)]
+    again()
+    expect(sums).to_have_text(["$12.00 · 2 calls", "$11.00 · 2 calls"])
+    expect(fold).to_have_attribute("open", "")
+    assert summary.evaluate("node => node === window.costReaderSummary && node === document.activeElement")
+    assert page.evaluate(_HELD) == ["Model A", True, True, True]
+
+    # Calls without a monetary split or token counts do not reserve a bar row.
+    article = page.locator(".costs-period-model").filter(has=page.locator(".costs-period-name", has_text="Model A"))
+    bar = article.locator(".costs-period-bar")
+    image = article.get_by_role("img", name="Cache writes 100%, Cache reads 0%, Output 0%, Uncached input 0%", exact=True)
+    expect(image).to_be_visible()
+    bar.evaluate("node => { window.costReaderBar = node; }")
+    period_model = model("Model A", 11)
+    period_model.update(by_class=None, tokens={}, tokens_shared={})
+    view["models"][1] = period_model
+    again()
+    expect(article.locator(".costs-period-sum")).to_have_text("$11.00 · 2 calls")
+    expect(bar).to_have_count(1)
+    expect(bar).to_be_hidden()
+    assert bar.evaluate("node => node.getClientRects().length === 0")
+    expect(article.get_by_role("img")).to_have_count(0)
+
+    period_model["tokens"] = {"cache_write": 100}
+    again()
+    expect(image).to_be_visible()
+    expect(bar.locator('i[data-cost-class="cache_write"]')).to_have_count(1)
+    assert bar.evaluate("node => node === window.costReaderBar && node.getBoundingClientRect().height === 10")
+
+    # The independent all-time read changes only Confirmed in Details; the selected neighbouring amount still reads.
+    page.locator("#cost-details > summary").click()
+    facts = page.locator("#cost-facts")
+    confirmed = facts.locator("dd").nth(1)
+    expect(confirmed).to_have_text("$5.00")
+    facts.evaluate("dl => { window.costFactCells = [...dl.children]; window.costFactLeaves = [...dl.children].map(el => el.firstChild); }")
+    facts.locator("dd").nth(3).evaluate(_SELECT)  # Reserved, same $0.00 this time.
+    costs["Model A"] = 6
+    with page.expect_response(lambda r: _answers("/api/cost-breakdown")(r) and not urlparse(r.url).query) as read:
+        page.locator("#btn-refresh-costs").evaluate("button => button.click()")
+    _applied(page, read)
+    expect(confirmed).to_have_text("$8.00")
+    assert facts.evaluate("""dl => dl.children.length === window.costFactCells.length
+        && [...dl.children].every((el, at) => el === window.costFactCells[at]
+            && (at === 3 || el.firstChild === window.costFactLeaves[at]))""")
+    assert page.evaluate(_HELD) == ["$0.00", True, True, True]
+
+
+def test_activity_keeps_an_unchanged_schedule_name_selected_after_a_delayed_return_read(ui):
+    from playwright.sync_api import expect
+
+    width = 1360
+    page, _ = _open(ui, width=width)
+    pattern = "**/api/schedules"
+    weekly = {"id": "selection-weekly", "display_name": "Weekly", "kind": "task", "enabled": True, "status": "active",
+              "trigger": {"type": "cron", "expr": "0 9 * * 1"}}
+    daily = {**weekly, "id": "selection-daily", "display_name": "Daily"}
+    page.route(pattern, lambda route: route.fulfill(json={"tasks": [daily, weekly]}))
+    _nav(page, "dashboard", width)
+    panel = page.locator("#dashboard-panel-activity")
+    section = panel.locator('[data-activity-section="schedules"]')
+    name = section.locator(".activity-schedule").filter(
+        has=page.locator('[data-act="schedule-delete"][data-id="selection-weekly"]')).locator(".activity-name")
+    expect(name).to_have_text("Weekly")
+    expect(section).not_to_have_attribute("aria-busy", "true")
+    page.unroute(pattern)
+    # The same answer, then one whose neighbour above says more (that growth moves the row: the owner kept it natural).
+    for tasks in ([daily, weekly], [{**daily, "last_error": "It could not start."}, weekly]):
+        held = []
+        _nav(page, "chat", width)
+        expect(panel).to_be_hidden()
+        page.route(pattern, lambda route: held.append(route))
+        _nav(page, "dashboard", width)
+        expect(section).to_have_attribute("aria-busy", "true")
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(50)  # Only pump Playwright until the intercepted GET reaches its route.
+        assert len(held) == 1 and held[0].request.method == "GET", "return must make a fresh schedules read"
+        name.scroll_into_view_if_needed()
+        box = name.evaluate("""node => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const { x, y, width, height } = range.getBoundingClientRect();
+            return [x + width / 2, y + height / 2];
+        }""")
+        page.mouse.dblclick(*box)
+        selected = """node => {
+            const selection = getSelection();
+            const range = selection.rangeCount === 1 ? selection.getRangeAt(0) : null;
+            return [selection.toString().trim(), !!range && !range.collapsed
+                && node.contains(range.startContainer) && node.contains(range.endContainer)];
+        }"""
+        assert name.evaluate(selected) == ["Weekly", True], "the visible name must be selected before the reply"
+        response = held[0].request
+        held[0].fulfill(json={"tasks": tasks})
+        assert response.response().ok
+        expect(section).not_to_have_attribute("aria-busy", "true")
+        expect(section.locator(".activity-read-status")).to_be_empty()
+        assert name.evaluate(selected) == ["Weekly", True], "the accepted reread lost the schedule name selection"
+        page.unroute(pattern)
+    expect(section).to_contain_text("It could not start.")
+
+    first = {**weekly, "id": "selection-finished-first", "display_name": "First finished schedule",
+             "status": "consumed", "enabled": False, "consumed": True, "retained": True,
+             "completed_at": "2026-09-21T00:00:00Z", "trigger": {"type": "once", "run_at": "2026-09-20T00:00:00Z"}}
+    second = {**first, "id": "selection-finished-second", "display_name": "Second finished schedule"}
+    schedules_read = _answers("/api/schedules")
+    page.route(pattern, lambda route: route.fulfill(json={"tasks": [daily, weekly, first]}))
+    _nav(page, "chat", width)
+    with page.expect_response(schedules_read) as read:
+        _nav(page, "dashboard", width)
+    _applied(page, read)
+    history = section.locator("[data-activity-history]")
+    summary = history.locator(":scope > summary")
+    expect(summary).to_have_text("Finished (1)")
+    summary.click()
+    first_name = history.locator(".activity-name").filter(has_text="First finished schedule")
+    expect(first_name).to_be_visible()
+    page.unroute(pattern)
+
+    held = []
+    _nav(page, "chat", width)
+    page.route(pattern, lambda route: held.append(route))
+    _nav(page, "dashboard", width)
+    expect(section).to_have_attribute("aria-busy", "true")
+    for _ in range(100):
+        if held:
+            break
+        page.wait_for_timeout(50)  # Pump Playwright until the intercepted GET reaches its route.
+    assert len(held) == 1 and held[0].request.method == "GET"
+    expect(history).to_have_attribute("open", "")
+    first_name.evaluate(_SELECT)
+    assert page.evaluate(_HELD) == ["First finished schedule", True, True, True]
+    request = held[0].request
+    held[0].fulfill(json={"tasks": [daily, weekly, first, second]})
+    assert request.response().ok
+    expect(summary).to_have_text("Finished (2)")
+    expect(history).to_have_attribute("open", "")
+    expect(history.locator(".activity-name").filter(has_text="Second finished schedule")).to_be_visible()
+    expect(section).not_to_have_attribute("aria-busy", "true")
+    assert first_name.evaluate("node => node === window.readerCell")
+    assert page.evaluate(_HELD) == ["First finished schedule", True, True, True]
+    page.unroute(pattern)
+
+
+def test_the_updates_row_takes_the_headers_newer_check_once_updates_is_left(ui):
+    from playwright.sync_api import expect
+
+    width = 1360
+    page, _ = _open(ui, width=width)
+    present = {"version": "7.13.3", "checked_at": "2026-11-29T17:00:00Z"}
+    page.route("**/api/cost-breakdown*", _breakdown({"Fixture model 0": 1}))
+    page.route("**/api/update/status*", lambda route: route.fulfill(json={"current_version": "7.13.2",
+        "latest_version": present["version"], "checked_at": present["checked_at"], "available": True,
+        "safe_to_apply": True, "behind": 7, "local_changes": "absent"}))
+    page.reload()  # The header's ordinary boot status read now sees the fixture.
+    answer = page.locator('[data-dashboard-tab="updates"] [data-dashboard-answer]')
+    capsule = page.locator("#update-pill")
+    _nav(page, "dashboard", width)
+    page.locator('[data-dashboard-tab="updates"]').click()
+    expect(page.locator("#updates-summary")).to_have_text("Update available: 7.13.2 → 7.13.3")
+    expect(answer).to_have_text("7.13.2 → 7.13.3")
+    page.locator('[data-dashboard-tab="costs"]').click()
+    present.update(version="7.13.4", checked_at="2026-11-29T18:00:00Z")
+    _nav(page, "chat", width)  # Main's showing reads the status again for the header; Updates reads nothing
+    expect(capsule).to_have_attribute("title", "Update 7.13.2 → 7.13.4")
+    _nav(page, "dashboard", width)
+    expect(answer).to_have_text("7.13.2 → 7.13.4")  # the header's capsule and the list's row: one reading on one screen
+    expect(capsule).to_have_attribute("title", "Update 7.13.2 → 7.13.4")
+    page.locator('[data-dashboard-tab="updates"]').click()
+    expect(page.locator("#updates-summary")).to_have_text("Update available: 7.13.2 → 7.13.4")
+    expect(answer).to_have_text("7.13.2 → 7.13.4")

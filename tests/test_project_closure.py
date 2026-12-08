@@ -489,3 +489,25 @@ def test_closing_a_project_makes_its_note_the_rooms_page_and_links_its_own_notic
     assert gamma not in held()  # its one row, the notice, is the closed record's: nothing is open there
     assert _close_project(ctx, "gamma", "Started after all.", reopen=True).startswith("OK: project gamma is open.")
     assert gamma in held()  # reopening removes the record: its notices are the room's open rows again
+
+
+@pytest.mark.parametrize("rule", [1, None])
+def test_a_closing_page_keeps_the_lead_mark_of_the_invocation_that_closed_the_project(tmp_path, monkeypatch, rule):
+    """The closing note is written as ``chronicle_write(kind='page')`` writes one: from an invocation whose request
+    carried the lead rule it stores ``lead_rule``, from an unmarked one it stores none."""
+    from ouroboros import tool_call_log as calls
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+
+    alpha = str(shared.world(tmp_path)["alpha"])
+    ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
+                                 "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda _root, _event, **_kw: terminal_delivery.ENQUEUE_QUEUED)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1)
+    with calls.invocation_scope({"chronicle_lead_rule": rule}):
+        said = _close_project(ctx, "alpha", "Finished: the export works. Nothing is left open.")
+    assert "is its room's page" in said, said
+    [page] = ChronicleStore(tmp_path).room_records(alpha, kinds=("page",))
+    assert page["metadata"].get("lead_rule") == rule

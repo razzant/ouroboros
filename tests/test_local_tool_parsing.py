@@ -2890,6 +2890,10 @@ ONE_RULE = {
         "Maybe\n<tool_call>\n<function=x>\n<think>\n</tool_call>\nNo.\n" + QCALL,
         _AS_TEXT,
         (None, "Maybe\n<tool_call>\n<function=x>\n<think>\n</tool_call>\nNo.", [_Q])),
+    # Nor do two closes in a row finish it: its opening stays in the thought, the closes are words.
+    "an-xml-block-without-its-function-close-and-two-closes-in-a-row": (
+        "Plan.\n<tool_call>\n<function=get_time>\n</think>\n</tool_call></tool_call>\n" + QCALL,
+        ("</tool_call></tool_call>", "Plan.\n<tool_call>\n<function=get_time>", [_Q])),
     # A new opening stands before its close, so it hides nothing.
     "an-unfinished-xml-block-in-the-thought": ("I might write\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
         (None, "I might write\n" + _UNFINISHED.strip(), [_REAL])),

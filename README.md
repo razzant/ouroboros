@@ -383,6 +383,8 @@ To change Ouroboros itself, follow [CONTRIBUTING.md](CONTRIBUTING.md): read [doc
 
 The first-run wizard and **Settings** configure model access, cognitive roles, local models, review policy, runtime mode, budget, skills, and optional integrations. Ouroboros supports configurable remote providers, compatible endpoints, and local GGUF inference; every key and its shipped default lives in [`ouroboros/settings_defaults.py`](ouroboros/settings_defaults.py) — with the clamped scales, model slots, reviewer routes and numeric limits in its sibling leaves, all re-exported through the [`ouroboros/config.py`](ouroboros/config.py) facade — and the same vocabulary is documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
+**QwenCloud** (idea from [#5018](https://github.com/razzant/ouroboros/issues/5018)) is set up as an OpenAI Compatible key marked as QwenCloud's. Under **Settings → Accounts and keys → Add key**, choose **QwenCloud** as the Provider. The form fills the name and the Singapore pay-as-you-go Base URL `https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1`. For another [region](https://docs.qwencloud.com/developer-guides/getting-started/regions), replace `ap-southeast-1` with `cn-beijing`, `eu-central-1`, `cn-hongkong`, `ap-northeast-1` or `us-east-1`. Paste a pay-as-you-go API key created in that same region; QwenCloud answers a key from another region as an invalid key. Save, then in **Models** or an agent choose this key and type a model ID such as `qwen3.8-flash`. QwenCloud publishes no model list on this API, so Test needs a role that names the model, and a manual model ID is kept as typed. Changing a saved key's region asks for its key again. Before going back to a version without QwenCloud, remove this key, since an older Settings refuses to save a key list that contains it. Only a key added this way gets QwenCloud's handling; a compatible key you typed this address into before keeps working as it did. The checked scope is text chat and a tool call with its result on `qwen3.8-flash`, following the published [Chat API](https://docs.qwencloud.com/api-reference/chat/openai-chat) against a synthetic server, not a live account; other models may differ. Token Plan, images and realtime voice are not set up here. Ouroboros has no built-in QwenCloud prices or model limits; QwenCloud's own pages give them.
+
 The server binds to `127.0.0.1:8765` by default. Read [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) before exposing it beyond loopback or placing its code, data and work roots elsewhere; non-local binds need `OUROBOROS_NETWORK_PASSWORD` or an explicitly trusted external access layer.
 
 #### Run Tests
@@ -417,12 +419,17 @@ uv export --locked --no-dev --extra browser --no-emit-project --no-hashes --no-a
 
 ```bash
 docker build -t ouroboros-web .
-docker run --rm -p 8765:8765 \
-  -e OUROBOROS_NETWORK_PASSWORD='choose-a-password' \
-  -e OUROBOROS_FILE_BROWSER_DEFAULT=/workspace \
-  -v "$PWD:/workspace" \
-  ouroboros-web
+docker compose -f packaging/docker/compose.yaml --profile image up
 ```
+
+This runs the `image` service of the Compose recipe in the foreground: its logs stay in the terminal, Ctrl-C stops it, and the same command starts it again on the same volumes (after Panic, resume with the owner line at the top of [`packaging/docker/compose.yaml`](packaging/docker/compose.yaml)), so memory, settings and history are kept; add `-d` to keep it running in the background. To work on a folder of this computer instead, stop the running service first (Ctrl-C in its terminal; a background one with `docker compose -f packaging/docker/compose.yaml --profile image stop`), then run this from the clone (the recipe path is relative), with `/path/to/your/folder` replaced by the folder's absolute path:
+
+```bash
+docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
+  -v "/path/to/your/folder:/work/workspace" image
+```
+
+The folder appears in Files as `workspace` (a volume from an earlier version may keep the Files folder it saved, `/app`; the agent sees the folder at `/work/workspace` either way). `--rm` removes only this session's container; memory stays in the recipe's named volumes. The page is published on this machine only (`127.0.0.1:8765`); to reach it from another machine, use an SSH tunnel (`ssh -L 127.0.0.1:8765:127.0.0.1:8765 <host>`) or set your own `OUROBOROS_NETWORK_PASSWORD` and publish the port as [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) (Exposure) describes.
 
 Docker runs the web runtime, not the native desktop shell. Its Python is the same standalone build as the desktop packages (CPython 3.12.15, SQLite 3.53.1). The image bundles WebKit for the locked
 Playwright version and the pinned Chromium, and needs Docker's default BuildKit builder. It runs as root, where Chromium's sandbox cannot start, so browser tools refuse Chromium unless the administrator opts out (`OUROBOROS_CHROMIUM_SANDBOX=off`, [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)). Persistent volumes, the managed image whose body updates
