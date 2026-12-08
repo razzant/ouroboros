@@ -684,7 +684,7 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
 
     ui = subscription_ui
     page = ui["page"]
-    ui['bootstrap']['initialState'].update(processingPreference='standard', modelProcessingPreferences={'light': 'fast'})
+    ui['bootstrap']['initialState'].update(modelProcessingPreferences={'light': 'fast'})
     def catalog(source, profile=None, **_kw):
         profile = profile or "personal"
         row = ui["fixture"]["catalog"]["items"][0]

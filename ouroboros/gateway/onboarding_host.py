@@ -12,7 +12,7 @@ wizard. ``?builtin=1`` explicitly opens recovery. Three consumers share it:
 The route is deliberately SIDE-EFFECT-FREE. Provider-default normalization is
 computed for display only and never persisted: on a genuinely fresh install the
 first bytes of ``settings.json`` must be the owner's own onboarding save, which
-is exactly what the fresh-install proofs (safety-coverage authorship, install
+is exactly what the fresh-install proofs (a new install's defaults, install
 presets) are gated on.
 
 ``GET /api/onboarding/bootstrap`` is the same derivation as JSON for a client

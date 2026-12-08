@@ -325,6 +325,12 @@ def _prepare_startup_state(root, *, rebuild, repo_dir=None, initialize_journal=F
     except Exception:
         log.warning("Prior compatible routes not checked against this start's connections; the next start or "
                     "settings write repeats it", exc_info=True)
+    try:
+        from ouroboros.composer_cognition import ensure_project_processing_migrated
+        ensure_project_processing_migrated(root)
+    except Exception:
+        log.warning("Retired global processing migration for concrete Project rooms did not finish; "
+                    "the next start repeats it", exc_info=True)
     started = time.monotonic()
     try:
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir or Path(__file__).resolve().parents[1],

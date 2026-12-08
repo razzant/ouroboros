@@ -223,6 +223,19 @@ test('a tier is listed at its own endpoints\' price, only from a whole priced li
         'Requests faster processing. It may cost more. Not confirmed for glm-5.3 here: a provider may serve it as Standard. Price unknown.', 'nothing read yet');
     const subscription = routeTiers({ index, route: ASTRA, account: 'work', sourceLabel: 'Codex' });
     assert.deepEqual([TIERS.map(subscription.priceOf), subscription.explain('fast')], [['', '', '', ''], 'Requests faster processing. It may cost more.']);
+    // Endpoints carrying conditional media meters keep text roles priced and show Vision as Price unknown.
+    const mediaDetail = detail(['economy', 'standard'], {
+        endpoints: [
+            { mode: 'economy', tag: 'ai', price: { input: 1.5, output: 7.5 }, conditional_charges: ['image', 'web_search'] },
+            { mode: 'standard', tag: 'vertex', price: { input: 3, output: 15 }, conditional_charges: ['web_search'] },
+        ],
+    });
+    assert.equal(routeTiers({ index, route: GLM, detail: mediaDetail, sourceLabel: 'OpenRouter' }).priceOf('economy'),
+        'Listed at $1.50 in / $7.50 out per 1M tokens.');
+    assert.equal(routeTiers({ index, route: GLM, detail: mediaDetail, sourceLabel: 'OpenRouter', media: true }).priceOf('economy'),
+        'Price unknown.');
+    assert.equal(routeTiers({ index, route: GLM, detail: mediaDetail, sourceLabel: 'OpenRouter', media: true }).priceOf('standard'),
+        'Listed at $3 in / $15 out per 1M tokens.', 'web_search alone is not a media charge for Vision');
 });
 
 test('a new Ultrafast is offered on a transport known to carry it, as an attempt nothing confirms; an unknown or non-carrying transport offers none', () => {

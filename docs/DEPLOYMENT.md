@@ -70,12 +70,12 @@ does not save wizard choices; what the wizard would have asked keeps its factory
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: checks outgoing actions plus selected commands and edits, without inspecting files a command loads or restricting program access | `light`: checks outgoing actions (background consciousness keeps `full`) |
+| Safety coverage | `light` (Outgoing) for the work you give it: outgoing actions are checked; background consciousness keeps `full` (+ Commands) | the same |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |
 
-In `full`, routine reads, test runs and ordinary edits in the workspace or home usually need no model check. Some harmless calls still reach the checker because of their arguments or where they run. See [Safety and runtime mode](architecture/06-1-loop-tools-and-safety.md#safety-and-runtime-mode) for coverage.
+`light` sends messages, posts, skills, connectors and starting work to the model checker first. It does not send commands or edits: `run_command`, `run_script`, `verify_and_record`, `start_service`, the file write, edit and patch tools and browser page scripts run on the fixed rules alone, which still guard protected paths. `full` (+ Commands) also checks the commands and edits the fixed rules did not already clear: routine reads, test runs and ordinary edits in the workspace or home usually need no model check, some harmless calls still reach the checker because of their arguments or where they run, and it does not inspect files a command loads or restrict program access. To check commands and edits too, choose + Commands in Settings → Permissions and checks → Work you gave it, set `OUROBOROS_SAFETY_MODE=full` (while no level is saved: a saved one wins), or set a deployment policy floor `safety.min_coverage: full` (below). An existing settings file that holds no level keeps `full`. A server that ran an earlier release without one moves to `light` too, unless `OUROBOROS_SAFETY_MODE` or a `full` floor decides its level, and its owner is told so once in the chat, at the first start of this version after the owner has written to it (such notices come at a start, never mid-run); a save that creates the file before that start leaves it on `light`, untold. See [Safety and runtime mode](architecture/06-1-loop-tools-and-safety.md#safety-and-runtime-mode) for coverage.
 
 Reviewers and helpers are proposed from the reachable Main at each read (none while
 the keys present do not settle which provider serves Main) until they are edited on
@@ -97,7 +97,14 @@ Settings if the two differ.
 
 Permissions reports both Safety levels for new work, including forwarded
 `OUROBOROS_SAFETY_MODE` and `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` where the file
-leaves them to the environment. If an existing file lacks the own-life key, boot
+leaves them to the environment. The first save that creates the file, when it makes no
+coverage choice of its own, saves both: background consciousness `full`, and your work
+`light` unless `OUROBOROS_SAFETY_MODE`
+is set or a deployment policy floor refuses `light`, which then keeps deciding. So with
+no settings file a level set only by `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` gives way to
+the saved `full` at the first save; choose it in Settings to keep it. A saved level wins
+over the variable, the `light` an earlier setup wizard saved included; change it in
+Settings. If an existing file lacks the own-life key, boot
 or task admission can save its compatibility value (CLIENT_CONTRACT §9). A deployment
 policy file (below) can cap the Access level and raise the minimum coverage.
 

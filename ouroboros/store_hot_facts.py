@@ -423,7 +423,7 @@ def tree_requests(txn, tree: str, *also: str, refused: bool = False) -> list:
     """The named trees' pending/refused requests, preserving each set's insertion order."""
     names = REQUEST_SETS if refused else REQUEST_SETS[:1]
     trees = dict.fromkeys((tree, *also))
-    # A cascade can name a whole branch of starters whose legacy requests omitted their root.
+    # One read can name several trees (``also``); a legacy request that omitted its root is indexed by its owner.
     keys = json.dumps(list(trees))
     rows = []
     for name in names:

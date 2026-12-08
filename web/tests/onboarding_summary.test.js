@@ -132,16 +132,17 @@ test('the built-in OpenAI key names its legacy destination even when the compati
     }
 });
 
-test('Safety inherits account, processing and a user-set window only as far as its effective model chain', () => {
-    const draft = { lightModel: '', safetyModel: '', processingPreference: 'standard',
+test('Empty following roles inherit ordinary tier and user-set window along their effective chain while keeping account scope', () => {
+    const draft = { lightModel: '', safetyModel: '',
         modelAccounts: { main: 'fixture-studio' }, modelContextWindows: { main: 200000 },
         modelProcessingPreferences: { main: 'fast' } };
     const assignments = (state) => Object.fromEntries(rows(summaryOf(state).step.html(), 'assignments'));
     const throughMain = assignments(draft);
     assert.match(throughMain['Safety Supervisor'], /^Uses Light · Codex · gpt-test · Account: fixture-studio · Processing: Fast .* · 200,000 tokens, set by you$/);
-    assert.match(throughMain.Light, /Auto rotation · Processing: Standard/, 'Light keeps its own account and tier scope');
+    assert.match(throughMain.Light, /Auto rotation · Processing: Fast \(from Models\) · 200,000 tokens, set by you/,
+        'Light keeps Auto rotation while inheriting Main ordinary tier and manual window');
     assert.match(assignments({ ...draft, lightModel: CODEX })['Safety Supervisor'],
-        /^Uses Light · Codex · gpt-test · Auto rotation · Processing: Standard \(from Models\)$/, 'an explicit Light cuts off Main');
+        /^Uses Light · Codex · gpt-test · Auto rotation · Processing: Route default \(inherited\)$/, 'an explicit Light cuts off Main');
     assert.match(assignments({ ...draft, modelAccounts: { ...draft.modelAccounts, safety: 'checker' } })['Safety Supervisor'],
         /Account: checker · Processing: Fast/, 'a Safety pin wins without changing the inherited tier');
 });

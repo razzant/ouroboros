@@ -212,15 +212,6 @@ def _no_dearer(row: tuple, ceiling: tuple) -> bool:
     return True
 
 
-def _rates_at(row: tuple, prompt_tokens: int) -> tuple:
-    """The rates ``row`` bills a prompt of ``prompt_tokens`` at: its last input-length tier reached, else its base."""
-    rates = row
-    for minimum, tier in getattr(row, "tiers", ()):
-        if prompt_tokens >= int(minimum):
-            rates = tier
-    return rates
-
-
 def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens: int = 0,
                     pinned: bool = False) -> List[tuple]:
     """The endpoint tariffs (``get_pricing`` rows of one model) a call asked at host tier ``mode`` may be billed by.
@@ -243,21 +234,65 @@ def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens:
     flex = [row for row in rows if tier(row) == "economy"] if mode == "economy" else []
     if flex:
         return flex + [row for row in rows if tier(row) not in (None, "economy") and any(
-            _no_dearer(row, ceiling) or _no_dearer(_rates_at(row, prompt), _rates_at(ceiling, prompt))
+            _no_dearer(row, ceiling) or _no_dearer(pricing_at_prompt(row, prompt), pricing_at_prompt(ceiling, prompt))
             for ceiling in flex)] + unknown
     return [row for row in rows if tier(row) in _POOL_TIERS[mode]] + unknown
 
 
+def _row_has_conditional_media(row: Any) -> bool:
+    from ouroboros.llm_pricing import OPENROUTER_MEDIA_METERS, classify_openrouter_tariff
+
+    if not row:
+        return False
+    if isinstance(row, Mapping):
+        charges = row.get("conditional_charges")
+        if charges is None and isinstance(row.get("pricing"), Mapping):
+            _, charges = classify_openrouter_tariff(row.get("pricing"))
+        return bool(OPENROUTER_MEDIA_METERS.intersection(charges or ()))
+    return bool(OPENROUTER_MEDIA_METERS.intersection(
+        getattr(row, "source", {}).get("conditional_charges") or ()))
+
+
+def _model_catalog_has_conditional_media(raw: str) -> bool:
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+
+    slug = openrouter_endpoint_slug(raw) or normalize_model_identity(raw)
+    norm = normalize_model_identity(raw)
+    cached = _read_catalog("openrouter", "", allow_live_fetch=False)
+    unpriced_media = getattr(cached, "unpriced_media_models", ())
+    if slug in unpriced_media or norm in unpriced_media:
+        return True
+    catalog, _ = display_tariffs("openrouter")
+    display_unpriced = getattr(catalog, "unpriced_media_models", ())
+    if slug in display_unpriced or norm in display_unpriced:
+        return True
+    return _row_has_conditional_media(catalog.get(slug) or catalog.get(norm))
+
+
+def openrouter_has_conditional_media(model: str) -> bool:
+    """Whether any known OpenRouter tariff for ``model`` carries a non-zero conditional media meter
+    (``image``, ``audio``, ``video``, etc.) that text-token rates do not bound."""
+    raw = str(model or "").strip()
+    if not raw:
+        return False
+    rows = _read_endpoint_catalog(raw, allow_live_fetch=False)
+    endpoint_rows = (list(rows.rows.values()) + list(rows.duplicates)
+                     if isinstance(rows, PartialEndpointCatalog) else list(rows.values()))
+    if any(_row_has_conditional_media(row) for row in endpoint_rows):
+        return True
+    return _model_catalog_has_conditional_media(raw)
+
+
 def _endpoint_cost(row: tuple, prompt_tokens: int, completion_tokens: int,
-                   cache_usage: Optional[Dict[str, Any]]) -> Optional[float]:
+                   cache_usage: Optional[Dict[str, Any]], *, has_nontext_input: bool = False) -> Optional[float]:
     """One endpoint's whole cost for this call, or None when its token rates cannot price it."""
-    if getattr(row, "source", {}).get("unpriced"):
+    if getattr(row, "source", {}).get("unpriced") or (has_nontext_input and _row_has_conditional_media(row)):
         return None
     return _cost_from_pricing(row, prompt_tokens, completion_tokens, cache_usage, exact_cache_tiers=True)
 
 
 def _ordinary_bound(rows: Mapping[str, tuple], prompt_tokens: int, completion_tokens: int,
-                    cache_usage: Optional[Dict[str, Any]]) -> Optional[float]:
+                    cache_usage: Optional[Dict[str, Any]], *, has_nontext_input: bool = False) -> Optional[float]:
     """``processing_mode="ordinary"``: an upper bound for a public OpenRouter call that carries no native tier, which
     a workspace default or preset the host cannot see may serve at ANY tier, Ultra included.
 
@@ -265,7 +300,8 @@ def _ordinary_bound(rows: Mapping[str, tuple], prompt_tokens: int, completion_to
     the bound unknown."""
     if not rows or any(not getattr(row, "source", {}).get("processing") for row in rows.values()):
         return None
-    costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage) for row in rows.values()]
+    costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage, has_nontext_input=has_nontext_input)
+             for row in rows.values()]
     return max(costs) if all(cost is not None for cost in costs) else None
 
 
@@ -310,8 +346,11 @@ def wrapup_screen_bound(model: str, native_tier: str, output_limit: int, *,
     cache_writes = normalize_model_identity(model).startswith("anthropic/")
     highest_output = 0.
     for row in pool:
-        if getattr(row, "source", {}).get("unpriced"):
+        source = getattr(row, "source", {})
+        if source.get("unpriced"):
             return float("inf") if mode == "economy" else None
+        if source.get("conditional_charges"):
+            return float("inf")
         for rates in (row, *(tier for _, tier in getattr(row, "tiers", ()))):
             input_rates = (rates[0], rates[1], rates[2], getattr(rates, "cache_write_1h", None)) if cache_writes else rates[:1]
             if any(rate != 0 for rate in input_rates) or rates[3] is None:
@@ -334,7 +373,8 @@ def endpoint_processing(catalog: PriceRows | PartialEndpointCatalog, only: Optio
     endpoints = catalog.rows if partial else catalog
     if only:
         endpoints = {tag: row for tag, row in endpoints.items() if tag in only}
-    listed = [{"tag": source["endpoint_tag"], **{key: source[key] for key in ("service_tier", "price") if key in source},
+    listed = [{"tag": source["endpoint_tag"],
+               **{key: source[key] for key in ("service_tier", "price", "conditional_charges") if key in source},
                **({"mode": source["processing"]} if source.get("processing") else {})}
               for source in (getattr(row, "source", {}) for row in endpoints.values()) if source.get("endpoint_tag")]
     seen = {row["mode"] for row in listed if "mode" in row}
@@ -389,7 +429,8 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
                            allow_live_fetch: bool = True,
                            provider: Optional[str] = None,
                            processing_mode: str = "",
-                           routing_pinned: Optional[bool] = None) -> Optional[float]:
+                           routing_pinned: Optional[bool] = None,
+                           has_nontext_input: bool = False) -> Optional[float]:
     """Estimate cost from exact provider/model data, preserving unknown as None.
 
     A received reply passes a text count it did not report as None (``_usage_response.text_token_counts``):
@@ -441,17 +482,27 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
                 or (mode is None and processing_mode != "ordinary")):
             return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
         endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
+        if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
+            return None
         if mode is None:
-            return _ordinary_bound(endpoints, prompt_tokens, completion_tokens, cache_usage)
+            return _ordinary_bound(endpoints, prompt_tokens, completion_tokens, cache_usage,
+                                   has_nontext_input=has_nontext_input)
         pinned = bool(endpoints) and (_routing_pinned(raw_model, flex=mode == "economy")
                                       if routing_pinned is None else routing_pinned)
         pool = processing_pool(endpoints, mode, prompt_tokens=prompt_tokens, pinned=pinned)
-        costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage) for row in pool]
+        costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage,
+                                has_nontext_input=has_nontext_input) for row in pool]
         return max(costs) if costs and all(cost is not None for cost in costs) else None
     model_pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch)
     pricing = model_pricing.get(normalized)
     if not pricing:
         return None
+    if route == "openrouter" and has_nontext_input:
+        if _row_has_conditional_media(pricing) or openrouter_has_conditional_media(raw_model):
+            return None
+        cached_ep = _read_endpoint_catalog(raw_model, allow_live_fetch=False)
+        if not cached_ep or isinstance(cached_ep, PartialEndpointCatalog):
+            return None
     return _cost_from_pricing(pricing, prompt_tokens, completion_tokens, cache_usage)
 
 
@@ -857,12 +908,15 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
         except Exception:
             return False
 
-    def source(model: str, local: Optional[bool]) -> str:
+    def source(model: str, local: Optional[bool], *, role: str = "") -> str:
         if not model:
             return "catalog"
         route = parse_model_route(model, use_local=local)
         said = price_source(route.kind, settings, route.model)
-        return "unknown" if said == "catalog" and private_base(model) else said
+        if said == "catalog" and (private_base(model) or (
+                role == "vision" and route.kind == "openrouter" and openrouter_has_conditional_media(route.model))):
+            return "unknown"
+        return said
 
     def condition(sources: List[str]) -> str:
         return ("unknown" if "unknown" in sources else "off_peak_usd" if "off_peak_usd" in sources
@@ -872,7 +926,7 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
                  for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
     routed = [(role, label, _role_routes(settings, role)) for role, label in _SPEND_ROLES if role != "safety" or checks]
     routed = [(label, condition([("unknown" if said == "off_peak_usd" and role == "vision" else said)
-                                 for said in (source(model, local) for model, local in routes)]))
+                                 for said in (source(model, local, role=role) for model, local in routes)]))
               for role, label, routes in routed if any(model for model, _ in routes)]
     groups: List[Tuple[str, str]] = []
     for kind in ("unknown", "off_peak_usd"):

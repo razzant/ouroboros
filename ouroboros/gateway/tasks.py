@@ -1067,7 +1067,7 @@ def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
 def _cascade_waits_only_on_runs(task_id: str) -> bool:
     """Whether the cascade awaits delegated work in its tree or a witnessed inline Presence runner.
 
-    A lookup-only start awaits binding. A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
+    A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
     critical until a verified terminal) or not sent (the engine is unreachable: pending until it answers).
     A witnessed live inline Presence root waits the same way: its runner observes the open intent at its
     next stop check and writes the terminal itself (#2012). The Stop stays pending and the cancel-intent
