@@ -443,6 +443,20 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     assert not [e for e in events if e["type"] == "managed_update_wave_floor_refused"]
 
 
+def _reach_the_global_limit(root, monkeypatch):
+    """$1 known against a $1 TOTAL_BUDGET: the reached global limit at which only paid seats are refused."""
+    from ouroboros import usage_accounting as ua, usage_store
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    (root / "state").mkdir(parents=True, exist_ok=True)
+    usage_store.migrate_from_journal(root)
+    spent = ua.reserve_attempt(ua.AttemptRequest(model="openai/gpt-5.2", provider="openai", reservation_usd=1.0,
+                                                 drive_root=root, task_id="spender", root_task_id="spender",
+                                                 source="test", global_limit_usd=1.0))
+    ua.mark_dispatched(spent)
+    ua.settle_attempt(spent, {}, cost_usd=1.0, cost_final=True)
+
+
 _PRICED_ROW = {"kind": "api_model", "target_id": "openai/gpt-test"}
 _UNPRICED_ROW = {"kind": "api_model", "target_id": "openai/gpt-unpriced"}
 _SESSION_ROW = {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol"}
@@ -465,7 +479,6 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
 
     monkeypatch.setattr(worker_assignment, "needs_paid_admission", lambda task: False)
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
     monkeypatch.delenv("OUROBOROS_REVIEW_MAX_TOKENS", raising=False)
     slots = [ReviewSlot("session", "codex=fixture", route=ReviewRouteKind.AGENT_SESSION),
@@ -479,6 +492,7 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
     monkeypatch.setattr(pricing, "_cached_pricing", {key: rows})
     monkeypatch.setattr(pricing, "_pricing_fetched_at", {key: time.time()})
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail(f"unexpected fetch {args}"))
+    _reach_the_global_limit(tmp_path, monkeypatch)  # a reached limit asks which seats need paid admission
 
     assert control._assisted_update_pays() is pays
     event = managed_update_wave_estimate(0.0)

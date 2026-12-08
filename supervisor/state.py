@@ -41,15 +41,15 @@ STATE_LOCK_PATH: pathlib.Path = DRIVE_ROOT / "locks" / "state.lock"
 ISOLATED_BENCHMARK_SENTINEL = ".ouroboros_isolated_benchmark"
 
 
-def init(drive_root: pathlib.Path, total_budget_limit: float = 0.0, *,
-         stop_requested: Optional[Callable[[], bool]] = None) -> None:
+def init(drive_root: pathlib.Path, *, stop_requested: Optional[Callable[[], bool]] = None) -> None:
+    """Bind this process's state root. No money limit is held here: every reader asks
+    ``settings_setup_contract.resolve_total_budget_usd()``, the one holder in every process."""
     global DRIVE_ROOT, STATE_PATH, STATE_LAST_GOOD_PATH, STATE_LOCK_PATH, _OPENROUTER_DIAGNOSTIC
     _OPENROUTER_DIAGNOSTIC = _OpenRouterDiagnostic(stop_requested)
     DRIVE_ROOT = drive_root
     STATE_PATH = drive_root / "state" / "state.json"
     STATE_LAST_GOOD_PATH = drive_root / "state" / "state.last_good.json"
     STATE_LOCK_PATH = drive_root / "locks" / "state.lock"
-    set_budget_limit(total_budget_limit)
 
 
 def atomic_write_text(path: pathlib.Path, content: str) -> None:
@@ -606,25 +606,6 @@ def init_state(*, origin: str = "first_boot") -> StateRead:
     return read_state()
 
 
-TOTAL_BUDGET_LIMIT: float = 0.0
-
-
-def set_budget_limit(limit: float) -> None:
-    """Set the total budget limit the budget readers use."""
-    global TOTAL_BUDGET_LIMIT
-    TOTAL_BUDGET_LIMIT = limit
-
-
-def refresh_budget_from_settings(settings: Dict[str, Any]) -> None:
-    """Hot-reload TOTAL_BUDGET; bad/missing values mean no limit."""
-    try:
-        raw = settings.get("TOTAL_BUDGET")
-        value = float(raw) if raw is not None else 0.0
-        set_budget_limit(value)
-    except (TypeError, ValueError):
-        pass
-
-
 def budget_remaining(
     st: Dict[str, Any],
     *,
@@ -632,6 +613,7 @@ def budget_remaining(
     projection: Optional[Dict[str, Any]] = None,
     allow_stale: bool = False,
     refuse_below: float = 0.0,
+    drive_root: Optional[pathlib.Path] = None,
 ) -> float:
     """Return ledger-derived remaining budget in USD.
 
@@ -639,19 +621,29 @@ def budget_remaining(
     unavailable monetary ledger fails closed while a configured limit is in
     force, so the supervisor cannot dispatch against stale counters.
 
+    The limit is ``resolve_total_budget_usd()``, read once per call in whatever process
+    calls: ``None`` (the owner set no limit) is unbounded, and every number -- ``0.0``
+    included, an unreadable isolated-review run cap, which is a ZERO allowance and never
+    "no limit" -- is decided on the ledger of ``drive_root`` (default: this module's
+    ``DRIVE_ROOT``).
+
     ``projection`` is an optional pre-computed global usage projection (same limit and drive
     root) so a caller that already replayed the ledger — e.g. ``/api/state`` — does not replay
     it again. It is accepted only when its ``limit_usd`` is exactly the unrounded ``max(0.0, limit)``
-    ``usage_projection`` stamps; any other value, however close, falls through to the read below.
+    ``usage_projection`` stamps for the limit this call resolved; any other value, however close,
+    falls through to the read below.
 
     ``allow_stale`` is for a loop-thread pre-check that must not wait on money: it rides the
     last validated snapshot against the LIVE limit. A snapshot may only ADMIT (every paid
     attempt still passes ``reserve_attempt``): an answer at or below ``refuse_below`` and a cold
     memo are decided on the exact locked read; a passed ``projection`` is display, never re-read.
     """
-    total = float(TOTAL_BUDGET_LIMIT or 0.0)
-    if total <= 0:
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+
+    total = resolve_total_budget_usd()
+    if total is None:
         return float('inf')
+    root = DRIVE_ROOT if drive_root is None else drive_root
     if projection is not None and projection.get("limit_usd") != max(0.0, total):
         projection = None
     try:
@@ -660,10 +652,10 @@ def budget_remaining(
             from ouroboros.usage_ledger import UsageLockUnavailable
 
             with contextlib.suppress(*((UsageLockUnavailable,) if allow_stale else ())):
-                projection = usage_projection(DRIVE_ROOT, global_limit_usd=total, allow_stale=allow_stale)
+                projection = usage_projection(root, global_limit_usd=total, allow_stale=allow_stale)
             if projection is None or (
                     allow_stale and float(projection.get("remaining_known_usd") or 0.0) <= refuse_below):
-                projection = usage_projection(DRIVE_ROOT, global_limit_usd=total)
+                projection = usage_projection(root, global_limit_usd=total)
         return float(projection.get("remaining_known_usd") or 0.0)
     except Exception:
         log.exception("Budget ledger unavailable; refusing new model dispatch")
@@ -1035,6 +1027,7 @@ def update_budget_from_usage(usage: Dict[str, Any]) -> bool:
             return None
         return int(epoch), int(seq)
 
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from ouroboros.usage_accounting import (
         UsageLedgerCorrupt,
         UsageLockUnavailable,
@@ -1050,15 +1043,15 @@ def update_budget_from_usage(usage: Dict[str, Any]) -> bool:
     # with a budget mark): a lagging snapshot carries its own lower marker, so it never regresses money.
     try:
         breakdown = usage_writer_snapshot(DRIVE_ROOT, allow_stale=True)
-        total_limit = float(TOTAL_BUDGET_LIMIT or 0.0)
+        total_limit = resolve_total_budget_usd()  # None: no limit; 0.0 (an unreadable run cap) is a zero allowance
         projection_snapshot = breakdown.pop("_usage_projection", None)
-        if total_limit > 0 and isinstance(projection_snapshot, dict):
+        if total_limit is not None and isinstance(projection_snapshot, dict):
             from ouroboros._usage_rows import _with_limit
             projection = _with_limit(projection_snapshot, total_limit)
         else:
             projection = (
                 usage_projection(DRIVE_ROOT, global_limit_usd=total_limit, include_roots=False, allow_stale=True)
-                if total_limit > 0
+                if total_limit is not None
                 else {key: breakdown.get(key) for key in (
                 "settled_usd", "confirmed_usd", "estimated_usd", "reserved_usd",
                 "unresolved_upper_bound_usd", "accounted_usd", "unknown_unmetered",
@@ -1343,24 +1336,27 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
             lines.extend([f"  - {d}" for d in details])
     if running_dict and busy_count == 0:
         lines.append("queue_warning: running>0 while busy=0")
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+
+    limit = resolve_total_budget_usd()  # one read for every line below; None: the owner set no limit
     accounting_available = True
     try:
         from ouroboros.usage_accounting import usage_breakdown, usage_projection
 
         ledger_breakdown = usage_breakdown(DRIVE_ROOT, allow_stale=True)  # /status renders on the loop
         ledger_projection = (
-            usage_projection(DRIVE_ROOT, global_limit_usd=TOTAL_BUDGET_LIMIT, allow_stale=True)
-            if TOTAL_BUDGET_LIMIT > 0
+            usage_projection(DRIVE_ROOT, global_limit_usd=limit, allow_stale=True)
+            if limit is not None
             else ledger_breakdown
         )
         spent = float(ledger_projection.get("settled_usd") or 0.0)  # known: what the limit decides on
         from ouroboros.cost_projection import uncounted_money_text
 
         open_holds = uncounted_money_text(ledger_projection)  # each uncounted part by its ledger name (P8)
-        pct = (spent / TOTAL_BUDGET_LIMIT * 100.0) if TOTAL_BUDGET_LIMIT > 0 else 0.0
+        pct = (spent / limit * 100.0) if limit is not None and limit > 0 else 0.0  # a share needs a positive limit
         budget_remaining_usd = (
             float(ledger_projection.get("remaining_known_usd") or 0.0)
-            if TOTAL_BUDGET_LIMIT > 0
+            if limit is not None
             else float("inf")
         )
         spent_calls = int(ledger_breakdown.get("physical_calls") or 0)
@@ -1371,7 +1367,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
         accounting_available = False
         spent = pct = budget_remaining_usd = open_holds = None
         spent_calls = prompt_tokens = completion_tokens = cached_tokens = None
-    lines.append(f"budget_total: ${TOTAL_BUDGET_LIMIT:.0f}")
+    lines.append("budget_total: no limit" if limit is None else f"budget_total: ${limit:.0f}")
     if not accounting_available:
         lines.append("accounting: unavailable (physical-attempt ledger read failed; dispatch is fail-closed)")
         lines.append("budget_remaining: unavailable")

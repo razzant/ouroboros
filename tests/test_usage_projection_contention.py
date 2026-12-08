@@ -65,7 +65,7 @@ def supervisor_state(data_root, monkeypatch):
     monkeypatch.setattr(state, "STATE_PATH", data_root / "state" / "state.json")
     monkeypatch.setattr(state, "STATE_LAST_GOOD_PATH", data_root / "state" / "state.last_good.json")
     monkeypatch.setattr(state, "STATE_LOCK_PATH", data_root / "locks" / "state.lock")
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1_000_000.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1000000")
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     return state
@@ -278,7 +278,7 @@ def test_a_pre_check_under_a_held_writer_is_exact_both_ways(data_root, superviso
     """The loop's pre-check reads exactly under a held write lock: it never admits on
     stale money. An open hold is exposure, not spending (#1487), so the warmed snapshot
     reads the whole $1; the exact read after settlement reads the known $0.90."""
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     reservation = ua.reserve_attempt(_request(data_root, reservation_usd=1.0, limit=1.0))
     ua.mark_dispatched(reservation)
     assert supervisor_state.budget_remaining({}, strict=True, allow_stale=True) == pytest.approx(1.0)
@@ -300,7 +300,8 @@ def _assignment_with_an_evolution_row(data_root, monkeypatch, *, settle_at):
 
     from supervisor import queue, state, workers
 
-    state.init(data_root, total_budget_limit=5.0)
+    state.init(data_root)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     queue.init(data_root)
     for module in (workers, queue):
         monkeypatch.setattr(module, "DRIVE_ROOT", data_root)
@@ -367,7 +368,7 @@ def test_a_pre_check_waits_through_a_commit_instead_of_refusing(data_root, super
     """A strict pre-check whose read lock is held off by a commit waits for the
     exact read; it never tells the owner accounting is unavailable after a
     quarter of a second (that is a display's answer)."""
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 5.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     _spend(data_root, 0.40, limit=5.0)
     answer: list = []
     with _held_exclusive(data_root):
@@ -438,11 +439,11 @@ def test_a_wake_admission_reads_the_allowance_exactly(data_root):
 def test_the_live_limit_is_applied_to_every_read_never_remembered(
     data_root, supervisor_state, monkeypatch,
 ):
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     _spend(data_root, 1.0, limit=1.0)
     assert supervisor_state.budget_remaining({}, strict=True) == pytest.approx(0.0)
 
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 5.0)  # the owner raises the budget
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the owner raises the budget
     with _held_ledger_lock(data_root):
         remaining, elapsed = _timed(
             lambda: supervisor_state.budget_remaining({}, strict=True, allow_stale=True))

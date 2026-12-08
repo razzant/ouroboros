@@ -35,7 +35,7 @@ def _enable_consciousness(root, monkeypatch, *, enabled: bool = True, autonomy: 
 
     prev_drive, prev_path = st.DRIVE_ROOT, st.STATE_PATH
     try:
-        st.init(root, root)
+        st.init(root)
         st.save_state(st.ensure_state_defaults({"bg_consciousness_enabled": bool(enabled)}))
     finally:
         st.DRIVE_ROOT, st.STATE_PATH = prev_drive, prev_path

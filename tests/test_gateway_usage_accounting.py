@@ -78,11 +78,9 @@ def _seed_accounting(root):
 
 def test_cost_breakdown_uses_ledger_not_later_compatibility_events(tmp_path, monkeypatch):
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
-    from supervisor import state as supervisor_state
 
     root = _data_root(tmp_path, monkeypatch)
     _seed_accounting(root)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 7.5)
     with (root / "logs" / "events.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({
             "type": "llm_usage",
@@ -138,14 +136,12 @@ def test_cost_breakdown_uses_resolved_default_for_absent_or_invalid_budget(
 ):
     from ouroboros.config import SETTINGS_DEFAULTS
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
-    from supervisor import state as supervisor_state
 
     root = _data_root(tmp_path, monkeypatch)
     if raw is None:
         monkeypatch.delenv("TOTAL_BUDGET", raising=False)
     else:
         monkeypatch.setenv("TOTAL_BUDGET", raw)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 0.0)
 
     response = asyncio.run(make_cost_breakdown_endpoint(root)(None))
     payload = json.loads(response.body)
@@ -166,7 +162,6 @@ def test_api_state_money_and_call_count_are_ledger_projections(tmp_path, monkeyp
         json.dumps({"spent_usd": 99.0, "spent_calls": 999, "current_branch": "ouroboros"}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
     monkeypatch.setattr(state, "load_state", lambda: {
         "spent_usd": 99.0,
         "spent_calls": 999,
@@ -211,7 +206,7 @@ def test_api_state_unbounded_budget_does_not_expose_private_breakdown_keys(tmp_p
     from supervisor import queue, state, workers
 
     root = _data_root(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
@@ -303,7 +298,6 @@ def test_api_state_passes_projection_only_when_roots_match_and_computation_succe
 
     root = _data_root(tmp_path, monkeypatch)
     _seed_accounting(root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
@@ -345,7 +339,6 @@ def test_api_state_marks_accounting_unavailable_without_legacy_zero(tmp_path, mo
 
     root = _data_root(tmp_path, monkeypatch)
     _corrupt_store(root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
     monkeypatch.setattr(state, "load_state", lambda: {
         "spent_usd": 99.0, "spent_calls": 999, "current_branch": "ouroboros",
     })
@@ -563,7 +556,7 @@ def test_api_state_reads_the_slim_writer_snapshot_never_the_full_breakdown(tmp_p
 
     root = _data_root(tmp_path, monkeypatch)
     _seed_accounting(root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", limit)
+    monkeypatch.setenv("TOTAL_BUDGET", str(limit))  # 0.0: no global limit
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
@@ -592,10 +585,8 @@ def test_cost_breakdown_keeps_a_disclosed_zero_session_and_invents_no_row(tmp_pa
     """#861: a subscription session that disclosed exactly $0 is a priced row with no physical call; every
     Costs table keeps it as $0.00. A value the ledger never recorded stays absent, never a manufactured zero."""
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
-    from supervisor import state as supervisor_state
 
     root = _data_root(tmp_path, monkeypatch)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 7.5)
     tables = ("by_model", "by_api_key", "by_model_category", "by_task_category")
     empty = json.loads(asyncio.run(make_cost_breakdown_endpoint(root)(None)).body)
     assert [empty[name] for name in tables] == [{}, {}, {}, {}]  # no rows: no row, not $0.00

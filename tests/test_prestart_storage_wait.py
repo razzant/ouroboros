@@ -313,9 +313,8 @@ def test_money_store_contention_in_the_billing_read_waits_instead_of_starting_un
     then let the turn start unbound; once free, the initial binding is pinned and the body runs once."""
     from ouroboros import usage_ledger
     from ouroboros.task_results import load_task_result
-    from supervisor import state
 
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)  # isolate billing, after the outer money gate
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # isolate billing, after the outer money gate
     monkeypatch.setattr(store, "_journal_mode", lambda *_args: mode)
     usage_store.migrate_from_journal(lane.root)
     if cached_metadata:
@@ -359,9 +358,8 @@ def test_first_money_read_waits_for_initialization_lock_before_body(lane, monkey
     import threading
 
     from ouroboros.task_results import load_task_result
-    from supervisor import state
 
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", budget)
+    monkeypatch.setenv("TOTAL_BUDGET", str(budget))  # 0.0: no global limit
     usage_store.migrate_from_journal(lane.root)
     usage_store.forget(lane.root)
     lock = usage_store._process_lock(lane.root / usage_store.STORE_REL)

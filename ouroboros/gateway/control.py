@@ -984,9 +984,8 @@ def _assisted_update_pays() -> bool:
     if needs_paid_admission({"metadata": {}}):
         return True
     wave = managed_update_wave_inputs()
-    return bool(wave["models"]) and review_wave_admission(
-        **wave, drive_root=state.DRIVE_ROOT,
-        global_limit_usd=float(state.TOTAL_BUDGET_LIMIT or 0.0)).get("fits") is not True
+    # No ``global_limit_usd``: the admission reads the live limit itself (None: no limit; a number, 0.0 too, binds).
+    return bool(wave["models"]) and review_wave_admission(**wave, drive_root=state.DRIVE_ROOT).get("fits") is not True
 
 
 def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:

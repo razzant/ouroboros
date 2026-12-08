@@ -305,7 +305,8 @@ def test_a_doors_read_of_the_global_limit_is_the_reservations(data_root, monkeyp
 def _install_queue(tmp_path, monkeypatch):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     workers.DRIVE_ROOT = tmp_path
     queue.DRIVE_ROOT = tmp_path
@@ -489,7 +490,7 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
 
     _reach_global_limit(data_root)  # $1 known against the $1 limit
     monkeypatch.setattr(state, "DRIVE_ROOT", data_root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     monkeypatch.setattr(state, "load_state", lambda: {})
     assert state.budget_remaining({}, strict=True) == 0.0
     monkeypatch.setenv("OUROBOROS_MODEL", main)

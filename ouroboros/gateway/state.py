@@ -213,18 +213,19 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
     from ouroboros.subagent_runtime import subagents_availability
 
     settings = load_settings()
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
     from supervisor.queue import get_evolution_status_snapshot
-    from supervisor.state import TOTAL_BUDGET_LIMIT, control_value, load_state
+    from supervisor.state import control_value, load_state
     from supervisor.workers import PENDING, RUNNING
 
     st = load_state()
     bg_known, bg_value = control_value(st, "bg_consciousness_enabled")
     bg_enabled = bool(bg_value) if bg_known else None  # unknown is never shown as off (#1307)
-    # ``0`` is the documented unbounded budget, not a request to invent the
-    # historical $10 default.  Server startup initializes the supervisor
-    # value from settings; keeping zero here makes that state explicit.
-    limit = max(0.0, float(TOTAL_BUDGET_LIMIT or 0.0))
+    # One read of the live global limit per snapshot. ``None`` (no limit) goes out as the wire's unbounded ``0``;
+    # the projections below decide on the resolved value, so an unreadable run cap (``0.0``) is a zero allowance.
+    configured_limit = resolve_total_budget_usd()
+    limit = 0.0 if configured_limit is None else configured_limit
     drive_root = request_drive_root(request)
     from ouroboros.server_liveness import job_facts
 
@@ -248,8 +249,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         # with zero readers on this path). The slim projection still carries
         # limit_usd/remaining_known_usd for the evolution budget snapshot below.
         accounting = (
-            usage_projection(drive_root, global_limit_usd=limit, include_roots=False, allow_stale=True)
-            if limit > 0
+            usage_projection(drive_root, global_limit_usd=configured_limit, include_roots=False, allow_stale=True)
+            if configured_limit is not None
             else dict(breakdown)
         )
     except Exception:
@@ -267,7 +268,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
     # snapshot computes (and fails) itself and the "accounting unavailable =>
     # evolution paused" disclosure keeps coming from its own strict attempt.
     budget_projection = None
-    if accounting_available and limit > 0:
+    if accounting_available and configured_limit is not None:
         try:
             from supervisor import state as supervisor_state
 

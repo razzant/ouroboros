@@ -677,11 +677,12 @@ def _exact_tree_money_required(pause, reason, external):
 
 def observe_panic_resume_money(q, task, result_root, task_id, *, exact, external):
     """Strict reads for one press, off Q and the owner launch lock. Not an admission reservation."""
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from supervisor import state
 
     pause = task.get("_budget_pause") or {}
     check_tree = not exact or _exact_tree_money_required(pause, pause.get("reason"), external)
-    limit = state.TOTAL_BUDGET_LIMIT
+    limit = resolve_total_budget_usd()
     tree = str(task.get("root_task_id") or task_id)
     tree_refusal = _root_money_refusal(result_root, task, tree) if check_tree else None
     global_refusal = _global_money_refusal(q, state.budget_remaining, [task])
@@ -689,11 +690,11 @@ def observe_panic_resume_money(q, task, result_root, task_id, *, exact, external
 
 
 def _panic_money_refusal(observation, *, check_tree):
-    from supervisor import state
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
 
     # The caller also revalidates the queue row and its saved control/carrier.
     # A setting change cannot reuse an observation of the old total limit.
-    if (observation is None or observation[0] != state.TOTAL_BUDGET_LIMIT
+    if (observation is None or observation[0] != resolve_total_budget_usd()
             or check_tree and not observation[1]):
         return {"ok": False, "error": "monetary_authority_unavailable"}
     return observation[2]

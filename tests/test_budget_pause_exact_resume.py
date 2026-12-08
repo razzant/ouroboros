@@ -429,7 +429,6 @@ def test_owner_resume_leaves_the_wake_parked_without_authorized_room(tmp_path, m
     from ouroboros import budget_pause, consciousness_allowance
     from ouroboros.gateway.tasks import api_task_resume
     from ouroboros.pause_notices import RESUME_REFUSAL_WORDS
-    from supervisor import state
     from tests.test_continue_blocker_diagnostics import _http
 
     queue, task, _ = _daily_wake_pause(tmp_path, monkeypatch, source="both" if case == "both" else "allowance",
@@ -445,7 +444,6 @@ def test_owner_resume_leaves_the_wake_parked_without_authorized_room(tmp_path, m
         monkeypatch.setattr(queue, "load_state", lambda: {"bg_consciousness_enabled": False})
     elif case == "wallet":
         monkeypatch.setenv("TOTAL_BUDGET", "15")
-        monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 15.0)
     status, refusal = _http(api_task_resume, "own-wake")
     assert (status, refusal["error"]) == (409, error)
     # The real 409 carries the one sentence every door says (``work_stop.resume_outcome`` from ``RESUME_REFUSAL_WORDS``).

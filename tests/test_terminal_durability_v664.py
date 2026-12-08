@@ -69,7 +69,8 @@ def test_corrupt_or_integrity_degraded_ledger_never_permits_budget_resume(
 ):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "PENDING", [{
@@ -152,7 +153,8 @@ def test_terminal_emitter_still_withholds_an_unavailable_projection(tmp_path, mo
 def _install_supervisor(tmp_path, monkeypatch):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
