@@ -339,6 +339,27 @@ test('the Dashboard lists no places: no card and no place read at mount, show, p
     controller.destroy();
 });
 
+test('returned to, the page reads once in a window in view and nothing behind a hidden one; its tab chosen reads either way', (t) => {
+    const { window, document } = setup(t);
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'consciousness' };
+    let reads = 0;
+    const controller = initConsciousnessDashboard({ mount: fakeMount(), state, read: () => { reads += 1; return new Promise(() => {}); } });
+    const place = (page) => { state.activePage = page; window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const asked = () => { const count = reads; reads = 0; return count; };
+    assert.equal(asked(), 0, 'another place is on screen');
+    place('dashboard');
+    assert.equal(asked(), 1, 'the Dashboard returned to on this page, the window in view: one read');
+    place('chat');
+    document.hidden = true;
+    place('dashboard');
+    assert.equal(asked(), 0, 'the same return behind a hidden window: nothing is read');
+    // The page named (its tab, its Settings row) reads whatever the window, as it did before it had two lists.
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'consciousness' } }));
+    assert.equal(asked(), 1, 'its tab chosen: one read');
+    document.hidden = false;
+    controller.destroy();
+});
+
 // The panel and, in it, the page's one body, which takes the page's presses (live_pages.js moves it between two lists).
 function fakeMount() {
     const regions = new Map();

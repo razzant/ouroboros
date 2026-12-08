@@ -707,8 +707,8 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
     };
     body.addEventListener('click', onClick);
     body.addEventListener('toggle', onToggle, true);
-    // Shown by its tab or its Settings row, or by returning to the list that shows it.
-    const offShown = watchLivePage('consciousness', state, { shown: () => void refresh(), hidden: () => clearTimeout(timer) });
+    // Shown by its tab or its Settings row (it reads), or by returning to the list that shows it (it reads in a window in view).
+    const offShown = watchLivePage('consciousness', state, { shown: (how) => { if (how === 'opened' || shown()) void refresh(); }, hidden: () => clearTimeout(timer) });
     window.addEventListener('ouro:language-changed', onLanguage);
     // The card's frame at once, before any read: the wake rows then always arrive through the keyed per-group painter.
     paint();
