@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import io
+import subprocess
 import sys
 import threading
 from types import SimpleNamespace
@@ -193,6 +194,33 @@ def test_no_start_and_no_output_leave_no_output_section(tmp_path):
         failure = StartupFailure.of(start, True, "", tmp_path)
         assert failure.output == "" and "Last output" not in failure.details
         assert failure.details.splitlines()[0] == "Ouroboros failed to start."
+
+
+def test_a_localized_traceback_reads_in_the_childs_own_stream_encoding(tmp_path, monkeypatch):
+    """A real child writes its traceback in the stream encoding its interpreter takes from the environment it inherits
+    (here a legacy code page); the excerpt decodes by the same rule, so it reads as written, and a byte that encoding
+    cannot decode (native output) becomes a replacement character instead of losing the excerpt."""
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1251")
+    message = "Нет файла: C:/Users/Пётр/данные.json"
+    child = subprocess.Popen([sys.executable, "-c", f"raise FileNotFoundError({message!r})"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    tail = bytearray()
+    copier = threading.Thread(target=copy_capped_output, args=(child.stdout, tmp_path / "agent_stdout.log"),
+                              kwargs={"report": _Report(), "tail": tail}, daemon=True)
+    copier.start()
+    try:
+        assert child.wait(timeout=120) == 1
+        copier.join(timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()  # this test's own child, by its handle
+            child.wait()
+        child.stdout.close()
+    assert message.encode("cp1251") in bytes(tail), "the child wrote its legacy code page, not UTF-8"
+    lines = StartupFailure.of(StartOutput(child, copier, tail), True, "1.2.3", tmp_path).output.splitlines()
+    assert lines[0] == "Traceback (most recent call last):" and lines[-1] == f"FileNotFoundError: {message}"
+    native = StartupFailure.of(_start(tmp_path / "native", b"native: \x98 end\n"), True, "", tmp_path)
+    assert native.output == "native: \ufffd end"  # 0x98 has no character in cp1251
 
 
 def test_a_pipe_a_survivor_still_holds_is_awaited_only_briefly(tmp_path):

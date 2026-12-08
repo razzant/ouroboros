@@ -9,18 +9,20 @@ stops a server: it words the facts the launcher hands over, after a bounded wait
 Only what this start's own pipe carried is shown. ``agent_stdout.log`` is shared by every start, capped and rotated,
 so its end can be an earlier start's (and a fresh install has no such file before its first start); the copy
 (``process_logging.copy_capped_output``) keeps the last bytes it read from this start's pipe instead
-(``StartOutput.tail``), exact by construction and kept even when a full disk refused them. That tail passes the
-diagnostic copy's mask, ``redaction.redact_call_projection`` (configured Settings values, private-key blocks, secret
-shapes; it cannot judge prose fit to publish), before its last lines are cut, and is escaped where the page shows it;
-when reading or masking fails no excerpt is shown, and the exit code and paths stay. "Copy details" copies that same
-text in the page itself: the details field selected and the engine's copy command, as the interface's own copy does in
-the desktop shell; a refusal leaves the field selected and says so.
+(``StartOutput.tail``), exact by construction and kept even when a full disk refused them. That tail is read in the
+child's own stream encoding and passes the diagnostic copy's mask, ``redaction.redact_call_projection`` (configured
+Settings values, private-key blocks, secret shapes; it cannot judge prose fit to publish), before its last lines are
+cut, and is escaped where the page shows it; when reading or masking fails no excerpt is shown, and the exit code and
+paths stay. "Copy details" copies that same text in the page itself: the details field selected and the engine's copy
+command, as the interface's own copy does in the desktop shell; a refusal leaves the field selected and says so.
 """
 
 from __future__ import annotations
 
 import html
+import locale
 import logging
+import os
 import pathlib
 from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
@@ -76,6 +78,14 @@ def log_hint(log_dir: Any) -> str:
     return f"Check {pathlib.Path(log_dir) / 'launcher.log'} for details."
 
 
+def _child_stream_encoding(environ: Any) -> str:
+    """What the server's piped output is written in. Nothing sets it for the child, which inherits this launcher's
+    environment and locale, so its interpreter's own rule answers the same here: ``PYTHONIOENCODING``, else UTF-8
+    mode, else the locale's encoding (on Windows the ANSI code page: a pipe is no console)."""
+    stated = str(environ.get("PYTHONIOENCODING") or "").partition(":")[0].strip()
+    return stated or ("utf-8" if environ.get("PYTHONUTF8") == "1" else locale.getpreferredencoding(False))
+
+
 @dataclass
 class StartOutput:
     """One server start: its process, the copy that drains its pipe, and the bytes that copy read last."""
@@ -97,7 +107,7 @@ class StartOutput:
                 _part, cut, rest = data.partition(b"\n")
                 if cut and rest.strip():  # ...unless that line is all it holds (one line longer than the tail)
                     data = rest
-            text = data.decode("utf-8", errors="replace")
+            text = data.decode(_child_stream_encoding(os.environ), errors="replace")
             if not text.strip():
                 return ""
             from ouroboros.redaction import redact_call_projection
