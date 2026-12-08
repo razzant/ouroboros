@@ -105,18 +105,19 @@ def _counter_due(drive_root: pathlib.Path, k: int) -> bool:
 
 
 def _loose_json(text: str) -> Optional[Dict[str, Any]]:
-    try:
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        obj = json.loads(text[start:end + 1])
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
+    """The first JSON object in ``text``, decoded from each ``{`` in turn: braces in prose before it and any text
+    after it (another object included) are not part of it. None when no ``{`` starts one."""
+    decoder, start = json.JSONDecoder(), text.find("{")
+    while start >= 0:
+        try:
+            return decoder.raw_decode(text, start)[0]
+        except (ValueError, RecursionError):
+            start = text.find("{", start + 1)
+    return None
 
 
 def _typed_decision(text: str) -> Dict[str, Any]:
-    """The chooser's reply as a typed decision: the JSON object found in the text (leniently), its
+    """The chooser's reply as a typed decision: the first JSON object the text holds (leniently), its
     types read strictly. ``promote`` is a JSON boolean; ``promote: true`` names a non-empty string
     ``objective``; ``requires_plan_review``, when present, is a boolean (absent: True, so the
     advisory->reviewed boundary holds). Anything else raises, which the post-task stage records as
@@ -328,9 +329,11 @@ def _decide_promotion(env: Any, task: Dict[str, Any], sealed_final: Optional[Dic
     client = llm_client or LLMClient()
     # Picking the next evolution objective is a high-leverage cognitive decision: Main's route as a
     # following route (its model and local flag), at the evolution role's effort (the range's top unless
-    # the owner's range or the model name says otherwise) and the client's own output budget.
+    # the owner's range or the selected API model's name says otherwise: a local Main's dormant cloud
+    # model names none) and the client's own output budget.
     chooser_model, use_local = following_route("main")
-    effort, _source = choose_effort(model_named=api_model_named_effort(chooser_model), default_top=True)
+    effort, _source = choose_effort(model_named=None if use_local else api_model_named_effort(chooser_model),
+                                    default_top=True)
     resp, usage = chat_observed(
         client,
         drive_root=drive_root,

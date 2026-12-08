@@ -779,9 +779,11 @@ def test_promotion_chooser_decides_on_mains_route_at_the_evolution_effort(tmp_pa
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::agy=gemini-3.1-pro-low")  # a level the model name carries wins
     assert _chooser_call(tmp_path, monkeypatch)[1]["reasoning_effort"] == "low"
 
-    monkeypatch.setenv("OUROBOROS_MODEL", "test-provider/main-model")
-    monkeypatch.setenv("USE_LOCAL_MAIN", "true")  # an owner-selected local Main runs the chooser locally
-    assert _chooser_call(tmp_path, monkeypatch)[1]["use_local"] is True
+    # An owner-selected local Main runs the chooser locally, where the dormant cloud model's named level is not its
+    # effort: the range's top applies.
+    monkeypatch.setenv("USE_LOCAL_MAIN", "true")
+    local = _chooser_call(tmp_path, monkeypatch)[1]
+    assert (local["use_local"], local["reasoning_effort"]) == (True, "xhigh")
     monkeypatch.setenv("USE_LOCAL_MAIN", "false")
     monkeypatch.setenv("OUROBOROS_MODEL", "")  # an empty slot is the shipped Main model
     assert _chooser_call(tmp_path, monkeypatch)[1]["model"] == config.SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
@@ -811,6 +813,11 @@ def test_promotion_chooser_reads_its_inputs_whole(tmp_path, monkeypatch):
      {"promote": False, "objective": "", "requires_plan_review": True, "backlog_id": ""}),
     ('{"promote": true, "objective": " Sharpen X ", "requires_plan_review": false, "backlog_id": "b1"}',
      {"promote": True, "objective": "Sharpen X", "requires_plan_review": False, "backlog_id": "b1"}),
+    ('{"promote": true, "objective": "Sharpen X"}\nRationale: {"confidence": "high"}',  # text after the object
+     {"promote": True, "objective": "Sharpen X", "requires_plan_review": True, "backlog_id": ""}),
+    ('I weighed {b1} and {b2}. {"promote": false, "objective": ""}',  # braces in prose before it
+     {"promote": False, "objective": "", "requires_plan_review": True, "backlog_id": ""}),
+    ("No object here, only {prose}.", ValueError),
     ('{"promote": "false", "objective": "Sharpen X"}', ValueError),  # a string is not a JSON boolean
     ("Nothing here is worth a reviewed cycle.", ValueError),
     ('["promote", false]', ValueError),  # not an object
@@ -818,8 +825,8 @@ def test_promotion_chooser_reads_its_inputs_whole(tmp_path, monkeypatch):
     ('{"promote": true, "objective": "Sharpen X", "requires_plan_review": "no"}', ValueError),
 ])
 def test_promotion_chooser_reads_only_a_typed_decision(tmp_path, monkeypatch, reply, expected):
-    """The object is found in surrounding text, then read strictly: anything but a typed decision raises,
-    so the post-task stage records ``promotion_failed`` instead of an abstention (or a yes)."""
+    """The first object is found in surrounding text, braces in it included, then read strictly: anything but a
+    typed decision raises, so the post-task stage records ``promotion_failed`` instead of an abstention (or a yes)."""
     if expected is ValueError:
         with pytest.raises(ValueError):
             _chooser_call(tmp_path, monkeypatch, reply)

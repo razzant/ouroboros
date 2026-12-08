@@ -186,9 +186,12 @@ def _answered_round(tmp_path, usage, round_idx, wire=None):
 
 @pytest.mark.parametrize("wire, clause", [
     ({"requested_effort": "high", "applied_effort": "medium"}, "; effort asked high, sent medium |"),
-    # What the attempt was first asked at, whatever a later candidate of it requested.
+    # What the attempt was first asked at: the pair can differ on the first attempt too, where the route's provider
+    # scale maps xhigh to high, and a later candidate of it may request lower still.
     ({"original_requested_effort": "xhigh", "requested_effort": "high", "applied_effort": "medium"},
      "; effort asked xhigh, sent medium |"),
+    ({"original_requested_effort": "xhigh", "requested_effort": "high", "applied_effort": "high"},
+     "; effort asked xhigh, sent high |"),
     ({"requested_effort": "high", "applied_effort": "provider_default"}, "; effort asked high, sent without the field |"),
     ({"requested_effort": "high", "applied_effort": "high"}, None),
     (None, None),
