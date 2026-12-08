@@ -447,9 +447,7 @@ def test_each_skill_names_a_manifest_read_every_actor_profile_dispatches(tmp_pat
     compact = _build_installed_skills_section(SimpleNamespace(drive_root=data)).operative_view
     # The call each address completes is stated once; built from them, it is a read every actor profile dispatches.
     [name], [bucket] = re.findall(r"^- (\S+) \(", compact, re.M), re.findall(r"^  Instructions: (bucket='[^']*')$", compact, re.M)
-    assert _MANIFEST_READ in compact
-    assert "read_file(root='skill_payload', bucket=..., skill_name=..., path=...)" in _MANIFEST_READ
-    assert "skill_name=<the card's name> and path='SKILL.md'" in _MANIFEST_READ
+    assert _MANIFEST_READ in compact  # its wording is pinned in its home, test_installed_skills_manifest_syntax
     reader = f"read_file(root='skill_payload', {bucket}, skill_name={name!r}, path='SKILL.md')"
     ctx, _tools = actor(SimpleNamespace(repo_dir=repo, drive_root=data, fork=fork, work=work), profile)
     assert "ATLAS_TAIL" in _run(ctx, reader)

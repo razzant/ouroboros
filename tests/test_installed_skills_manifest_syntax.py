@@ -2,7 +2,7 @@
 
 Each entry keeps its bucket, name, purpose line and fallback; the call they complete,
 ``read_file(root='skill_payload', ...)``, is stated once per form. A card whose manifest is ``SKILL.md`` gives its
-bucket alone (council 8.12.2026): the read's ``skill_name`` is the name on the card and its path is ``SKILL.md``, both
+bucket alone: the read's ``skill_name`` is the name on the card and its path is ``SKILL.md``, both
 said in that one statement; every other address (another manifest file, a schedule source, a cut purpose) stays whole.
 A card without a trigger prints no trigger line. Lossless in every mode (block C changes once): the exact call is
 rebuilt from each entry and the statement.
