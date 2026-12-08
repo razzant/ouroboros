@@ -587,3 +587,119 @@ def test_env_authored_role_slot_preserves_retired_global_processing_on_upgrade(i
     assert resolve_processing_preference("safety", settings=effective) == "fast"
     msg = upgrade_notices.processing_preference_retired_notice(doc, effective, {})
     assert "Light" in msg and "Fast" in msg
+
+
+def test_round3_edge_hardening_split_stale_sibling_concurrent_race_torn_watermark_and_partial_owner_write(
+    isolated_runtime, tmp_path, monkeypatch,  # noqa: F811
+):
+    """Covers Astra R3 C3 (concurrent save between boot watermark and settings read), C5 (partial owner edit
+    preserving env-selected Vision tier without persisting model ID), Reg #1 (split install with stale state/
+    beside settings.json), and torn state/migrations.json retaining the retired key on disk."""
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+    from ouroboros.startup_migrations import watermarks
+
+    # 1. Split install WITH a stale state/projects.json beside settings.json must migrate DATA_DIR, not sibling!
+    cfg_dir = tmp_path / "split_stale_cfg"
+    stale_data = cfg_dir
+    active_data = tmp_path / "split_active_data"
+    cfg_dir.mkdir()
+    active_data.mkdir()
+    stale_room = projects.create_project(stale_data, "stale-room", origin="owner_ui")
+    composer_cognition.update_project_model_choice(
+        stale_data, stale_room["id"], {"kind": "model", "model": OTHER_MODEL, "use_local": False},
+    )
+    active_room = projects.create_project(active_data, "active-room", origin="owner_ui")
+    composer_cognition.update_project_model_choice(
+        active_data, active_room["id"], {"kind": "model", "model": OTHER_MODEL, "use_local": False},
+    )
+    monkeypatch.setattr(config, "DATA_DIR", active_data)
+    monkeypatch.setattr(config, "SETTINGS_PATH", cfg_dir / "settings.json")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(active_data))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(cfg_dir / "settings.json"))
+    (cfg_dir / "settings.json").write_text(
+        json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "standard"}), encoding="utf-8",
+    )
+    config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": MAIN_MODEL})
+    assert projects.get_project(active_data, active_room["id"], strict=True)["processing_choice"] == "standard"
+    assert not projects.get_project(stale_data, stale_room["id"], strict=True).get("processing_choice")
+
+    # 2. Torn state/migrations.json during unrelated owner write: edit lands AND retired key stays on disk
+    #    until migrations.json is repaired on next healthy boot.
+    torn_dir = tmp_path / "torn_wm"
+    torn_dir.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", torn_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", torn_dir / "settings.json")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(torn_dir))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(torn_dir / "settings.json"))
+    torn_room = projects.create_project(torn_dir, "torn-room", origin="owner_ui")
+    composer_cognition.update_project_model_choice(
+        torn_dir, torn_room["id"], {"kind": "model", "model": OTHER_MODEL, "use_local": False},
+    )
+    (torn_dir / "state" / "migrations.json").write_text("{torn", encoding="utf-8")
+    (torn_dir / "settings.json").write_text(
+        json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "standard"}), encoding="utf-8",
+    )
+    _owner_update_settings(lambda d: {**d, "OUROBOROS_MAX_WORKERS": 3}, drive_root=torn_dir)
+    on_disk = json.loads((torn_dir / "settings.json").read_text(encoding="utf-8"))
+    assert on_disk["OUROBOROS_MAX_WORKERS"] == 3 and on_disk[GLOBAL] == "standard"
+    # After boot resets torn migrations.json, room migration runs cleanly and migrates torn_room!
+    (torn_dir / "state" / "migrations.json").write_text("{}", encoding="utf-8")
+    assert composer_cognition.ensure_project_processing_migrated(torn_dir) == 1
+    assert projects.get_project(torn_dir, torn_room["id"], strict=True)["processing_choice"] == "standard"
+
+    # 3. Concurrent settings save between boot's initial watermark read and settings.json read:
+    #    boot re-reads watermarks after settings.json and never stamps v1=1 over pending.
+    race_dir = tmp_path / "race_boot"
+    race_dir.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", race_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", race_dir / "settings.json")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(race_dir))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(race_dir / "settings.json"))
+    race_room = projects.create_project(race_dir, "race-room", origin="owner_ui")
+    composer_cognition.update_project_model_choice(
+        race_dir, race_room["id"], {"kind": "model", "model": OTHER_MODEL, "use_local": False},
+    )
+    reg_file = race_dir / "state" / "projects.json"
+    saved_reg = reg_file.read_text(encoding="utf-8")
+    (race_dir / "state" / "backups").mkdir(parents=True, exist_ok=True)
+    (race_dir / "state" / "backups" / "projects.json.bak").write_text(saved_reg, encoding="utf-8")
+    reg_file.unlink()
+    (race_dir / "settings.json").write_text(
+        json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "standard"}), encoding="utf-8",
+    )
+    from ouroboros import settings_integrity as _si
+    real_read = _si.read_settings_json_strict
+    raced = {"done": False}
+    def racing_read(path, *a, **k):
+        if not raced["done"]:
+            raced["done"] = True
+            # Overlapping settings save happens right after boot read initial watermarks!
+            config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": MAIN_MODEL})
+        return real_read(path, *a, **k)
+    monkeypatch.setattr(_si, "read_settings_json_strict", racing_read)
+    assert composer_cognition.ensure_project_processing_migrated(race_dir) == 0
+    assert not watermarks(race_dir).get("retired_global_processing_rooms_v1")
+    assert watermarks(race_dir).get("retired_global_processing_rooms_pending") == "standard"
+    monkeypatch.setattr(_si, "read_settings_json_strict", real_read)
+    reg_file.write_text(saved_reg, encoding="utf-8")
+    assert composer_cognition.ensure_project_processing_migrated(race_dir) == 1
+    assert projects.get_project(race_dir, race_room["id"], strict=True)["processing_choice"] == "standard"
+
+    # 4. Partial owner write (OUROBOROS_MAX_WORKERS) preserves env-selected Vision tier without writing model ID.
+    env_dir = tmp_path / "env_partial"
+    env_dir.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", env_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", env_dir / "settings.json")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(env_dir))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(env_dir / "settings.json"))
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", "openai::gpt-5-mini")
+    (env_dir / "settings.json").write_text(
+        json.dumps({"OPENAI_API_KEY": "sk-o", "ANTHROPIC_API_KEY": "sk-a",
+                    "OUROBOROS_MODEL": "anthropic::claude-sonnet-4-5", GLOBAL: "standard"}),
+        encoding="utf-8",
+    )
+    _owner_update_settings(lambda d: {**d, "OUROBOROS_MAX_WORKERS": 4}, drive_root=env_dir)
+    saved_env_doc = json.loads((env_dir / "settings.json").read_text(encoding="utf-8"))
+    assert GLOBAL not in saved_env_doc and "OUROBOROS_MODEL_VISION" not in saved_env_doc
+    after = config.load_settings()
+    assert resolve_processing_preference("vision", settings=after) == "standard"

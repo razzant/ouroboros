@@ -375,6 +375,41 @@ def apply_retired_processing_for_env_slots(settings: dict, raw: object, env_auth
         settings["OUROBOROS_MAIN_CHAT_PROCESSING"] = legacy
 
 
+def carry_env_slot_processing_migration(prepared: dict, stored: object, effective: Mapping[str, object]) -> None:
+    """On the first save that purges ``OUROBOROS_PROCESSING_PREFERENCE``, keep tiers that env-authored role slots
+    received at read time in ``prepared``'s role map without writing the env-owned model IDs onto disk."""
+    if not isinstance(stored, Mapping) or PROCESSING_PREFERENCE_KEY not in stored:
+        return
+    try:
+        legacy = normalize_processing_preference(stored.get(PROCESSING_PREFERENCE_KEY))
+        raw_prefs, _ = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, stored.get(MODEL_PROCESSING_PREFERENCES_KEY),
+        )
+        eff_prefs, _ = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, effective.get(MODEL_PROCESSING_PREFERENCES_KEY),
+        )
+        prep_prefs, _ = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, prepared.get(MODEL_PROCESSING_PREFERENCES_KEY),
+        )
+    except ValueError:
+        return
+    if not legacy:
+        return
+    changed = False
+    for role in (*ROLE_FOLLOWS, "websearch"):
+        if eff_prefs.get(role) == legacy and not raw_prefs.get(role) and not prep_prefs.get(role):
+            prep_prefs[role] = legacy
+            changed = True
+    if changed:
+        prepared[MODEL_PROCESSING_PREFERENCES_KEY] = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, prep_prefs,
+        )[1]
+    if (effective.get("OUROBOROS_MAIN_CHAT_PROCESSING") == legacy
+            and not str(stored.get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()
+            and not str(prepared.get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()):
+        prepared["OUROBOROS_MAIN_CHAT_PROCESSING"] = legacy
+
+
 def _legacy_env_processing_preference() -> str:
     """Stateless Docker/headless fallback for the retired ``OUROBOROS_PROCESSING_PREFERENCE`` env var."""
     global _ENV_RETIRED_PROCESSING_WARNED

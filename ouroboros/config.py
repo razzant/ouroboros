@@ -493,7 +493,8 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
         allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
-        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = ()) -> dict:
+        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = (),
+        drive_root: Any = None) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
     key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
@@ -547,13 +548,17 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in prepared:
             prepared[key] = normalize_model_role_options(key, prepared[key])[1]
+    if isinstance(stored, dict) and "OUROBOROS_PROCESSING_PREFERENCE" in stored:
+        from ouroboros.model_slots import carry_env_slot_processing_migration
+        carry_env_slot_processing_migration(prepared, stored, settings_of_document(stored, present=True))
     from ouroboros import remote_placement
     remote_placement.carry_legacy_computers(prepared, stored if isinstance(stored, dict) else None)  # beside the roster
     prepared = strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
     if judge is not None:  # it refuses before the effects below: rooms' cognition, the upgrades a locked read saves
         judge(prepared)
     from ouroboros.composer_cognition import preserve_project_cognition
-    preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {})
+    preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {},
+                               data_dir=drive_root if drive_root is not None else DATA_DIR)
     return prepared
 
 

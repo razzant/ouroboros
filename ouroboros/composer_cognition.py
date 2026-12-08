@@ -464,18 +464,6 @@ def ensure_project_cognition(drive_root: Any, *, baseline: Mapping[str, Any] | N
             registry._save(drive_root, data)
 
 
-def _migration_data_root(settings_path: Path) -> Path:
-    """Data root for a settings write: supports split ``OUROBOROS_SETTINGS_PATH`` and isolated tests."""
-    from ouroboros import config
-
-    parent = settings_path.parent
-    if (parent / "state").is_dir():
-        return parent
-    if settings_path.resolve() == Path(config.SETTINGS_PATH).resolve():
-        return Path(config.DATA_DIR)
-    return parent
-
-
 def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[str, Any] | None = None) -> int:
     """One-time upgrade migration for retired ``OUROBOROS_PROCESSING_PREFERENCE`` on concrete Project rooms.
 
@@ -489,6 +477,7 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
     from ouroboros.project_admission import could_be_first_registry
     from ouroboros.settings_integrity import read_settings_json_strict
     from ouroboros.startup_migrations import stamp, watermarks
+    from ouroboros.utils import update_json_locked
 
     marks = watermarks(drive_root)
     if marks.get("retired_global_processing_rooms_v1"):
@@ -502,6 +491,11 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
             raw_settings = {}
         except Exception:
             return 0  # unreadable / in-progress write: leave watermark unstamped for the next boot
+        # Re-read watermarks after settings.json so a concurrent save that recorded pending and purged
+        # the retired key is observed before deciding whether the migration has nothing left to copy.
+        marks = watermarks(drive_root)
+        if marks.get("retired_global_processing_rooms_v1"):
+            return 0
     legacy = ""
     if isinstance(raw_settings, Mapping) and PROCESSING_PREFERENCE_KEY in raw_settings:
         try:
@@ -532,15 +526,27 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
                         migrated += 1
                 if migrated:
                     registry._save(drive_root, data)
-    done_marks: dict[str, Any] = {"retired_global_processing_rooms_v1": 1}
-    if marks.get("retired_global_processing_rooms_pending"):
-        done_marks["retired_global_processing_rooms_pending"] = ""
-    stamp(drive_root, **done_marks)
-    return migrated
+        done_marks: dict[str, Any] = {"retired_global_processing_rooms_v1": 1}
+        if marks.get("retired_global_processing_rooms_pending"):
+            done_marks["retired_global_processing_rooms_pending"] = ""
+        stamp(drive_root, **done_marks)
+        return migrated
+    # Atomically stamp completion only if no concurrent settings writer recorded a pending tier meanwhile.
+    target = Path(drive_root) / "state" / "migrations.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    update_json_locked(
+        target,
+        lambda current: (current if current.get("retired_global_processing_rooms_v1")
+                         or current.get("retired_global_processing_rooms_pending")
+                         else {**current, "retired_global_processing_rooms_v1": 1}),
+        strict_existing_dict=True,
+    )
+    return 0
 
 
 def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path, *,
-                               saved: Mapping[str, Any] | None = None) -> None:
+                               saved: Mapping[str, Any] | None = None,
+                               data_dir: Any = None) -> None:
     """Settings-write prologue; the caller already owns the settings file lock. A write leaving each document key
     Main's cognition reads as ``saved`` holds it cannot move it, whatever the environment supplies: no registry read."""
     from ouroboros import config
@@ -548,18 +554,27 @@ def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path,
     from ouroboros.startup_migrations import stamp, watermarks
 
     if isinstance(saved, Mapping) and PROCESSING_PREFERENCE_KEY in saved:
-        migration_root = _migration_data_root(settings_path)
+        migration_root = Path(data_dir) if data_dir is not None else settings_path.parent
         try:
             ensure_project_processing_migrated(migration_root, raw_settings=saved)
         except Exception as exc:
-            # Never abort an unrelated settings write when the project registry is corrupt or locked;
-            # record the pending tier so the next boot finishes migrating recovered rooms.
+            # Never abort an unrelated settings write when the project registry or watermark file is corrupt/locked.
+            # Persist the pending tier in migrations.json when writable; if migrations.json itself is unreadable,
+            # retain the retired key in the outgoing document so the next healthy boot still has the source tier.
+            pending_recorded = False
             try:
                 legacy = normalize_processing_preference(saved.get(PROCESSING_PREFERENCE_KEY))
-                if legacy and not watermarks(migration_root).get("retired_global_processing_rooms_v1"):
-                    stamp(migration_root, retired_global_processing_rooms_pending=legacy)
-            except Exception:
-                pass
+            except ValueError:
+                legacy = ""
+            if legacy:
+                try:
+                    if not watermarks(migration_root).get("retired_global_processing_rooms_v1"):
+                        stamp(migration_root, retired_global_processing_rooms_pending=legacy)
+                    pending_recorded = True
+                except Exception:
+                    pending_recorded = False
+                if not pending_recorded and isinstance(settings, dict):
+                    settings[PROCESSING_PREFERENCE_KEY] = legacy
             log.warning("Deferred retired global processing room migration during settings write: %s", exc)
 
     if saved is not None and all(saved.get(key) == settings.get(key) for key in (

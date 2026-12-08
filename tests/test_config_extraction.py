@@ -174,6 +174,7 @@ _ADDED_OWNERS = {
     "_effective_slot_view": model_slots,
     "migrate_retired_processing_preference": model_slots,
     "apply_retired_processing_for_env_slots": model_slots,
+    "carry_env_slot_processing_migration": model_slots,
     "_legacy_env_processing_preference": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,

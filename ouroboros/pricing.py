@@ -256,9 +256,17 @@ def _row_has_conditional_media(row: Any) -> bool:
 def _model_catalog_has_conditional_media(raw: str) -> bool:
     from ouroboros.llm_pricing import openrouter_endpoint_slug
 
-    catalog, _ = display_tariffs("openrouter")
     slug = openrouter_endpoint_slug(raw) or normalize_model_identity(raw)
-    return _row_has_conditional_media(catalog.get(slug) or catalog.get(normalize_model_identity(raw)))
+    norm = normalize_model_identity(raw)
+    cached = _read_catalog("openrouter", "", allow_live_fetch=False)
+    unpriced_media = getattr(cached, "unpriced_media_models", ())
+    if slug in unpriced_media or norm in unpriced_media:
+        return True
+    catalog, _ = display_tariffs("openrouter")
+    display_unpriced = getattr(catalog, "unpriced_media_models", ())
+    if slug in display_unpriced or norm in display_unpriced:
+        return True
+    return _row_has_conditional_media(catalog.get(slug) or catalog.get(norm))
 
 
 def openrouter_has_conditional_media(model: str) -> bool:

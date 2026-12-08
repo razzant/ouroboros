@@ -219,14 +219,17 @@ def classify_openrouter_tariff(
             else:
                 return "unpriced"  # an unreadable, negative or non-finite charge is no free one
         if is_base and ("prompt" not in figures or "completion" not in figures):
-            return "unpriced"
-        if any(value != 0 for key, value in figures.items() if key not in _OPENROUTER_KNOWN_METERS):
-            return "unpriced"
-        if figures.get("internal_reasoning", 0) not in (0, figures.get("completion")):
+            for key in _OPENROUTER_CONDITIONAL_METERS:
+                if figures.get(key, 0) > 0:
+                    conditional.add(key)
             return "unpriced"
         for key in _OPENROUTER_CONDITIONAL_METERS:
             if figures.get(key, 0) > 0:
                 conditional.add(key)
+        if any(value != 0 for key, value in figures.items() if key not in _OPENROUTER_KNOWN_METERS):
+            return "unpriced"
+        if figures.get("internal_reasoning", 0) not in (0, figures.get("completion")):
+            return "unpriced"
         if not (figures.get("prompt") or figures.get("completion")) and (
                 skipped_cache or any(
                     value > 0 for key, value in figures.items() if key not in ("prompt", "completion", "discount"))):
@@ -235,7 +238,7 @@ def classify_openrouter_tariff(
 
     base_cond = _check_band(pricing, is_base=True)
     if base_cond:
-        return base_cond, ()
+        return base_cond, tuple(sorted(conditional))
     # Validate each standalone override against base AND each cumulative prompt-length threshold band.
     thresholds = sorted({m for tier in overrides if (m := _openrouter_minimum(tier)) is not None})
     bands: list[dict] = [{**pricing, **tier} for tier in overrides]
@@ -249,7 +252,7 @@ def classify_openrouter_tariff(
     for band in bands:
         cond = _check_band(band, is_base=False)
         if cond:
-            return cond, ()
+            return cond, tuple(sorted(conditional))
     return "", tuple(sorted(conditional))
 
 
@@ -306,21 +309,35 @@ def openrouter_catalog_price(model: Any, cache_ttl: str = "") -> Optional[Dict[s
     return price
 
 
+class OpenRouterPriceRows(dict):
+    """Model-level OpenRouter price map carrying unpriced models that still state conditional media meters."""
+
+    def __init__(self, *args: Any, unpriced_media_models: frozenset[str] = frozenset(), **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.unpriced_media_models = unpriced_media_models
+
+
 def openrouter_pricing_rows(models: Any) -> Dict[str, Tuple[Optional[float], ...]]:
     """OpenRouter ``/models`` records as model_id -> per-1M prices (``openrouter_price_row``), under the id and its
     normalized form: one parser for a fetched answer and for the catalogue the install recorded
     (``recorded_openrouter_pricing``)."""
     pricing_dict = {}
+    unpriced_media: set[str] = set()
     for model in models:
+        model_id = str(model.get("id") or "").strip() if isinstance(model, dict) else ""
         row = openrouter_price_row(model)
         if row is None:
+            if model_id and isinstance(model.get("pricing"), dict):
+                _, charges = classify_openrouter_tariff(model["pricing"], allow_unreadable_cache_rates=True)
+                if OPENROUTER_MEDIA_METERS.intersection(charges):
+                    unpriced_media.add(model_id)
+                    unpriced_media.add(normalize_model_identity(model_id))
             continue
-        model_id = str(model.get("id") or "").strip()
         pricing_dict[model_id] = row
         normalized_model_id = normalize_model_identity(model_id)
         if normalized_model_id != model_id:
             pricing_dict[normalized_model_id] = row
-    return pricing_dict
+    return OpenRouterPriceRows(pricing_dict, unpriced_media_models=frozenset(unpriced_media))
 
 
 def recorded_openrouter_pricing() -> Tuple[Dict[str, Tuple[Optional[float], ...]], str]:

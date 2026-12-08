@@ -904,6 +904,38 @@ def test_openrouter_conditional_media_duplicates_model_level_and_post_send_consi
     assert usage_tok["cost"] == pytest.approx(0.005) and usage_tok["cost_estimated"] is True
     assert not usage_tok.get("provider_reported_cost_only")
 
+    # 4. $0/$0 text model with a paid image fee ($0.02/image) is classified ("unpriced", ("image",)),
+    #    preserved in OpenRouterPriceRows.unpriced_media_models and in PartialEndpointCatalog.duplicates,
+    #    so reservation, reply normalization, and display all keep cost unknown while text-only stays priced.
+    from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_pricing_rows
+    from ouroboros.usage_accounting import AttemptRequest, _reservation_cost
+
+    zero_text_media = {"prompt": "0", "completion": "0", "image": "0.02"}
+    assert classify_openrouter_tariff(zero_text_media) == ("unpriced", ("image",))
+    parsed_rows = openrouter_pricing_rows([{"id": "vendor/free-img", "pricing": zero_text_media}])
+    assert parsed_rows == {} and "vendor/free-img" in parsed_rows.unpriced_media_models
+    monkeypatch.setattr("ouroboros.pricing._read_catalog", lambda key, *a, **k: parsed_rows if key == "openrouter" else {"ep1": token_ep})
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: (parsed_rows, ""))
+    monkeypatch.setattr("ouroboros.pricing.get_pricing", lambda provider=None, model=None, allow_live_fetch=True: {"ep1": token_ep})
+    req_zero = AttemptRequest(
+        model="vendor/free-img", provider="openrouter", prompt_tokens_estimate=1000,
+        max_completion_tokens=1000, submitted_processing_mode="default", has_nontext_input=True,
+        provider_routing_pinned=False,
+    )
+    assert _reservation_cost(req_zero) is None
+    assert estimate_cost_optional("vendor/free-img", 1000, 1000, provider="openrouter",
+                                  processing_mode="default", has_nontext_input=True) is None
+    assert estimate_cost_optional("vendor/free-img", 1000, 1000, provider="openrouter",
+                                  processing_mode="default", has_nontext_input=False) == pytest.approx(0.005)
+    partial_zero_media = PartialEndpointCatalog(
+        rows={"ep1": token_ep},
+        duplicates=({"tag": "ep2", "pricing": zero_text_media},),
+    )
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: partial_zero_media)
+    monkeypatch.setattr("ouroboros.pricing._read_catalog", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({}, ""))
+    assert openrouter_has_conditional_media("vendor/free-img") is True
+
 
 def test_classify_openrouter_tariff_cumulative_overrides_and_zero_text_bad_cache():
     """Per-key cumulative length overrides catch inherited distinct internal_reasoning, and $0/$0 with

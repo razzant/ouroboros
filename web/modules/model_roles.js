@@ -593,9 +593,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 || listed?.max_context_window || listed?.context_window) : '';
             const sized = size && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
-            const inheritFacts = sameLaneInherit && !remoteNote(row) && !keyNote(row) && !note
+            const inheritFacts = sameLaneInherit && (local || (!remoteNote(row) && !keyNote(row) && !note))
                 ? [tierNamed(heldTier) ? tierWord(heldTier) : '',
-                   !row.context && effectiveContext && !(local && sized) ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
+                   !row.context && effectiveContext && !(local && sized && windowWords(effectiveContext) === size)
+                       ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
             const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
             const localLine = local && inheritFacts.length ? `Uses the local runtime · ${inheritFacts.join(' · ')}` : 'Uses the local runtime.';
             const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows) ? 'Choose a model or remove this fallback.'
