@@ -319,7 +319,7 @@ def test_a_kept_answer_carries_exactly_the_bytes_its_version_names(tmp_path, mon
     old, new = b"export const word = 'old';\n", b"export const word = 'new';\n"
     before, after = hashlib.sha256(old).hexdigest()[:12], hashlib.sha256(new).hexdigest()[:12]
     (web / "app.js").write_bytes(new)
-    monkeypatch.setattr(server_web.ProgramVersions, "version", lambda self, rel: before)
+    monkeypatch.setattr(server_web.ProgramVersions, "version", lambda self, rel, root: before)
     served = ServedUI(tmp_path / "repo")
     with TestClient(Starlette(routes=[Route("/", served.index_page), *served.mounts()])) as client:
         named = client.get("/").text
