@@ -508,19 +508,6 @@ def baseline_blob_sizes(root: pathlib.Path, base_ref: str, *, errors: List[Dict[
     return sizes
 
 
-def _head_reflog_exists(root: pathlib.Path) -> bool:
-    path_text = _git_stdout(["git", "rev-parse", "--git-path", "logs/HEAD"], root, allow_rc={0}).strip()
-    if not path_text:
-        return False
-    path = pathlib.Path(path_text)
-    if not path.is_absolute():
-        path = root / path
-    try:
-        return work_domain.is_file(path) and (work_domain.lstat(path) if work_domain.is_work(path) else path.stat()).st_size > 0
-    except OSError:
-        return False
-
-
 def _looks_like_git_oid(value: str) -> bool:
     text = str(value or "").strip()
     return 7 <= len(text) <= 64 and all(ch in "0123456789abcdefABCDEF" for ch in text)
