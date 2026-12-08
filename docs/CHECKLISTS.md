@@ -1075,12 +1075,13 @@ content hash and exact retained copy, with text excerpts inline) and the host-at
   invent a permission to stop, nor a ban on showing an intermediate result.
 - Read the exact copies of the produced files that the subject names; a claim about a file must match its content.
   A file you could not read is a gap you name with what it leaves unverified; a gap alone is not a failure.
-- When what was produced is something a person will look at, look at it (the frames the subject carries,
-  at the viewer's size) and say first what a person sees there and whether it does its job; its geometry
-  and its code come after. For each phrase a person reads there first (when the subject carries "Words to
-  the owner: before → after", read that section first), say what they would understand or do differently
-  without it: one that changes neither belongs in details or the record (DESIGN principle 7), and a DESIGN
-  rule the same change adds is no ground for its own words.
+- When what was produced is something a person will look at, inspect the rendered evidence available to you at
+  the viewer's size. Name what you saw and say first whether it does its job for that person. For a material
+  visual check you could not make, say "not seen" and why. Leave that visual check unverified when all you
+  have is source or measurements. Its geometry and its code come after. For each phrase a person reads there
+  first (when the subject carries "Words to the owner: before → after", read that section first), say what
+  they would understand or do differently without it: one that changes neither belongs in details or the
+  record (DESIGN principle 7), and a DESIGN rule the same change adds is no ground for its own words.
 - A finding names the concrete gap, where it is, and what would close it.
 
 ### Severity rules
