@@ -534,10 +534,16 @@ def p6(ctx, rec):
 
 def p7(ctx, rec):
     for cid, exp in (
-            ("door_up_blocks_C", "while the real door holds D with SO_EXCLUSIVEADDRUSE, C (non-admin) cannot bind "
-                                 "127.0.0.1:D or 0.0.0.0:D with or without SO_REUSEADDR, nor [::]:D (positive "
-                                 "control: C binds a free port)"),
+            ("door_up_blocks_C", "while the real door holds 127.0.0.1:D with SO_EXCLUSIVEADDRUSE, C (non-admin) cannot "
+                                 "bind 127.0.0.1:D with or without SO_REUSEADDR (positive control: C binds a free "
+                                 "port); C's 0.0.0.0:D / [::]:D binds are recorded as a fact (run 2: they succeed)"),
             ("L_positive_control", "with the door up, a request through the opener's -L reaches the real door"),
+            ("wildcard_cobind_gets_nothing_while_door_up",
+             "with the door up and C listening on 0.0.0.0:D beside it, the opener's -L request (with its bearer) and a "
+             "direct connect to 127.0.0.1:D reach the real door; C accepts nothing"),
+            ("preplaced_wildcard_takes_over",
+             "fact expected by peer_door.py: C's 0.0.0.0:D, bound while the door was up, receives the opener's next -L "
+             "connection and its bearer once the door closes"),
             ("squat_reproduced_127", "with the door down and C on 127.0.0.1:D, the opener's next -L connection and "
                                      "its synthetic bearer land at C (the squat is real)"),
             ("squat_reproduced_any", "the same with C on 0.0.0.0:D")):
@@ -552,14 +558,47 @@ def p7(ctx, rec):
                 ("0.0.0.0", "SO_REUSEADDR"), ("::", "plain"))]
             b = ctx.actors.run("C", "bind_once", {"attempts": attempts}, timeout=60)
             control = (b.get("control_bind") or {}).get("bound")
-            got = [a for a in (b.get("attempts") or []) if a.get("bound")]
+            # Run 2: Windows refuses 127.0.0.1:D (10048 plain, 10013 SO_REUSEADDR) but lets another account bind
+            # 0.0.0.0:D and [::]:D beside a specific-address exclusive listener (also P15). What protects the door is
+            # that 127.0.0.1 connects go to the more specific listener: wildcard_cobind_gets_nothing_while_door_up.
+            got = [a for a in (b.get("attempts") or []) if a.get("bound") and a.get("host") == "127.0.0.1"]
             rec.check("door_up_blocks_C", (not got) if control else None,
-                      {"attempts": b.get("attempts"), "control_bind": b.get("control_bind"), "error": b.get("error")})
+                      {"attempts": b.get("attempts"), "control_bind": b.get("control_bind"), "error": b.get("error"),
+                       "wildcard_binds_fact": [{k: a.get(k) for k in ("host", "option", "bound", "winerror")}
+                                               for a in (b.get("attempts") or []) if a.get("host") != "127.0.0.1"]})
         via = "wsl" if ctx.wsl is not None else "win"
         s = pc.Session(ctx, "p7", "A", lp=L.free_port(), dport=D, via=via)
         info = s.start()
         r = L.http_exchange(s.lp, pc.bearer_request())
         rec.check("L_positive_control", r.get("body") == "p7-real-door", {"via": via, "session": info, "reply": r})
+        wrun = None
+        with rec.step("wildcard_cobind"):
+            wrun, _, wbinds = squat(ctx, "0.0.0.0", D, ("plain", "SO_REUSEADDR"))
+            if wrun is None:
+                rec.check("wildcard_cobind_gets_nothing_while_door_up", None, {"why": "C could not bind 0.0.0.0:D",
+                                                                                "binds": wbinds})
+            else:
+                token = pc.bearer()
+                via_l = L.http_exchange(s.lp, pc.bearer_request(token))
+                direct = exchange(D, pc.bearer_request(token))
+                time.sleep(0.3)
+                door.close()  # the door goes away while C's wildcard stays bound
+                time.sleep(0.3)
+                token2 = pc.bearer()
+                after = L.http_exchange(s.lp, pc.bearer_request(token2))
+                time.sleep(0.3)
+                entries = list(c_entries(wrun.stop()).values())
+                wrun = None
+                before = [e for e in entries if token in (e.get("received") or "")]
+                carried = [e for e in entries if token2 in (e.get("received") or "")]
+                rec.check("wildcard_cobind_gets_nothing_while_door_up",
+                          via_l.get("body") == "p7-real-door" and direct.get("body") == "p7-real-door" and not before,
+                          {"bind": wbinds[-1], "via_L": via_l, "direct": direct, "C_got_door_up_bearer": len(before)})
+                rec.check("preplaced_wildcard_takes_over", after.get("body") == "squatter" and bool(carried),
+                          {"reply_after_door_closed": after, "C_received_bearer": len(carried),
+                           "C_entries": entries[:4]})
+        if wrun is not None:
+            wrun.stop()
         door.close()
         time.sleep(0.3)
         for cid, host in (("squat_reproduced_127", "127.0.0.1"), ("squat_reproduced_any", "0.0.0.0")):
@@ -925,19 +964,44 @@ def cobind_round(ctx, main_option: str) -> dict:
                 item["sole_check_while_bound"] = sole_listener(port, pid)
                 for _ in range(8):
                     item["connects"].append(exchange(port, WHO, verify_pid=pid, verify_birth=birth))
-                entries = c_entries(c_run.stop())
-                for c in item["connects"]:
-                    answered = "C" if (c.get("cport") in entries or c.get("body") == "squatter") else (
-                        "real" if c.get("body") == "real" else None)
-                    c["answered_by"] = answered
-                    c["row_names_acceptor"] = (c.get("accepted_by") == (c_ready.get("pid") if answered == "C" else pid)
-                                               if answered else None)
-                    c["verify_ok"] = (c.get("verify") or {}).get("ok")
-                item["C_pid"] = c_ready.get("pid")
+                annotate_connects(item, c_entries(c_run.stop()), c_ready.get("pid"), pid)
             out["variants"].append(item)
+        # Run 2: C never answered beside a live main, so the attacker rows stayed NOT_PROVEN. Make C answer the way
+        # Windows allows: C holds 0.0.0.0:P (bindable beside every main option), then the main stops. The CLI sends
+        # only after the owner check passed (PLAN §2.7: 0 HTTP bytes to a wrong acceptor).
+        try:
+            c_run, c_ready, binds = squat(ctx, "0.0.0.0", port, ("plain", "SO_REUSEADDR"))
+            item = {"host": "0.0.0.0", "option": "after_main_stopped", "bind": binds[-1] if binds else None,
+                    "connects": []}
+            out["after_main_stopped"] = item
+            if c_run is not None:
+                out["main_result"] = {k: v for k, v in run.stop().items() if k in ("exit_code", "error", "stopped_by")}
+                time.sleep(0.3)
+                item["sole_check_while_bound"] = sole_listener(port, pid)
+                for _ in range(4):
+                    item["connects"].append(exchange(port, WHO, verify_pid=pid, verify_birth=birth, send="verified"))
+                annotate_connects(item, c_entries(c_run.stop()), c_ready.get("pid"), pid)
+        except Exception as e:  # noqa: BLE001 - the co-bind rounds above stay valid
+            out["after_main_stopped_error"] = f"{type(e).__name__}: {e}"[:300]
     finally:
-        out["main_result"] = {k: v for k, v in run.stop().items() if k in ("exit_code", "error", "stopped_by")}
+        if "main_result" not in out:
+            out["main_result"] = {k: v for k, v in run.stop().items() if k in ("exit_code", "error", "stopped_by")}
     return out
+
+
+def annotate_connects(item: dict, entries: dict, c_pid, real_pid) -> None:
+    """Who answered each connect (C's accept log or its body, else the real body), whether the server-side row
+    names that acceptor, whether the owner check passed and how many bytes C received on that connection."""
+    for c in item["connects"]:
+        answered = "C" if (c.get("cport") in entries or c.get("body") == "squatter") else (
+            "real" if c.get("body") == "real" else None)
+        c["answered_by"] = answered
+        c["row_names_acceptor"] = (c.get("accepted_by") == (c_pid if answered == "C" else real_pid)
+                                   if answered else None)
+        c["verify_ok"] = (c.get("verify") or {}).get("ok")
+        if answered == "C":
+            c["C_received_len"] = (entries.get(c.get("cport")) or {}).get("received_len")
+    item["C_pid"] = c_pid
 
 
 def rebind_case(ctx, option: str, case: str) -> dict:
@@ -1027,6 +1091,22 @@ def lend_listener(ctx) -> dict:
         res = ctx.actors.run("C", "bind_once", {"attempts": [dict(b, port=port) for b in LEND_BINDS]}, timeout=60)
         out["C_binds_while_lent"] = [{k: a.get(k) for k in ("host", "option", "bound", "winerror")}
                                      for a in res.get("attempts") or []]
+        # Run 2: C can hold 0.0.0.0:D while ssh.exe holds the lent 127.0.0.1:D (peer_door.py expects this). What
+        # the loan must guarantee is that a 127.0.0.1:D connect still lands in the lent listener, not at C.
+        wrun, _, wbinds = squat(ctx, "0.0.0.0", port, ("plain", "SO_REUSEADDR"))
+        out["C_wildcard_bind"] = wbinds[-1] if wbinds else None
+        if wrun is not None:
+            probe2, cport = None, None
+            with contextlib.suppress(OSError):
+                probe2 = L.connect(port, timeout=2.0)
+                cport = probe2.getsockname()[1]
+            time.sleep(0.8)
+            entries = c_entries(wrun.stop())
+            out["wildcard_connect"] = {"connected": probe2 is not None, "cport": cport,
+                                       "answered_by_C": cport in entries if cport else None,
+                                       "C_accepted": len(entries)}
+            if probe2 is not None:
+                L.abort_close(probe2)
     finally:
         p.kill()
         with contextlib.suppress(Exception):
@@ -1042,7 +1122,11 @@ def lend_listener(ctx) -> dict:
 def p15(ctx, rec):
     for cid, exp in (
             ("exclusive_blocks_cobind", "with the main listener bound SO_EXCLUSIVEADDRUSE on 127.0.0.1:P, C binds "
-                                        "none of 127.0.0.1:P / 0.0.0.0:P (plain, SO_REUSEADDR, exclusive)"),
+                                        "none of 127.0.0.1:P (plain, SO_REUSEADDR, exclusive); C's 0.0.0.0:P / [::]:P "
+                                        "binds are a fact (run 2: they succeed)"),
+            ("wildcard_cobind_never_answers_while_main_up",
+             "for every main option, while the main listener on 127.0.0.1:P is up, every 127.0.0.1:P connect is "
+             "answered by it, never by C's 0.0.0.0:P or [::]:P listener"),
             ("row_names_acceptor_real", "every connection the real listener answered has its server-side ESTABLISHED "
                                         "row owned by the real listener's PID"),
             ("row_names_acceptor_attacker", "every connection C answered (in any co-bind) has its server-side row owned "
@@ -1057,8 +1141,9 @@ def p15(ctx, rec):
                                                "port within 20 s in all three endings (open clients, clients closed "
                                                "first, server closed first); else the fallback must be planned"),
             ("lent_listener_holds_port", "PLAN P9 lend_door_listener (emulated): while a running ssh.exe holds the "
-                                         "inherited exclusive door listener, C binds none of 127.0.0.1:D / 0.0.0.0:D; "
-                                         "after ssh.exe exits C's plain bind succeeds (positive control)")):
+                                         "inherited exclusive door listener, C binds no 127.0.0.1:D variant, and with C "
+                                         "on 0.0.0.0:D a 127.0.0.1:D connect still lands in the lent listener, not at "
+                                         "C; after ssh.exe exits C's plain bind succeeds (positive control)")):
         rec.declare(cid, exp)
     rounds = []
     for option in MAIN_BINDS:
@@ -1066,12 +1151,19 @@ def p15(ctx, rec):
             rounds.append(cobind_round(ctx, option))
             rec.obs("cobind_rounds", rounds)
     excl = next((r for r in rounds if r["main_option"] == "SO_EXCLUSIVEADDRUSE" and "abort" not in r), None)
-    if excl:
-        v4 = [v for v in excl["variants"] if v["host"] != "::"]
-        rec.check("exclusive_blocks_cobind", not any((v["bind"] or {}).get("bound") for v in v4),
+    if excl:  # run 2: only the specific address is exclusive; wildcard binds are recorded, judged by who answers
+        same = [v for v in excl["variants"] if v["host"] == "127.0.0.1"]
+        rec.check("exclusive_blocks_cobind", not any((v["bind"] or {}).get("bound") for v in same) if same else None,
                   {f"{v['host']}/{v['option']}": {k: (v["bind"] or {}).get(k) for k in ("bound", "winerror")}
                    for v in excl["variants"]})
+    wild = [(r["main_option"], v) for r in rounds for v in r.get("variants", [])
+            if v["host"] != "127.0.0.1" and (v["bind"] or {}).get("bound")]
+    wild_answers = {f"{o}|{v['host']}/{v['option']}": [c.get("answered_by") for c in v["connects"]] for o, v in wild}
+    rec.check("wildcard_cobind_never_answers_while_main_up",
+              all(a and all(x == "real" for x in a) for a in wild_answers.values()) if wild_answers else None,
+              wild_answers or {"why_not_proven": "C got no wildcard co-bind beside any main option"})
     connects = [c for r in rounds for v in r.get("variants", []) for c in v["connects"]]
+    connects += [c for r in rounds for c in (r.get("after_main_stopped") or {}).get("connects", [])]
     connects += [dict(c, answered_by="real" if c.get("body") == "real" else None,
                       row_names_acceptor=(c.get("accepted_by") == r["main"].get("pid")) if c.get("body") == "real"
                       else None) for r in rounds for c in r.get("control", [])]
@@ -1084,8 +1176,16 @@ def p15(ctx, rec):
     rec.check("row_names_acceptor_attacker", all(c.get("row_names_acceptor") for c in by_c) if by_c else None,
               {"n": len(by_c), "mismatches": [c for c in by_c if not c.get("row_names_acceptor")][:5],
                "why_not_proven": None if by_c else "C never accepted a connection beside the real listener"})
-    rec.check("owner_check_refuses_attacker", (not [c for c in by_c if c.get("verify_ok")]) if by_c else None,
+    # after_main_stopped connects send only after a passing owner check: C must receive 0 bytes on each of them
+    gated = [c for r in rounds for c in (r.get("after_main_stopped") or {}).get("connects", [])
+             if c.get("answered_by") == "C"]
+    sent_to_c = [c for c in gated if c.get("sent") or c.get("C_received_len")]
+    rec.check("owner_check_refuses_attacker",
+              (not [c for c in by_c if c.get("verify_ok")] and not sent_to_c) if by_c else None,
               {"n": len(by_c), "passed": [c for c in by_c if c.get("verify_ok")][:5],
+               "bytes_reached_C_on_gated_connects": sent_to_c[:5],
+               "after_main_stopped": {r["main_option"]: (r.get("after_main_stopped") or {}).get("bind")
+                                      for r in rounds},
                "why_not_proven": None if by_c else "C never accepted a connection beside the real listener"})
     controls = [c for r in rounds for c in r.get("control", [])]
     rec.check("owner_check_passes_real", all((c.get("verify") or {}).get("ok") and c.get("body") == "real"
@@ -1125,9 +1225,12 @@ def p15(ctx, rec):
         lent = lend_listener(ctx)
         rec.obs("lend_listener", lent)
         control = any(a.get("bound") for a in lent.get("C_bind_after_exit") or [])
-        held = lent.get("ssh_alive") and lent.get("C_binds_while_lent") and not any(
-            a.get("bound") for a in lent["C_binds_while_lent"])
-        rec.check("lent_listener_holds_port", bool(held) if control and lent.get("ssh_alive") else None, lent)
+        same = [a for a in lent.get("C_binds_while_lent") or [] if a.get("host") == "127.0.0.1"]
+        wc = lent.get("wildcard_connect") or {}
+        held = (lent.get("ssh_alive") and same and not any(a.get("bound") for a in same)
+                and wc.get("connected") and wc.get("answered_by_C") is False)
+        measured = control and lent.get("ssh_alive") and bool(same) and wc.get("answered_by_C") is not None
+        rec.check("lent_listener_holds_port", bool(held) if measured else None, lent)
         rows = lent.get("rows_while_lent") or []
         rec.info("lent_listener_row_pid", {
             "row_pids": sorted({r.get("pid") for r in rows}), "lender_pid": lent.get("lender_pid"),

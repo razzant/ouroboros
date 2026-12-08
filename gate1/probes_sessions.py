@@ -305,8 +305,17 @@ def readers_check(ctx, rec, sessions: dict, door, extra_pids, readers) -> dict:
         j = judged[reader]
         verdict = None if not j["control_seen"] or not mine else all(
             (j["processes"].get(str(p)) or {}).get("creation_filetime") for p in mine)
-        rec.check(f"reader_{reader}_reads_own_session_birth", verdict,
-                  {"pids": mine, "processes": {str(p): j["processes"].get(str(p)) for p in mine}},
+        observed = {"pids": mine, "processes": {str(p): j["processes"].get(str(p)) for p in mine}}
+        if reader == "Am":
+            # Run 2 (RESULTS.md run 2, R2-3): an administrator's SSH session runs with the full token (High IL,
+            # default DACL for Administrators + SYSTEM), so the same account's medium process gets winerror 5.
+            # No planned check needs this direction: the host checks the return port by rows + TLS pin (PLAN §2.4),
+            # and the CLI gate reads the medium main from the elevated session (P3 identity_A_session_vs_own_main).
+            rec.info("reader_Am_reads_own_session_birth", dict(observed, readable=verdict),
+                     "fact: whether A's medium (non-elevated) process can open A's elevated SSH session processes "
+                     "and read their creation time; a planned check must not depend on it")
+            continue
+        rec.check(f"reader_{reader}_reads_own_session_birth", verdict, observed,
                   f"{reader} opens its own account's session processes and reads their creation time (the product's "
                   "birth check from a non-elevated process)")
     rec.info("visibility_matrix", {r: j["processes"] for r, j in judged.items()},
@@ -318,7 +327,7 @@ def p2(ctx, rec):
     for cid in ("A1_R_listener_process", "A1_L_connector_process", "B1_R_listener_process", "B1_L_connector_process",
                 "A1_listener_equals_acceptor", "B1_listener_equals_acceptor", "sessions_distinct",
                 "reader_Am_sees_rows", "reader_B_sees_rows", "reader_C_sees_rows", "reader_elevated_sees_rows",
-                "reader_Am_reads_own_session_birth", "reader_B_reads_own_session_birth", "reconnect_new_generation"):
+                "reader_B_reads_own_session_birth", "reconnect_new_generation"):
         rec.declare(cid, "see the check's own expectation once observed")
     via = "wsl" if ctx.wsl is not None else "win"
     rec.obs("opener", {"via": via, "note": "WSL1 Linux ssh when available, else Windows ssh.exe run as A"})
@@ -424,6 +433,13 @@ def install_latest(ctx, rec) -> dict:
         if p.exists():
             p.unlink()
     out["hostkey"] = L.brief(L.run([d / "ssh-keygen.exe", "-q", "-t", "ed25519", "-N", "", "-f", key], timeout=60), 300)
+    # Run 2: the service (LocalSystem) refused the key: "Permissions for 'C:/gate1/latest-cfg/host_ed25519' are too
+    # open ... no hostkeys available" (sshd -E log), while the foreground sshd -d as runneradmin loaded it. ssh-keygen
+    # gives the creating user an explicit ACE; for sshd running as SYSTEM that user is "others". Reset the key to the
+    # directory's inherited SYSTEM + Administrators ACL and make Administrators the owner, as the in-box keys are.
+    out["hostkey_acl"] = L.brief(L.run(["icacls.exe", str(key), "/reset"], timeout=60), 300)
+    out["hostkey_owner"] = L.brief(L.run(["icacls.exe", str(key), "/setowner", "*S-1-5-32-544"], timeout=60), 300)
+    out["hostkey_acl_after"] = L.clip(L.run(["icacls.exe", str(key)], timeout=60)["stdout"], 600)
     cfg = LATEST_CFG / "sshd_config"
     cfg.write_text("\r\n".join([
         f"Port {LATEST_PORT}", "ListenAddress 127.0.0.1", f"HostKey {key.as_posix()}",
@@ -1225,11 +1241,25 @@ def p12(ctx, rec):
                   "CheckTokenMembership": (views.get(k) or {}).get("CheckTokenMembership_Administrators"),
                   "plan_mapping": plan_admin_class(views.get(k) or {}), "expected": want}
               for k, want in expected.items()}
+    # Run 2 (RESULTS.md run 2, R2-4): A medium is a restricted token made by the harness, not a UAC split token, so
+    # its TokenElevationType is 1 (default), never 3 (limited); the plan's mapping then says standard_user. Only a
+    # real split token can show uac_admin: judge A medium against the plan only when it is one, else record it.
+    stand_in = mapped["A_medium_filtered"]
+    if stand_in["elevation_type"] not in ("limited", 3):
+        mapped.pop("A_medium_filtered")
+        rec.info("stand_in_mapping", dict(stand_in, administrators_group=(views.get("A_medium_filtered") or {}).get(
+            "administrators_group")), "fact: the harness's filtered stand-in is TokenElevationType default with "
+                                      "Administrators deny-only; the plan's mapping cannot call it uac_admin")
+        rec.check("uac_admin_from_split_token", None,
+                  {"why": "no UAC split token on this runner (runneradmin is RID 500, LocalAccountTokenFilterPolicy=1); "
+                          "needs a non-RID-500 administrator on an interactive desktop logon (Suite C)",
+                   "uac_policy": uac_policy()},
+                  "PLAN §4 P12: an administrator's non-elevated desktop token (TokenElevationType 3) maps to uac_admin")
     seen = [m for m in mapped.values() if m["plan_mapping"] != "unknown"]
     rec.check("plan_elevation_mapping", (all(m["plan_mapping"] == m["expected"] for m in mapped.values())
                                          if len(seen) == len(mapped) else None), mapped,
               "PLAN §4 P12: elevated_admin / uac_admin / standard_user come out of TokenElevationType + "
-              "CheckTokenMembership as planned in every context (A medium stands for the UAC-filtered token)")
+              "CheckTokenMembership as planned in every context this runner can produce")
     readiness = {acct: ctx.actors.run(acct, "run_cmds", {"cmds": READINESS_CMDS}, timeout=180) for acct in ("Am", "B")}
     readable = {acct: {r.get("name"): readiness_verdict(r) for r in (res.get("results") or [])}
                 for acct, res in readiness.items()}
