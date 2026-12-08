@@ -957,8 +957,8 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
     True when the task itself is queued/running, when it still has live
     descendants in the queue, when THIS process still runs its paid post-task
     synthesis (the direct-chat turn's in-flight key), when its live review
-    operation still owns paid work, when custody holds an open run or an accepted
-    lookup-only start of this subtree, or when it
+    operation still owns paid work, when custody holds an open bound run of
+    this subtree (an unbound start is none), or when it
     holds an ACTIVE durable cancel intent (or the legacy ``cancel_requested``
     status latch of pre-redesign files) — the intent's settle still has honest
     work to do. Everything else is inactive and must keep today's 404 contract.

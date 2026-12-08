@@ -670,8 +670,8 @@ def _audit_delegated_runs_on_kill(
                     "the teardown audit itself failed; whether this task holds live "
                     "delegated runs is UNKNOWN until periodic reconciliation settles them"
                     if audit_failed else
-                    "cancellation custody could not settle these delegated runs "
-                    "(engine unreachable); they may keep mutating until the orphan sweep"
+                    "cancellation custody left these open: a run may keep working until the custody sweep settles it; an "
+                    "`invocation:` item is a start no run answered (outcome unknown), a `patch:` item a patch awaiting its decision"
                 ),
             },
         )
