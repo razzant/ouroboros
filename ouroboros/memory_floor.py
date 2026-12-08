@@ -314,12 +314,6 @@ def crowded_by_memory(fact: Optional[Mapping[str, Any]]) -> bool:
             and isinstance(fact.get("window"), int) and fact["zero_need"] <= fact["window"])
 
 
-def holds_room(snapshot: Optional[mv.MemoryViewSnapshot], level: mv.FloorLevel, lowered_from: Optional[str],
-               max_room: Optional[Mapping[str, Any]]) -> bool:
-    """Whether a floor note names what holds the room: an emergency form owing my telling, or memory lowered the mode."""
-    return bool(snapshot) and (telling_emergency(snapshot, level) or bool(lowered_from) and crowded_by_memory(max_room))
-
-
 REQUIRED_BOOK_WHOLE = " (this task's directly required handbook stays whole)"
 # An owner's Max that cannot hold the Body Map, my shortest tellings and the work's room runs in Low, temporarily, for
 # the window, and is named Low wherever its mode is shown, while my human's choice stays Max (owner 21.11.2026; the
@@ -876,7 +870,7 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
     forms = form_counts(snapshot, level) if snapshot else {}
-    holding = holds_room(snapshot, level, lowered_from, max_room)
+    holding = snapshot and (telling_emergency(snapshot, level) or lowered_from and crowded_by_memory(max_room))
     path = memory_read_path(names) if mode == "nano" else ""
     if not asked and not lowered_from and not holding:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""

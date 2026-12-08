@@ -1826,11 +1826,10 @@ def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_retu
         fresh = _plan(world, window, mode=preferred,
                       core=replace(tight.core, memory_view_json=memory_view.snapshot_json(arms[name])))
         facts = fresh.projection(fresh.initial_mode).memory_facts
-        arm = pairwise["arms"][name]  # what holds the room is the start's own fact, where its floor note names it
-        assert {key: value for key, value in arm.items() if key != "holding"} == {
+        assert pairwise["arms"][name] == {  # its reduced forms and what holds the room: the start's own facts
             "mode": fresh.initial_mode, "max_room": facts.get("max_room"), "forms": facts["floor"]["forms"],
+            "holding": facts["floor"]["holding"]["tokens"],
             "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())]}, name
-        assert arm["holding"] in ({}, facts["floor"]["holding"]["tokens"]), name
     assert pairwise["arms"]["now"]["mode"] == preferred and not pairwise["arms"]["now"]["host"]
 
 

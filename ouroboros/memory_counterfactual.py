@@ -12,9 +12,8 @@ from typing import Any, Dict, List, Mapping, Tuple
 
 from ouroboros import memory_view as mv
 from ouroboros.context_input_selection import SENT_POINTER_KEY, start_view
-from ouroboros.memory_form_facts import FORM_BINS, form_fact, forms_text
-from ouroboros.memory_floor import (MODES, TEMPORARY_LOW, holds_room, kept_level, lowered_cause, measure_text,
-                                    start_cause)
+from ouroboros.memory_form_facts import FORM_BINS, HOLDING, form_fact, forms_text, whole_text
+from ouroboros.memory_floor import MODES, TEMPORARY_LOW, lowered_cause, measure_text, start_cause
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +43,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     as production's (``context_input_selection.rescued_start``) to the deliveries this start captured, in its order
     (``rescued_inputs``); an arm on one says ``"input": "rescued"``. ``{"measured": False, "missing": [...]}`` names
     inputs this plan lacks; each arm is ``{"mode", "max_room", "forms", "holding", "host"}`` (``forms``, ``holding``: its
-    floor fact's ``form_counts``, and ``holding_room`` tokens by kind where its floor note names them; plus
+    floor fact's ``form_counts`` and ``holding_room`` tokens by kind, whether or not its floor note shows them; plus
     ``"local_admission_deferred": True`` where a local route deferred required-handbook admission to its exact count),
     ``{"refused": reason}`` when no
     start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included; an ordinary
@@ -118,11 +117,9 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
             continue
         facts = contents[mode][1]
         deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens())
-        floor = facts.get("floor") or {}  # the reduced forms and, where its note names them, what holds the room
-        held = holds_room(snapshot, kept_level(snapshot, facts), (floor.get("mode_switch") or {}).get("from"),
-                          facts.get("max_room"))
+        floor = facts.get("floor") or {}  # the reduced forms and what holds the room, as the start's own fact
         arms[name] = {"mode": mode, "max_room": facts.get("max_room"), "forms": floor.get("forms") or {},
-                      "holding": dict((floor.get("holding") or {}).get("tokens") or {}) if held else {}, "host": [
+                      "holding": dict((floor.get("holding") or {}).get("tokens") or {}), "host": [
                           (row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())],
                       **({"input": "rescued"} if rescued else {}),
             **({"local_admission_deferred": True} if deferred else {})}
@@ -154,10 +151,11 @@ def rescued_inputs(plan: Any) -> Tuple[List[str], bool]:
 
 
 def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
-    """``counterfactual_starts`` as the reader's lines: the frame; where two arms are measured, every reduced form and
-    holding kind whose value differs between them, in the floor note's words (``forms_text``), or that they are the
-    same; then each arm's start mode and Max room in the host's measured parts (``measure_text``), its reduced forms and
-    predicted host steps; a missing input is named. Measures only: no cause, advice or verdict."""
+    """``counterfactual_starts`` as the reader's lines: the frame; where two arms are measured, every reduced form, then
+    every holding kind (absent: 0 tokens), whose value differs between them, in the floor note's words (``forms_text``,
+    ``HOLDING``), or that they are the same; then each arm's start mode and Max room in the host's measured parts
+    (``measure_text``), its reduced forms and predicted host steps; a missing input is named. Measures only: no cause,
+    advice or verdict."""
     head = "## The next start in this task's captured frame (a pairwise fit; nothing written)"
     if not fit.get("measured"):
         return ["", head, "not measured: this task's plan does not hold " + "; ".join(fit.get("missing") or ()) + "."]
@@ -175,10 +173,13 @@ def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
            "fact: my chronicle may have changed since)."))]
     measured = [(name, arm) for name, arm in fit["arms"].items() if "mode" in arm]
     if len(measured) == len(fit["arms"]) == 2:  # an arm refused or unmeasured is said below, never compared
-        before, after = (_measures(arm) for _name, arm in measured)
+        before, after = (_forms(arm) for _name, arm in measured)
         names = " -> ".join(name for name, _arm in measured)
         differ = [f"- {bin_}, {label}: {before.get(key, 'none')} -> {after.get(key, 'none')}"
                   for key in dict.fromkeys([*before, *after]) if before.get(key) != after.get(key) for bin_, label in [key]]
+        was, now = (arm["holding"] for _name, arm in measured)  # a kind an arm lacks holds nothing there
+        differ += [f"- {HOLDING}, {kind}: {was.get(kind, 0):,} -> {now.get(kind, 0):,}{whole_text(kind)}"
+                   for kind in dict.fromkeys([*was, *now]) if was.get(kind, 0) != now.get(kind, 0)]
         lines += [f"reduced forms and what holds the room where they differ, {names}, as my floor note counts them:",
                   *differ] if differ else [f"the reduced forms and what holds the room are the same in both arms ({names})."]
     for name, arm in fit["arms"].items():
@@ -203,8 +204,7 @@ def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
     return lines
 
 
-def _measures(arm: Mapping[str, Any]) -> Dict[Tuple[str, str], str]:
-    """An arm's reduced forms (lines and sources) and holding kinds (tokens), keyed by the floor note's bin and label."""
-    forms = {(FORM_BINS[kind], label): form_fact(fact)
-             for kind, labels in arm["forms"].items() for label, fact in labels.items()}
-    return {**forms, **{("Holding the room (tokens)", kind): f"{tokens:,}" for kind, tokens in arm["holding"].items()}}
+def _forms(arm: Mapping[str, Any]) -> Dict[Tuple[str, str], str]:
+    """An arm's reduced forms (lines and sources), keyed by the floor note's bin and label."""
+    return {(FORM_BINS[kind], label): form_fact(fact)
+            for kind, labels in arm["forms"].items() for label, fact in labels.items()}

@@ -518,10 +518,11 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
 
 
 def test_the_next_start_read_compares_the_arms_reduced_forms_in_the_floor_notes_words(tmp_path, monkeypatch):
-    """Before the per-arm lines, the read names every reduced form and holding kind whose value differs between the two
-    arms, as the start's own floor note counts them (``form_counts``, ``holding_room`` where the note names it), or
-    that they are the same; an arm refused or unmeasured is said as before and nothing is compared. The raw step codes
-    are gone, and the comparison is taken from the two fits the read already makes, never another."""
+    """Before the per-arm lines, the read names every reduced form, then every holding kind, whose value differs between
+    the two arms, as the start's own fit counts them (``form_counts``; ``holding_room`` whether or not its note shows
+    it, a kind an arm lacks holding 0 there), or that they are the same; an arm refused or unmeasured is said as before
+    and nothing is compared. The raw step codes are gone, and the comparison is taken from the two fits the read
+    already makes, never another."""
     from ouroboros.memory_form_facts import forms_text
 
     crowded = scale.build(tmp_path, monkeypatch, window=200_000)  # the story stands as one count line
@@ -545,13 +546,25 @@ def test_the_next_start_read_compares_the_arms_reduced_forms_in_the_floor_notes_
     assert f"; reduced forms — {forms_text(fit['arms']['now']['forms'], ('host', 'emergency'))}" in text
     assert 'floor steps' not in text and 'F5a' not in text and 'same in both arms' not in text
     assert not any(word in text for word in ('moved', 'stand as', 'stands as', 'may rise', 'because'))
-    # A roomy frame where nothing steps down: the same line, no reduced form and no gain claimed.
+    rows = [line for line in text.splitlines() if line.startswith('- ') and ': starts ' not in line]
+    held = [n for n, line in enumerate(rows) if line.startswith('- Holding the room (tokens), ')]
+    assert held and held == list(range(len(rows) - len(held), len(rows)))  # reduced forms first, then holding kinds
+    # A roomy frame where nothing steps down but sizes change: the real holding rows, never the "same" line.
     roomy = scale.build(tmp_path, monkeypatch, window=1_000_000)
     whole = mv.snapshot_from_json(roomy.core.memory_view_json)
-    text = '\n'.join(mc.counterfactual_lines(mc.counterfactual_starts(
-        roomy, {'now': whole, 'with this selection': dataclasses.replace(whole, story=whole.story[:-1])})))
+    fewer = dataclasses.replace(whole, story=whole.story[:-1])
+    fit = mc.counterfactual_starts(roomy, {'now': whole, 'with this selection': fewer})
+    was, now = (fit['arms'][name]['holding'] for name in ('now', 'with this selection'))
+    changed = [kind for kind in {**was, **now} if was.get(kind, 0) != now.get(kind, 0)]
+    text = '\n'.join(mc.counterfactual_lines(fit))
+    assert changed and all(f"- Holding the room (tokens), {kind}: {was.get(kind, 0):,} -> {now.get(kind, 0):,}"
+                           in text for kind in changed)
+    assert 'same in both arms' not in text and ' -> 1 lines' not in text and text.count('; no reduced forms') == 2
+    # Two equal arms: the one "same" line, no row.
+    text = '\n'.join(mc.counterfactual_lines(mc.counterfactual_starts(roomy, {'now': whole,
+                                                                         'with this selection': whole})))
     assert ('the reduced forms and what holds the room are the same in both arms (now -> with this selection).'
-            in text and ' -> 1 lines' not in text and text.count('; no reduced forms') == 2)
+            in text and 'Holding the room' not in text)
     # An arm whose memory was not captured is said as before; nothing is compared with it.
     lost = dataclasses.replace(told, story=[], legacy_blocks=[], store_status={'state': 'journal_unreadable'})
     text = '\n'.join(mc.counterfactual_lines(mc.counterfactual_starts(crowded, {'now': captured, 'with this selection': lost})))

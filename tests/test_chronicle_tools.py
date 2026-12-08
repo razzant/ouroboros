@@ -1446,20 +1446,41 @@ def test_a_parts_receipt_states_its_members_lead_sentences_and_how_many_carry_no
     marked = write(ctx, kind="part", text="Two matters.", member_ids=pages[4:], expected_sequence=store.room_head("1"))
     assert marked["effect"].split("\n")[1].endswith(f"; their lead sentences alone: {2 * lead:,} tokens; 0 of 2 carry no lead mark")
     assert not any(word in mixed["effect"] + marked["effect"] for word in ("stood as", "stands as"))
+    # A corrected member's lead is its own opening, never the signed correction beside it (as the view draws it).
+    row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(9), "text": "Gauge.", "client_message_id": "c9"}])[0]
+    with calls.invocation_scope({"chronicle_lead_rule": 1}):
+        opening = write(ctx, kind="page", text="Recalibrated the gauge", covers={"from": addr(row), "to": addr(row)})
+    assert write(ctx, kind="correction", target_id=opening["node_id"], text="The reference weight was verified later.")["ok"]
+    fixed = write(ctx, kind="part", text="The gauge.", member_ids=[opening["node_id"]], expected_sequence=store.room_head("1"))
+    assert fixed["effect"].split("\n")[1].endswith(f"their lead sentences alone: "
+                                                   f"{floor.view_tokens('Recalibrated the gauge'):,} tokens; 0 of 1 carry no lead mark")
 
 
 def test_a_member_whose_lookup_fails_prints_size_not_read_never_zero(tmp_path, monkeypatch):
+    from ouroboros import memory_floor as floor, tool_call_log as calls
+    from ouroboros.memory_fold_receipt import part_lines
+
     rows = _room_rows(tmp_path)
     ctx = ctx_for(tmp_path)
-    pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
-             for r in rows]
+    with calls.invocation_scope({"chronicle_lead_rule": 1}):  # marked: each has a lead sentence a lost read would hide
+        pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+                 for r in rows]
     real = ChronicleStore.get
     monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident == pages[0] else real(self, ident))
     effect = write(ctx, kind="account", text="About both.", sources=pages)["effect"]
     assert effect.split("\n")[1] == "the account's own words: 4 tokens; its 2 sources' own words: 5 tokens, 1 size not read"
+    # A part's lead clause covers the members read and names the one not read; when none is read, no count at all.
+    store = ChronicleStore(tmp_path)
+    part = write(ctx, kind="part", text="Both.", member_ids=pages, expected_sequence=store.room_head("1"))
+    lead = floor.view_tokens("Source words here.")
+    assert part["effect"].split("\n")[1].endswith(f"its 2 members' own words: 5 tokens, 1 size not read; their lead "
+                                                  f"sentences alone: {lead:,} tokens, 1 size not read; 0 of 1 read "
+                                                  "carry no lead mark")
     monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident in pages else real(self, ident))
     effect = write(ctx, kind="account", text="Again.", sources=pages)["effect"]
     assert effect.split("\n")[1].endswith("its 2 sources' own words: size not read")
+    assert part_lines(store, store.get(part["node_id"]))[1].endswith(
+        "its 2 members' own words: size not read; their lead sentences alone: size not read")
 
 
 def test_a_row_read_whole_that_has_no_words_is_zero_tokens_and_only_a_bodiless_row_is_unread():

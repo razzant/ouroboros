@@ -858,14 +858,21 @@ def physical_floor(snapshot, level, mode):
     return False
 
 
+HOLDING = "Holding the room (tokens)"  # the floor note's heading for ``holding_room``'s kinds
+
+
+def whole_text(kind):
+    """Remote untold words are priced whole, what folding them would have to tell, though most stand by count."""
+    return " at whole-text size" if kind == "untold in other conversations" else ""
+
+
 def holding_lines(held, *, short=False):
     """Host facts only: kinds, their source counts and the largest addressable units. A full receipt merges kinds at a
     reader and names up to three largest distinct readers, rooms and ranges holding counted rows; ``short`` (Nano and
     retained ``physical_floor`` stages) shows only the totals by kind."""
     kinds = []
     for kind, tokens in held["tokens"].items():
-        # Remote untold words are priced whole, what folding them would have to tell, though most stand by count.
-        whole = " at whole-text size" if kind == "untold in other conversations" else ""
+        whole = whole_text(kind)
         if short:
             kinds.append(f"{kind} {tokens:,}{whole}")
             continue
@@ -880,6 +887,6 @@ def holding_lines(held, *, short=False):
         if kind == "owner words in other rooms":
             detail.append("whole until I close their conversation with a page")
         kinds.append(f"{kind} {tokens:,}{whole}" + (" (" + "; ".join(detail) + ")" if detail else ""))
-    line = "Holding the room (tokens): " + ", ".join(kinds) + "."
+    line = HOLDING + ": " + ", ".join(kinds) + "."
     return [line] if short else [line, *(
         f"{tokens:,} tokens, {description}" for tokens, description in held["largest"])]

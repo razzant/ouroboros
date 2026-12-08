@@ -506,6 +506,13 @@ def test_parts_fold_adjacent_records_of_one_level_once(tmp_path):
                                  expected_sequence=store.room_head("w")).detail
     assert refused.endswith(f"records of that kind between them: 28, from {wide[1]} to {wide[-2]}")
     assert not any(ident in refused for ident in wide[2:-2]) and wide[0] not in refused
+    # Members named out of order, and two gaps: the count is of the records that are not members, the ends the first
+    # and last of those (a member between them is no gap).
+    def refusal(*members):
+        return store.publish_part(room_id="w", text="gaps", member_ids=[wide[n] for n in members], author=MIND,
+                                  expected_sequence=store.room_head("w")).detail
+    assert refusal(3, 1).endswith(f"records of that kind between them: 1, from {wide[2]} to {wide[2]}")
+    assert refusal(5, 0, 2).endswith(f"records of that kind between them: 3, from {wide[1]} to {wide[4]}")
     of_parts = store.publish_part(room_id="r", text="story so far", member_ids=[part.record["id"], second.record["id"]],
                                   author=MIND, expected_sequence=store.room_head("r"))
     assert of_parts.ok
