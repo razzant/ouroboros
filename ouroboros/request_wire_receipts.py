@@ -858,6 +858,10 @@ def rebind_processing_candidate(
     source[field_name] = standard_value
     physical = candidate.physical_payload()
     physical[field_name] = standard_value
+    if provider == "openrouter" and field_name == "service_tier":
+        from ouroboros.openrouter_attribution import seal_openrouter_session_id
+        seal_openrouter_session_id(target, source)
+        seal_openrouter_session_id(target, physical)
     bound = _reseal_same_route(candidate, target=target, previous_source=source_payload,
                               source=source, physical=physical)
     headers = processing_contract_headers(dict(target), physical)

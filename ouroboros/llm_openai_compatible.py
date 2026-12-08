@@ -39,7 +39,12 @@ from ouroboros.llm_capability_policy import (
     normalize_reasoning_effort,
 )
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
-from ouroboros.openrouter_attribution import apply_chat_compression_policy, disable_context_compression, is_public_openrouter_api
+from ouroboros.openrouter_attribution import (
+    apply_chat_compression_policy,
+    disable_context_compression,
+    is_public_openrouter_api,
+    seal_openrouter_session_id,
+)
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
@@ -507,7 +512,10 @@ class _OpenAICompatibleLaneMixin:
         if cache_identity:
             # The OpenAI SDK forwards extra_body members as top-level
             # OpenRouter request fields; session_id provides sticky routing.
+            target["openrouter_session_base"] = cache_identity
             extra_body["session_id"] = cache_identity
+        else:
+            target.pop("openrouter_session_base", None)
 
         server_web_tool = self._openrouter_main_web_search_tool() if (tools and allow_server_web_search) else None
         kwargs: Dict[str, Any] = {
@@ -573,6 +581,7 @@ class _OpenAICompatibleLaneMixin:
             extra_body["provider"] = routing
         apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
+        seal_openrouter_session_id(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")
                 and (layout := self._cache_declared_system_context(messages, kwargs))):
             target["wire_layout"] = layout

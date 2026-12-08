@@ -188,17 +188,11 @@ def current_wire_schema_reader() -> Optional[SchemaReader]:
 
 
 def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
-    return {
-        key: copy.deepcopy(target.get(key))
-        for key in (
-            "provider", "resolved_model", "usage_model", "base_url", "contract_headers",
-            "processing_preference",
-            "processing_native_origin",
-            "requested_reasoning_effort",
-            "temperature_hint",
-        )
-        if target.get(key) is not None
-    }
+    keys = (
+        "provider", "resolved_model", "usage_model", "base_url", "contract_headers", "processing_preference",
+        "processing_native_origin", "requested_reasoning_effort", "temperature_hint", "openrouter_session_base",
+    )
+    return {key: copy.deepcopy(target.get(key)) for key in keys if target.get(key) is not None}
 
 
 def resolve_temperature_hint(target: Dict[str, Any], temperature: Any, hint: Any) -> Any:
@@ -1412,6 +1406,9 @@ def _processing_retry(payload: Mapping[str, Any], error: Any,
         return None
     if registered is None:
         current[field] = standard
+        if provider == "openrouter" and field == "service_tier":
+            from ouroboros.openrouter_attribution import seal_openrouter_session_id
+            seal_openrouter_session_id(route, current)
         return current
     try:
         candidate, source, send_target = rebind_processing_candidate(

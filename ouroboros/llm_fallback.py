@@ -380,16 +380,25 @@ class _RecoveryLadderMixin:
         return retry_kwargs
 
     @staticmethod
-    def _rotate_openrouter_session_affinity(payload: Dict[str, Any]) -> None:
+    def _rotate_openrouter_session_affinity(
+        payload: Dict[str, Any], target: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """A deliberate endpoint reroute must not reuse its sticky session key."""
         extra_body = payload.get("extra_body")
         if not isinstance(extra_body, dict) or not extra_body.get("session_id"):
             return
-        previous = str(extra_body["session_id"])
+        previous = str((target.get("openrouter_session_base") if isinstance(target, dict) else None)
+                       or extra_body["session_id"])
         digest = hashlib.sha256(
             f"{previous}\0reroute\0{time.time_ns()}".encode("utf-8")
         ).hexdigest()[:32]
-        extra_body["session_id"] = f"ouroboros-session-{digest}"
+        rotated = f"ouroboros-session-{digest}"
+        if isinstance(target, dict) and target.get("openrouter_session_base"):
+            from ouroboros.openrouter_attribution import seal_openrouter_session_id
+            target["openrouter_session_base"] = rotated
+            seal_openrouter_session_id(target, payload)
+        else:
+            extra_body["session_id"] = rotated
 
     def _reroute_same_model_kwargs(
         self,
@@ -428,7 +437,7 @@ class _RecoveryLadderMixin:
         )
         if preserve_reasoning:
             retry_kwargs = copy.deepcopy(kwargs)
-            self._rotate_openrouter_session_affinity(retry_kwargs)
+            self._rotate_openrouter_session_affinity(retry_kwargs, target)
             return retry_kwargs
         retry_kwargs = copy.deepcopy(kwargs)
         retry_kwargs["messages"] = self._strip_openrouter_roundtrip_metadata(messages)
@@ -450,7 +459,7 @@ class _RecoveryLadderMixin:
                     extra_body.pop("provider", None)
                 if not extra_body:
                     retry_kwargs.pop("extra_body", None)
-        self._rotate_openrouter_session_affinity(retry_kwargs)
+        self._rotate_openrouter_session_affinity(retry_kwargs, target)
         return retry_kwargs
 
     _provider_body_error = staticmethod(provider_body_error)

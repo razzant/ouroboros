@@ -580,6 +580,65 @@ def test_explicit_cache_affinity_still_wins_and_a_reroute_still_rotates(monkeypa
     assert pinned["extra_body"]["session_id"] == explicit, "rotation works on the copy it was given"
 
 
+def test_openrouter_session_id_folds_tier_connection_and_soft_ranking(monkeypatch):
+    """OpenRouter sticky session_id isolates serving tiers, named connections, and soft ranking,
+    while staying byte-identical when built-in, untiered, and unranked, and ignoring hard filters."""
+    from ouroboros.openrouter_attribution import openrouter_session_key
+
+    client = LLMClient(api_key="unused")
+    msgs = _declared()
+
+    def build_or(model, *, pref="", routing=None, cache_affinity=""):
+        t = _target(monkeypatch, client, "google/gemini-4-neon", _OPENROUTER)
+        t["usage_model"] = model
+        if pref:
+            t["processing_preference"] = pref
+        if routing is not None:
+            t["provider_routing"] = routing
+        return t, _build(client, t, msgs, cache_affinity=cache_affinity)
+
+    # Zero churn on built-in OpenRouter with omitted tier and no soft ranking.
+    t_none, k_none = build_or("google/gemini-4-neon")
+    base = t_none["openrouter_session_base"]
+    assert k_none["extra_body"]["session_id"] == base
+
+    # Distinct tiers produce distinct keys; returning to default recovers the exact default key.
+    _, k_std = build_or("google/gemini-4-neon", pref="standard")
+    _, k_flex = build_or("google/gemini-4-neon", pref="economy")
+    _, k_fast = build_or("google/gemini-4-neon", pref="fast")
+    _, k_std2 = build_or("google/gemini-4-neon", pref="standard")
+    assert len({k_none["extra_body"]["session_id"], k_std["extra_body"]["session_id"],
+                k_flex["extra_body"]["session_id"], k_fast["extra_body"]["session_id"]}) == 4
+    assert k_std2["extra_body"]["session_id"] == k_std["extra_body"]["session_id"]
+
+    # Named OpenRouter connections partition session keys even for the same underlying model slug.
+    _, k_conn_a = build_or("openrouter@personal-neon::google/gemini-4-neon")
+    _, k_conn_b = build_or("openrouter@other-neon::google/gemini-4-neon")
+    assert len({base, k_conn_a["extra_body"]["session_id"], k_conn_b["extra_body"]["session_id"]}) == 3
+
+    # Soft ranking (sort / preferred_*) folds when order is absent; hard filters and mechanical flags do not.
+    _, k_sort = build_or("google/gemini-4-neon", routing={"sort": "price"})
+    _, k_lat = build_or("google/gemini-4-neon", routing={"preferred_max_latency": 5})
+    _, k_order = build_or("google/gemini-4-neon", routing={"order": ["Google"], "sort": "price"})
+    _, k_hard = build_or("google/gemini-4-neon", routing={"only": ["Google"], "ignore": ["Other"],
+                                                          "allow_fallbacks": False, "require_parameters": True})
+    assert k_sort["extra_body"]["session_id"] != base
+    assert k_lat["extra_body"]["session_id"] not in {base, k_sort["extra_body"]["session_id"]}
+    assert k_order["extra_body"]["session_id"] == base
+    assert k_hard["extra_body"]["session_id"] == base
+
+    # Explicit cache_affinity folds tier too; direct OpenAI prompt_cache_key stays untouched by tier.
+    _, k_aff_none = build_or("google/gemini-4-neon", cache_affinity="plan_review:t1")
+    _, k_aff_flex = build_or("google/gemini-4-neon", pref="economy", cache_affinity="plan_review:t1")
+    assert k_aff_flex["extra_body"]["session_id"] == openrouter_session_key(
+        k_aff_none["extra_body"]["session_id"], service_tier="flex",
+    )
+    direct = {"provider": "openai", "resolved_model": "gpt-5.6-sol", "usage_model": "openai/gpt-5.6-sol"}
+    d_none = client._build_remote_kwargs(dict(direct), msgs, "low", 128, "auto", None, None, skip_capability_fetch=True)
+    d_flex = client._build_remote_kwargs({**direct, "processing_preference": "economy"}, msgs, "low", 128, "auto", None, None, skip_capability_fetch=True)
+    assert d_flex["prompt_cache_key"] == d_none["prompt_cache_key"]
+
+
 def test_direct_openai_keys_a_prompt_without_a_leading_system_by_its_declared_affinity():
     """Direct OpenAI keys the cache by the leading system prefix; a prompt without one
     falls back to the caller-declared affinity (``_explicit_cache_affinity_identity``)
