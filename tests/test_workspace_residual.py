@@ -74,7 +74,8 @@ def test_adopt_first_recovers_unadopted_child_drive_and_respects_budget(tmp_path
     assert (load_task_result(canonical, tid) or {}).get("result") == "ADOPTED_FROM_CHILD_009A"
 
 
-def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path):
+def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
+    monkeypatch.setattr(headless, "_ADOPT_PER_PASS_LIMIT", 10, raising=False)
     canonical = tmp_path / "data"
     canonical.mkdir()
     for i in range(11):
@@ -1507,8 +1508,9 @@ def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tm
 
 def test_enospc_adopt_deferred(tmp_path, monkeypatch):
     import errno
+    import sqlite3
 
-    # ENOSPC during child adoption returns "deferred" (even wrapped in LateResultRetentionFailed) so custody retries.
+    # ENOSPC and SQLITE_FULL during child adoption return "deferred" (even wrapped in LateResultRetentionFailed) so custody retries.
     canon = tmp_path / "canon"
     canon.mkdir()
     drv = canon / "task_drives" / "child-enospc"
@@ -1525,6 +1527,18 @@ def test_enospc_adopt_deferred(tmp_path, monkeypatch):
 
         mp.setattr(headless, "adopt_child_drive", _wrapped_enospc)
         assert wr.try_adopt_unadopted_drive(canon, drv, "t-enospc-wrap") == "deferred"
+
+        mp.setattr(headless, "adopt_child_drive", lambda *_a, **_k: (_ for _ in ()).throw(sqlite3.OperationalError("database or disk is full")))
+        assert wr.try_adopt_unadopted_drive(canon, drv, "t-sqlite-full") == "deferred"
+
+        def _wrapped_sqlite_full(*_a, **_k):
+            try:
+                raise sqlite3.OperationalError("database or disk is full")
+            except sqlite3.OperationalError as exc:
+                raise headless.LateResultRetentionFailed(exc) from exc
+
+        mp.setattr(headless, "adopt_child_drive", _wrapped_sqlite_full)
+        assert wr.try_adopt_unadopted_drive(canon, drv, "t-sqlite-full-wrap") == "deferred"
     rested: dict = {"t-enospc": {"layout": "td", "reason": "stale", "basis": "b0"}}
     task_custody.record_rest(rested, "td", canon, "t-enospc", canon / "task_drives" / "child-enospc", drv,
                              {"status": "retained", "reason": "custody_error:no_space"})

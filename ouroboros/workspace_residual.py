@@ -767,14 +767,9 @@ def _is_transient_adopt_error(exc: BaseException) -> bool:
         errno.EINTR,
     }
     sqlite_transient = ("database or disk is full", "disk is full", "database is locked", "database table is locked", "database schema is locked", "out of memory")
-    queue: List[Optional[BaseException]] = [exc]
+    cur: Optional[BaseException] = exc
     seen: set = set()
-    for _ in range(32):
-        if not queue:
-            break
-        cur = queue.pop(0)
-        if cur is None or id(cur) in seen:
-            continue
+    while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if isinstance(cur, (CustodyBusy, StoreBusy, PublicationClosed, ContainerLockBusy, SourceContainerBusy, BlockingIOError)):
             return True
@@ -783,17 +778,12 @@ def _is_transient_adopt_error(exc: BaseException) -> bool:
         if store.busy(cur):
             return True
         if isinstance(cur, (sqlite3.Error, StoreError)):
-            code = getattr(cur, "sqlite_errorcode", None)
+            code = getattr(cur, "sqlite_errorcode", None)  # Python 3.11+; 3.10 has only the message
             if code is not None and (int(code) & 0xFF) in {5, 6, 7, 13}:
                 return True
-            msg = str(cur).lower()
-            if any(pat in msg for pat in sqlite_transient):
+            if any(pat in str(cur).lower() for pat in sqlite_transient):
                 return True
-        queue.append(cur.__cause__)
-        if cur.__cause__ is None and cur.__context__ is not None:
-            queue.append(cur.__context__)
-        if cur.args and isinstance(cur.args[0], BaseException):
-            queue.append(cur.args[0])
+        cur = cur.__cause__ or cur.__context__
     return False
 
 
