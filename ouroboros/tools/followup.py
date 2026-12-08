@@ -771,9 +771,9 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
 
 def followup_resource_intent(ctx: Any, metadata: Any, project_id: str) -> Dict[str, Any]:
     """The resource intent a follow-up carries, recorded when it is written from its author's own placement:
-    the author's stamped intent of a known kind; a direct turn's without a folder of its own (its room's current
-    folder, else Main's system repo: ``owner_door_intent``); none for work acting for a place, whose binding
-    decides at fire time; any other author's own positive facts (``recorded_resource_intent`` over its metadata,
+    the author's stamped intent of a known kind; none for work acting for a place (its own focus turn included),
+    whose binding decides at fire time; a direct turn's without a folder of its own (its room's current folder, else
+    Main's system repo: ``owner_door_intent``); any other author's own positive facts (``recorded_resource_intent`` over its metadata,
     folder and contract: the reading the scheduler applies to a stored origin), else its room's, as a direct
     turn's. A follow-up is a later root that follows its room, as ``start_task`` does; a child's folderless
     scratch (``explicit_none``, ``control_scheduling._schedule_resource_intent``) is not its author's."""
@@ -783,11 +783,11 @@ def followup_resource_intent(ctx: Any, metadata: Any, project_id: str) -> Dict[s
     stamped = metadata.get("resource_intent")
     if isinstance(stamped, dict) and stamped.get("kind") in RESOURCE_INTENT_KINDS:
         return dict(stamped)
+    if presence_caller_binding(ctx) is not None:  # its own focus turn too: a direct turn of the place
+        return {}
     workspace_root = getattr(ctx, "workspace_root", None)
     if bool(getattr(ctx, "is_direct_chat", False)) and not workspace_root:
         return owner_door_intent(project_id)
-    if presence_caller_binding(ctx) is not None:
-        return {}
     living = {"metadata": metadata, "workspace_root": workspace_root or "",
               "task_contract": getattr(ctx, "task_contract", None)}
     return recorded_resource_intent(living) or owner_door_intent(project_id)

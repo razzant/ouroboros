@@ -646,12 +646,12 @@ def test_schedule_followup_of_an_unscoped_task_invents_no_project_address(tmp_pa
     assert queued["chat_id"] == 17
 
 
-@pytest.mark.parametrize("author", ["room_folderless", "main", "external_folder", "stamped", "place"])
+@pytest.mark.parametrize("author", ["room_folderless", "main", "external_folder", "stamped", "place", "live_place"])
 def test_a_queued_authors_follow_up_records_its_folder_when_written(q, tmp_path, author):
     """A queued root (a Continue, a promoted or scheduled run) records its follow-up's folder from its own placement
     when it writes it, as a direct turn does, so the occurrence never waits on an unknown folder: its room's (a
     folderless room stays folderless), Main's system repo, its own folder, or the intent it carries. Work acting for
-    a place records none: its binding decides when it fires."""
+    a place records none, its own focus turn (a direct turn) included: its binding decides when it fires."""
     from ouroboros.projects_registry import create_project
     from ouroboros.tools.followup import _handle_schedule_followup, followup_resource_intent
     from supervisor import workers
@@ -671,17 +671,18 @@ def test_a_queued_authors_follow_up_records_its_folder_when_written(q, tmp_path,
     elif author == "external_folder":
         ctx.workspace_root, ctx.workspace_mode = folder, "external"
         expected = {"kind": "explicit_resource", "root": str(folder)}
-    elif author == "place":
+    elif author in {"place", "live_place"}:
         metadata["presence"] = {"binding_id": "b" * 32}
         ctx.task_contract = {"capability_ceiling": {"digest": "a" * 64}}
+        ctx.is_direct_chat = author == "live_place"  # the place's own focus turn, without a folder
         expected = {}
     assert followup_resource_intent(ctx, metadata, ctx.project_id) == expected
     reply = _handle_schedule_followup(ctx, objective="Check the ledger again", run_at="2000-01-01T00:00:00+00:00",
-                                      relation="independent", **({"destination": "place"} if author == "place" else {}))
+                                      relation="independent", **({"destination": "place"} if author in {"place", "live_place"} else {}))
     assert reply.startswith("FOLLOWUP_SCHEDULED"), reply
     [row] = _rows(q.root).values()
     assert row["task"]["metadata"].get("resource_intent", {}) == expected
-    if author == "place":
+    if author in {"place", "live_place"}:
         return  # its binding decides at fire time (``schedule_occurrence.resolve_resource``)
     q.queue.check_scheduled_tasks()
     [row] = _rows(q.root).values()
