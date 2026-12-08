@@ -199,6 +199,38 @@ def test_two_processes_writing_one_container_while_a_third_reads_lose_nothing(tm
     assert len(tss.list_sources(data, tid)) == 21
 
 
+def test_a_checkpoint_write_opens_its_container_once_and_skips_a_present_loose_copy(tmp_path, monkeypatch):
+    from ouroboros import store
+
+    data, tid = tmp_path / "data", "task-one-open"
+    payload = b'{"turn":1,"text":"' + b"t," * 2000 + b'"}'
+    ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp", data=payload,
+                                             extension="json")
+    opens: list = []
+    real_connect = store.counted_connect
+    monkeypatch.setattr(store, "counted_connect", lambda *a, **k: (opens.append(a[1]), real_connect(*a, **k))[1])
+    assert artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp", data=payload,
+                                              extension="json") == ref  # an identical re-save: the write's own reuse
+    assert len(opens) == 1
+    opens.clear()
+    newer = payload.replace(b'"turn":1', b'"turn":2')
+    artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp", data=newer,
+                                       extension="json")
+    assert len(opens) == 1
+
+    loose = b'{"loose":true}'
+    loose_ref = artifacts.actor_source_reference(category="context_checkpoints", source_id="lo", data=loose,
+                                                 extension="json")
+    loose_path = artifacts.task_artifact_dir_path(data, tid, create=False) / loose_ref["path"]
+    loose_path.parent.mkdir(parents=True, exist_ok=True)
+    loose_path.write_bytes(loose)
+    opens.clear()
+    artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="lo", data=loose,
+                                       extension="json")
+    assert opens == [] and tss.get_source_info(data, tid, loose_ref["path"]) is None
+    assert artifacts.read_actor_source_bytes(data, tid, loose_ref) == loose
+
+
 def test_growing_checkpoints_store_about_the_new_bytes_each_time(tmp_path):
     """P2 invariant: 10 growing checkpoint writes stay linearly bounded via Anchor-CDC dedup."""
     data = tmp_path / "data"
@@ -1065,9 +1097,9 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
     corrupt_loose = evidence_packs._handle_path(data, tid_retry, rel_retry)
     corrupt_loose.parent.mkdir(parents=True, exist_ok=True)
     corrupt_loose.write_bytes(b'{"corrupt_interrupted": ')
-    fences = []
-    tsv.store_checkpoint_if_absent(data, tid_retry, rel_retry, good_retry, source_id="retry", fence=lambda: fences.append(1))
-    assert fences == []
+    stored_at = tss.get_source_info(data, tid_retry, rel_retry)["stored_at"]
+    tsv.store_checkpoint_if_absent(data, tid_retry, rel_retry, good_retry, source_id="retry", fence=lambda: None)
+    assert tss.get_source_info(data, tid_retry, rel_retry)["stored_at"] == stored_at  # reused, not rewritten
     assert evidence_packs.handle_bytes(data, tid_retry, rel_retry) == good_retry
 
 
