@@ -164,8 +164,7 @@ def test_an_ordinary_round_send_keeps_the_grant(replay, fits):
 
     def send():
         return _send_main_candidate(
-            f.client, {"messages": messages, "model": MODEL, "cache_affinity": ""},  # keyless, as recorded (``call``)
-            model=MODEL, use_local=False, deadline_ts=None,
+            f.client, {"messages": messages, "model": MODEL}, model=MODEL, use_local=False, deadline_ts=None,
             physical_context=None, candidate_predicate=None, physical_fit_predicate=fit)
 
     if fits:

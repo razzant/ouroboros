@@ -1013,7 +1013,6 @@ def _safety_model_call(
     quota or sign-in refusal at once, so a configured route after this one can answer first."""
     from ouroboros import model_concurrency
     from ouroboros.llm_observability import chat_observed
-    from ouroboros.llm_substitution import note_safety_account, preferring_account, safety_account_preference
     from ouroboros.tools.review_helpers import cached_prompt_blocks
     if model_role == "safety":
         from ouroboros.model_slots import resolve_processing_preference, route_binding
@@ -1023,7 +1022,6 @@ def _safety_model_call(
             account = route_binding(light_model, use_local, "safety", overrides=overrides)[2]
         if processing is None:
             processing = resolve_processing_preference("safety")
-    warm = safety_account_preference(ctx, model_role, light_model, use_local, account)  # on Auto: advice, never a pin
 
     if latch and time.time() < _SAFETY_STORM_UNTIL:
         raise _SafetyRateLimited("safety lane cooling down after a recent rate-limit storm; no attempt made", latched=True)
@@ -1044,7 +1042,7 @@ def _safety_model_call(
                 deadline = _safety_deadline_epoch(ctx)
                 # The physical sender takes the provider slot; this only carries the deadline. The same
                 # task deadline that ends the slot wait and the retry also bounds the send (#572).
-                with model_concurrency.model_call_scope(light_model, use_local, deadline), preferring_account(warm):
+                with model_concurrency.model_call_scope(light_model, use_local, deadline):
                     msg, usage = chat_observed(
                         client,
                         drive_root=_safety_drive_root(ctx),
@@ -1074,7 +1072,6 @@ def _safety_model_call(
             safe_error = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}") if exc else ""
             rate_limited = _safety_rate_limit_reason(exc, usage, safe_error)
             on_usage(usage)
-            note_safety_account(ctx, model_role, light_model, None if rate_limited else usage, exc)
             if rate_limited is None:
                 if exc is not None:
                     raise exc

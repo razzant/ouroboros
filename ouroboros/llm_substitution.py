@@ -54,17 +54,6 @@ new operation correlated to the first (``retryOfOperationId``), every generation
 input unchanged; the engine excludes the refusing account and decides from the
 outcome whether to mark it. The call stops after that operation. When the typed
 facts say no account can serve the model, the owner gets one notice per episode.
-
-## The account a call without a conversation prefers
-
-``send_account`` asks for the conversation's account, else the one an Auto plan
-rests on, always as a preference the engine may overrule. A call whose request
-carries neither may name one through ``preferring_account``: the Safety check
-prefers the account that last answered the Supervisor on its route in this work,
-else the work's own, so the item its prompt cache holds stays where it was
-written (``safety_account_preference``, ``note_safety_account``). It is never a
-pin: a refusal is remembered under the key its request was sent with, and the
-re-ask and the next dispatch name another account or none.
 """
 
 from __future__ import annotations
@@ -201,8 +190,6 @@ _ACCOUNT = ("source", "credentialProfileId", "accountFingerprint")  # what the e
 # (``tests/test_max_return.py`` holds the build it was read at).
 _BOUND_FORMS = {"codex": "codex.responses.v1"}
 _SOUGHT = contextvars.ContextVar("claudexor_sought_continuation", default=None)
-_PREFERRED = contextvars.ContextVar("claudexor_preferred_account", default="")
-_SAFETY_ACCOUNTS = "_safety_answered_accounts"  # a work context's {Supervisor route: the account that last answered it}
 
 
 def _digest(value: Any) -> str:
@@ -273,65 +260,6 @@ def seeking_continuation(sought: Callable[[], str]) -> Iterator[None]:
         _SOUGHT.reset(token)
 
 
-@contextlib.contextmanager
-def preferring_account(profile: str) -> Iterator[None]:
-    """Around one call whose request names no account of its own (no answer of its model in the conversation, no Auto
-    plan of its role): ``profile`` is the account ``send_account`` asks for, a preference the engine may overrule."""
-    token = _PREFERRED.set(str(profile or ""))
-    try:
-        yield
-    finally:
-        _PREFERRED.reset(token)
-
-
-def safety_account_preference(ctx: Any, model_role: str, model: str, use_local: bool, account: Optional[str]) -> str:
-    """The account a Safety check on Auto prefers on a Claudexor route (``preferring_account``): the one that last
-    answered the Supervisor on this route in this work (``note_safety_account``), else the work's own on the same source
-    and engine (its plan's route, else its newest call's observed one). "" for another role, a pinned account, a route
-    of a key, the local runtime and every other transport."""
-    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, provider_for_model
-
-    if (model_role != "safety" or ctx is None or use_local or account not in (None, "")
-            or provider_for_model(model, use_local=False) != "claudexor"):
-        return ""
-    if answered := (getattr(ctx, _SAFETY_ACCOUNTS, None) or {}).get(model):
-        return str(answered)
-    source, engine = parse_claudexor_model(model)[0], claudexor_engine(model, use_local=False)
-    plan, own = getattr(ctx, "context_fit_plan", None), []
-    if getattr(plan, "provider", "") == "claudexor":  # the plan's route first, then the calls' routes, newest first
-        own.append((getattr(plan, "model_route", None), getattr(plan, "model", "")))
-    for call in reversed((getattr(ctx, "_accumulated_usage", None) or {}).get("llm_call_refs") or ()):
-        if isinstance(call, dict):
-            own.append((call.get("observed_route"), call.get("model")))
-    for route, routed in own:
-        if (isinstance(route, dict) and route.get("credentialProfileId") and route.get("source") == source
-                and claudexor_engine(str(routed or ""), use_local=False) == engine):
-            return str(route["credentialProfileId"])
-    return ""
-
-
-def note_safety_account(ctx: Any, model_role: str, model: str, usage: Any, error: Any = None) -> None:
-    """Keep on the work's context the account that answered the Supervisor on this route, never another source's,
-    and forget it once a refusal that speaks of the account names it; nothing for another role or transport. One
-    account per Supervisor route, for the work's life."""
-    from ouroboros.provider_models import parse_claudexor_model, provider_for_model
-
-    if model_role != "safety" or ctx is None or provider_for_model(model, use_local=False) != "claudexor":
-        return
-    kept = getattr(ctx, _SAFETY_ACCOUNTS, None)
-    if not isinstance(kept, dict):
-        try:
-            setattr(ctx, _SAFETY_ACCOUNTS, kept := {})
-        except (AttributeError, TypeError):
-            return  # a context that keeps no attributes keeps no preference
-    refused = getattr(error, "route", None) if error is not None and not says_nothing_about_the_account(error) else None
-    if isinstance(refused, dict) and refused.get("credentialProfileId") == kept.get(model):
-        kept.pop(model, None)
-    answered = ((usage.get("claudexor") or {}).get("route") or {}) if isinstance(usage, dict) else {}
-    if answered.get("credentialProfileId") and answered.get("source") in (None, "", parse_claudexor_model(model)[0]):
-        kept[model] = str(answered["credentialProfileId"])
-
-
 def sought_continuation(messages: Any) -> str:
     """The row that binds a send copy to the account of an answer (``llm_claudexor._accounted_request``), on Auto and for
     a pinned profile alike: the one its call seeks (``seeking_continuation``) where its final ``messages`` carry it, else
@@ -351,10 +279,9 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     evidence binds (``{}``: none). The send and every rebind ask this one question.
 
     A pin stays a pin. On Auto the order is the last answer of this model in ``messages`` (the conversation's
-    account), else the account an Auto ``plan`` was built on (``plan_account``), else the one the call's scope
-    prefers (``preferring_account``: the Safety check's), else none; it is named as ``preferredProfileId``, a
-    preference the engine may overrule, never a pin. The account that just failed is preferred by nothing (read
-    here under the call's cache key; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
+    account), else the account an Auto ``plan`` was built on (``plan_account``), else none; it is named as
+    ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
+    preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
     A role's pin is read for the route sent (``model_role_option`` with ``model``): a pin is its engine's own.
@@ -378,8 +305,6 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
         answered if answered is not None else {} if getattr(plan, "account_pin", "")
         else plan_account(plan, target, role, require_window_proof=False))
     profile = str(route.get("credentialProfileId") or "")
-    if not profile and not parameters.get("_no_account_preference"):
-        profile = _PREFERRED.get()  # advice alone: the route stays empty, so it binds no identity
     if not profile or profile == failed:
         return {"mode": "auto"}, {}
     return {"mode": "auto", "preferredProfileId": profile}, _identity(route)
@@ -698,15 +623,12 @@ class AccountRotation:
         """Record one refusal; True only when this call may ask the engine again.
 
         A refusal that reaches the caller leaves its account unpreferred for the next
-        matching dispatch, under the cache key its request was sent with (a call that
-        named none sent this install's); a re-ask names no account, so it remembers nothing.
+        matching dispatch; a re-ask names no account, so it remembers nothing.
         """
         from ouroboros.model_wait import model_wait_reason
 
-        sent = {**parameters, "cache_affinity": (invocation.payload.get("options") or {}).get(
-            "cacheKey", parameters.get("cache_affinity"))}
         if model_wait_reason(error) not in {"quota", "auth_quota"}:
-            remember_failed_profile(target, sent, error)
+            remember_failed_profile(target, parameters, error)
             return False
         account = str((error.route or {}).get("credentialProfileId") or "")
         repeated = account in self.refused
@@ -727,7 +649,7 @@ class AccountRotation:
             "model_role": invocation.role, "operation_id": invocation.operation_id, "account": account,
             "disposition": stop or "reask", "refused_accounts": list(self.refused)})
         if stop:
-            remember_failed_profile(target, sent, error)
+            remember_failed_profile(target, parameters, error)
             error.account_rotation = {"refused_accounts": list(self.refused), "stop": stop,
                                       "pool_exhausted": stop == "pool_exhausted"}
         return not stop

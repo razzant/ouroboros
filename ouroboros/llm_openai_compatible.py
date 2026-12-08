@@ -300,7 +300,7 @@ class _OpenAICompatibleLaneMixin:
         skip_capability_fetch: bool = False,
         allow_server_web_search: bool = False,
         response_format: Optional[Dict[str, Any]] = None,
-        cache_affinity: Optional[str] = None,
+        cache_affinity: str = "",
         bypass_response_cache: bool = False,
         stream: bool = False,
     ) -> Dict[str, Any]:
@@ -571,8 +571,7 @@ class _OpenAICompatibleLaneMixin:
 
     def _responses_kwargs(self, target: Dict[str, Any], messages: List[Dict[str, Any]], max_tokens: int,
                           tool_choice: Any, temperature: Optional[float], tools: Optional[List[Dict[str, Any]]],
-                          response_format: Optional[Dict[str, Any]], cache_affinity: Optional[str],
-                          stream: bool) -> Dict[str, Any]:
+                          response_format: Optional[Dict[str, Any]], cache_affinity: str, stream: bool) -> Dict[str, Any]:
         """One direct OpenAI Responses body: the same sanitized tools, effort, affinity key and processing as Chat."""
         model = str(target.get("usage_model") or target.get("resolved_model") or "")
         kwargs = responses_payload(

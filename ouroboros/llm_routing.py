@@ -618,7 +618,7 @@ class _ProviderRoutingMixin:
         timeout: Optional[float] = None,
         allow_server_web_search: bool = False,
         response_format: Optional[Dict[str, Any]] = None,
-        cache_affinity: Optional[str] = None,
+        cache_affinity: str = "",
         bypass_response_cache: bool = False,
         model_role: str = "",
         model_poll_control: Any = None,
@@ -774,7 +774,7 @@ class _ProviderRoutingMixin:
         return f"ouroboros-{digest}"
 
     @staticmethod
-    def _explicit_cache_affinity_identity(model_id: str, cache_affinity: Optional[str]) -> str:
+    def _explicit_cache_affinity_identity(model_id: str, cache_affinity: str) -> str:
         """Caller-declared session affinity: stable across rounds of one logical
         surface (e.g. ``plan_review:<task>``) so OpenRouter sticky routing keeps
         repeat calls on the same upstream and its prompt cache warm. The model

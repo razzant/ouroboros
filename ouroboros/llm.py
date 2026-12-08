@@ -283,7 +283,7 @@ class LLMClient(
         timeout: Optional[float] = None,
         allow_server_web_search: bool = False,
         response_format: Optional[Dict[str, Any]] = None,
-        cache_affinity: Optional[str] = None,
+        cache_affinity: str = "",
         bypass_response_cache: bool = False,
         model_role: str = "",
         model_poll_control: Any = None,
@@ -327,15 +327,13 @@ class LLMClient(
         ``caller_dispatch_deadline_ts`` is a helper's send window, never a wait's end
         (``deadline_utils.caller_deadline_scoped``). ``chat_conversation_id`` is
         caller-owned wire affinity, separate from cache, role and billing scope;
-        no identity is inherited by other calls. ``cache_affinity`` is the caller's cache key: a Claudexor call that
-        names none (``None``) shares this install's for its model (``llm_claudexor.cache_key_for_model``), ``""``
-        opts out, and every other route reads both as no key. A service call's ``SERVICE_EFFORT`` is chosen here, on
-        the route this attempt finally takes (``llm_openai_compatible.resolve_service_effort``). ``work_role`` names
-        the role whose work a fallback row's send serves (``model_slots.send_processing_options``); the built-in
-        lane's template switch reads it in place of ``model_role``. ``tools_optional`` (keyword only: no positional
-        caller sets it): the caller takes an answer without its tools on this call (off by default); native Ollama
-        then withholds a catalogue its own ``/api/show`` says the model takes no tools for
-        (``llm_ollama_wire.payload_for``), a request Ollama itself refuses with the catalogue."""
+        no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
+        this attempt finally takes (``llm_openai_compatible.resolve_service_effort``). ``work_role`` names the role
+        whose work a fallback row's send serves (``model_slots.send_processing_options``); the built-in lane's template
+        switch reads it in place of ``model_role``. ``tools_optional`` (keyword only: no positional caller sets it): the
+        caller takes an answer without its tools on this call (off by default); native Ollama then withholds a
+        catalogue its own ``/api/show`` says the model takes no tools for (``llm_ollama_wire.payload_for``), a request
+        Ollama itself refuses with the catalogue."""
         from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
@@ -397,7 +395,7 @@ class LLMClient(
         no_proxy: bool = False,
         timeout: Optional[float] = None,
         allow_server_web_search: bool = False,
-        cache_affinity: Optional[str] = None,
+        cache_affinity: str = "",
         model_role: str = "",
         model_poll_control: Any = None,
         model_operation_observer: Any = None,
@@ -420,7 +418,7 @@ class LLMClient(
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 
-        Temperature hints, resource waiting, caller conversation identity and ``cache_affinity``
+        Temperature hints, resource waiting and caller conversation identity
         follow ``chat``'s effective-route contract, and so does a service call's effort."""
         from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
