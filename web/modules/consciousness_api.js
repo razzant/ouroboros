@@ -21,6 +21,7 @@ const text = (value) => (value === null || value === undefined ? '' : String(val
 const MODEL_LAYERS = ['place', 'circle', 'consciousness'];
 const list = (value) => (Array.isArray(value) ? value : []);
 const object = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values) ? value : null;
 const count = (value) => (Number.isInteger(Number(value)) && value !== null && value !== '' ? Number(value) : null);
 const amount = (value) => {
     if (value === null || value === undefined || value === '') return null;
@@ -243,6 +244,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         panicChoiceAvailable: known === true && bg.panic_choice_available === true,
         status: text(bg.status),
         detail: text(bg.detail),
+        detailNotice: phraseNotice(bg.detail_notice),
         // The switch's position by meaning and its gloss, in the host's words (consciousness_view.position_words).
         position: legacySavedOn ? savedPosition : text(bg.position) || savedPosition,
         // The same position in a one-line row's words (a linked Ouroboros makes the whole longer); absent: the whole.
@@ -251,6 +253,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         // What follows from that state, said beneath it (a held wake's allowance: what Resume does, what ends it).
         detailNote: text(bg.detail_note),
         coverage: bg.recent_wakes === undefined ? '' : text(bg.recent_wakes_coverage),
+        coverageNotice: bg.recent_wakes === undefined ? null : phraseNotice(bg.recent_wakes_coverage_notice),
         level: text(bg.level),
         nextWakeAt: text(bg.next_wake_at),
         appointmentAt: text(bg.appointment_at),

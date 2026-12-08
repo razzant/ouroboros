@@ -193,3 +193,43 @@ def test_display_memo_keeps_the_signature_of_the_body_it_actually_read(tmp_path,
     with hot.snapshot([(tmp_path, "task")]):
         assert state._task_activity_facts(tmp_path, "task")["display"]["status"] == "completed"
     assert reads == [1], "a new body was cached under an older snapshot's signature"
+
+
+def test_wake_run_title_uses_the_captured_attempt_and_the_record_that_named_it(tmp_path, monkeypatch):
+    from ouroboros.consciousness_authority import CONSCIOUSNESS_INITIATOR, WAKE_CAUSE_OWN_CLOCK
+    from ouroboros.task_results import write_task_result
+    from supervisor.worker_chat_lane import name_wake_on_admission
+
+    _install_queue(tmp_path, monkeypatch)
+    metadata = {"initiator": CONSCIOUSNESS_INITIATOR, "wake_cause": WAKE_CAUSE_OWN_CLOCK}
+    wake = {"id": "wake-title", "_is_direct_chat": True, "metadata": metadata,
+            "_execution_owner": {"task_id": "wake-title", "task_attempt": 0}}
+    ordinary = {"id": "named-neighbour", "_attempt": 1, "suggested_name": "Own time"}
+    with store.open_store(tmp_path, write=True) as txn:
+        _task(txn, "wake-title", task_attempt=0, metadata=metadata)
+        _task(txn, "named-neighbour", task_attempt=1, title="Own time", suggested_name="Own time")
+
+    def census(ordinal, *, running=False):
+        queued = {**wake, "_attempt": ordinal}
+        lane = {"activity_id": "wake-title", "kind": "direct_chat", "phase": "working",
+                "chat_id": 1, "task_attempt": ordinal}
+        copied = ([lane] if running else [], [ordinary] if running else [queued, ordinary], {},
+                  [("wake-title", {**queued, "_queue_attempt": ordinal}, 1)] if running else [], [], [])
+        rows = state._chat_activities_snapshot_safe(tmp_path, copied=copied, question_details=False)
+        return {row["activity_id"]: row for row in rows}
+
+    assert "run_title" not in census(1)["wake-title"], "a wake cause alone is not a title"
+    frames = []
+    name_wake_on_admission(tmp_path, wake, broadcast=frames.append)
+    assert frames[0]["own_time_title"] is True
+    stamped = {"text": "Own time", "task_attempt": 1, "own_time_title": True}
+    assert census(1, running=True)["wake-title"]["run_title"] == stamped
+    assert census(1)["wake-title"]["run_title"] == stamped  # same executor after parking: 0 -> wire 1
+    for ordinal in (2, None):
+        assert "run_title" not in census(ordinal)["wake-title"]
+
+    write_task_result(tmp_path, "wake-title", "running", title="Own time")
+    rows = census(1)
+    assert rows["wake-title"]["run_title"] == {"text": "Own time", "task_attempt": 1}
+    assert rows["named-neighbour"]["suggested_name"] == "Own time"
+    assert "run_title" not in rows["named-neighbour"]

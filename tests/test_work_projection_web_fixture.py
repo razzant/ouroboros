@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 
 import pytest
 
@@ -364,6 +365,14 @@ SLEEPS = {
 def sleep_sentences():
     """Each kind of sleep as the server says it: its reason with ``wake`` and English sentence."""
     return {name: work_status.sleep_reason(sleep, {"named": "Draft the release notes"}) for name, sleep in SLEEPS.items()}
+
+
+def test_the_browser_closed_hold_labels_match_the_server():
+    browser = (FIXTURE.parents[2] / "modules" / "work_status.js").read_text(encoding="utf-8")
+    declaration = re.search(r"^const SHARED_HOLD_LABELS = (\{[\s\S]*?\n\});$", browser, re.MULTILINE)
+    assert declaration is not None, "expected the browser's closed hold-label JSON literal"
+    # Compare text and order: index zero is the one label translated by code in the browser.
+    assert json.loads(declaration[1]) == {code: list(labels) for code, labels in work_status._SHARED_CODE_TEXTS.items()}
 
 
 def test_the_web_fixture_is_the_servers_projection():

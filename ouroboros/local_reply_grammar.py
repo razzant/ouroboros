@@ -1,15 +1,17 @@
-"""The built-in model's Gemma 4 replies: tool calls and a leading thought, read from the text its server returns.
+"""The built-in model's replies: tool calls and thoughts, read from the text its server returns, by two grammars.
 
 The built-in server's generic Jinja handler (llama-cpp-python 0.3.38 ``llama_chat_format.py``) returns what the model
-generated as the reply's content: it parses no call and separates no reasoning. Qwen's ``<tool_call>`` blocks and
-``<think>`` reasoning are read where they always were (``LLMClient._parse_tool_calls_from_content``,
-``llm_local._split_leading_reasoning``). This module reads only a reply that is Gemma 4's from its first token: its
+generated as the reply's content: it parses no call and separates no reasoning. ``read_qwen_reply`` reads Qwen's
+``<think>`` thought and the ``<tool_call>`` blocks a reply ends with (``LLMClient._parse_tool_calls_from_content``
+admits them; a plain answer's thought is ``llm_local._split_leading_reasoning``'s).
+
+The rest of this module reads only a reply that is Gemma 4's from its first token: its
 rendered prompt ended as Gemma 4's own templates end a generation prompt (``gemma4_tail``, which the built-in server's
 exact count reports): then the reply, continued from the thought that tail may leave open, is this reader's alone,
 and what it admits no call in is text, never read again as Qwen's. Where no exact count exists, a first Gemma 4 marker,
 ``<|channel>`` or ``<|tool_call>``, outside a Markdown code line decides. No model name, family or
 template chooses (BIBLE P5: a wire protocol is read in code, and the prompt's bytes are that wire); every other reply is
-read as it was before.
+the Qwen reader's.
 
 Such a reply is read in its template's order: a thought, then calls; the answer comes after the tool responses (the
 Gemma 4 template in ``tests/fixtures/local_reasoning/``, :232-263, :322-349). Its leading thought channels
@@ -33,7 +35,8 @@ import json
 import logging
 import math
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from bisect import bisect
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 # The moved warnings keep the logger identity they were emitted under.
 log = logging.getLogger("ouroboros.llm")
@@ -115,6 +118,264 @@ def _code_line(text: str, at: int, start: int) -> bool:
     (the visible text's start, after a thought)."""
     gap = text[start:at]
     return code_indent(gap[max(gap.rfind("\n"), gap.rfind("\r")) + 1:])
+
+
+# What a Qwen reply is scanned for: a fence line, OPEN (lower case only: ``<TOOL_CALL>`` is text) and the think and
+# reasoning tags (any case).
+_OPEN = r"<tool_call>\s*(?=\{|<function=)"
+_LINE = r"(?<![^\r\n]) {0,3}"  # a line's start (``LINE_END``) and what may stand before a fence's marker
+_TOKEN = re.compile(_LINE + r"(?P<mark>`{3,}|~{3,})(?P<rest>[^\r\n]*)|" + _OPEN + r"|(?i:</?(?:think|reasoning)>)")
+_CALL = re.compile(_OPEN)
+_XML_END = re.compile(r"</function>(?=\s*</tool_call>)|</tool_call>")  # an XML block's end, or what breaks one off
+_XML_EDGE = re.compile(_XML_END.pattern + "|" + _OPEN)
+_THOUGHT_END = re.compile("</think>", re.IGNORECASE)
+_JSON_PUNCT = re.compile(r'["\\<{}\[\]\x00-\x1f]')
+_WS = re.compile(r"\s*")
+_TICKS = re.compile("`+")
+
+
+class _Item(NamedTuple):
+    kind: str  # ``call`` (a whole Envelope), ``broken`` (an OPEN without one) or a think/reasoning tag, lower case
+    start: int
+    end: int
+
+
+def _json_end(s: str, i: int) -> Tuple[Optional[int], int]:
+    """``(end, end)`` of the balanced JSON value that opens at ``s[i]``, else ``(None, where the reading broke)``: a
+    stack of ``{}`` and ``[]`` outside strings, so a tag in a string is data and ``{{…}}`` balances. A raw control
+    character in a string, a ``<`` outside one or a wrong closer breaks it. One pass, no recursion."""
+    stack, quoted = [], False
+    while m := _JSON_PUNCT.search(s, i):
+        c, i = m[0], m.end()
+        if quoted:
+            if c < " ":
+                return None, i
+            quoted = c != '"'
+            i += c == "\\" and i < len(s) and s[i] >= " "  # an escape takes the next character with it
+        elif c == '"':
+            quoted = True
+        elif c == "<":
+            return None, m.start()
+        elif c in "{[":
+            stack.append("}" if c == "{" else "]")
+        elif c in "}]":
+            if not stack or c != stack.pop():
+                return None, i
+            if not stack:
+                return i, i
+    return None, len(s)
+
+
+def _tick_runs(s: str, start: int, end: int) -> Dict[int, List[int]]:
+    """The backtick runs of one line, ``s[start:end]``: length -> where each starts."""
+    runs: Dict[int, List[int]] = {}
+    for run in _TICKS.finditer(s, start, end):
+        runs.setdefault(len(run[0]), []).append(run.start())
+    return runs
+
+
+def _code_from(s: str, at: int, before: int, runs: Dict[int, List[int]]) -> Optional[Tuple[int, int]]:
+    """The first inline code that opens in ``s[at:before]`` of the line of ``runs`` (``_tick_runs``): a run of backticks
+    and the next one of the same length; a run without such a partner is literal text."""
+    while run := _TICKS.search(s, at, before):
+        same = runs[len(run[0])]
+        partner = bisect(same, run.start())
+        if partner < len(same):
+            return run.start(), same[partner] + len(run[0])
+        at = run.end()
+    return None
+
+
+def inline_code(text: str, start: int, end: int) -> List[Tuple[int, int]]:
+    """``(start, end)`` of the inline code of one line, ``text[start:end]``, in order (``_code_from``)."""
+    spans, runs = [], _tick_runs(text, start, end)
+    while span := _code_from(text, start, end, runs):
+        spans.append(span)
+        start = span[1]
+    return spans
+
+
+def _call_end(s: str, i: int) -> Tuple[Optional[int], int]:
+    """``(end, end)`` of the Envelope whose OPEN ends at ``i``, else ``(None, where the scan goes on)``: a balanced JSON
+    value (``_json_end``) or a ``<function=`` block (no new OPEN or ``</tool_call>`` before its ``</function>``), then
+    ``</tool_call>``."""
+    if s[i] == "{":
+        end, i = _json_end(s, i)
+    else:
+        end = edge.end() if (edge := _XML_EDGE.search(s, i)) and edge[0] == "</function>" else None
+    close = end if end is None else _WS.match(s, end).end()
+    if close is None or not s.startswith("</tool_call>", close):
+        return None, i
+    return close + len("</tool_call>"), close + len("</tool_call>")
+
+
+def _last_calls(s: str) -> List[_Item]:
+    """The Envelopes that end the reply, with nothing but whitespace between them and behind the last."""
+    run: List[_Item] = []
+    i = 0
+    while m := _CALL.search(s, i):
+        end, i = _call_end(s, m.end())
+        if end is not None:
+            run = [] if run and s[run[-1].end:m.start()].strip() else run
+            run.append(_Item("call", m.start(), end))
+    return run if run and not s[run[-1].end:].strip() else []
+
+
+def _half_block(s: str, mark: re.Match, call: _Item) -> bool:
+    """Whether ``call`` holds half a code block of the kind ``mark`` opened, the end of that fence. A block has two
+    marker lines and two runs of marks; a file may open one behind a list's number or name the marker in a sentence,
+    which upsets one of the two counts. So with a ``</think>`` between the fence and the call, the fence being one the
+    thought left open, both must be odd; with none, one is enough."""
+    odd = [len(re.compile(at + mark["mark"][0] + "{3,}").findall(s, call.start, call.end)) % 2 for at in (_LINE, "")]
+    return all(odd) if _THOUGHT_END.search(s, mark.end(), call.start) else any(odd)
+
+
+def _scan_items(s: str) -> List[_Item]:
+    """The reply's tokens in order, disjoint. The Envelopes that end it (``_last_calls``) come first: no quote starts
+    before them and ends in them. One exception: where a fence left open before them finds its end in the first and that
+    one holds half a code block (``_half_block``), it is no call but what the fence shows, cut short, with its closing
+    tags in the words. In the rest, whatever starts first owns all it covers.
+
+    Quoted text holds no token: a fence that closes (three or more backticks, none behind them on that line, or tildes
+    open it; the first line of at least as many of the same and nothing else closes it) and inline code
+    (``inline_code``). A fence left open quotes nothing. An Envelope (``_call_end``) is one ``call``, every tag and
+    fence line in it its data. An OPEN no Envelope follows is ``broken`` and the scan goes on, behind it or where its
+    JSON broke, so what it holds is seen. The time grows with the reply's length; only marker lines of ever other
+    lengths that never close add one search to the end each."""
+    last = _last_calls(s)
+    stop = last[0].start if last else len(s)
+    out, i, left_open = [], 0, {}
+    at, eol, runs = 0, -1, {}  # the line being read: how far its inline code is read, its end, its backticks
+    while m := _TOKEN.search(s, i, stop):
+        if mark := m["mark"]:
+            opens = len(mark) < left_open.get(mark[0], len(s)) and not (mark[0] == "`" and "`" in m["rest"])
+            closing = re.compile(_LINE + mark[0] + "{%d,}" % len(mark) + r"\s*?(?=[\r\n]|\Z)") if opens else None
+            close = closing.search(s, m.end(), stop) if closing else None
+            if opens and not close and last and (end := closing.search(s, *last[0][1:])) and _half_block(s, m, last[0]):
+                close, last, stop = end, [], len(s)  # what follows the sample is read as any text
+            if opens and not close:
+                left_open[mark[0]] = len(mark)  # no later fence of so many marks closes either
+            i = close.end() if close else m.end("mark")
+            continue
+        start, i = m.span()
+        if start > eol:
+            at = max(s.rfind("\n", at, start) + 1, s.rfind("\r", at, start) + 1, at)
+            eol = line_end.start() if (line_end := LINE_END.search(s, start, stop)) else stop
+            runs = _tick_runs(s, at, eol)
+        while (code := _code_from(s, at, start, runs)) and code[1] <= start:
+            at = code[1]
+        if code:
+            i = at = code[1]
+            continue
+        at = start
+        if not m[0].startswith("<tool_call>"):
+            out.append(_Item(m[0].casefold(), start, i))
+            continue
+        end, after = _call_end(s, i)
+        out.append(_Item("call", start, end) if end else _Item("broken", start, i))
+        i = after
+        at = end or at
+    return out + last
+
+
+def _tool_call_bodies(text: str, i: int, xml_ends: List[int]) -> Tuple[Optional[List[str]], int]:
+    """``(bodies, stop)`` of the whole ``<tool_call>`` blocks from ``text[i:]`` on: ``stop`` is the reply's end or the
+    words behind them; ``(None, stop)`` where a block is broken. A JSON body ends where its value balances
+    (``_json_end``), so a string argument may hold ``</tool_call>``; an XML one at the ``</function>`` before the next
+    ``</tool_call>`` (``xml_ends``: every ``_XML_END`` of ``text``). A later block that starts a new line and is
+    indented there as Markdown code (``_code_line``) is words."""
+    bodies: List[str] = []
+    while True:
+        gap, i = i, _WS.match(text, i).end()
+        if not text.startswith("<tool_call>", i) or (
+                bodies and LINE_END.search(text, gap, i) and _code_line(text, i, gap)):
+            return bodies, i
+        start = _WS.match(text, i + len("<tool_call>")).end()
+        if text.startswith("{", start):
+            end = _json_end(text, start)[0]
+        else:
+            end = xml_ends[k] if (k := bisect(xml_ends, start)) < len(xml_ends) else start
+            if not text.endswith("</function>", start, end):
+                return None, end  # broken off by its ``</tool_call>``, or never closed
+        close = end if end is None else _WS.match(text, end).end()
+        if close is None or not text.startswith("</tool_call>", close):
+            return None, i
+        bodies.append(text[start:end].strip())
+        i = close + len("</tool_call>")
+
+
+def _text_lines(s: str) -> Dict[int, int]:
+    """First visible character -> end of the visible text, of each line of ``s`` that is neither blank nor indented as
+    Markdown code (``code_indent``: four spaces or a tab); lines end as the chat's do (``LINE_END``)."""
+    lines, start = {}, 0
+    while True:
+        line_end = LINE_END.search(s, start)
+        line = s[start:line_end.start() if line_end else len(s)]
+        if line.strip() and not code_indent(line):
+            lines[start + len(line) - len(line.lstrip())] = start + len(line.rstrip())
+        if line_end is None:
+            return lines
+        start = line_end.end()
+
+
+def read_qwen_reply(s: str, opened: Optional[bool]) -> Optional[Tuple[List[Tuple[int, int]], List[int], List[str]]]:
+    """``(thoughts, gaps, bodies)`` of a Qwen reply that ends with whole calls, else None: the spans of its reasoning,
+    the bounds of its words (the thought's end or 0, then each pair taken out of them, then where the calls start) and
+    the calls' bodies.
+
+    The calls are the whole blocks that END the reply. What the text before them quotes, in inline code or in a fence
+    that closes there, is text (``_scan_items``). Of the rest, the thought ends at the last ``</think>`` alone on its
+    line before the calls; a reply whose first visible character is ``<think>`` (``<reasoning>`` too unless ``opened``
+    is True) wrote its own thought, which may also end inside a line: at its first closing tag that ends one or has
+    another tag right behind it, else at its first, and one never closed keeps all text. A think/reasoning pair that
+    opens a line of the words, or stands right behind a closing tag, leaves the words for the reasoning; one never
+    closed keeps all text; any other tag, and a call, inside a line is the words' own. Nothing runs by halves: a broken
+    call behind the thought, or a whole call left among the words, keeps all text. Where the template opened the thought
+    (``opened`` True) and the reply never closed it, all before the calls is that thought, the calls it drafted there
+    too.
+
+    What this still misreads is pinned as the ``limit-`` rows of ``tests/test_local_tool_parsing.py::ONE_RULE``. An
+    example call that ends the reply is read where its quote is not seen: in a fence left open, in a list item's fence,
+    behind a quote that runs across lines. A wrong call is read where an XML block left unfinished outside a quote takes
+    the next call's end for its own, where an XML call with no thought before it holds a closing line in its value and
+    ends with an example call, where a closing line stands in the value of an XML block that lacks its ``</function>``,
+    and where a sample cut short in a fence that also shows a thought's end has its closing tags written right before
+    the call."""
+    lines, ts, xml_ends = _text_lines(s), _scan_items(s), [m.end() for m in _XML_END.finditer(s)]
+    own = bool(ts) and ts[0].start in lines and not s[:ts[0].start].strip() and (
+        ts[0].kind == "<think>" or (ts[0].kind == "<reasoning>" and opened is not True))
+    wanted = ts[0].kind.replace("<", "</") if own else "</think>"
+    closing = {k for k, t in enumerate(ts) if t.kind == wanted and lines.get(t.start) == t.end}  # alone on their line
+    if own and (tags := [k for k, t in enumerate(ts) if t.kind == wanted]):
+        ends, starts = set(lines.values()), {t.start for t in ts}
+        closing.add(next((k for k in tags if ts[k].end in ends or _WS.match(s, ts[k].end).end() in starts), tags[0]))
+    i, after, fresh, pair, left, thoughts, gaps = min(closing, default=0), 0, _WS.match(s).end(), None, False, [], [0]
+    while i < len(ts):
+        tok, i = ts[i], i + 1
+        if pair:  # inside a later pair: only its closing tag counts
+            if tok.kind == pair.kind.replace("<", "</"):
+                thoughts.append((pair.end, tok.start))
+                gaps += [pair.start, tok.end]
+                after, fresh, pair = tok.end, _WS.match(s, tok.end).end(), None
+        elif i - 1 in closing:
+            after, fresh, left = tok.end, _WS.match(s, tok.end).end(), False
+            thoughts, gaps = [(ts[0].end if own else 0, tok.start)], [tok.end]
+        elif tok.start not in lines and (tok.start != fresh or _code_line(s, tok.start, after)):
+            continue  # inside a line, or indented as code: the words' own
+        elif tok.kind in ("<think>", "<reasoning>"):
+            pair = tok
+        elif tok.kind in ("call", "broken"):
+            drafts = opened is True and not gaps[0]  # still inside the template's own thought
+            bodies, stop = _tool_call_bodies(s, tok.start, xml_ends)
+            if bodies is not None and stop == len(s):
+                return None if left and not drafts else (thoughts, gaps + [tok.start], bodies)
+            run = i - 1
+            while i < len(ts) and ts[i].start < stop:
+                i += 1
+            if not drafts and any(t.kind == "broken" for t in ts[run:i]):
+                return None
+            left = True
+    return None
 
 
 def _bare(key: str) -> bool:

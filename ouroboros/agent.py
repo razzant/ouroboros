@@ -1020,10 +1020,11 @@ class OuroborosAgent:
         body runs once afterwards. The direct lane's strict money gate now shares this owner."""
         from ouroboros._usage_wait import retry_presend
         from ouroboros.config import task_settings_scope
+        from ouroboros.place_intake import budget_asked_at_door
         from ouroboros.settings_integrity import actor_settings_snapshot
         from ouroboros.usage_origin import task_usage_scope
 
-        if task.get("_is_direct_chat"):
+        if task.get("_is_direct_chat") and not budget_asked_at_door(task):
             from supervisor.state import budget_remaining, load_state
             from supervisor.worker_assignment import needs_paid_admission
             from ouroboros.llm_attempt import PhysicalDispatchInterrupted
