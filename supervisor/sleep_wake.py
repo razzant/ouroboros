@@ -83,7 +83,7 @@ def _readiness(q: Any, task: Dict[str, Any], row: Dict[str, Any], *, mailbox_rea
         budget_drive_root=str(root), task_attempt=int(task.get("_attempt") or 1),
         _loop_mailbox_seen_ids=set(row.get("sleep_seen") or ()), task_metadata=task.get("metadata") or {})
     with acquisition_budget(0):  # the next assignment tick retries a contended read; this one never stalls
-        return wake_reason(ctx, row["sleep"], mailbox_read=mailbox_read)
+        return wake_reason(ctx, row["sleep"], **({} if mailbox_read is None else {"mailbox_read": mailbox_read}))
 
 
 def _vetoed(q: Any, task: Dict[str, Any]) -> str:
