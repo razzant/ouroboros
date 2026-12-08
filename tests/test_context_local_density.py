@@ -1194,7 +1194,6 @@ def _own_wake(completed=0, binding="bound"):
     from unittest.mock import patch
 
     from ouroboros import chat_chain
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.consciousness_wake import WakeObservation, bind_wake_observation, wake_task_metadata
 
     def shape(env, task):
@@ -1212,9 +1211,10 @@ def _own_wake(completed=0, binding="bound"):
         with unstored if binding == "unbound" else nullcontext():
             bind_wake_observation(env.drive_root, task, observation, render)
         if binding == "missing":
+            from tests._source_store_helpers import delete_retained_source
+
             source = task["metadata"]["wake_observation"]["source"]
-            stored = task_artifact_dir_path(env.drive_root, task["id"]) / source["path"]
-            stored.rename(stored.with_name(stored.name + ".aside"))
+            delete_retained_source(env.drive_root, task["id"], source)
 
     return shape
 

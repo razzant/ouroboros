@@ -299,8 +299,16 @@ def _running_root(root, *, child=False):
 
 def _kept(root, line):
     """The full facts a running root's one line names: the copy its reader points at, kept in the work's artifacts."""
-    name = re.search(r"path='([^']+)'", line).group(1).rsplit("/", 1)[-1]
-    return next(pathlib.Path(root).rglob(name)).read_text(encoding="utf-8")
+    from ouroboros import task_source_store as tss
+    from tests._source_store_helpers import read_retained_source_bytes
+
+    rel = re.search(r"path='([^']+)'", line).group(1)
+    art_root = pathlib.Path(root) / "task_results" / "artifacts"
+    if art_root.is_dir():
+        for entry in art_root.iterdir():
+            if entry.is_dir() and tss.get_source_info(root, entry.name, rel) is not None:
+                return read_retained_source_bytes(root, entry.name, rel).decode("utf-8")
+    return next(pathlib.Path(root).rglob(rel.rsplit("/", 1)[-1])).read_text(encoding="utf-8")
 
 
 def test_my_humans_word_reaching_a_running_root_brings_the_facts_before_it_and_only_then(tmp_path, place):

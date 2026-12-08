@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros import evidence_packer as packer, evidence_packs as packs
 from ouroboros.artifacts import store_actor_source_bytes
+from tests._source_store_helpers import delete_retained_source
 from tests.test_evidence_packs import _handle_path, _result, root as root  # noqa: F401  (the shared fixture)
 
 
@@ -31,6 +32,6 @@ def test_a_successor_reads_its_predecessors_packed_sources_and_a_lost_one_fails_
     assert read_actor_source_bytes(root, "pred", ref) == data  # a verified pack member: the same exact bytes
     lost = store_actor_source_bytes(root, "pred", category="context_checkpoints", source_id="plan-author-y",
                                     data=b'{"decision": "lost"}', extension="json")
-    _handle_path(root, "pred", lost).unlink()  # gone before any pack held it
+    delete_retained_source(root, "pred", lost)  # gone before any pack held it
     with pytest.raises(OSError):  # a missing file, loose and retained alike: a typed read failure
         read_actor_source_bytes(root, "pred", lost)

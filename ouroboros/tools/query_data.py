@@ -211,7 +211,7 @@ def _read_refusal(ctx, target):
 
     try:
         root = _root_containing_absolute_path(ctx, "read_file", str(target)) or "user_files"
-        binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(target))
+        binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(target), allow_virtual=False)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return str(exc) or type(exc).__name__
     ceiling = presence_ceiling_from_context(ctx)

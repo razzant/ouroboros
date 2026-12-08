@@ -46,7 +46,7 @@ def _author(tmp_path) -> pathlib.Path:
     repo.mkdir()
     for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
         _git(repo, *args)
-    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n")
+    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n.cache/\n")
     (repo / "f.txt").write_text("v0\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "init")
@@ -246,8 +246,8 @@ def _review_on_host(work, name="report.md", text="what I checked on the host"):
     """What a reviewer leaves in its host copy: a changed and a new file, an ignored output and its evidence."""
     (work / "f.txt").write_text("v2 by the reviewer\n")
     (work / "new.txt").write_text("a reproduction\n")
-    (work / "build").mkdir(exist_ok=True)
-    (work / "build" / "cache.bin").write_bytes(b"\0" * 64)  # Git-ignored on the host: named, never sent
+    (work / ".cache").mkdir(exist_ok=True)
+    (work / ".cache" / "cache.bin").write_bytes(b"\0" * 64)  # Git-ignored on the host: named, never sent
     (work / ".review-evidence").mkdir(exist_ok=True)
     (work / ".review-evidence" / name).write_text(text)
 
@@ -304,10 +304,10 @@ def test_a_remote_seats_work_comes_home_through_its_capture_before_either_copy_g
     assert done["status"] == "retained", done
     returned = done["remote_result"]
     assert (returned["run_id"], returned["state"], returned["evidence"]["state"]) == (seat.run_id, "applied", "returned")
-    assert {"M\tf.txt", "A\tnew.txt"} <= set(done["changed"]) and done["ignored_not_retained"] == ["build/"]
+    assert {"M\tf.txt", "A\tnew.txt"} <= set(done["changed"]) and done["ignored_not_retained"] == [".cache/"]
     kept = pathlib.Path(done["evidence_dir"])
     assert (kept / "files" / ".review-evidence" / "report.md").read_text() == "what I checked on the host"
-    assert not [path for path in kept.rglob("*") if "build" in path.relative_to(kept).parts]  # bytes never sent
+    assert not [path for path in kept.rglob("*") if ".cache" in path.relative_to(kept).parts]  # bytes never sent
     patch = (kept / "remote" / remote_workspace.RESULT_PATCH_NAME).read_bytes()
     assert hashlib.sha256(patch).hexdigest() == returned["sha256"] and b".review-evidence" not in patch
     assert b"cache.bin" not in patch and not seat.area.exists()  # the receipt came first, then the copy went
@@ -350,7 +350,7 @@ def test_a_remote_seat_whose_work_cannot_come_home_keeps_both_copies(host, tmp_p
     locked.rmdir()
     done = rc.capture_seat_evidence(seat.data, "t-seat", "op-remote")
     assert done["status"] == "retained" and done["remote_result"]["state"] in ("applied", "already_applied")
-    assert done["ignored_not_retained"] == ["build/"] and not seat.area.exists()
+    assert done["ignored_not_retained"] == [".cache/"] and not seat.area.exists()
     assert remote_workspace.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == ""
 
 

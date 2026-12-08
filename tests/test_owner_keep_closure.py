@@ -77,13 +77,14 @@ def test_a_seat_home_retirer_asks_the_probe_before_the_custody_lock(tmp_path):
 @pytest.mark.parametrize("discard", [False, True])
 def test_plain_copy_retirement_probes_before_custody_and_proves_contents_inside(copies, monkeypatch, discard):  # noqa: F811
     from contextlib import contextmanager
-    from ouroboros import copy_capture_proof as proof
+    from ouroboros import workspace_residual as proof
 
     root, _, wtroot = copies
     handle = _copy(copies)
     row = sw._record_at(handle.path, root)
     if discard:
-        (Path(handle.path) / "unsaved.txt").write_text("explicitly discarded fixture work")
+        (Path(handle.path) / ".gitignore").write_text("unsaved.txt\n", encoding="utf-8")
+        (Path(handle.path) / "unsaved.txt").write_text("explicitly discarded fixture work", encoding="utf-8")
     offer = proof.discard_offer(row, root, lambda _: False, wtroot) if discard else None
     gate, inside = owner_keep.gate, []
 
@@ -469,3 +470,48 @@ def test_a_legacy_registry_awaiting_the_startup_import_leaves_the_copies_unknown
     sw._legacy_registry_path(root).write_text('{"worktrees": []}', encoding="utf-8")
     places, unknown, _ = owner_keep.inventory(root, "finished", {})
     assert "private_copies" in unknown and str(folder.resolve()) not in places, "no folder is named by guess meanwhile"
+
+
+def test_owner_keep_container_checkpoints(tmp_path):
+    import hashlib, os as _os
+    from ouroboros import artifacts, task_source_store as tss
+
+    root = tmp_path / "data"
+    root.mkdir()
+    tid_c = "task-container-only"
+    seed_result(root, tid_c, document(tid_c, "completed"))
+    payload = b'{"kept": 1}\n'
+    rel_c = f"source_handles/context_checkpoints/owner-wait-{'a' * 32}-{hashlib.sha256(payload).hexdigest()}.json"
+    tss.put_source(root, tid_c, rel_c, payload, category=tss.CHECKPOINT_CATEGORY, source_id="c1")
+    assert not (artifacts.task_artifacts_dir(root, tid_c, create=False) / "source_handles" / "context_checkpoints").exists()
+    answer = owner_keep.set_owner_keep(root, tid_c, keep=True, source=KEEP)
+    assert answer["status"] == "kept" and answer["retired"] == []
+    assert any(p.startswith(owner_keep.SAVED_STATES_PLACE) for p in answer["retained"])
+
+    if hasattr(_os, "symlink"):
+        tid_s = "task-symlink-container"
+        seed_result(root, tid_s, document(tid_s, "completed"))
+        sh = artifacts.task_artifacts_dir(root, tid_s, create=True) / "source_handles"
+        sh.mkdir(parents=True, exist_ok=True)
+        outside = tmp_path / "outside.sqlite"
+        outside.write_bytes(b"SQLite format 3\x00")
+        (sh / tss.SOURCE_CONTAINER_NAME).symlink_to(outside)
+        ans_sym = owner_keep.set_owner_keep(root, tid_s, keep=True, source=KEEP)
+        assert "saved_states" in ans_sym["unknown"]
+
+
+def test_owner_keep_ignores_sqlite_sidecars(tmp_path):
+    from ouroboros import artifacts, task_source_store as tss
+
+    root = tmp_path / "data"
+    root.mkdir()
+    tid = "task-sidecar-keep"
+    seed_result(root, tid, document(tid, "completed"))
+    sh = artifacts.task_artifacts_dir(root, tid, create=True) / "source_handles"
+    sh.mkdir(parents=True, exist_ok=True)
+    for fname in tss.SOURCE_CONTAINER_FILES:
+        if fname != tss.SOURCE_CONTAINER_NAME:
+            (sh / fname).write_bytes(b"transient-sidecar")
+    places, unknown, _ = owner_keep.inventory(root, tid, {})
+    assert not unknown
+    assert not any(str(sh) in p and any(p.endswith(s) for s in ("-wal", "-shm", "-journal", ".lock")) for p in places)

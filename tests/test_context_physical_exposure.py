@@ -206,6 +206,7 @@ def test_inspected_child_handle_is_readable_now_and_retained_canonically(tmp_pat
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tool_access_roots import resource_root_path
     from ouroboros.tools.compact_context import _compact_context, record_context_view
+    from tests._source_store_helpers import read_retained_source_bytes
 
     canonical, child = tmp_path / "canonical", tmp_path / "child"
     ctx = SimpleNamespace(task_id="child", drive_root=child, budget_drive_root=canonical)
@@ -216,7 +217,8 @@ def test_inspected_child_handle_is_readable_now_and_retained_canonically(tmp_pat
                    "raw_sha256": inspected["units"][0]["raw_sha256"]}
     own = read_actor_source_bytes(child, "child", ref)
     assert read_actor_source_bytes(canonical, "child", ref) == own
-    assert (resource_root_path(ctx, ref["root"]) / ref["path"]).read_bytes() == own
+    assert resource_root_path(ctx, ref["root"]) == child / "task_results" / "artifacts" / "child"
+    assert read_retained_source_bytes(child, "child", ref) == own
     relocated = tmp_path / "relocated-child"
     shutil.move(child, relocated)
     assert read_actor_source_bytes(relocated, "child", ref) == own
