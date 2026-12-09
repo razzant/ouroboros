@@ -135,8 +135,9 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # completed service_teardown=keep tasks also outlive the task. Safety hardening adds additive
     # `secret_files_from_settings` alongside `env_from_settings`: private 0600 files for a local macOS/Linux
     # foreground command. The full pin includes run_script's Node module format and the compact Settings help.
+    # Rolled for #5201 (static-prefix prose trim across shell schemas; 643cacce... / 5a787f4e... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "643cacce5779c9030542cb84aa3ffe4cba525befd10b7e02be4047534bb8d19c"
+        "72b81900b73d57b3208b8093bef2b10d1223bd439b82fe56d8fec20c733924bf"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -157,7 +158,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "5a787f4e06fc55a5d659e2fd924b796e498fa28785536e5a252d49b36aaa8598"
+        "07523126cfa778f5d80f09abb5a691da60d115bd77fd02685bb59ca4bd73d60c"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

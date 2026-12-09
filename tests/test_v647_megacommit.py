@@ -529,7 +529,7 @@ def test_verify_and_record_handler_artifact_and_declared(tmp_path):
     gone = Path(ctx.repo_dir).resolve() / "missing.txt"
     failed = _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=["missing.txt"])
     assert "FAIL" in failed and f"missing: missing.txt (resolved as {gone})" in failed
-    assert f"missing: {gone}." in _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=[str(gone)])
+    assert f"missing: {gone};" in _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=[str(gone)])
     # triad #A: a RELATIVE path that escapes the workspace cannot probe arbitrary host
     # files (no `../../../etc/passwd` existence oracle) — confined post-resolution. The
     # security invariant is that the traversal target is NEVER OBSERVED. v6.57.0: an
