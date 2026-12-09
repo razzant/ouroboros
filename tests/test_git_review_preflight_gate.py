@@ -1088,16 +1088,19 @@ def test_a_command_keeps_its_arguments_and_hides_a_secret_flags_value(candidate,
     for value in ("plainvalue42", "othervalue42", "pairedvalue42", "zqv1", "zqv2", "zqs3", "zqv4", "zqs5", "tailzq5",
                   "zqs6"):
         assert value not in json.dumps(exhibit), value
-    assert run["command"].startswith("'<data root>/venv/bin/python' scripts/run_tests.py --password ")
+    sep = os.sep  # the masker replaces the root and keeps the rest of the element as written
+    assert run["command"].startswith(f"'<data root>{sep}venv{sep}bin{sep}python' scripts/run_tests.py --password ")
     assert " --token --password " in run["command"] and "EXAMPLE_TOKEN=" in run["command"]
     assert (" -k 'token=***REDACTED***' --verbose keep_me --token --verbose --password '***REDACTED***' --token -v"
-            " --no-token tests/test_y.py '-I<home>/include' " + shlex.quote(sibling) + " '<home>/Downloads/case.py' "
+            f" --no-token tests/test_y.py '-I<home>{sep}include' " + shlex.quote(sibling)
+            + f" '<home>{sep}Downloads{sep}case.py' "
             ) in run["command"]
     assert run["command"].endswith(" tests/test_x.py -k name")
     assert {"<data root>", "<home>"} <= set(run["masked_locations"])
-    assert run["containment"] == ("left <home>/Downloads/case.py with API_TOKEN=***REDACTED*** API_KEY=***REDACTED***"
+    assert run["containment"] == (f"left <home>{sep}Downloads{sep}case.py with API_TOKEN=***REDACTED*** API_KEY=***REDACTED***"
                                   " --password=***REDACTED***")
-    assert exhibit["author_request"]["test_reason"] == "ran <repository>/tests/test_x.py and <home>/Downloads/case.py"
+    assert exhibit["author_request"]["test_reason"] == (f"ran <repository>/tests/test_x.py and <home>{sep}Downloads"
+                                                        f"{sep}case.py")
     assert str(candidate.repo_dir) not in json.dumps(exhibit) and private not in json.dumps(exhibit)
 
 
