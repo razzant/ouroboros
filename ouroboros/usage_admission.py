@@ -577,7 +577,9 @@ def projected_pricing_request(model, preference, resolve_target_for_model, *, re
 
     ``use_local`` is the seat's own locality: True prices the local lane's own request (``llm_local``), False the
     remote route; None (no seat fact) leaves a review route the resolver reads as local unpriced. The projected
-    carrier bounds the adapter's routing without a transcript; a review projection reads only cached tariffs.
+    carrier bounds the adapter's routing without a transcript; a review projection reads only cached tariffs, and prices
+    a tier a known transport cannot carry as the ordinary request that transport sends, as the update door does
+    (#5202); a transport with unknown tier carriers, or a word the send refuses, leaves the seat unpriced.
     ``server_web``: a loop round whose task allows the network, which an OpenRouter sender gives its configured
     server web search (``llm_openai_compatible._openrouter_main_web_search_tool``), an add-on no tariff bounds."""
     from ouroboros.llm_attempt import ConnectionUnavailable
@@ -616,9 +618,7 @@ def projected_pricing_request(model, preference, resolve_target_for_model, *, re
     apply_processing_preference(target, payload)
     submitted = submitted_processing_mode(target, payload)
     if review and tier and not submitted and (tier not in CALL_TIERS or processing_transport_modes(target) is None):
-        # A word the send refuses or a transport with unknown tier carriers is never priced as another tier; a known one
-        # omits a tier it cannot carry and sends the ordinary request, priced as sent, as the update door does (#5202).
-        return replace(request, model=target["usage_model"], force_unknown_reservation=True)
+        return replace(request, model=target["usage_model"], force_unknown_reservation=True)  # never as another tier
     return replace(request, model=target["usage_model"], submitted_processing_mode=submitted,
                    **attempt_pricing_fields(target, payload))
 
@@ -800,7 +800,7 @@ def review_wave_admission(
     ``session_slots`` counts additional session seats separately from the API price vectors. A session-only wave
     has no API estimate but still checks the root and original-group limits; an empty wave checks nothing.
     Review API seats use the default LLMClient's resolver. A caller using a different client
-    supplies its bound resolver. Preflight reads only cached tariffs; the older
+    supplies its bound resolver. A passive caller reads only cached tariffs; the older
     ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: a binding wave (the commit
     gate's, a plan ask's), on its own thread, prices fresh rows only (a catalog past its TTL is unknown, never its old
     price; a passive caller keeps the cached estimate) and, refused by the reached global limit on an unknown seat

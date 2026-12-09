@@ -176,7 +176,7 @@ def test_unreadable_model_cash_matters_only_if_it_can_decide_the_wave(data_root,
     ("free", "priority", False, None),  # a word the send refuses is never priced as another tier
     ("free", "standard", True, None),
 ])
-def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
+def test_a_review_prices_the_fieldless_request_only_the_selected_cloudru_route_sends(
         data_root, monkeypatch, name, tier, custom_endpoint, bound):
     from dataclasses import replace
     from ouroboros import pricing
