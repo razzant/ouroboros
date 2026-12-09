@@ -414,9 +414,9 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
 
 @pytest.mark.parametrize("new_id", [False, True])
 def test_a_resumed_task_is_told_its_own_held_paid_waves_and_nothing_is_woken(tmp_path, monkeypatch, new_id):
-    """The restore notice names the resumed task's own paid waves review custody still holds outside this process, as
-    facts (surface, attempt, when bought) and what becomes of one it does not collect: no other task's wave, a
-    predecessor execution's included, no call to make, and nothing launched, parked or woken."""
+    """The restore notice ends with an inventory of the resumed task's own paid waves review custody still holds
+    outside this process, one line of facts each (surface, attempt, when started), and nothing after it: no other
+    task's wave, a predecessor execution's included, no call to make, and nothing launched, parked or woken."""
     from ouroboros import owner_wait
     from ouroboros.review_state import CommitAttemptRecord, update_state
 
@@ -441,11 +441,9 @@ def test_a_resumed_task_is_told_its_own_held_paid_waves_and_nothing_is_woken(tmp
     wc.resume_from_working(registry, wc.load_recovery(registry._ctx), messages, {}, {}, set())
     notice = next(str(row.get("content") or "") for row in messages
                   if "continued from its working checkpoint" in str(row.get("content") or ""))
-    custody = notice.split("[Review custody]", 1)[1]
+    _head, *waves = notice.split("[Review custody]", 1)[1].split("\n")  # the head's own line, then one line per wave
     own = 3 if new_id else 1
-    assert f"change review, attempt #{own}, started 2026-12-0{own}" in custody, custody
-    assert [n for n in (1, 2, 3) if f"attempt #{n}" in custody] == [own], custody
-    assert not any(call in custody for call in ("(", "review_reference", "$0")), custody
+    assert len(waves) == 1 and waves[0].endswith(f"change review, attempt #{own}, started 2026-12-0{own}T00:00:00+00:00"), waves
     assert woken == []
 
 
