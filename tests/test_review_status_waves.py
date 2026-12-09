@@ -372,3 +372,25 @@ def test_a_split_drive_successor_reads_its_predecessors_own_drives_and_never_a_f
         assert status["wave_reader"] == _expected_reader("result", record_id)
     else:
         assert listed == [] and status["selected_commit_attempt"] is None and "wave_reader" not in status, status
+
+
+@pytest.mark.parametrize("buyer", ["gone", "this_process"])
+def test_a_late_commit_wave_whose_buyer_is_gone_is_not_said_to_land_by_itself(tmp_path, buyer):
+    """``review_status`` of a commit attempt held for its late result: when the process that bought it is gone,
+    nothing will land it while the task runs, and the status names the $0 read instead; while its buyer lives, the
+    result still settles into the ledger when it lands."""
+    import os
+
+    from ouroboros.process_custody import current_custody_session_id
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    ctx, root = _ctx(tmp_path)
+    owner = (4_194_301, "gone") if buyer == "gone" else (os.getpid(), str(current_custody_session_id() or ""))
+    update_state(root, lambda state: state.record_attempt(CommitAttemptRecord(
+        ts="2026-12-01T00:00:00+00:00", commit_message="wave", status="blocked", phase="late_wait", task_id="author-task",
+        repo_key="/repo", tool_name="commit_reviewed", attempt=1, paid=True, block_reason="review_late_result_pending",
+        review_retry_key="review:/repo:commit", review_owner_pid=owner[0], review_owner_session_id=owner[1],
+        triad_raw_results=[{"slot_id": "s1", "model_id": "m", "status": "responded", "raw_text": "[]"}])))
+    summary = _status(ctx, tool_name="commit_reviewed")["status_summary"]
+    assert ("The process that bought it ended" in summary) is (buyer == "gone"), summary
+    assert ("settles into the ledger when it lands" in summary) is (buyer != "gone"), summary
