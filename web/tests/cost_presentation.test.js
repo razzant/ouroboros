@@ -985,7 +985,7 @@ test('the Total budget card says its own wake held by that budget, read again wh
     const focused = door();
     let answerSpend = () => {};
     routes.set('/api/cost-breakdown', () => new Promise((resolve) => { answerSpend = resolve; }));
-    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
     await settle();
     assert.deepEqual([said(), door() === focused], [LINE, true], 'the wake\'s state read again keeps its door');
     answerSpend(response({ total_calls: 1, by_model: {}, accounting: {
@@ -995,12 +995,12 @@ test('the Total budget card says its own wake held by that budget, read again wh
     assert.deepEqual([said(), door() === focused], [LINE, true], 'a late spend reply touches neither its words nor its door');
     // A failed spend read: still the one line.
     routes.set('/api/cost-breakdown', response({ error: 'busy' }, 503));
-    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
     await settle();
     assert.deepEqual([said(), door() === focused], [LINE, true]);
     const before = reads();
     consciousness = heldBy('owner');
-    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
     await settle();
     assert.equal(reads(), before + 1);
     assert.equal(said(), '', 'what holds the wake now is not the total budget');

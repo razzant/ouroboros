@@ -23,6 +23,7 @@ import { DOTS, durationLabel, formatBytes, isSize, largestPartsHtml, number, plu
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
 import { removerLine } from './storage_removers.js';
 import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
+import { livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, doorOffered, excludedCount, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, resultSentences, savedGroups, trayHtml, trayState } from './storage_free.js';
 
 export { durationLabel, formatBytes, whenLabel };
@@ -386,6 +387,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         </section>
     `;
     mount.appendChild(page);
+    const unmount = mountLivePage('storage', { state, body: page });  // the one body both lists show (live_pages.js)
     const regions = {
         summary: page.querySelector('[data-storage-summary-meta]'),
         facts: page.querySelector('[data-storage-facts]'),
@@ -431,7 +433,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
     let timer = 0;
     const deletedShown = {};  // how far the owner continued each list of deleted projects' folders
 
-    const onScreen = () => !document.hidden && state?.activePage === 'dashboard' && state?.dashboardActiveSubtab === 'storage';
+    const onScreen = () => !document.hidden && Boolean(livePageShown('storage'));
 
     /** A new plan is a new flow: whatever was read or chosen under the last one means nothing now. What happened to the
      *  owner's attempt on it is still said beside the new facts, never merged into them. */
@@ -892,11 +894,8 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         paint();
         regions.places.querySelector(`[data-deleted-list="${key}"]`)?.children[from]?.focus({ preventScroll: true });
     };
-    const onSubtab = (event) => {
-        if (event?.detail?.tab === 'storage' && onScreen()) void refresh();
-        else cancelRead();
-    };
-    const onPage = () => {
+    // The page shown under either list (live_pages.js), and the window seen again or put away while it is.
+    const onShown = () => {
         if (onScreen()) void refresh();
         else cancelRead();
     };
@@ -907,9 +906,8 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
     regions.tray.addEventListener('change', onTrayChange);
     regions.tray.addEventListener('toggle', onTrayToggle, true);
     regions.places.addEventListener('click', onPlacesClick);
-    window.addEventListener('ouro:dashboard-subtab-shown', onSubtab);
-    window.addEventListener('ouro:page-shown', onPage);
-    document.addEventListener('visibilitychange', onPage);
+    const offShown = watchLivePage('storage', state, { shown: onShown, hidden: cancelRead });
+    document.addEventListener('visibilitychange', onShown);
 
     function destroy() {
         if (disposed) return;
@@ -922,9 +920,9 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         regions.tray.removeEventListener('change', onTrayChange);
         regions.tray.removeEventListener('toggle', onTrayToggle, true);
         regions.places.removeEventListener('click', onPlacesClick);
-        window.removeEventListener('ouro:dashboard-subtab-shown', onSubtab);
-        window.removeEventListener('ouro:page-shown', onPage);
-        document.removeEventListener('visibilitychange', onPage);
+        offShown();
+        unmount();
+        document.removeEventListener('visibilitychange', onShown);
     }
 
     paint();

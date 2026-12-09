@@ -43,12 +43,14 @@ def open_settings(page, path: str = "", row: str = "", *, timeout: float = 10_00
     return level
 
 
-# Settings has no tab strip: what it shows is its home, every page a module registered, and, where a page lists
-# entries, the editor of one. `skill` is the list of skill forms; a skill's own page needs a skill, so the caller
-# names one that registered a form. A path no page registers is no view: it lands on the home.
+# Settings has no tab strip: what it shows is its home, every page a module registered, the pages it shows beside the
+# Dashboard (live_pages.js), and, where a page lists entries, the editor of one. `skill` is the list of skill forms; a
+# skill's own page needs a skill, so the caller names one that registered a form. A path no page registers is no view:
+# it lands on the home.
 SETTINGS_PATHS = """async (skill) => {
     const { settingsPagePrefixes } = await import('/static/modules/settings_pages.js');
-    return settingsPagePrefixes().flatMap((path) => (path === 'skill' && skill ? ['skill', `skill/${skill}`] : [path]));
+    const { LIVE_PAGES } = await import('/static/modules/live_pages.js');
+    return [...settingsPagePrefixes().flatMap((path) => (path === 'skill' && skill ? ['skill', `skill/${skill}`] : [path])), ...LIVE_PAGES];
 }"""
 SETTLED = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
 
