@@ -365,7 +365,7 @@ def kept_build_witness(manager, children, served, store):
         try:
             ensure_owned_gateway().close()
         except ClaudexorUnavailable as exc:
-            require(exc.code == 'runtime_download_failed', 'record_removed_wrong_refusal', code=exc.code)
+            require(exc.code == 'runtime_download_failed', 'record_removed_wrong_refusal', refusal_code=exc.code)
             refusal = exc.code
         else:
             raise SmokeFailure('record_removed_still_started', 'Without the record a kept build still started.')
