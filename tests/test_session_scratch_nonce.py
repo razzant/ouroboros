@@ -215,7 +215,7 @@ def test_legacy_same_key_never_upgrades_even_when_matching_and_mismatch_never_re
     before = _stamps(record)
     assert _prepare(tmp_path, _Catalog(GRANTED)).scratch == str(legacy) and _stamps(record) == before
     row = json.loads(record.read_text(encoding="utf-8"))
-    row["identity"][0] += 1
+    row["identity"][1] += 1
     record.write_text(json.dumps(row), encoding="utf-8")
     before, names = _stamps(record), sorted(legacy.parent.iterdir())
     assert _prepare(tmp_path, _Catalog(GRANTED)).roots == ()

@@ -84,15 +84,16 @@ def test_unrestorable_source_holds_the_row_with_its_marker_and_a_later_grant_rel
     """A corrupt/missing source never drops or cancels the saved pause: the row is
     HELD beside its marker, refuses Resume typed while unreadable, and the grant
     that re-validates a readable source releases the hold."""
-    from ouroboros import budget_pause
+    from ouroboros import budget_pause, task_source_store as tss
     from ouroboros.work_stop import continuation_refusal
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
     task, row = _parked(tmp_path, monkeypatch, task_id="corrupt-1")
-    source = _source_file(tmp_path, "corrupt-1", row)
-    original = source.read_bytes()
-    source.unlink()
+    rel = str(row["source_ref"]["path"])
+    original = tss.get_source_bytes(tmp_path, "corrupt-1", rel)
+    assert isinstance(original, bytes)
+    tss.delete_source(tmp_path, "corrupt-1", rel)
     assert budget_pause.budget_pause_restore_refusal(tmp_path, task) == budget_pause.RESTORE_REFUSAL_SOURCE_UNREADABLE
     queue.persist_queue_snapshot(reason="test")
     workers.PENDING[:] = []
@@ -108,7 +109,7 @@ def test_unrestorable_source_holds_the_row_with_its_marker_and_a_later_grant_rel
     assert sent == []  # held, not assignable
     assert queue.resume_budget_paused_task("corrupt-1")["error"] == "pause_source_unreadable"
     assert "_budget_pause" in held and bool(continuation_refusal(held))  # retained, still held
-    source.write_bytes(original)
+    tss.put_source(tmp_path, "corrupt-1", rel, original, category="context_checkpoints", source_id="budget-pause")
     granted = queue.resume_budget_paused_task("corrupt-1")
     assert granted["ok"] is True and "released_hold" not in granted
     assert not continuation_refusal(held) and "_budget_pause_hold" not in held and "_budget_pause_resume" in held

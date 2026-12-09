@@ -506,8 +506,7 @@ def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[...
     The story is a function of its sources alone (this module's docstring): a capture of the stored chronicle at
     the journal size of the last one, with equal legacy units, and whose room labels, page writers' later terminal
     rows and helper route answer as they did, is that capture byte for byte, so it is reused in this process; any
-    other answer captures the story whole. A proposal's capture reads an unsaved selection: it neither reuses nor
-    keeps one. Its entries are shared, and no reader mutates them (as a parsed view's).
+    other answer captures the story whole. Its entries are shared, and no reader mutates them (as a parsed view's).
     """
     with capture(root, tail="terminal"):  # one state for the identity and every read; inside a capture, that one
         size, units = store.stored_state(), memory_inventory.legacy_units(store, root)

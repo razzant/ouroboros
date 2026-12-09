@@ -1,14 +1,19 @@
 // Replies of one chat (chat_reply.js) over a DOM double: a row's quote and Reply control, the relay panel (shape F:
 // one Ouroboros bubble, his words above the note), the host-derived quote that repeats nothing directly under its
-// message, the composer strip and what the frame carries, the owner's echo adopting its address, the question
-// card's own answer door, and a missing fact leaving today's bubble.
+// message, the composer strip and what the frame carries, the owner's echo adopting its address, a question card
+// replied to from the composer with its asked words (its own answer untouched), and a missing fact leaving today's
+// bubble.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createChatReplies } from '../modules/chat_reply.js';
 import { excerptBody } from '../modules/chat_reply_excerpt.js';
-import { createMessageActions } from '../modules/message_actions.js';
+import { createMessageActions, messageRow } from '../modules/message_actions.js';
+import { mountChatMarkdown } from '../modules/chat_markdown.js';
+import { fixture as decisionFixture, WS_MSG } from './chat_decision_fixture.js';
 import { createChatReadingPosition } from '../modules/chat_reading_position.js';
-import { installDomDouble } from './dom_double.js';
+import { appendHtml, installDomDouble } from './dom_double.js';
 import { applyPayload } from '../modules/i18n.js';
 import { fluentIcon } from '../modules/page_icons.js';
 
@@ -529,21 +534,85 @@ test('a staged strip is held shut through the first frame after staging and open
     }
 });
 
-test('a reply to a still-open question card answers in the card\'s own field, never a second path', () => {
+test('a reply to an open question card asks it back from the composer; the card\'s own answer stays untouched', () => {
+    // A question is replied to like any saved row, words about it from the composer; its field and buttons remain
+    // its answer.
     const f = fixture();
     try {
         const field = f.el('textarea', { className: 'chat-quiz-comment' });
-        const card = f.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:1@q#3' } },
+        field.value = 'a half-typed answer';
+        const card = f.el('div', { className: 'chat-bubble assistant' },
             f.el('div', { className: 'chat-quiz-card' }, f.el('div', { className: 'chat-quiz-question', text: 'Which project?' }), field));
         f.feed.append(card);
-        f.replies.start(f.replies.bubbleRef(card));
-        assert.equal(f.doc.activeElement, field);
-        assert.equal(f.strip(), null);
-        assert.equal(f.replies.bubbleRef(card).kind, 'question');
-        field.disabled = true;  // settled: the card takes no answer any more
-        f.replies.start(f.replies.bubbleRef(card));
-        assert.ok(f.strip(), 'a settled question is quoted like any row');
+        f.replies.stamp(card, { row_address: 'row:1@q#3' });
+        const reply = card.querySelector('.chat-message-reply');
+        assert.ok(reply, 'the question\'s bubble shows its own Reply, as a saved row does');
+        reply.click();
+        assert.equal(f.doc.activeElement, f.input, 'the composer takes the Reply, never the card\'s field');
+        assert.match(f.strip().textContent, /Which project\?/);
+        assert.deepEqual([f.replies.bubbleRef(card).address, f.replies.bubbleRef(card).kind], ['row:1@q#3', 'question']);
+        assert.deepEqual([field.value, field.disabled], ['a half-typed answer', false], 'the card\'s own answer is as it was');
     } finally { f.close(); }
+});
+
+test('a question copy that names its row but still lacks its text is not quotable; with the text it is, as before', () => {
+    // The stand-in line ("Open the original question for its text.") is not the question: Reply there would quote it.
+    const f = fixture();
+    try {
+        const stand = f.el('div', { className: 'chat-quiz-question', text: 'Open the original question for its text.' });
+        const bubble = f.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:1@q#9' } },
+            f.el('div', { className: 'chat-quiz-card', dataset: { textUnread: '1' } }, stand));
+        f.feed.append(bubble);
+        f.replies.stamp(bubble, { row_address: 'row:1@q#9' });
+        assert.deepEqual([f.replies.bubbleRef(bubble), bubble.querySelector('.chat-message-reply')], [null, null]);
+        delete bubble.querySelector('.chat-quiz-card').dataset.textUnread;
+        stand.textContent = 'Which project?';
+        f.replies.stamp(bubble, { row_address: 'row:1@q#9' });
+        assert.deepEqual([f.replies.bubbleRef(bubble).snippet, Boolean(bubble.querySelector('.chat-message-reply'))], ['Which project?', true]);
+    } finally { f.close(); }
+});
+
+// The real card builder, `mountChatMarkdown` as the room wires it, the vendored parser and its real code block. Node
+// has no browser: the sanitizer and the template are stood in, and the drawn nodes move into the host directly.
+test('a built question card is quoted and read as asked, never with a code block\'s label or Copy', () => {
+    const f = fixture();
+    const prior = { marked: globalThis.marked, DOMPurify: globalThis.DOMPurify };
+    vm.runInThisContext(readFileSync(new URL('../marked.min.js', import.meta.url), 'utf8'));
+    globalThis.DOMPurify = { sanitize: (html) => html };
+    let drawn;
+    const decision = decisionFixture({
+        frameNode: (_msg, card) => f.el('div', { className: 'chat-bubble assistant' }, card),
+        mountMarkdown: (host, text) => {
+            drawn = f.el('div');
+            mountChatMarkdown(host, text, { rowLinks: true });
+            host.append(...drawn.children);
+        },
+    });
+    try {
+        const create = f.doc.createElement;
+        f.doc.createElement = (tag) => (tag !== 'template' ? create(tag) : {
+            content: { querySelectorAll: (selector) => (selector === 'pre > code' ? drawn.querySelectorAll(selector) : []) },
+            set innerHTML(html) { appendHtml(drawn, html); },
+            get innerHTML() { return ''; },
+        });
+        globalThis.document = f.doc;
+        const asked = '```\necho Copy\n```\n[Then press Copy.](https://example.invalid/hidden)';
+        const bubble = decision.decision.buildQuizCard({ ...WS_MSG, question: asked, stake: '' });
+        f.feed.append(bubble);
+        f.replies.stamp(bubble, { row_address: 'row:1@q#4' });
+        const question = bubble.querySelector('.chat-quiz-question');
+        assert.deepEqual(['.md-code-language', '.md-code-copy'].map((own) => question.querySelector(own).textContent),
+            ['text', 'Copy'], 'the drawn block wears its own label and control');
+        assert.equal(f.replies.bubbleRef(bubble).snippet, 'echo Copy');
+        const row = messageRow(bubble);
+        assert.equal(row.text.replace(/\s+/g, ' ').trim(), 'echo Copy Then press Copy.',
+            'a text action receives the visible question, not UI labels, Markdown or a hidden link destination');
+        assert.equal(row.content, question, 'an action needing the node (Read aloud) still gets the drawn question');
+    } finally {
+        decision.restore();
+        Object.assign(globalThis, prior);
+        f.close();
+    }
 });
 
 test('the owner\'s reply shows his quote; an unresolved address says so; a quote jumps to its loaded row', () => {

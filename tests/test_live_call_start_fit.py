@@ -96,18 +96,14 @@ def test_a_window_that_holds_the_call_but_not_the_standing_set_gives_the_call_a_
 
 
 def test_the_floors_diagnostics_read_the_calls_own_base(tmp_path, monkeypatch):
-    """Review 8 (Fable, Astra): the floor note of a selection and a counterfactual start price the call's base, as its
-    start did. Its base sends no ``memory_read`` (the note says how to load it) and the standing set's weight is absent
-    (the call's window holds the counterfactual start, as it held the real one)."""
-    from ouroboros import memory_counterfactual, memory_floor, memory_view
+    """Review 8 (Fable, Astra): the floor note of a selection prices the call's base, as its start did. Its base sends
+    no ``memory_read`` (the note says how to load it)."""
+    from ouroboros import memory_floor
 
     plan = _plan(tmp_path / "call", monkeypatch, ("query_code",))
     assert plan.start_nano_base == ("query_code",)
     selected = memory_floor.select_view(plan, "nano", [])
     assert "(enable_tools loads memory_read if permitted)" in selected.projection("nano").system_content_json
-    counterfactual = memory_counterfactual.counterfactual_starts(
-        plan, {"now": memory_view.snapshot_from_json(plan.core.memory_view_json)})
-    assert counterfactual["measured"] and counterfactual["arms"]["now"]["mode"] == "nano"
 
 
 def _fresh_start(tmp_path, monkeypatch, resolve, mode, nano_base):

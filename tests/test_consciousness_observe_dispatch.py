@@ -169,22 +169,33 @@ def test_place_cited_settings_choices_require_full_at_dispatch(focus, monkeypatc
 def test_below_full_place_keeps_its_own_route_and_effort_switch(focus, monkeypatch, model_effects, level, scope):
     from ouroboros.owner_model import eligibility
     from ouroboros.task_results import write_task_result
+    from ouroboros.tools import control_events
 
+    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 0)
     reg, task = _place_model_registry(focus, monkeypatch, level)
     args = {"model": "vendor/chosen", "effort": "high", **({"scope": scope} if scope else {})}
     result = reg.execute_result("switch_model", args)
     assert result.status == "ok", result.text
     assert reg._ctx.active_model_override == "vendor/chosen"
     assert reg._ctx.active_effort_override == "high"
-    # A cited primary change still meets the separate durable-Presence refusal.
-    assert eligibility(task) == "presence_model_unsupported"
+    # Durable text Presence turns now support cited own-work primary switches when owner words are verified;
+    # live calls stay refused by transport capability.
+    assert eligibility(task) == ""
     stored = write_task_result(reg._ctx.drive_root, task["id"], "running",
                                _presence_turn=task["_presence_turn"], metadata=task["metadata"])
-    assert eligibility(stored) == "presence_model_unsupported"
+    assert eligibility(stored) == ""
     result = reg.execute_result("switch_model", {**args, "owner_words": "use the other model"})
-    assert result.status == "error" and result.code == "TOOL_ARG_ERROR", result.text
-    assert "no eligible durable root" in result.text
-    assert model_effects == ([], []) and reg._ctx.event_queue.empty()
+    assert result.status == "ok", result.text
+    assert model_effects == ([], [])  # still never touches saved room/new/main settings below Full
+    assert not reg._ctx.event_queue.empty()
+    emitted = reg._ctx.event_queue.get_nowait()
+    assert emitted["type"] == "mind_task_control" and emitted["action"] == "switch_model" and emitted["task_id"] == task["id"]
+    call_stored = write_task_result(reg._ctx.drive_root, task["id"], "running",
+                                    metadata={**task["metadata"], "execution_transport": "live_call"})
+    assert eligibility(call_stored) == "live_call_model_unsupported"
+    refused = reg.execute_result("switch_model", {**args, "owner_words": "use the other model"})
+    assert refused.status == "error" and refused.code == "TOOL_ARG_ERROR", refused.text
+    assert "no eligible durable root" in refused.text
 
 
 @pytest.mark.parametrize("level", ["observe", "act"])

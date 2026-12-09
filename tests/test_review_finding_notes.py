@@ -13,7 +13,7 @@ import pytest
 from ouroboros import review_history_view as view
 from ouroboros import review_ledger as ledger
 from ouroboros import review_resident_rows as resident
-from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.review_history import review_dispute_history
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.compact_context import _compact_context, record_context_view
@@ -221,8 +221,9 @@ def test_words_whose_source_is_gone_or_unreachable_for_this_actor_stay_whole(wor
         assert not any(entry.get("findings") for entry in view.review_note_options(world.ctx)["entries"])
         _rows, receipt, _ = apply_local(world.ctx, after, "No reader here.", review_notes=[{"bound_decision": ref + "#2", **FIXED}])
         assert receipt["request_exceptions"][0]["reason"].startswith("finding_not_foldable")
+    from ouroboros import task_source_store as tss
     source = record_view(before, world.core)["addresses"][_failed(before, world.core)["source"]]["source_ref"]
-    (task_artifact_dir_path(world.drive, TASK, create=False) / source["path"]).unlink()
+    tss.delete_source(world.drive, TASK, source["path"])
     cold = _cold(world.ctx)
     assert ONE in str(record_view(cold, world.core)) and FIXED["reason"] not in json.dumps(record_view(cold, world.core))
 
@@ -491,14 +492,15 @@ def test_an_address_whose_arguments_are_refused_shows_the_original_until_its_byt
         assert len(_letters(rows, _head(ONE))) == 1 and not _choices([*after, *rows])
         cold = _cold(world.ctx)
         assert len(_letters(cold, _head(ONE))) == 1 and not _choices(cold)
+    from ouroboros import task_source_store as tss
     source = record_view(after, world.core)["addresses"][_failed(after, world.core)["source"]]["source_ref"]
-    path = task_artifact_dir_path(world.drive, TASK, create=False) / source["path"]
-    kept = path.read_bytes()
-    path.unlink()
+    kept = tss.get_source_bytes(world.drive, TASK, source["path"])
+    assert isinstance(kept, bytes)
+    tss.delete_source(world.drive, TASK, source["path"])
     cold = _cold(world.ctx)
     assert not _letters(cold, _head(ONE)) and ONE in str(record_view(cold, world.core))  # the words from the record
     assert not _choices(cold)
-    path.write_bytes(kept)
+    tss.put_source(world.drive, TASK, source["path"], kept, category="context_checkpoints", source_id="restored")
     cold = _cold(world.ctx)
     assert len(_once(cold)) == 1 and len(_choices(cold)) == 1
 

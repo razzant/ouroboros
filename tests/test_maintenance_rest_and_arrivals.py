@@ -192,10 +192,13 @@ def _settle_in(env):
     assert _snapshot(env) == unpacked and unpacked["blobs"] == truth
     assert {tid: [obs.read_blob_ref(root, ref) for ref in refs] for tid, refs in env.refs.items()} == {
         tid: [json.loads(raw) for raw in raws] for tid, raws in truth.items()}  # the payload consumer too
+    from ouroboros import task_source_store as tss
     for kid in (*KIDS, "kid-owed", "kid-live", "kid-ended"):
         assert packs.published_generations(root, kid) and not any(path.exists() for path in _loose_paths(env, kid))
+        assert tss.get_source_info(root, kid, env.handles[kid]["path"]) is None
     assert not packs.published_generations(root, "kid-running")
-    assert all(path.exists() for path in _loose_paths(env, "kid-running"))
+    assert all(path.exists() for path in [pathlib.Path(ref["path"]) for ref in env.refs["kid-running"]])
+    assert _handle_path(env.root, "kid-running", env.handles["kid-running"]).exists() or tss.get_source_info(root, "kid-running", env.handles["kid-running"]["path"]) is not None
 
     # Pass 2. The owner is gone: the engine's answer pass 1 retained proves the call ended, offline (no
     # second daemon call). Its price is UNKNOWN: the bound is accounted, never zero, and the row keeps its

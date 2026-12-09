@@ -349,9 +349,12 @@ holds them, so keep the label and the text short. A press does the chip's
 
 A `message.action` appears on Ouroboros's saved replies, never on the owner's
 own rows or on work cards: an icon control between the reply's Reply and Copy
-(its accessible name is `label`, its tooltip `title`) and an item in the row's
-menu, in words. Its `skill.request` with `with: message` POSTs JSON
-`{text, row_id}`: the reply's plain words and its row address. With
+(beside Reply alone on a question card, which has no Copy; its accessible name
+is `label`, its tooltip `title`) and an item in the row's menu, in words. Its
+`skill.request` with `with: message` POSTs JSON `{text, row_id}`: the words the
+reader sees (a question card's question alone, never its answers or field; a
+formula once, as its TeX; a code block's lines without its label or Copy; a link
+as its label) and its row address. With
 `with: draft` it POSTs `{text}`, the visible room's draft; with `none`, `{}`.
 A 2xx answer may carry `{notice}`, shown as one line (otherwise "<label>:
 done."). A failure shows one line naming the label and keeps the draft;

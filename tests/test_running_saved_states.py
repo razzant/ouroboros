@@ -15,6 +15,7 @@ import pytest
 
 from ouroboros.startup_migrations import prepare_startup_state
 from ouroboros.task_results import write_task_result
+from tests._source_store_helpers import retained_source_exists
 from tests.test_worked_copy_retirement import DAYS, SHA, _file, _iso, _ledger
 
 TASK = "run"
@@ -119,7 +120,7 @@ def test_the_current_wait_stays_even_past_its_attempt_and_an_earlier_one_goes(ro
     write_task_result(root, TASK, "running", task_attempt=2)
     _pass(root)
     report = _later(root)
-    assert not orphan.exists() and current.exists(), report
+    assert not retained_source_exists(root, TASK, orphan) and retained_source_exists(root, TASK, current), report
     assert [line["name"] for line in _ledger(handles)] == [orphan.name]
 
 
@@ -129,10 +130,10 @@ def test_the_wait_a_live_pause_retains_stays_until_the_pause_is_consumed(root):
     _park(root, attempt=2, state="resumed")
     _pause(root, "a" * 32, attempt=2, retained_owner_wait_id=retained["wait_id"])
     _pass(root)
-    assert _later(root)["removed"] == 0 and kept.exists(), "live_park(verify_source=True) still opens it"
+    assert _later(root)["removed"] == 0 and retained_source_exists(root, TASK, kept), "live_park(verify_source=True) still opens it"
     _pause(root, "a" * 32, attempt=2, state="resumed", retained_owner_wait_id=retained["wait_id"])  # consumed
     _pass(root)
-    assert _later(root)["removed"] == 1 and not kept.exists()
+    assert _later(root)["removed"] == 1 and not retained_source_exists(root, TASK, kept)
     assert _basis(handles, kept) == "earlier_attempt"
 
 
@@ -151,10 +152,10 @@ def test_this_tasks_carrier_holds_by_path_and_by_wait_until_the_receiving_attemp
     _publish(root, {"id": TASK, "task": {"id": TASK, **carriers}})
     _pass(root)
     report = _later(root)
-    assert report["held"] == {"lent_to_receiver": 2} and path_file.exists() and wait_file.exists(), report
+    assert report["held"] == {"lent_to_receiver": 2} and retained_source_exists(root, TASK, path_file) and retained_source_exists(root, TASK, wait_file), report
     _file(handles / "working" / "working_checkpoint-a2.json", "attempt 2 saved")  # the relay can no longer fire
     report = _later(root)
-    assert report["removed"] == 2 and not path_file.exists() and not wait_file.exists(), report
+    assert report["removed"] == 2 and not retained_source_exists(root, TASK, path_file) and not retained_source_exists(root, TASK, wait_file), report
 
 
 def test_another_tasks_carrier_or_retry_line_holds_all_and_this_tasks_own_row_holds_nothing(root):
@@ -202,7 +203,7 @@ def test_a_wait_of_an_earlier_attempt_goes_and_one_of_this_attempt_stays_while_t
     _in_flight, in_flight = _park(root, attempt=2)
     _pass(root)
     report = _later(root)
-    assert not old.exists() and in_flight.exists(), report
+    assert not retained_source_exists(root, TASK, old) and retained_source_exists(root, TASK, in_flight), report
     assert [(line["name"], line["basis"]) for line in _ledger(handles)] == [(old.name, "earlier_attempt")]
 
 
@@ -211,11 +212,11 @@ def test_a_wait_of_this_attempt_goes_once_this_attempt_parks_on_another(root):
     _park(root, attempt=1, state="waiting")  # attempt 2 runs while attempt 1's wait still waits (a failed consume)
     _x, x = _park(root, attempt=2)
     _pass(root)
-    assert _later(root)["removed"] == 0 and x.exists(), "the waiting wait is another attempt's: attempt 2 may be parking"
+    assert _later(root)["removed"] == 0 and retained_source_exists(root, TASK, x), "the waiting wait is another attempt's: attempt 2 may be parking"
     _park(root, attempt=2, state="waiting")  # attempt 2 parked: none of its parks is in flight
     _pass(root)
     _later(root)
-    assert not x.exists() and _basis(handles, x) == "parked_on_another_wait"
+    assert not retained_source_exists(root, TASK, x) and _basis(handles, x) == "parked_on_another_wait"
 
 
 def test_a_settled_live_pause_proves_the_attempts_other_waits_dead_but_pausing_does_not(root):
@@ -230,11 +231,11 @@ def test_a_settled_live_pause_proves_the_attempts_other_waits_dead_but_pausing_d
     visited = _file(older / "working" / "working_checkpoint-a1.json", "attempt 1")  # goes: the pass reads this task
     _pass(root)  # the history walk owes both works
     report = _later(root)
-    assert x.exists() and y.exists() and not visited.exists(), report
+    assert retained_source_exists(root, TASK, x) and retained_source_exists(root, "older", y) and not visited.exists(), report
     _pause(root, "c" * 32, attempt=2, state="paused")  # the stack unwound: only the work's own loop seeds a pause
     _pass(root)
     _later(root)
-    assert not x.exists() and _basis(handles, x) == "paused" and y.exists()
+    assert not retained_source_exists(root, TASK, x) and _basis(handles, x) == "paused" and retained_source_exists(root, "older", y)
 
 
 def test_a_pause_the_row_no_longer_names_goes_and_the_current_one_stays(root):
@@ -337,18 +338,26 @@ def test_a_write_that_moves_nothing_reads_and_writes_no_row(root, monkeypatch):
 
 
 def test_the_window_runs_from_the_seams_time_or_the_first_proof_never_the_files_time(root):
+    import contextlib
+    from ouroboros import task_source_store as tss
+
     handles = _running(root, attempt=1)
     _first, first = _park(root, attempt=1, state="waiting")
     replaced = time.time()
     _park(root, attempt=1, state="waiting")
     stale = _file(handles / "working" / "working_checkpoint-a1.json", "attempt 1")
     write_task_result(root, TASK, "running", task_attempt=2)
-    for path in (first, stale):  # saved long ago: a file's time proves nothing
-        os.utime(path, (time.time() - 30 * 86400,) * 2)
+    old_ts = time.time() - 30 * 86400
+    db_path = tss.container_path_for_task(root, TASK)
+    with contextlib.closing(tss._connect(db_path, create=False, drive_root=root)) as conn:
+        conn.execute("UPDATE source SET stored_at = ?", (_iso(old_ts),))
+        conn.commit()
+    for path in (db_path, stale):  # saved long ago: a file's or stored timestamp proves nothing
+        os.utime(path, (old_ts,) * 2)
     proved = replaced + DAYS * 86400 - 60
     report = _pass(root, now=proved)
-    assert first.exists() and stale.exists() and report["waiting"] == 2, "a minute before the seam's days end"
-    assert _pass(root, now=replaced + DAYS * 86400 + 60)["removed"] == 1 and not first.exists() and stale.exists()
+    assert retained_source_exists(root, TASK, first) and stale.exists() and report["waiting"] == 2, "a minute before the seam's days end"
+    assert _pass(root, now=replaced + DAYS * 86400 + 60)["removed"] == 1 and not retained_source_exists(root, TASK, first) and stale.exists()
     assert _pass(root, now=proved + DAYS * 86400 + 60)["removed"] == 1 and not stale.exists()
     lines = {line["name"]: line for line in _ledger(handles)}
     assert "superseded_at" in lines[first.name] and "proven_at" in lines[stale.name]
@@ -374,8 +383,8 @@ def test_the_row_and_the_queue_are_read_again_under_the_lock(root, monkeypatch):
 
     monkeypatch.setattr(saved_state_retirement, "_call_records", meanwhile)
     report = _later(root)
-    assert report["held"] == {"changed": 1, "lent_to_receiver": 1} and revived_file.exists() and carried_file.exists()
-    assert report["removed"] == 1 and not free_file.exists(), "an unchanged proof still holds under the lock"
+    assert report["held"] == {"changed": 1, "lent_to_receiver": 1} and retained_source_exists(root, TASK, revived_file) and retained_source_exists(root, TASK, carried_file)
+    assert report["removed"] == 1 and not retained_source_exists(root, TASK, free_file), "an unchanged proof still holds under the lock"
     assert [line["name"] for line in _ledger(handles)] == [free_file.name]
     monkeypatch.setattr(saved_state_retirement, "_call_records", real)
     _pass(root)
@@ -536,11 +545,15 @@ def test_a_tasks_only_unreadable_pack_sidecar_holds_its_states_and_the_pass_keep
 
 
 def test_the_passs_own_read_of_a_wait_head_is_no_change_and_a_new_write_is(root, monkeypatch):
-    from ouroboros import saved_state_retirement
+    from ouroboros import evidence_packs, saved_state_retirement, task_source_store as tss
 
     _running(root, attempt=1)
     _read, read = _park(root, attempt=1)
     _written, written = _park(root, attempt=1)
+    for target in (read, written):
+        rel = f"source_handles/context_checkpoints/{target.name}"
+        evidence_packs.materialize_handle(root, TASK, rel)
+        tss.delete_source(root, TASK, rel)
     write_task_result(root, TASK, "running", task_attempt=2)
     _park(root, attempt=2, state="resumed")
     _pass(root)

@@ -310,7 +310,7 @@ export function captureLiveCardProjection(record) {
         root.parentNode, root.previousElementSibling, root.className,
         root.dataset?.finished, root.dataset?.expanded, root.dataset?.subagentRole,
         record.phaseEl?.hidden, record.phaseEl?.className, record.phaseEl?.textContent,
-        record.titleEl?.textContent, record.activityEl?.textContent,
+        record.titleEl?.textContent, record.activityEl?.textContent, record.modelEl?.hidden, record.modelEl?.innerHTML,
         record.metaEl?.innerHTML, record.countEl?.hidden, record.countEl?.textContent,
         record.summaryButtonEl?.querySelector?.('[data-live-when]')?.textContent,
         record.phaseEl?.dataset?.chipTone, record.toggleEl?.textContent,

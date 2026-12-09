@@ -429,7 +429,7 @@ def test_native_decision_binds_consumed_capture_during_orphan_apply(case, monkey
 
 def assert_current_consumers(case, task, expected_status, *, expected_path="", old_bytes=()):
     import json
-    from ouroboros import cli, copy_capture_proof, headless, owner_stop_receipt
+    from ouroboros import cli, headless, owner_stop_receipt, workspace_residual
     from ouroboros.task_results import load_task_result
     from ouroboros.tools.control_task_results import _get_task_result
     from ouroboros.tools.subagent_integration import _compare_subagent_patches
@@ -464,7 +464,7 @@ def assert_current_consumers(case, task, expected_status, *, expected_path="", o
     reader = receipt[owner_stop_receipt.FIELD]["children"][0]["result_read"]
     assert expected_status in _get_task_result(ctx, **reader["arguments"])
     assert source.read_bytes() == before
-    proof = copy_capture_proof.plain_copy_verdict({"path": task["workspace_root"], "task_id": "native",
+    proof = workspace_residual.plain_copy_verdict({"path": task["workspace_root"], "task_id": "native",
                                                  "base_sha": task["task_constraint"]["base_sha"]}, data)
     assert proof["remove"] == (expected_status != "failed"), proof
 
@@ -524,7 +524,7 @@ def test_late_delegated_apply_refreshes_native_result_and_keeps_old_artifacts(ca
             "original_file_baseline_unchanged": result["metadata"]["workspace_copy"] == task["workspace_copy"],
             "current_manifest": str(headless.current_workspace_manifest(case[2], "native", result).relative_to(base)),
             "old_artifacts": {str(Path(path).relative_to(base)): sha256(data).hexdigest() for path, data in old_bytes.items()},
-            "old_decisions": old_decisions, "consumer_checks": ["get_task_result", "HTTP", "CLI", "compare", "Stop", "copy_capture_proof", "native apply"],
+            "old_decisions": old_decisions, "consumer_checks": ["get_task_result", "HTTP", "CLI", "compare", "Stop", "workspace_residual", "native apply"],
         }, indent=2))
 
 
@@ -728,7 +728,7 @@ def test_late_apply_crash_keeps_unknown_even_when_tree_can_be_read(case, monkeyp
     assert row["artifact_status"] == row["artifact_bundle"]["status"] == "failed"
     assert current.run(case[2], entry.run_id).patch_apply_pending
     assert (folder / "late.txt").exists() == after_effect
-    from ouroboros.copy_capture_proof import plain_copy_verdict
+    from ouroboros.workspace_residual import plain_copy_verdict
     assert not plain_copy_verdict({"path": str(folder), "task_id": "native",
                                    "base_sha": task["task_constraint"]["base_sha"]}, case[2])["remove"]
     out = _integrate_subagent_patch(parent_context(case), task_id="native")

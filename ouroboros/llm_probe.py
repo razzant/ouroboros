@@ -408,7 +408,11 @@ def probe_provider_readiness(
     timeout: float = 20.0,
 ) -> dict[str, Any]:
     """Send the short test request (direct OpenAI Chat: its runtime's rungs, ``_send_probe``) through one request-local
-    provider target; a tool test's result names its requested and applied API, dialect and effort."""
+    provider target; a tool test's result names its requested and applied API, dialect and effort. The owner pressed
+    Test and waits for it: its sends are the owner's own action (``model_concurrency.owner_action_calls``), so on their
+    own server's engine a background call gives way to it, as to the built-in model's Test."""
+    from ouroboros.model_concurrency import owner_action_calls
+
     target: dict[str, Any] = {}
     remote_client = None
     sent: list[dict[str, str]] = []
@@ -441,7 +445,7 @@ def probe_provider_readiness(
             no_proxy = transport_no_proxy()
             if is_ollama(target, no_proxy=no_proxy, before_send=True):
                 try:
-                    with _probe_scope("provider_test"):
+                    with _probe_scope("provider_test"), owner_action_calls():
                         chat_ollama(target, candidate["messages"], None, "none", PROVIDER_TEST_MAX_TOKENS, "auto",
                                     no_proxy=no_proxy, timeout=timeout,
                                     window=client.configured_window(target, settings))
@@ -499,7 +503,8 @@ def probe_provider_readiness(
         else:
             raise ValueError("unsupported provider route")
 
-        response, candidate = _send_probe(target, candidate, dispatch, sent)
+        with owner_action_calls():
+            response, candidate = _send_probe(target, candidate, dispatch, sent)
         responses = "input" in candidate
         if not _valid_completion_envelope(response, provider, responses=responses):
             raise ProbeEnvelopeError("provider returned no completion envelope")

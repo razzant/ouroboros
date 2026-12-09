@@ -357,14 +357,15 @@ def test_owner_wait_restart_of_a_recovered_attempt_governs_its_dispatch(
 
 @pytest.mark.parametrize("scope", ["project", "main"])
 def test_valid_exact_resume_never_reads_a_broken_saved_work_source(host, tmp_path, monkeypatch, scope):  # noqa: F811
-    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros import task_source_store as tss
 
     sent = _recovered_attempt_running(host, tmp_path, monkeypatch, scope)
     _owner_pause_at(host, monkeypatch, 29)
     row = _granted(host)
-    source = task_artifact_dir_path(host.root, "held") / row["_working_recovery"]["source_ref"]["path"]
-    assert source.is_file()
-    source.write_bytes(b"{torn")
+    rel = str(row["_working_recovery"]["source_ref"]["path"])
+    assert tss.get_source_bytes(host.root, "held", rel) is not None
+    tss.delete_source(host.root, "held", rel)
+    tss.put_source(host.root, "held", rel, b"{torn", category="context_checkpoints", source_id="torn")
     with pytest.raises((OSError, ValueError)):
         wc.recovery_source_for_task(host.root, row)
     _no_working_read(monkeypatch)

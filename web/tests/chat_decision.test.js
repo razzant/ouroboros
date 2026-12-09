@@ -1983,3 +1983,67 @@ test('a box whose record changed while it closed goes back to its rest task: ope
             'shown, it takes the held extent back');
     } finally { fx.restore(); }
 });
+
+test('a question card offers its own row\'s Reply from the first source naming it; its form stays, no other row replaces it', async () => {
+    // chat_reply.js `stamp` as the room hands it over: the bubble names the row and draws its Reply.
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const own = 'row:23@2026-08-31T10:00:00Z#aaaaaaaaaaaa';
+    const block = { ...WS_MSG, options: ['Yes', 'No'], asked_at: WS_MSG.ts };
+    const fx = fixture({ frameNode: frameBubble, stampReply, fetchDetail: async () => ({ task_id: 't-1',
+        owner_quiz: { 'qz-1': block }, question_rooms: { 'qz-1': { state: 'known', project_id: 'p1', chat_id: 23, row_address: own } } }) });
+    try {
+        // Opened from the detail (a counter, a Project opened at it): the detail names the row, Reply is there at once.
+        const question = await fx.decision.readQuestion('t-1', 'qz-1', 'p1');
+        const bubble = fx.decision.buildQuizCard(question);  // framed: the bubble its frame put the card in
+        assert.deepEqual([question.row_address, stamped, bubble.dataset.rowAddress], [own, [own], own]);
+        const field = bubble.querySelector('.chat-quiz-comment');
+        field.value = 'keep my draft';
+        assert.equal(fx.decision.buildQuizCard({ ...question, ts: 'later-history', row_address: own }), null);
+        assert.equal(fx.decision.buildQuizCard({ ...question, row_address: 'row:23@x#bbbbbbbbbbbb' }), null);
+        assert.deepEqual([stamped, bubble.querySelector('.chat-quiz-comment') === field, field.value], [[own], true, 'keep my draft'],
+            'its history row adds nothing, a neighbour\'s row never replaces its own');
+        // A card first shown without its row takes it from the first source that names it, the form as it stands.
+        const bare = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: 'qz-2' });
+        const draft = bare.querySelector('.chat-quiz-comment');
+        draft.value = 'half-typed';
+        assert.deepEqual([stamped.length, bare.classList.contains('has-reply')], [1, false]);
+        assert.equal(fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: 'qz-2', row_address: 'row:23@y#cccccccccccc' }), null);
+        assert.deepEqual([stamped, bare.querySelector('.chat-quiz-comment') === draft, draft.value],
+            [[own, 'row:23@y#cccccccccccc'], true, 'half-typed']);
+    } finally { fx.restore(); }
+});
+
+test('opening a mounted card that names no row reads its detail once and takes the row it names; a card with its row reads nothing', async () => {
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const own = 'row:1@2026-08-31T10:00:00Z#aaaaaaaaaaaa';  // published in Main before its work moved to this Project
+    const block = { ...WS_MSG, options: ['Yes', 'No'], asked_at: WS_MSG.ts };
+    let reads = 0;
+    let named = '';
+    const fx = fixture({ frameNode: frameBubble, stampReply, projectId: 'p1', fetchDetail: async () => {
+        reads += 1;
+        return { task_id: 't-1', owner_quiz: { 'qz-1': block }, question_rooms: { 'qz-1': {
+            state: 'known', project_id: 'p1', chat_id: 23, ...(named ? { row_address: named } : {}) } } };
+    } });
+    try {
+        const bubble = fx.decision.buildQuizCard({ ...WS_MSG });  // a copy shown before its row was known
+        const field = bubble.querySelector('.chat-quiz-comment');
+        field.value = 'half-typed';
+        await fx.decision.addressQuestion('t-1', 'qz-1');
+        assert.deepEqual([reads, stamped, bubble.classList.contains('has-reply')], [1, [], false],
+            'a detail that cannot place the card names none: no guessed row');
+        named = own;
+        await fx.decision.addressQuestion('t-1', 'qz-1');
+        assert.deepEqual([reads, stamped, bubble.dataset.rowAddress], [2, [own], own]);
+        assert.equal(fx.decision.addressQuestion('t-1', 'qz-1'), null, 'a card with its row reads nothing');
+        assert.deepEqual([reads, bubble.querySelector('.chat-quiz-comment') === field, field.value,
+            bubble.querySelector('.chat-quiz-card').dataset.state], [2, true, 'half-typed', 'open'],
+            'the read is a read: the form and its draft stay as they were');
+        assert.equal(fx.decision.addressQuestion('t-1', 'absent'), null, 'no mounted card, nothing to read');
+    } finally { fx.restore(); }
+});

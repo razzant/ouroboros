@@ -176,6 +176,67 @@ def test_transient_source_io_retries_without_a_file_metadata_change(tmp_path, mo
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
 
 
+@pytest.mark.parametrize("backing", ["loose", "container"])
+def test_task_source_unavailable_memo_survives_absent_or_empty_wal_and_rewalks_on_repair(tmp_path, monkeypatch, backing):
+    """Task-source refs watch ``sources.sqlite-wal``; a missing or 0-byte ``-wal`` preserves the memo."""
+    from ouroboros import evidence_packs as packs, task_source_store as tss
+
+    parent, child, task = tmp_path / "canonical", None, f"src-{backing}"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    raw = b'{"source_payload": "exact_original_bytes"}\n'
+    ref = artifacts.store_actor_source_bytes(
+        child, task, category="tool_results" if backing == "loose" else "context_checkpoints",
+        source_id="src1", data=raw, extension="json", loose=(backing == "loose"),
+    )
+    if backing == "loose":
+        loose_p = artifacts.task_artifact_dir_path(child, task) / ref["path"]
+        loose_p.unlink()
+    else:
+        db_p = tss.container_path_for_task(child, task)
+        with tss._container_lock(db_p, create_parent=False):
+            conn = tss._connect(db_p, create=False)
+            assert conn is not None
+            conn.execute("UPDATE source SET sha256 = ? WHERE rel_path = ?", ("0" * 64, ref["path"]))
+            conn.close()
+        tss.seal_container(db_p, strict=True)
+    observability.persist_call(child, task_id=task, call_id="c1", call_type="tool_call", payload={"source_ref": ref})
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+
+    reads = []
+    real_read = source_retention.RetentionWalk._read_source
+
+    def spy_read(self, node):
+        reads.append(node)
+        return real_read(self, node)
+
+    monkeypatch.setattr(source_retention.RetentionWalk, "_read_source", spy_read)
+    assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
+    assert reads
+    first_reads = len(reads)
+    # Second pass: -wal is absent -> memo MUST suppress re-walk.
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
+    assert len(reads) == first_reads
+    # Leave an empty 0-byte -wal (e.g. read-only SQLite open side-effect) -> still unchanged.
+    for r in (parent, child):
+        wal = r / "task_results" / "artifacts" / task / "source_handles" / "sources.sqlite-wal"
+        wal.parent.mkdir(parents=True, exist_ok=True)
+        wal.write_bytes(b"")
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
+    assert len(reads) == first_reads
+    # Repair source -> memo invalidates and task completes.
+    if backing == "loose":
+        loose_p.write_bytes(raw)
+    else:
+        with tss._container_lock(db_p, create_parent=False):
+            conn = tss._connect(db_p, create=False)
+            conn.execute("UPDATE source SET sha256 = ? WHERE rel_path = ?", (ref["sha256"], ref["path"]))
+            conn.close()
+        packs.handle_info(child, task, ref["path"])
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    assert len(reads) > first_reads
+
+
 def test_closed_generation_retries_without_remembering_partial_work(tmp_path, monkeypatch):
     parent, child, task, _blob, _exact = _inventory(tmp_path, "healthy")
     counts = _observe(monkeypatch)
