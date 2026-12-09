@@ -15,6 +15,7 @@ This is the map of my body (BIBLE P6): what I am made of, what each part lets me
 - [6.3 Agent Core — Delegated Subagents & Vendor Maintenance](architecture/06-3-delegation-and-subagents.md)
 - [6.4 Agent Core — Self-Modification & Review Stack](architecture/06-4-self-change-and-review.md)
 - [6.5 Agent Core — Planning, Memory, Skills & External Tools](architecture/06-5-planning-memory-and-skills.md)
+- [6.6 Agent Core — Context Fitting, Compaction & Prompt Caching](architecture/06-6-context-fitting-and-caching.md)
 - [7. Configuration (ouroboros/config.py)](architecture/07-configuration.md)
 - [8. Git Branching, CI, and Build](architecture/08-git-branching-ci-and-build.md)
 - [9. Shutdown & Process Cleanup](architecture/09-shutdown-and-process-cleanup.md)

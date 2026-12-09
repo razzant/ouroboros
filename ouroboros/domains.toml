@@ -73,9 +73,9 @@ D20 = "Presence"
 # the body is read or changed (`body_candidate.read_contact`, the diff pulse's
 # ownership rows); `scripts/check_domains.py` requires a row per domain and existing
 # files. `--write` leaves it untouched. A path with no row gets no address.
-D01 = ["docs/architecture/06-1-loop-tools-and-safety.md"]
+D01 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-6-context-fitting-and-caching.md"]
 D02 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md"]
-D03 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
+D03 = ["docs/architecture/06-6-context-fitting-and-caching.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
 D04 = ["docs/architecture/06-1-loop-tools-and-safety.md"]
 D05 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/code-navigation.md"]
 D06 = ["docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
