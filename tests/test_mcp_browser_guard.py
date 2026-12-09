@@ -759,6 +759,27 @@ def test_file_intake_answers_no_file_once_its_session_closes_or_without_its_toke
     assert "disk full" not in failed["block"]
 
 
+def test_file_intake_reads_a_container_only_checkpoint_through_a_linked_task_results(tmp_path):
+    """``task_results`` is a directory link: a checkpoint that exists only in the task's container is read at its
+    logical address, as ``read_file`` reads it, and retained byte for byte; nothing is extracted to disk."""
+    from tests.test_task_download_confinement import _junction_or_link
+
+    ctx, _folder = _intake_world(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _junction_or_link(pathlib.Path(ctx.drive_root) / "task_results", elsewhere)
+    raw = '{"linked": "выгрузка"}\n'.encode()
+    ref = artifacts.store_actor_source_bytes(ctx.drive_root, ctx.task_id, category="context_checkpoints",
+                                             source_id="ckpt", data=raw, extension="json")
+    loose = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / ref["path"]
+    assert not loose.exists()
+    with _guard(ctx) as guard:
+        answer = _intake(guard, {"root": "artifact_store", "path": ref["path"]})
+    assert answer["block"] == "", answer
+    (row,) = answer["files"]
+    assert pathlib.Path(row["path"]).read_bytes() == raw and not loose.exists()
+
+
 def test_file_intake_rejects_oversized_container_checkpoint_without_decompression(tmp_path, monkeypatch):
     """Virtual intake on ``ctx.task_id`` rejects oversized container checkpoints before decompression."""
     from ouroboros import task_source_store as tss

@@ -198,7 +198,6 @@ def test_task_source_unavailable_memo_survives_absent_or_empty_wal_and_rewalks_o
             assert conn is not None
             conn.execute("UPDATE source SET sha256 = ? WHERE rel_path = ?", ("0" * 64, ref["path"]))
             conn.close()
-        tss.seal_container(db_p, strict=True)
     observability.persist_call(child, task_id=task, call_id="c1", call_type="tool_call", payload={"source_ref": ref})
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
     headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})

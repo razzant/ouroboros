@@ -9,7 +9,7 @@ the folder and is listed with sizes in the residual receipt.
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, tempfile, time, zipfile
+import errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, tempfile, time, zipfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import utils
@@ -272,7 +272,7 @@ def _put_verified_bytes(data_root: pathlib.Path, tid: str, rel_path: str, payloa
 
     task_source_export.validate_container_namespace(rel_path, RESIDUAL_CATEGORY)
     res = tss.put_source(data_root, tid, rel_path, payload, category=RESIDUAL_CATEGORY,
-                         source_id=source_id, container_path=c_path, record_amp=False)
+                         source_id=source_id, container_path=c_path)
     if not tss.verify_source_sha256(data_root, tid, rel_path, res["sha256"], res["size"], container_path=c_path):
         raise ValueError(f"residual readback verification failed: {rel_path}")
     totals[0] += int(res["size"])
@@ -286,7 +286,7 @@ def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_pa
 
     task_source_export.validate_container_namespace(rel_path, RESIDUAL_CATEGORY)
     res = tss.put_source_file(data_root, tid, rel_path, file_path, category=RESIDUAL_CATEGORY,
-                              source_id=source_id, container_path=c_path, record_amp=False)
+                              source_id=source_id, container_path=c_path)
     if not tss.verify_source_sha256(data_root, tid, rel_path, res["sha256"], res["size"], container_path=c_path):
         raise ValueError(f"residual blob readback verification failed: {rel_path}")
     totals[0] += int(res["size"])
@@ -315,8 +315,6 @@ def capture_workspace_to_container(
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``."""
-    from ouroboros import task_source_store as tss
-
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
     tid, c_path = _container_target(data_root, task_id, f"{path}:{source_tag}")
@@ -397,10 +395,6 @@ def capture_workspace_to_container(
         ):
             raise ValueError("workspace modified during auto-capture")
 
-    if totals[2]:
-        with contextlib.suppress(OSError, ValueError):
-            tss.record_write_amp(data_root, logical_bytes=totals[0], stored_bytes=totals[1],
-                                 category=RESIDUAL_CATEGORY, writes=totals[2])
     return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_ignored": len(ignored), **({"bundle": bundle_rel} if bundle_rel else {})}
 
 
