@@ -158,13 +158,33 @@ def test_a_malformed_tier_act_writes_nothing(host, mail, body):
 
 @pytest.mark.parametrize("fields,code", [
     ({"parent_task_id": "parent", "root_task_id": "parent", "delegation_role": "subagent"}, "not_a_root_task"),
-    ({"_presence_turn": True}, "presence_model_unsupported"),
+    ({"metadata": {"execution_transport": "live_call"}}, "live_call_model_unsupported"),
+    ({"_presence_turn": True, "execution_owner": {"kind": "presence", "executor": "inline_call"}}, "live_call_model_unsupported"),
 ])
 def test_a_tier_act_is_refused_where_a_model_act_is(host, fields, code):
     queued(host, **fields)
     response = tier(host, "fast")
     assert response.status_code == 409 and response.json()["reason_code"] == code
     assert "processing" not in load_task_result(host[0], "work")["metadata"]
+
+
+def test_presence_text_turn_accepts_processing_tier_without_bloat(host):
+    seed = {"id": "place-tier", "root_task_id": "place-tier", "_presence_turn": True, "drive_root": str(host[0]),
+            "metadata": {"source": "presence", "presence_request_waits": True}}
+    host[2].RUNNING["place-tier"] = {
+        "task": seed, "attempt": 1,
+        "lead": {"model": A, "use_local": False, "basis": "place"},
+    }
+    write_task_result(host[0], "place-tier", "running", source="presence",
+                      execution_owner={"kind": "presence", "lane": "conversation", "executor": "worker"},
+                      metadata={"source": "presence", "model_role": "consciousness",
+                                "lead": {"source": "place", "model": A, "use_local": False},
+                                "focus_work_here": "DO_NOT_MIRROR"})
+    resp = host[3].post("/api/tasks/place-tier/model",
+                        json={"request_id": "pt-1", "action": "processing", "processing": "fast"})
+    assert resp.status_code == 200 and resp.json()["processing"]["resolved"] == "fast"
+    assert "focus_work_here" not in seed["metadata"]
+    assert seed["metadata"]["processing"] == {"source": "owner", "tier": "fast"}
 
 
 def test_unknown_and_finished_work_take_no_tier(host):
@@ -732,3 +752,23 @@ def test_card_resolves_the_acting_fallback_and_pending_return_through_server(hos
         task['owner_model'] = {'request_id': 'return-to-main'}
         pending = lead_processing_fields(lead, task)['processing']
         assert pending['resolved'] == 'fast'
+
+
+def test_default_tier_receipt_during_pending_model_switch_and_wait_card_same_route(host):
+    from ouroboros.lead_fact import processing_fields
+    from tests._task_settings_helpers import save_owner
+
+    save_owner({'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'fast', 'consciousness': 'economy'}})
+    live(host, {'lead': {'source': 'main'}})
+    host[2].RUNNING['work']['lead'] = {'model': A, 'use_local': False, 'basis': 'main'}
+    assert act(host, 'set', request_id='pend-set', model=B).status_code == 200
+    # Default tier pressed before the worker acknowledges the model switch must resolve to the new owner lead's default
+    # (''), not the old acting Main route's tier ('fast').
+    resp = tier(host, '', request_id='def-during-switch')
+    assert resp.status_code == 200
+    assert resp.json()['processing'] == {'choice': '', 'resolved': ''}
+    # Wait-card Switch to the same route publishes basis='owner' without explicit work-owned lead (including
+    # explicit Main reference {'source': 'main'}): keep Main's tier ('fast').
+    wait_lead = {'model': A, 'use_local': False, 'basis': 'owner'}
+    assert processing_fields({'metadata': {}, 'owner_model': {}}, wait_lead)['processing']['resolved'] == 'fast'
+    assert processing_fields({'metadata': {'lead': {'source': 'main'}}, 'owner_model': {}}, wait_lead)['processing']['resolved'] == 'fast'

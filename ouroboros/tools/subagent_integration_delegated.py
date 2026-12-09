@@ -490,8 +490,13 @@ def _settle_writer_capture(drive: Any, entry: Any, block: Dict[str, Any], named:
 def retain_investigation_evidence(drive: Any, entry: Any, block: Dict[str, Any], gateway: Any = None, *, recapture=False, named=None) -> Dict[str, Any]:
     """A ready investigation's capture IS its disposition (#1609), never applied.
     Patch/file outputs stay in the capture directory; Git named evidence is retained first.
-    Gaps keep the copy undisposed. The one dispose writer records evidence_retained before
-    releasing the snapshot; an engine directory copy is discarded first, its receipt on the row.
+    A gap without its outcome keeps the copy undisposed (``settled_gaps``). The one dispose writer records
+    evidence_retained before releasing the snapshot; an engine directory copy is discarded first under its attempt's
+    key (``delegate_directory._discard``), its receipt on the row (the engine's
+    definite answer that it holds nothing of the run, ``_nothing_held``, is that receipt too), and before that
+    discard a folderless copy's results become its task's files, whichever capture (inline, or the background job's
+    ``publish=False``) saved them; a file of a remote copy's that waits on its host keeps the discard until the
+    owner lets it go (``delegate_folder_results.before_discard``).
     Non-ready or apply-capable runs stay unchanged for inspection, never invented rejections.
     Rereads keep the retained investigation's evidence-only presentation."""
     import hashlib
@@ -517,13 +522,24 @@ def retain_investigation_evidence(drive: Any, entry: Any, block: Dict[str, Any],
                                  "named is lost. Nothing was applied."}
     receipt: Dict[str, Any] = {}
     if directory:
+        from ouroboros.delegate_folder_results import before_discard
+
+        published, waiting = before_discard(drive, entry)  # its results as task files, before the discard
+        shown = {**shown, **({"published": published} if published else {})}
+        if waiting:  # no retry asks again: the owner's Let them go frees it for the reconcile sweep
+            return {**shown, "note": waiting}
         unconfirmed = "Investigation evidence retained; the engine copy's discard is unconfirmed."
         if gateway is None:
             return {**shown, "retry": "transient", "note": unconfirmed}
-        key = hashlib.sha256(f"discard:{entry.run_id}:investigation".encode()).hexdigest()
-        receipt = gateway.decide_run(entry.run_id, {"action": "discard"}, idempotency_key=key) or {}
-        if not isinstance(receipt, dict) or receipt.get("accepted") is not True or receipt.get("status") != "discarded":
+        from ouroboros.delegate_directory import _discard
+
+        # The key of this discard's attempt: a lost reply asks again under it, an answer proven final takes the next
+        receipt, refusal = _discard(gateway, drive, entry, hashlib.sha256(
+            f"discard:{entry.run_id}:investigation".encode()).hexdigest())
+        if refusal and receipt.get("nothing_held") is not True:
             return {**shown, "retry": "transient", "note": unconfirmed}
+        if refusal:
+            receipt = {"nothing_held": True}  # the engine's definite answer: no copy of it is left
     recorded, note = _dispose_delegated(
         drive, entry, entry.snapshot_id, "evidence-only investigation: retained, never applied",
         custody.EVIDENCE_RETAINED, bool(entry.snapshot_id), disposed_by=entry.task_id,

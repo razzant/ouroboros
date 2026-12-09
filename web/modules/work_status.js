@@ -585,14 +585,15 @@ export function applyCardWorkViews(records, state) {
         const silent = state?.memberStates && !state.memberReadFailed && !state.memberStates.has(id);
         if (child && (record.finished || (silent && record.livePhaseAt >= state.memberReadAt))) continue;
         const work = child ? null : state?.episodes?.get(id);
-        const lead = child ? null : work?.lead || state?.leads?.get(id) || null;
+        const lead = child || record.finished ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work
-        // an incomplete body did not list again: only a complete body proves it gone.
+        // an incomplete body did not list again: only a complete body proves it gone; a finished root withdraws it.
         if (lead) {
-            paintCardModel(record, { lead, target: work && work.confirmed !== false ? workControls(work).model : '',
+            const model = work && work.confirmed !== false ? workModelControl(work) : { target: '', canWait: true };
+            paintCardModel(record, { lead, target: model.target, canWait: model.canWait,
                 main: state.main, queued: work?.activity === 'queued', since: clock(lead.since),
                 processing: work?.processing || state?.processings?.get(id) || null, tiers: state.tiers || null });
-        } else if (record.cardModel && !state?.complete) paintCardModel(record, { ...record.cardModel.view, target: '' });
+        } else if (record.cardModel && !state?.complete && !record.finished) paintCardModel(record, { ...record.cardModel.view, target: '' });
         else if (!child) paintCardModel(record, null);
         let subject = work?.episode?.live ? work : null;
         if (child && state?.memberStates) {
@@ -622,6 +623,17 @@ export function promoteChildCard(record, state) {
     record.workView = record.workLook = null;
     if (record.livePhaseAt && !(record.livePhaseAt < state?.memberReadAt)) observeChildPhase(record, 'working');
     return applyCardWorkViews([record], state);
+}
+
+/** The offered `model` control's target and wait capability (`can_wait !== false`). */
+export function workModelControl(work) {
+    for (const control of list(work?.controls)) {
+        const target = String(control?.target || '').trim();
+        if (control?.action === 'model' && target && !REUSABLE_TASK_IDS.has(target)) {
+            return { target, canWait: control.can_wait !== false };
+        }
+    }
+    return { target: '', canWait: true };
 }
 
 /**
