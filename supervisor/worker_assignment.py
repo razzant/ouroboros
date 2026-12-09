@@ -677,8 +677,11 @@ def _price_queue_at_limit(remaining: float) -> bool:
     on this thread), whose quick read answers a root with room with no tariff at all. Under Q the pause sweep and the
     chooser read only this map: a row it does not name, or whose tariff is being read, waits this tick. Another payer's
     ledger is read within the display wait, never the loop's exact deadline, and one that cannot answer leaves only its
-    own rows waiting. False: the pool's own money read failed, and the tick stops as for an unavailable money
-    authority."""
+    own rows waiting. A row whose roots name another install is never priced: the chooser's ownership decision
+    (``install_identity.foreign_task_refusal``) comes first, so no read touches that install's ledger, and the chooser
+    refuses and names the row as before. False: the pool's own money read failed, and the tick stops as for an
+    unavailable money authority."""
+    from ouroboros.install_identity import foreign_task_refusal
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from ouroboros.usage_admission import global_limit_refusals
 
@@ -689,7 +692,10 @@ def _price_queue_at_limit(remaining: float) -> bool:
         for row in _pool().PENDING:
             if _asked(row, remaining):
                 roots.setdefault(_payer(row), {})[str(row.get("id") or "")] = dict(row)
-    for root, rows in roots.items():  # no row to answer: no read
+    for root, rows in roots.items():
+        rows = {key: row for key, row in rows.items() if foreign_task_refusal(row) is None}
+        if not rows:
+            continue  # no row to answer: no read
         try:
             _PAID_AT_LIMIT.update(global_limit_refusals(
                 rows, root=root, read="warm", wait=None if root == pool else USAGE_DISPLAY_LOCK_TIMEOUT_SEC))
