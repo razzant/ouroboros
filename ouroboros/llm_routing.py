@@ -184,7 +184,9 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
     from ouroboros.openrouter_routing import compose_openrouter_routing_for_dispatch, merge_owner_words_layers
     from ouroboros.response_limits import response_limit_for_target
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-    from ouroboros.serving_preferences import canonical_route_key, resolve_standing_layers
+    from ouroboros.serving_preferences import (
+        attach_mind_layer_shed_context, canonical_route_key, prepare_dispatch_refusal_layers, stamp_refusal_drop_provenance,
+    )
 
     model = str(target.get("resolved_model") or target.get("model") or "").strip().lstrip("~")
     route_model = str(target.get("usage_model") or (target.get("capability_route") or {}).get("model") or model)
@@ -192,56 +194,46 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
 
     owner_floor = _resolve_or_provider(target.get("provider_routing"))
     route_key = canonical_route_key(route_model)
-    owner_words_opts: Optional[Dict[str, Any]] = None
-    standing_opts: Optional[Dict[str, Any]] = None
-    if route_key:
-        try:
-            owner_words_opts, standing_opts = resolve_standing_layers(route_key, drive_root=drive_root)
-        except Exception:
-            owner_words_opts, standing_opts = None, None
     ctx_work_opts, ctx_work_by, ctx_rt_mode = current_work_route_binding(route_key)
     if isinstance(target, Mapping) and "work_route_options" in target and target["work_route_options"] is not None:
-        work_opts: Optional[Dict[str, Any]] = copy.deepcopy(target["work_route_options"])
-        work_by = str(target.get("work_route_options_by") or "mind").strip() or "mind"
+        work_opts, work_by = copy.deepcopy(target["work_route_options"]), str(target.get("work_route_options_by") or "mind").strip() or "mind"
     else:
         work_opts, work_by = ctx_work_opts, ctx_work_by
+    conn_rev, owner_words_opts, standing_opts, work_opts, standing_refused, work_refused = prepare_dispatch_refusal_layers(
+        route_model, route_key, target, drive_root=drive_root, work_opts=work_opts, work_by=work_by)
     if not mind:  # the mind's layers may yield at the send: a planned budget never rests on them
         standing_opts, work_opts = None, work_opts if work_by == "owner_words" else None
     if not owner_words_opts and not standing_opts and work_opts is None:
-        # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte; its provenance is the
-        # composer's (a Settings value the pin repeats keeps its name beside the pin).
         provenance = {key: "host_pin" for key in pins}
         for key, value in owner_floor.items():
-            if key not in pins:
-                provenance[key] = "owner_settings"
-            elif pins[key] == value:
-                provenance[key] = "owner_settings+host_pin"
+            provenance[key] = "owner_settings+host_pin" if key in pins and pins[key] == value else provenance.get(key, "owner_settings")
             pins.setdefault(key, value)
+        stamp_refusal_drop_provenance(provenance, standing_refused, work_refused)
         if isinstance(target, dict):
             target["_routing_provenance"] = provenance
+            attach_mind_layer_shed_context(target, route_model=route_model, route_key=route_key, conn_rev=conn_rev,
+                drive_root=drive_root, composed_provider=pins, owner_baseline_provider=pins, eff_work_mind=None, standing_opts=None)
         return pins
 
-    # Work-scoped verified owner_words merge with non-conflicting standing owner_words (Fork 1A/2B)
-    # and suppress mind standing ({} != None) so mind preferences cannot veto owner_words.
-    if work_by == "owner_words" and work_opts is not None:
-        eff_owner_words = merge_owner_words_layers(owner_words_opts, work_opts)
-        eff_work_mind: Optional[Dict[str, Any]] = {}
-    else:
-        eff_owner_words = owner_words_opts
-        eff_work_mind = work_opts
+    eff_owner_words, eff_work_mind = (merge_owner_words_layers(owner_words_opts, work_opts), {}) if work_by == "owner_words" and work_opts is not None else (owner_words_opts, work_opts)
     effective_mode = str(target.get("effective_runtime_mode") or ctx_rt_mode or get_runtime_mode() or "").strip()
-    proc_mode = str((target["processing_preference"] if isinstance(target, Mapping) and "processing_preference" in target
-                     else resolve_processing_preference()) or "").strip()
-    limit = functools.cache(lambda: response_limit_for_target(target))  # read once, if a check prices a reply
+    proc_mode = str((target["processing_preference"] if isinstance(target, Mapping) and "processing_preference" in target else resolve_processing_preference()) or "").strip()
+    limit = functools.cache(lambda: response_limit_for_target(target))
+    common = dict(route_model=route_model, route_key=route_key, host_pins=pins, owner_floor=owner_floor,
+                  owner_words_options=eff_owner_words, cyber_pro=mode_has_unrestricted_agency(effective_mode), processing_mode=proc_mode)
     composed = compose_openrouter_routing_for_dispatch(
-        route_model=route_model, route_key=route_key, host_pins=pins, owner_floor=owner_floor,
-        owner_words_options=eff_owner_words, standing_options=standing_opts, work_options=eff_work_mind,
-        cyber_pro=mode_has_unrestricted_agency(effective_mode), processing_mode=proc_mode,
+        **common, standing_options=standing_opts, work_options=eff_work_mind,
         request_input=(lambda: wire_input_tokens(target, messages, tools)) if messages else None, reply_tokens=reply_tokens,
         request_parameters=parameters,
         reply_for=(lambda routing: wire_reply_ceiling(reply_tokens, limit(), target, routing)) if messages and reply_tokens else None)
     if isinstance(target, dict):
-        target["_routing_provenance"] = dict(composed.provenance)
+        prov = dict(composed.provenance)
+        stamp_refusal_drop_provenance(prov, standing_refused, work_refused)
+        target["_routing_provenance"] = prov
+        base_prov = compose_openrouter_routing_for_dispatch(**common, standing_options=None, work_options=None).provider if (eff_work_mind or standing_opts) else composed.provider
+        attach_mind_layer_shed_context(target, route_model=route_model, route_key=route_key, conn_rev=conn_rev,
+            drive_root=drive_root, composed_provider=composed.provider, owner_baseline_provider=base_prov,
+            eff_work_mind=eff_work_mind, standing_opts=standing_opts)
     return composed.provider
 
 

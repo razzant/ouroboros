@@ -566,6 +566,15 @@ def inspect_route(
     is_public_or = provider == "openrouter" and is_public_openrouter_route(resolved_route)
     cyber_pro = mode_has_unrestricted_agency(get_runtime_mode())
     standing_entry = get_serving_preference(canonical, drive_root=root) if provider == "openrouter" else None
+    standing_yielding = False
+    if provider == "openrouter" and standing_entry:
+        from ouroboros.route_health import connection_revision_key
+        from ouroboros.serving_preferences import is_standing_refused
+
+        conn_rev = connection_revision_key(
+            resolved_route, dispatch_account=str(target.get("dispatch_account") or ""),
+            connection_document=str(target.get("connection_document") or ""), use_local=False)
+        standing_yielding = is_standing_refused(standing_entry, conn_rev, route_key=canonical) is not None
     owner_floor = _resolve_or_provider(target.get("provider_routing")) if provider == "openrouter" else {}
     effective_routing: Dict[str, Any] = {}
     provenance: Dict[str, str] = {}
@@ -647,6 +656,7 @@ def inspect_route(
                 "allowed_keys": sorted(ALLOWED_ROUTE_OPTION_KEYS),
                 "owner_settings_floor": owner_floor,
                 "standing_preference": standing_entry,
+                **({"standing_yielding": True} if standing_yielding else {}),
                 "work_override": dict(matched_work_opts) if matched_work_opts is not None else None,
                 **({"work_override_by": matched_work_by} if matched_work_opts is not None else {}),
                 **({"work_override_basis": work.basis} if work is not None and work.basis else {}),

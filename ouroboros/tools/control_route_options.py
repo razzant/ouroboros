@@ -386,6 +386,29 @@ def apply_switch_model_route_options(
 
     admitted = admitted_endpoints(catalog, proposed.provider, processing_mode=proc_mode, model=effective_route) if catalog else None
     quant_summary = catalog_quantization_summary(catalog, admitted) if catalog else {"catalog_complete": False}
+    empirical_recent: Optional[Dict[str, Any]] = None
+    if drive_root:
+        try:
+            from ouroboros.route_inspection import _empirical_route_stats
+
+            usage_model = str(target.get("usage_model") or "")
+            resolved_model = str(target.get("resolved_model") or parsed.model or effective_route)
+            cands = ((usage_model or f"openrouter@{parsed.connection}::{resolved_model}",)
+                     if parsed.connection else tuple(dict.fromkeys(m for m in (usage_model, resolved_model, effective_route) if m)))
+            stats = _empirical_route_stats(
+                drive_root, provider="openrouter", model_candidates=cands,
+                period="24h", connection=parsed.connection or "default",
+            )
+            if stats.get("available") and (stats.get("calls") or stats.get("failure_causes")):
+                empirical_recent = {
+                    "period": "24h",
+                    "calls": stats.get("calls", 0),
+                    "accepted_calls": stats.get("accepted_calls", 0),
+                    "failed_calls": stats.get("failed_calls", 0),
+                    "failure_causes": stats.get("failure_causes", [])[:5],
+                }
+        except Exception:
+            empirical_recent = None
 
     receipt: Dict[str, Any] = {
         "ok": True,
@@ -396,6 +419,12 @@ def apply_switch_model_route_options(
         "effective_routing": proposed.provider,
         "provenance": proposed.provenance,
         "quantization": quant_summary,
+        "checked_scope": "public_endpoint_catalog",
+        "scope_note": (
+            "Checked against OpenRouter's public endpoint catalog; account guardrails, "
+            "BYOK balances, and per-key limits appear only in real sends."
+        ),
+        **({"empirical_recent": empirical_recent} if empirical_recent else {}),
         **({"catalog_observed_at": observed_at} if observed_at else {}),
         **({"standing": saved_record} if saved_record is not None else {}),
     }
