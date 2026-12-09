@@ -235,10 +235,11 @@ def _plane_path(ctx, plane, root, relative, local):
 def _call_container_blob(plane_root, ref, admit):
     """The bytes of a digest-only ``ref`` from the first of this plane's private call containers that holds them;
     ``None`` when none does. A digest names no task, so each task's container is asked in turn, each through
-    ``admit`` (its refusal propagates). One that cannot answer is passed over; when no other answers, its error is
+    ``admit`` (its refusal propagates); a view whose skeleton lies loose in this plane is spliced with the parts that
+    task's container holds. One that cannot answer is passed over; when no other answers, its error is
     raised as ``EvidenceUnavailable`` (``busy`` or ``damaged``), so a container that could not be read is never
     taken for a proven absence."""
-    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.evidence_packs import EvidenceUnavailable, _shared_whole
     from ouroboros.observability import container_blob_bytes
 
     try:
@@ -251,6 +252,8 @@ def _call_container_blob(plane_root, ref, admit):
         try:
             raw = container_blob_bytes(plane_root, ref, expected_kind=ref["kind"], max_bytes=sql.MAX_BYTES,
                                        admit=admit, task_id=task_id)
+            if raw is None and ref["kind"] == "json":
+                raw = _shared_whole(Path(plane_root), ref["sha256"], -1, sql.MAX_BYTES, admit, task_id)
         except PermissionError:
             raise
         except FileNotFoundError:  # a part of its skeleton that nothing holds: this container does not answer

@@ -329,6 +329,50 @@ def test_a_damaged_or_busy_call_container_is_passed_over_and_never_breaks_a_dige
     assert served["source"]["plane"] == "canonical", "once the container answers again, a proven miss reaches the owner"
 
 
+def test_a_loose_skeleton_whose_parts_are_call_container_rows_is_found_by_digest_alone(tmp_path, monkeypatch):
+    """A child's second request is written loose (its call container is held past the write's timeout) while the parts
+    it shares with the first are already rows of the parent's call container; after promotion the digest alone, with
+    no task named, returns the whole request, as the task-hinted reader does."""
+    import contextlib
+    import sqlite3
+
+    from ouroboros import headless, observability, task_source_store as tss
+
+    parent, repo = tmp_path / "parent", tmp_path / "repo"
+    child = headless.prepare_task_drive(parent, "child-1", "empty")
+    repo.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(parent))
+    registry = _registry(ToolContext(repo_dir=repo, drive_root=parent, task_id="reader"))
+    fixed = {"role": "system", "content": "the continuing instruction " * 40}
+
+    def persist(n):
+        view = {"messages": [fixed, {"role": "user", "content": f"request {n} " * 55}]}
+        observability.persist_call(child, task_id="child-1", call_id=f"llm_{n}_request", call_type="llm_request",
+                                   payload=view)
+        return view
+
+    def promote():
+        _rewritten, state = observability.promote_child_task_refs(parent, child, "child-1", {})
+        assert state["status"] == "complete" and state["call_inventory_preserved"], state
+
+    persist(1)
+    promote()
+    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)  # only the wait is shortened
+    with contextlib.closing(sqlite3.connect(tss.call_container_path(child, "child-1"), isolation_level=None)) as read:
+        read.execute("BEGIN")
+        read.execute("SELECT COUNT(*) FROM source").fetchone()
+        expected = persist(2)
+        read.execute("ROLLBACK")
+    promote()
+    raw = observability._json_bytes(expected)
+    digest = hashlib.sha256(raw).hexdigest()
+    assert (parent / "observability" / "blobs" / f"{digest}.json.shared.gz").is_file(), "the skeleton lies loose"
+    manifest, _view, _ = observability.read_call_payload(parent, task_id="child-1", call_id="llm_2_request")
+    assert observability.read_blob_ref(parent, manifest["full_payload_ref"], raw_bytes=True, task_id="child-1") == raw
+    status, reply = _query(registry, op="blob", blob_kind="json", sha256=digest)
+    assert status == "ok" and reply["data"] == expected, reply
+
+
 @pytest.mark.parametrize("copy", ["absent", "corrupt"])
 @pytest.mark.parametrize("unread", [True, False], ids=["unread", "whole"])
 def test_a_failed_pack_copy_beside_an_unread_sidecar_waits_at_each_consumer(planes, monkeypatch, unread, copy):
