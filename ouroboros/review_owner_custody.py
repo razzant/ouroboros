@@ -300,11 +300,10 @@ def _owe_closed_wave(root: pathlib.Path, attempt: Any) -> bool:
 
 
 def _uncollected_duty(drive_root: Any, attempt: Any, surface: str, reason: str) -> Dict[str, Any]:
-    """The ``left_review`` facts of a paid wave its author can no longer collect (``left="uncollected"``): its own
-    tool, attempt and record, why (``reason``, the mark's words), when it was bought, and the operations an explicit
-    continuation made current, read from its record. Its key, for the derived pass and an owner's death alike: a wave is
-    its panel record when it has one, else its attempt number, so a change, result or skill wave with a record is
-    attempt 0, as every author writer of those surfaces keys it, and a commit wave or one with no record keeps its own."""
+    """The ``left_review`` facts of a paid wave its author can no longer collect (``left="uncollected"``), keyed alike for
+    the derived pass and an owner's death: a wave is its panel record when it has one (a change, result or skill wave is
+    then attempt 0, as their author writers key it), else its attempt number. Its tool, why (``reason``, the mark's
+    words), when it started, and the operations an explicit continuation made current, read from its record."""
     from ouroboros import review_pause
     from ouroboros.review_continuation import continued_operations
 
@@ -313,22 +312,21 @@ def _uncollected_duty(drive_root: Any, attempt: Any, surface: str, reason: str) 
               "attempt": 0 if record_id and surface != "commit" else int(attempt.attempt or 0),
               "record_id": record_id, "retry_key": str(attempt.review_retry_key or ""),
               "tool_name": attempt.tool_name, "left": "uncollected", "reason": reason,
-              "bought": str(attempt.started_ts or attempt.ts or ""), "unknown_seats": 0,
+              "started": str(attempt.started_ts or attempt.ts or ""), "unknown_seats": 0,
               "drive_root": str(drive_root), "canonical_root": str(drive_root)}
     continued = continued_operations(review_pause._left_record(record))
     return {**record, **({"continued": continued} if continued else {})}
 
 
 def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, stop: Any = None) -> Dict[str, int]:
-    """The late-review duty no row names (``late_review_marks.replay_owed_late_reviews`` passes the rows it read): every
-    paid wave the canonical review state still holds, with a retry key, that no owed row names (a duty or a publication
-    kept owed, by surface, attempt task, retry key and its record or number, never by mark id: ``_wave_named``) and whose
-    author can no longer collect it (``_uncollected_reason``) goes to its producer, ``review_pause.settle_left_review``, as the duty its author never
-    wrote (``left="uncollected"``, its owner process as controller). The read at the start only selects: at its turn
-    such a wave's own row is read again, and it goes on, its duty built from that row, only while the row still holds
-    custody and no owed row names it now (its author, or another writer, settled or named it meanwhile). Nothing is
-    written for it here: the wave's own mark, or its typed closure, ends the derivation. A commit attempt kept on a
-    separate task drive is not read here. Stop is asked between waves; ``{settled, waiting, failed}`` counts."""
+    """The late-review duty no row names (``late_review_marks.replay_owed_late_reviews`` passes the rows it read): a paid
+    wave the canonical review state holds, with a retry key, that no owed row names (a duty or a publication kept owed,
+    by its record or attempt number, never by mark id: ``_wave_named``) and whose author can no longer collect it
+    (``_uncollected_reason``) is read again at its turn; while that very row holds custody and no owed row names it now,
+    it goes to ``review_pause.settle_left_review`` as the duty its author never wrote, built from that row
+    (``left="uncollected"``, its owner process as controller). Nothing is written for it here: its own mark, or its
+    typed closure, ends the derivation. A commit attempt on a separate task drive is not read here. Stop is asked
+    between waves; ``{settled, waiting, failed}`` counts."""
     from ouroboros import review_pause, store
     from ouroboros.late_review_marks import OWED_SET  # D06->D15 is lazy-only
     from ouroboros.review_operation import attempt_owner_controller
@@ -397,10 +395,10 @@ def _wave_named(row: Dict[str, Any]) -> Any:
 
 
 def held_review_notice(roots: Iterable[Any], task_id: str) -> str:
-    """The resumed task's own paid waves review custody still holds outside this process, as facts for its restore
-    notice: each wave's surface, attempt number and when it was bought, then what happens to one it does not collect.
-    No other task's wave (a predecessor's included) is named; nothing is launched, parked or woken, and no call is
-    prescribed. ``""`` when there is none or it cannot be read."""
+    """The resumed task's own paid waves review custody still holds outside this process, as an inventory for its
+    restore notice: each wave's surface, attempt number and when it started. No other task's wave (a predecessor's
+    included) is named; nothing is launched, parked or woken, and no call is prescribed or delivery promised. ``""``
+    when there is none or it cannot be read."""
     from ouroboros import review_pause
     from ouroboros.review_operation import attempt_owner_controller, controller_state
     from ouroboros.review_state import load_state
@@ -414,14 +412,12 @@ def held_review_notice(roots: Iterable[Any], task_id: str) -> str:
                 if (not task_id or not attempt.paid or not surface or str(attempt.task_id or "") != task_id
                         or (owner is not None and controller_state(owner) == "local")):
                     continue
-                lines.append(f"\n- the paid {surface} review, attempt #{attempt.attempt}, bought "
+                lines.append(f"\n- the paid {surface} review, attempt #{attempt.attempt}, started "
                              f"{attempt.started_ts or attempt.ts or 'at a time not recorded'}")
         except Exception:
             log.debug("held review waves of %s unreadable at %s", task_id, root, exc_info=True)
     return ("" if not lines else "\n[Review custody] Paid reviews of this task that this process does not hold are still "
-            "in review custody; nothing was committed or applied, and nothing continues by itself:" + "".join(lines)
-            + "\nA wave this task does not collect is delivered as a late-review mark in the room the work came from "
-            "after the task ends.")
+            "in review custody; nothing continues by itself:" + "".join(lines))
 
 
 def _uncollected_reason(drive_root: Any, attempt: Any, owner: Any) -> str:

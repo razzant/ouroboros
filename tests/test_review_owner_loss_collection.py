@@ -158,7 +158,7 @@ def test_a_death_that_closes_a_paid_wave_with_a_kept_answer_owes_its_mark_before
     assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 1
     marks = [mark for mark in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(mark)]
     assert len(marks) == 1 and marks[0]["review"]["outcome"]["verdict"] == "QUORUM_FAILED", marks  # one seat was lost
-    assert "not collected in full before its author's task ended" in marks[0]["text"]
+    assert _sources(tmp_path)[0]["left"] == "uncollected"
     assert _owed(tmp_path) == {} and late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0
     assert len([mark for mark in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(mark)]) == 1
 

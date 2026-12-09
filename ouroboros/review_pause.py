@@ -921,7 +921,7 @@ def _close_left_attempt(record: Dict[str, Any], attempt: Any, seats: List[Dict[s
     from ouroboros.tools.review_change_custody import close_recordless_attempt
 
     mark, room = getattr(placed, "mark_id", "") or _left_mark_id(record), getattr(placed, "room_id", "")
-    kept = sum(map(_kept_answer, seats))
+    kept = sum(bool(str(seat.get("raw_text") or seat.get("text") or "").strip()) for seat in seats)  # their words
     details = ("Its author ended before this paid review formed a panel record; this attempt records no verdict of its "
                f"own. {kept} seat(s) kept an answer; they are in its late-review mark {mark} "
                + (f"in room {room}" if room and getattr(placed, "status", "") in {"saved", "unchanged"}
@@ -1165,11 +1165,11 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
            else "that its author left for an addressed message")
     outcome = outcome_facts(settled)  # the same facts the mark keeps, told in the same words as the list
     # Lifecycle facts only: why its author can no longer collect it; whether a seat answered is each seat's own line.
-    # The effect clause speaks of this call alone: what the task merged under another record is not this mark's to deny.
+    # The effect clause speaks of this call alone (not of merges under other records); a wave nobody collected says none.
     uncollected = record.get("left") == "uncollected"
-    head = ((f"The paid {surface} review ({named}, bought {record.get('bought') or 'at a time not recorded'}) was not "
-             f"collected in full before {_UNCOLLECTED.get(str(record.get('reason')), _UNCOLLECTED['task_ended'])}; it is "
-             "kept here for me to read. ") if uncollected
+    head = ((f"The paid {surface} review ({named}, started {record.get('started') or 'at a time not recorded'}) was still "
+             f"held in review custody when {_UNCOLLECTED.get(str(record.get('reason')), _UNCOLLECTED['task_ended'])}; it "
+             "is kept here for me to read. ") if uncollected
             else f"The paid {surface} review ({named}) {how}, kept here because its author's task ended. ")
     head += (f"Its record now reads {outcome_words(outcome)}" if (outcome or {}).get("verdict")
              else "No panel verdict was formed for it, and none can be formed from these answers now; a new review is "

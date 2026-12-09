@@ -363,7 +363,8 @@ def test_a_recordless_closure_leaves_a_row_a_writer_changed_meanwhile(tmp_path, 
 def test_a_recordless_closure_leaves_a_row_that_already_closed_with_its_own_outcome(tmp_path, status, phase, reason):
     """A record-less paid commit row its author's duty still names: one that already closed with its own outcome (a
     landing, its own FAIL block) holds no review custody and keeps that outcome; one still held closes as
-    infrastructure, counting as kept only the seats that answered (not the unsent or failed one)."""
+    infrastructure, counting as kept only the seats whose words it kept (not the unsent one, nor the failed one with
+    only a saved receipt)."""
     from ouroboros import late_review_marks, review_pause
     from ouroboros.task_results import write_task_result
 
@@ -375,7 +376,7 @@ def test_a_recordless_closure_leaves_a_row_that_already_closed_with_its_own_outc
         {"slot_id": "s3", "model_id": "m3", "status": "not_dispatched", "operation_id": "op-s3",
          "operation_state": "not_dispatched", "late_result_pending": False, "raw_text": ""},
         {"slot_id": "s4", "model_id": "m4", "status": "error", "operation_id": "op-s4", "operation_state": "settled",
-         "late_result_pending": False, "raw_text": "", "error": "provider refused"}]
+         "late_result_pending": False, "raw_text": "", "error": "provider refused", "response_ref": {"call_id": "op-s4"}}]
     rs.update_state(tmp_path, lambda state: state.record_attempt(rs.CommitAttemptRecord(
         ts="2026-12-01T10:00:00+00:00", commit_message="candidate", status=status, phase=phase, block_reason=reason,
         block_details="its own outcome", task_id="author", repo_key="/repo", tool_name="commit_reviewed", attempt=1,

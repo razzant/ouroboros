@@ -443,7 +443,7 @@ def test_a_resumed_task_is_told_its_own_held_paid_waves_and_nothing_is_woken(tmp
                   if "continued from its working checkpoint" in str(row.get("content") or ""))
     custody = notice.split("[Review custody]", 1)[1]
     own = 3 if new_id else 1
-    assert f"change review, attempt #{own}, bought 2026-12-0{own}" in custody, custody
+    assert f"change review, attempt #{own}, started 2026-12-0{own}" in custody, custody
     assert [n for n in (1, 2, 3) if f"attempt #{n}" in custody] == [own], custody
     assert not any(call in custody for call in ("(", "review_reference", "$0")), custody
     assert woken == []

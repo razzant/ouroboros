@@ -1125,6 +1125,9 @@ def test_a_held_paid_wave_no_row_names_is_marked_once_after_its_task_ended(tmp_p
     """Its buyer ended mid-wave and wrote no duty: once the task is over, the replay derives the duty, collects at $0,
     keeps ONE mark in the task's room and only then closes the row; a second pass writes nothing. No owed row is ever
     written for it, and a living task's wave is not touched."""
+    import json
+
+    from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.late_review_marks import replay_owed_late_reviews
 
     world = _commit_world(tmp_path, monkeypatch)
@@ -1137,8 +1140,8 @@ def test_a_held_paid_wave_no_row_names_is_marked_once_after_its_task_ended(tmp_p
     assert replay_owed_late_reviews(world.data) == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
     [mark] = _left_marks(world)
     assert mark["room_id"] == "1" and mark["review"]["outcome"]["verdict"] == "FAIL"
-    assert "was not collected in full before its author's task ended" in mark["text"]
-    assert "bought 2026-11-03T20:00:00+00:00" in mark["text"] and "Its record now reads FAIL" in mark["text"]
+    assert json.loads(read_actor_source_bytes(world.data, TASK, mark["target_ref"]))["left"] == "uncollected"
+    assert "started 2026-11-03T20:00:00+00:00" in mark["text"] and "Its record now reads FAIL" in mark["text"]
     assert not _held(world) and (_saved(world).status, _saved(world).phase) == ("reviewed", "review_only")
     assert _owed_rows(world.data) == {}
     assert replay_owed_late_reviews(world.data)["settled"] == 0 and len(_left_marks(world)) == 1
@@ -1154,8 +1157,7 @@ def test_a_wave_an_owed_row_names_is_left_to_that_row(tmp_path, monkeypatch):
     _end(world)
     assert replay_owed_late_reviews(world.data) == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
     [mark] = _left_marks(world)
-    assert mark["id"] == duty_id and "that its author stopped waiting for" in mark["text"]
-    assert "was not collected in full" not in mark["text"] and not _held(world)
+    assert mark["id"] == duty_id and "that its author stopped waiting for" in mark["text"] and not _held(world)
 
 
 def test_a_living_continue_successor_keeps_its_predecessors_wave(tmp_path, monkeypatch):
