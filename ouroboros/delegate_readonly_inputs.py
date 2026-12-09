@@ -471,12 +471,13 @@ def resolve_selection(ctx: Any, entries: List[Dict[str, Any]], receiving: Any = 
                             "detail": f"{type(exc).__name__}: {exc}"})
             continue
         try:
-            if not target.exists():
+            contained = None if target.exists() else _contained_capture(target)
+            if not contained and not target.exists():
                 from ouroboros.evidence_packs import materialize_path
 
                 materialize_path(target)  # a packed checkpoint handle reads back as read_file reads it
-            mode = target.stat().st_mode
-        except OSError as exc:
+            mode = stat.S_IFREG if contained else target.stat().st_mode
+        except (OSError, ValueError) as exc:  # ValueError: a damaged container's verdict on a selected capture
             results.append({**row, "status": "missing", "source": str(target), "detail": str(exc)})
             continue
         if not stat.S_ISREG(mode):
@@ -485,7 +486,8 @@ def resolve_selection(ctx: Any, entries: List[Dict[str, Any]], receiving: Any = 
             continue
         resolved.append({**row, "source": str(target), **({"read_as": read_as} if read_as else {}),
                          **({"read_path": read_path} if read_as and read_path != str(target) else {}),
-                         **({"_expected": expected} if expected else {})})
+                         **({"_expected": expected} if expected else {}),
+                         **({"_contained": True} if contained else {})})
         results.append({**row, "status": "checked", "source": str(target)})
     if any(row["status"] not in {"checked", "deferred"} for row in results):
         raise InputSelectionError("input_files_unavailable", (
@@ -501,6 +503,9 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     place (no second copy). An occupied address keeps its bytes only when they are these exact
     bytes; anything else refuses, never overwritten. A scheduled receiver must also admit the actual
     address before it is published. Any failure refuses the whole selection."""
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
     from ouroboros.artifact_storage import temporary_sibling
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
 
@@ -522,7 +527,14 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                 origin = row.get("local") or row.get("_origin") or row["source"]
                 from ouroboros import work_domain
 
-                if work_domain.is_work(origin):  # a work file's bytes: the streamed confined intake, never a service open
+                if row.get("_contained"):  # a capture only its task's container holds: its verified rows, staged
+                    staging.parent.mkdir(parents=True, exist_ok=True)
+                    with staging.open("xb") as sink:
+                        for chunk in tss.iter_source_chunks(*_contained_capture(origin)):
+                            sink.write(chunk)
+                    measured = stream_artifact_file(staging, expected=expected)
+                elif work_domain.is_work(origin):
+                    # a work file's bytes: the streamed confined intake, never a service open
                     staging.parent.mkdir(parents=True, exist_ok=True)
                     with staging.open("xb") as sink:
                         measured = work_domain.measure(origin, sink)
@@ -550,7 +562,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                         raise OSError(f"{local} already holds other bytes; nothing was overwritten") from None
                 else:
                     staging.replace(local)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:  # sqlite3.Error: a selected capture's container
             status = ("changed" if isinstance(exc, ArtifactIdentityError) else
                       "denied" if isinstance(exc, PermissionError) else "copy_failed")
             raise InputSelectionError("input_files_unavailable", (
@@ -560,6 +572,19 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
         receipt.append({**base, "status": "prepared", "local": str(local),
                         "retained": str(row.get("retained") or local), **measured})
     return receipt
+
+
+def _contained_capture(target: Any) -> Optional[tuple]:
+    """Where a selected ``delegated_runs/`` address that only its task's container holds (a delegated run's capture,
+    ``delegate_directory._keep``) is read, as ``read_file`` reads it (``task_source_views``): ``(drive, task id,
+    relative address)``, None when the container holds no such row."""
+    from ouroboros import task_source_views as tsv
+
+    parsed = tsv._artifact_path_parts(pathlib.Path(target))
+    if not parsed or parsed[2][:1] != ("delegated_runs",):
+        return None
+    where = (parsed[0], parsed[1], "/".join(parsed[2]))
+    return where if tsv.container_handle_info(*where) else None
 
 
 def schedule_selected_inputs(ctx: Any, entries: List[Dict[str, Any]], child_task_id: str,

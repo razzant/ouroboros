@@ -650,3 +650,37 @@ def test_a_selected_exported_file_reaches_the_helper_as_its_own_copy_and_delegat
     assert "## Project journal (mine)" in page and "synthetic helper row" in page, page
     pid, refusal, code = _project_scope(helper, "alpha", write=False)
     assert pid == "" and code == "ACCESS_BLOCKED" and "only its current project" in refusal
+
+
+def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivered_without_a_loose_copy(
+    tmp_path, monkeypatch,
+):
+    """A delegated run's captured file lives only in its task's container: an explicit ``input_files`` selection of
+    it is admitted as ``read_file`` reads it, and its verified bytes stream into the selection's own retained copy,
+    which the helper reads. No loose file appears under ``delegated_runs/``."""
+    from ouroboros import claudexor_daemon, safety, task_source_store as tss
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.tools.registry import ToolRegistry
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata = {"root_task_id": ctx.task_id, "resource_intent": {"kind": "explicit_none"}}
+    body = b"the prior run's result, kept once in the task's container\n" * 64
+    tss.put_source(ctx.drive_root, ctx.task_id, "delegated_runs/prior/after-0", body, category="delegated_capture",
+                   source_id="prior")
+    runs = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / "delegated_runs"
+    engine = _Reader()
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: engine)
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    result = json.loads(registry.execute("delegate_start", {
+        "subagent_id": "payload-session", "access": "readonly", "prompt": "Compare with the prior result.",
+        "input_files": [{"root": "artifact_store", "path": "delegated_runs/prior/after-0"}],
+    }))
+    assert result["status"] == "started", result
+    [receipt] = result["input_files"]
+    assert receipt["status"] == "prepared" and receipt["sha256"] == hashlib.sha256(body).hexdigest()
+    assert receipt["size"] == len(body) and pathlib.Path(receipt["retained"]).read_bytes() == body
+    [view] = engine.views
+    assert list(view["bytes"].values()) == [body]
+    assert [path.name for path in runs.rglob("*")] == [], "no loose copy of the capture"
