@@ -42,7 +42,8 @@ A publication no mark holds (``KEPT_OWED``: a store that could not serve, a room
 not activated) and every duty only the end of its author's task can discharge stay owed as owner-held
 rows of the existing obligations table (``OWED_SET``, immutable facts): a record a running author may
 still read itself (``owe_late_review``), and a producer's own duty (``owe_after_end``: a change or
-commit wave its author left), which the producer turns into marks once the task's canonical terminal
+commit wave its author left, or a paid wave its owner's death closed with an answer kept), which the producer turns
+into marks once the task's canonical terminal
 status is recorded. A paid wave review custody still holds that no row names and whose author can no
 longer collect it is that same producer duty, derived by the pass rather than written
 (``review_owner_custody.settle_uncollected_reviews``). The off-loop maintenance pass replays those
@@ -630,7 +631,7 @@ def replay_owed_late_reviews(drive_root: Any, *, stop: Any = None) -> Dict[str, 
         elif row.get("after_end") and ended_task_row(drive_root, str(duty.get("task_id") or "")) is None:
             report["waiting"] += 1
         else:
-            report[_settle_owed(drive_root, duty_id, row)] += 1
+            report[_settle_owed(drive_root, duty_id, row, stop)] += 1
     if stop is None or not stop():
         from ouroboros.review_owner_custody import settle_uncollected_reviews  # D15->D06 is lazy-only
 
@@ -673,15 +674,16 @@ def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_
     return settled
 
 
-def _settle_owed(drive_root: Any, duty_id: str, row: Mapping[str, Any]) -> str:
-    """One owed row whose author ended: ``settled``, ``waiting`` (its producer still owns it) or ``failed``."""
+def _settle_owed(drive_root: Any, duty_id: str, row: Mapping[str, Any], stop: Any = None) -> str:
+    """One owed row whose author ended: ``settled``, ``waiting`` (its producer still owns it, or Stop came between its
+    seats) or ``failed``."""
     try:
         if isinstance(row.get("record"), dict):
             status = publish_late_review(drive_root, row["record"]).status
         else:
             from ouroboros.review_pause import settle_left_review  # D15->D06 is lazy-only
 
-            status = settle_left_review(drive_root, row)
+            status = settle_left_review(drive_root, row, stop=stop)
     except Exception:
         log.warning("owed late review %s could not be settled; it stays owed", duty_id, exc_info=True)
         return "failed"

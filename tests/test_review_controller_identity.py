@@ -188,7 +188,7 @@ def test_an_unknown_controller_ends_no_presence_attempt_and_settles_no_left_wave
 
     assert not attempt_ended(attempt(unknown), tmp_path) and attempt_ended(attempt(gone), tmp_path)
     monkeypatch.setattr(review_pause, "_left_roster_settled", lambda _record: False)  # a seat has no outcome yet
-    monkeypatch.setattr(review_pause, "ended_left_review", lambda _record: "ended")
+    monkeypatch.setattr(review_pause, "ended_left_review", lambda _record, **_: "ended")
     assert review_pause.settle_left_review(tmp_path, {"left_review": {}, "controller": unknown}) == "waiting"
     assert review_pause.settle_left_review(tmp_path, {"left_review": {}, "controller": gone}) == "ended"
 
@@ -239,7 +239,7 @@ def test_a_real_ended_tasks_wave_with_no_owner_pid_does_not_wait_while_a_pseudo_
     from ouroboros import review_pause
 
     monkeypatch.setattr(review_pause, "_left_roster_settled", lambda _record: False)
-    monkeypatch.setattr(review_pause, "ended_left_review", lambda _record: "ended")
+    monkeypatch.setattr(review_pause, "ended_left_review", lambda _record, **_: "ended")
     for controller in (None, {}, {"pid": 0, "session": "s"}):
         status = review_pause.settle_left_review(tmp_path, {"left_review": {"task_id": task_id}, "controller": controller})
         assert status == ("ended" if settles else "waiting"), controller

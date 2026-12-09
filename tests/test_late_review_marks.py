@@ -850,7 +850,7 @@ def _held_world(tmp_path, monkeypatch, task_id, *, pid=2_000_000_001, tool="comm
         row.review_owner_pid, row.review_owner_session_id = pid, "earlier-server" if pid else ""
     update_state(world.data, own)
     monkeypatch.setattr(review_operation, "controller_state", lambda identity, **_kw: state)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _record: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
     world.held = lambda: _saved(world).late_result_pending or _saved(world).status == "reviewing"
     return world
 

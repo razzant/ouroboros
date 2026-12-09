@@ -730,11 +730,11 @@ def _owe_left_review(record: Dict[str, Any]) -> bool:
         replace=record.get("left") not in {"unread", "unwaited"})
 
 
-def settle_left_review(drive_root: Any, row: Dict[str, Any]) -> str:
+def settle_left_review(drive_root: Any, row: Dict[str, Any], *, stop: Any = None) -> str:
     """The owed duty of a left wave whose author's task ended: ``ended_left_review`` once no live worker or operation of
     the wave (here, or a rejoin's in another process) can still settle a seat (``_left_roster_settled``), else ``waiting``.
     A real task's wave whose attempt names no owner process has none that could still settle it; a pseudo-owner's
-    (``review_checking_prune._PSEUDO_SEAT_OWNERS``) stays unknown."""
+    (``review_checking_prune._PSEUDO_SEAT_OWNERS``) stays unknown. ``stop``: the maintenance pass's, asked between seats."""
     from ouroboros.review_checking_prune import _PSEUDO_SEAT_OWNERS
     from ouroboros.review_operation import controller_state
     from ouroboros.review_state_custody import _known_wave_holders, wave_has_live_review_operation
@@ -747,7 +747,7 @@ def settle_left_review(drive_root: Any, row: Dict[str, Any]) -> str:
         _known_wave_holders(_left_task_id(record), _left_record(record), (str(record.get("task_id") or ""),))))
     if live_here or (state not in {"dead", "local"} and not _left_roster_settled(record)):
         return "waiting"
-    return ended_left_review(record)
+    return ended_left_review(record, stop=stop)
 
 
 def _custody_root(record: Dict[str, Any]) -> pathlib.Path:
@@ -834,14 +834,18 @@ def _left_roster_settled(record: Dict[str, Any]) -> bool:
         return False
 
 
-def ended_left_review(record: Dict[str, Any]) -> str:
+class _StopAsked(Exception):
+    """Stop was asked between the seats of a final collection: the wave stays as it was and its duty owed."""
+
+
+def ended_left_review(record: Dict[str, Any], *, stop: Any = None) -> str:
     """Keep a left review's outcome in its author's room once the author's task ended (#1738): owed seats are collected at
     $0 and the record settles; once no seat may still return (``_wave_open``, one test with or without a record) the mark
     publishes, and only then does the attempt row close (``_close_left_attempt``). A crash between the two converges on
     the next pass: the wave's own mark is there (``unchanged``, released included), so the still-held row closes and
     nothing is published twice; a mark id held by another kind of mark (``conflict``) closes nothing. An ``unwaited``
     wave already ``received_whole`` and an unrecorded pre-choice duty publish none. A failure, a final settlement's
-    too, is ``failed`` and the duty stays owed."""
+    or a transient read's too (``_left_seats``), is ``failed`` and the duty stays owed; Stop between seats, ``waiting``."""
     from ouroboros.late_review_marks import KEPT_OWED, publish_late_review, replay_settled_late_review  # D06->D15 lazy-only
     from ouroboros.review_state_custody import selection_duty_unrecorded
     from ouroboros.review_waiting import received_whole
@@ -854,7 +858,7 @@ def ended_left_review(record: Dict[str, Any]) -> str:
             return replay.status  # placed from its frozen publication, a collision, or still unreadable
         if replay is None and selection_duty_unrecorded(root, record):
             return "collected"
-        attempt, seats, gap = _left_seats(record)
+        attempt, seats, gap = _left_seats(record, final=True, stop=stop)
         prior, settled = _left_record(record), (None if gap else _settle_left_record(record, seats, final=True, attempt=attempt))
         if _wave_open(seats, settled):
             _settle_left_attempt(record, attempt, seats, settled, quiet=True)  # closed seats merge; the row stays held
@@ -872,6 +876,8 @@ def ended_left_review(record: Dict[str, Any]) -> str:
         if placed.status in held | {"saved", "unchanged"}:  # in view, or its frozen publication held by its owed row
             _close_left_attempt(record, attempt, seats, settled, placed, str(mark["source_ref"].get("path") or ""))
         return placed.status
+    except _StopAsked:
+        return "waiting"
     except Exception:
         log.warning("left review %s of task %s keeps no mark in view", record.get("retry_key"), record.get("task_id"), exc_info=True)
         return "failed"
@@ -896,7 +902,7 @@ def _close_left_attempt(record: Dict[str, Any], attempt: Any, seats: List[Dict[s
     infrastructure (``close_recordless_attempt``). ``quiet``: a refused write leaves the row held for the next pass."""
     if settled is not None or attempt is None or not _formed_no_record(record, attempt):  # a lost seat closes too
         _settle_left_attempt(record, attempt, [_lost_closed(seat) if _seat_unknown(seat) else seat for seat in seats],
-                             settled, quiet=True)
+                             settled, quiet=True, late=True)
         return
     from ouroboros.tools.review_change_custody import close_recordless_attempt
 
@@ -939,9 +945,11 @@ def _formed_no_record(record: Dict[str, Any], attempt: Any) -> bool:
     return True
 
 
-def _left_seats(record: Dict[str, Any]) -> Tuple[Any, List[Dict[str, Any]], str]:
+def _left_seats(record: Dict[str, Any], *, final: bool = False, stop: Any = None) -> Tuple[Any, List[Dict[str, Any]], str]:
     """``(attempt row, seats, gap)`` of one left wave: every seat of its recorded roster with its own
-    recorded outcome, a still-owed seat collected at $0; ``gap`` names an unreadable record."""
+    recorded outcome, a still-owed seat collected at $0; ``gap`` names an unreadable record. The final collection
+    (``final``, ``ended_left_review``) asks ``stop`` before each seat it collects and lets a read that may succeed later
+    (an ``OSError`` other than a missing file) raise: its duty stays owed rather than closing on that gap."""
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_operation import collect_recorded_review_actor
 
@@ -952,13 +960,30 @@ def _left_seats(record: Dict[str, Any]) -> Tuple[Any, List[Dict[str, Any]], str]
         if _compacted_roster(attempt):
             return attempt, [], "its attempt row was compacted and keeps no seat roster"
         for kind, slot_id, row in _left_rows(attempt):
+            if final and stop is not None and _row_is_pending(row) and stop():
+                raise _StopAsked
             seats.append(_left_seat(kind, slot_id, row, collect_recorded_review_actor(
                 drive, task_id=task_id, surface=kind, row=row, retry_key=retry_key,
                 root_task_id=str(attempt.root_task_id or ""), review_contract=str(attempt.review_contract_fingerprint or ""),
-                attempt=attempt) if _row_is_pending(row) else row))
+                attempt=attempt) if _row_is_pending(row) and not _remote_engine_seat(drive, task_id, row) else row))
     except Exception as exc:  # an unreadable record: every seat stays unknown, said in the mark itself
+        if final and (isinstance(exc, _StopAsked) or isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)):
+            raise
         gap = f"{type(exc).__name__}: {exc}"
     return attempt, seats, gap
+
+
+def _remote_engine_seat(drive: Any, task_id: str, row: Dict[str, Any]) -> bool:
+    """A seat whose saved assignment names a remote engine (``route.engine``), which the recorded-assignment reader does
+    not restore (``review_operation.recorded_review_assignment``): its row stays as recorded, pending, and its wave waits;
+    it is never declared lost here. Unreadable is not remote: the collector's own reading of it stands."""
+    from ouroboros.observability import read_call_payload
+
+    try:
+        _manifest, prompt, _refs = read_call_payload(drive, task_id=task_id or "review", call_id=f"{row.get('operation_id')}_prompt")
+        return bool(((prompt or {}).get("slot") or {}).get("engine"))
+    except Exception:
+        return False
 
 
 def _left_seat(kind: str, slot_id: str, row: Dict[str, Any], actor: Dict[str, Any]) -> Dict[str, Any]:
@@ -1025,16 +1050,16 @@ def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, 
                       tokens_in=seat.get("tokens_in") or usage.get("prompt_tokens", 0),
                       tokens_out=seat.get("tokens_out") or usage.get("completion_tokens", 0))
         raw = str(seat.get("raw_text") or "")
-        if unknown:
-            cause = AUTHOR_ENDED_CAUSE if seat_final else seat.get("reported_cause") or seat.get("error") or "no retained outcome"
+        if unknown:  # its own cause kept, beside the author's end once final
+            cause = _lost_closed(seat)["reported_cause"] if seat_final else seat.get("reported_cause") or seat.get("error") or "no retained outcome"
             result.update(verdict="ERROR", text="", operation_state="custody_lost",
                           failure_code=str(seat.get("failure_code") or "review_custody_lost"),
                           reported_cause=str(cause))
         elif "not_dispatched" in (str(seat.get("operation_state") or ""), str(seat.get("status") or "")):
             result.update(operation_state="not_dispatched", text="")
-        elif not raw.strip() or str(seat.get("status") or "") == "error":
-            result.update(verdict="ERROR", text=str(seat.get("error") or "no answer"),
-                          reported_cause=" ".join(str(seat.get("error") or "no answer").split())[:400])
+        elif not raw.strip() or str(seat.get("status") or "") == "error":  # a stopped run's own words (the engine's) first
+            result.update(verdict="ERROR", text=str(seat.get("error") or "no answer"), reported_cause=" ".join(str(
+                seat.get("reported_cause") or seat.get("error") or "no answer").split())[:400])
         else:
             result["text"] = raw
         results.append(result)
@@ -1068,10 +1093,11 @@ def _settled_aggregate(record: Dict[str, Any]) -> str:
 
 
 def _settle_left_attempt(record: Dict[str, Any], attempt: Any, seats: List[Dict[str, Any]],
-                         settled: Optional[Dict[str, Any]], *, quiet: bool = False) -> None:
+                         settled: Optional[Dict[str, Any]], *, quiet: bool = False, late: bool = False) -> None:
     """The attempt row, on its owner's drive, takes its record's settled seats through the shared ``settle_collected_attempt``:
     counted completion ends its review phase, a running adviser keeps custody, the whole-wave notice stays the record's. Only
-    closed seats pass; a running, unsent or unknown one keeps its rejoin binding. ``quiet`` logs what the producer never needed."""
+    closed seats pass; a running, unsent or unknown one keeps its rejoin binding. ``quiet`` logs what the producer never needed.
+    ``late``: the after-end close of a commit wave, a late result; with no reason kept, going on over it is counted."""
     from ouroboros.review_custody import _row_is_pending
 
     closed = [seat for seat in seats if not _row_is_pending(seat)]
@@ -1080,7 +1106,8 @@ def _settle_left_attempt(record: Dict[str, Any], attempt: Any, seats: List[Dict[
     from ouroboros.tools.review_change_custody import settle_collected_attempt
 
     try:
-        settle_collected_attempt(_left_review_root(record), attempt, closed, settled, ledger=_custody_root(record))
+        settle_collected_attempt(_left_review_root(record), attempt, closed, settled, ledger=_custody_root(record),
+                                 late_commit=late and record.get("surface") == "commit")
     except Exception:
         if not quiet:
             raise

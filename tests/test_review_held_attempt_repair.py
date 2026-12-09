@@ -314,7 +314,7 @@ def test_a_recordless_final_wave_closes_as_infrastructure_and_no_commit_continue
     lost = {**_seat("s2"), "operation_state": "custody_lost", "late_result_pending": True, "raw_text": "",
             "reported_cause": "Original review assignment unavailable"}
     second = _seat("s2", text='[{"item": "bug", "verdict": "FAIL", "severity": "critical", "reason": "x"}]') if record == "bound" else lost
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _record: (_saved(world), [_seat("s1"), second], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), second], ""))
     write_task_result(world.data, TASK, "completed", chat_id=1)
 
     assert replay_owed_late_reviews(world.data)["settled"] == 1

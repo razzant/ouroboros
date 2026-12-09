@@ -63,7 +63,7 @@ def test_an_unwaited_review_settles_its_record_once_its_author_ended(tmp_path, m
     assert row["after_end"] is True and row["left_review"]["left"] == "unwaited"
     assert row["left_review"]["record_id"] == record_id
     published = []
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (None, _seats(), ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (None, _seats(), ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                         lambda root, mark: published.append(mark) or SimpleNamespace(status="saved"))
 
@@ -94,7 +94,7 @@ def test_an_unwaited_review_its_author_collected_while_running_needs_no_mark(tmp
         working_checkpoint.flush_content_acks(ctx)
     before = rl.load_record(data, record_id)
     published = []
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (None, _seats(), ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (None, _seats(), ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                         lambda root, mark: published.append(mark) or SimpleNamespace(status="saved"))
 
@@ -118,12 +118,12 @@ def test_a_left_review_whose_seats_still_run_keeps_its_record_pending_in_process
         task_id=TASK, tool_name="review_change", attempt=1, paid=True, review_record_id=record_id,
         review_retry_key="round-1", triad_raw_results=running, late_result_pending=True)
     update_state(data, lambda state: state.record_attempt(attempt))
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (attempt, running, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (attempt, running, ""))
     record = {"surface": "change", "task_id": TASK, "record_id": record_id, "retry_key": "round-1",
               "drive_root": str(data), "canonical_root": str(data)}
     assert review_pause._settled_aggregate(record) == ""
     assert rl.load_record(data, record_id)["state"] == "pending"
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (attempt, _seats(), ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (attempt, _seats(), ""))
     assert review_pause._settled_aggregate(record) == "PASS"
     assert rl.load_record(data, record_id)["state"] == "settled"
 
@@ -165,7 +165,7 @@ def test_an_unwaited_result_review_settles_into_its_rooms_mark_with_each_seats_a
     [row] = _owed_rows(data).values()
     seats = [{**seat, "surface": "result", "parts": ["result"]} for seat in _seats()]
     published = []
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (None, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (None, seats, ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                         lambda root, mark: published.append(mark) or SimpleNamespace(status="saved"))
 
@@ -267,7 +267,7 @@ def test_a_settled_left_commit_wave_ends_its_review_phase_for_every_consumer(tmp
     world = _commit_world(tmp_path, monkeypatch, phase=phase)
     extra = {"pending_invocation_id": ""} if token == "empty" else {}
     seats = [_seat("s1", **extra), _seat("s2", text=FAIL_TEXT, **extra)]
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
 
     assert review_pause._settled_aggregate(world.left) == "FAIL"
 
@@ -320,7 +320,7 @@ def test_a_seat_without_terminal_proof_keeps_its_custody(tmp_path, monkeypatch, 
 def test_a_legacy_scope_seat_settles_on_its_own_roster(tmp_path, monkeypatch, shape):
     world = _commit_world(tmp_path, monkeypatch, scope=shape)
     seats = [_seat("s1"), _seat("s2", surface="scope_review")]
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
 
     assert review_pause._settled_aggregate(world.left) == "PASS"
 
@@ -461,7 +461,7 @@ def test_a_compacted_settled_row_still_names_its_review_for_an_explicit_continua
     from ouroboros.tools.commit_gate import resolve_commit_review_reference
 
     world = _commit_world(tmp_path, monkeypatch)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), _seat("s2")], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), _seat("s2")], ""))
     assert review_pause._settled_aggregate(world.left) == "PASS"
     update_state(world.data, lambda state: _strip_attempt_heavy_payload(state.attempts[-1]))
     assert _saved(world).raw_stripped and _saved(world).triad_raw_results == []
@@ -483,7 +483,7 @@ def test_a_definite_pre_dispatch_refusal_ends_custody_but_is_no_verdict(tmp_path
     world = _commit_world(tmp_path, monkeypatch)
     refused = {**_seat("s2"), "status": "not_dispatched", "operation_state": "not_dispatched", "raw_text": "",
                "failure_code": "START_UNSENT", "error": "the start was refused before any send"}
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), refused], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), refused], ""))
 
     aggregate = review_pause._settled_aggregate(world.left)
 
@@ -557,7 +557,7 @@ def test_storage_holds_a_rounds_checkout_by_custody_until_settled_then_by_its_ow
         settle_collected_attempt(world.data, world.attempt, [_seat("s1"), _seat("s2")],
                                  rl.load_record(world.data, world.record_id))
     else:
-        monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), _seat("s2")], ""))
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), _seat("s2")], ""))
         assert review_pause._settled_aggregate(world.left) == "PASS"
 
     assert hold() == ("review_custody_active" if adviser else "task_not_terminal")
@@ -598,7 +598,7 @@ def test_a_stale_pending_write_after_settlement_reopens_nothing(tmp_path, monkey
             {**_raw("s2", "m2", answers={"change": _answer("change", "FAIL", [CRITICAL])}), "operation_id": "op-s2"}])
         settle_collected_attempt(world.data, world.attempt, seats, rl.load_record(world.data, world.record_id))
     else:
-        monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
         assert review_pause._settled_aggregate(world.left) == "FAIL"
     settled = _saved(world)
 
@@ -702,7 +702,7 @@ def test_an_ended_authors_settled_wave_ends_its_review_phase(tmp_path, monkeypat
     config.initialize_runtime_mode_baseline("pro")
     try:
         world = _commit_world(tmp_path, monkeypatch)
-        monkeypatch.setattr(review_pause, "_left_seats", lambda record: (
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (
             world.attempt, [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
         monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                             lambda root, mark: SimpleNamespace(status="saved"))
@@ -737,7 +737,7 @@ def test_a_left_waves_counted_outcome_ends_its_phase_at_its_producer_while_an_ad
     world = _commit_world(tmp_path, monkeypatch, adviser=True)
     running = {**world.attempt.triad_raw_results[-1], "surface": "multi_model_review", "parts": ["change"]}
     seats = [_seat("s1"), _seat("s2", text=FAIL_TEXT), running]
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
 
     assert review_pause._settled_aggregate(world.left) == "", "no whole-wave notice while the adviser runs"
 
@@ -771,7 +771,7 @@ def test_a_stale_pending_write_after_history_compaction_opens_no_row_that_would_
 
     world = _commit_world(tmp_path, monkeypatch)
     snapshot = copy.deepcopy(world.attempt.triad_raw_results)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (
         world.attempt, [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
     assert review_pause._settled_aggregate(world.left) == "FAIL"
 
@@ -815,7 +815,7 @@ def test_an_ended_authors_waiting_wave_rewrites_its_row_only_when_a_seat_closes(
     review state; the later passes, which change nothing, write nothing. The running seat keeps its token."""
     world = _commit_world(tmp_path, monkeypatch)
     running = {**world.attempt.triad_raw_results[1], "surface": "multi_model_review", "parts": ["change"]}
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), running], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), running], ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review", lambda root, mark: SimpleNamespace(status="saved"))
     writes = _state_writes(monkeypatch)
 
@@ -996,7 +996,7 @@ def test_mixed_left_wave_reuses_same_record_and_duty_across_custody_recollection
     monkeypatch.setattr(review_pause, "notify_when_settled", lambda rows, cb, settled_keys=(): cb(
         sum(str(r.get("attempt_key") or "") not in set(settled_keys) for r in rows if r.get("attempt_key"))) or True)
     running_a1 = {**world.attempt.triad_raw_results[-1], "surface": "multi_model_review", "parts": ["change"]}
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), running_a1], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), running_a1], ""))
     world.ctx._review_detached_operations = [{"retry_key": "round-1", "slot_id": "s2", "operation_id": "op-s2",
                                               "attempt_key": "k-s2", "reason": review_pause.ADDRESSED_EVENT}]
     world.ctx._review_settled_attempts = {"k-s2": object()}
@@ -1012,7 +1012,7 @@ def test_mixed_left_wave_reuses_same_record_and_duty_across_custody_recollection
     world.ack(rl.load_record(world.data, world.record_id)["rows"][:2])
     assert review_pause.ended_left_review({**_owed_rows(world.data)[duty_id]["left_review"], "left": "unwaited"}) == "waiting"
 
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", text=FAIL_TEXT)], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", text=FAIL_TEXT)], ""))
     wait2 = review_pause.watch_left_review(world.ctx, surface="commit", retry_key="round-1", attempt=1, record_id=world.record_id, reissue="commit_reviewed")
     assert wait2["duty_id"] == duty_id and list(_owed_rows(world.data)) == [duty_id]
     [final] = drain_owner_entries(world.data, TASK, set(), 1)
@@ -1039,7 +1039,7 @@ def test_left_notice_distinguishes_lost_custody_from_a_saved_terminal_error(tmp_
 
     world = _mixed_commit_world(tmp_path, monkeypatch)
     adviser = _seat("a1", operation_state=operation_state, status="error", raw_text="", error="synthetic review error")
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), adviser], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), adviser], ""))
     monkeypatch.setattr(review_pause, "notify_when_settled", lambda _rows, cb, settled_keys=(): cb(1) or True)
     world.ctx._review_detached_operations = [{"retry_key": "round-1", "attempt_key": "missing-local-key",
                                               "reason": review_pause.ADDRESSED_EVENT}]
@@ -1066,7 +1066,7 @@ def test_stale_compacted_or_missing_mixed_attempt_distinctions(tmp_path, monkeyp
     world.end_task()
     (duty_id, row), = _owed_rows(world.data).items()
     if history == "stale":
-        monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", operation_id="op-stale", text=FAIL_TEXT)], ""))
+        monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", operation_id="op-stale", text=FAIL_TEXT)], ""))
         assert review_pause.settle_left_review(world.data, row) == "waiting" and world.mark(duty_id) is None
         return
     if history == "reopened_stripped":
@@ -1128,7 +1128,7 @@ def test_a_held_paid_wave_no_row_names_is_marked_once_after_its_task_ended(tmp_p
     from ouroboros.late_review_marks import replay_owed_late_reviews
 
     world = _commit_world(tmp_path, monkeypatch)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (_saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
     _end(world, status="running")
     assert replay_owed_late_reviews(world.data) == {"settled": 0, "waiting": 0, "retired": 0, "failed": 0}
     assert _held(world) and _left_marks(world) == [], "a living author keeps its wave"
@@ -1148,7 +1148,7 @@ def test_a_wave_an_owed_row_names_is_left_to_that_row(tmp_path, monkeypatch):
     from ouroboros.late_review_marks import replay_owed_late_reviews
 
     world = _commit_world(tmp_path, monkeypatch)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
     assert review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1", record_id=world.record_id)
     [duty_id] = list(_owed_rows(world.data))
     _end(world)
@@ -1163,7 +1163,7 @@ def test_a_living_continue_successor_keeps_its_predecessors_wave(tmp_path, monke
     from ouroboros.owner_continue import binding_sha
 
     world = _commit_world(tmp_path, monkeypatch)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
     binding = {"predecessor_task_id": TASK, "successor_task_id": "continued-author"}
     _end(world, continued_by={"successor_task_id": "continued-author", "binding": binding,
                               "binding_sha256": binding_sha(binding), "state": "admitted"})
@@ -1182,11 +1182,11 @@ def test_a_seat_that_may_still_return_keeps_the_wave_waiting_with_or_without_a_r
     if record == "none":
         update_state(world.data, lambda state: setattr(state.attempts[-1], "review_record_id", ""))
     running = {**_seat("s2"), "operation_state": "in_flight", "late_result_pending": True, "raw_text": ""}
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _record: (_saved(world), [_seat("s1"), running], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), running], ""))
     _end(world)
     assert replay_owed_late_reviews(world.data) == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0}
     assert _held(world) and _left_marks(world) == [], "nothing is published while a seat may still return"
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _record: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
     assert replay_owed_late_reviews(world.data)["settled"] == 1 and len(_left_marks(world)) == 1 and not _held(world)
 
 
@@ -1197,7 +1197,7 @@ def test_the_mark_lands_before_the_row_closes_and_a_crash_between_converges_with
     from ouroboros.late_review_marks import replay_owed_late_reviews
 
     world = _commit_world(tmp_path, monkeypatch)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
     _end(world)
     with monkeypatch.context() as refused:
         refused.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))

@@ -190,7 +190,7 @@ def test_failed_publication_replays_the_frozen_source_and_room_before_reading_ne
         fail.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))
         assert late.publish_late_review(world.root, frozen).status == "failed"
     patch_document(world.root, "merge-task", lambda row: {**row, "chat_id": 777, "merge_receipts": []})
-    monkeypatch.setattr(review_pause, "_left_seats", lambda *_: pytest.fail("a settled publication was recomposed"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda *_, **__: pytest.fail("a settled publication was recomposed"))
     assert review_pause.ended_left_review(left) == "saved"
     mark, = receptive._late_marks(world.root)
     assert mark["room_id"] == "1" and mark["target_ref"] == {**frozen["source_ref"], "task_id": "merge-task"}
@@ -244,7 +244,7 @@ def test_an_unreadable_frozen_mark_does_not_recompose_or_lose_its_pending_public
     with monkeypatch.context() as fail:
         fail.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))
         assert late.publish_late_review(world.root, frozen).status == "failed"
-    monkeypatch.setattr(review_pause, "_left_seats", lambda *_: pytest.fail("unreadable custody must not be recomposed"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda *_, **__: pytest.fail("unreadable custody must not be recomposed"))
     with monkeypatch.context() as fail:
         def unreadable(*args, **kwargs):
             raise OSError("unreadable mark")

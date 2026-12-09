@@ -799,9 +799,9 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
         root, task_id=task_id or "review", call_id=f"{operation}_prompt")
     request = ReviewRequest(**prompt["request"])
     recorded = dict(prompt["slot"])
-    # A development build with remote engines (#3404, reverted) wrote ``engine`` on every seat: "" is this machine.
-    if recorded.pop("engine", ""):
-        raise ValueError("recorded review seat ran on a remote engine this version cannot reach")
+    # A seat on a named remote engine (``route.engine``; "" is the owned one) is not restored here; the left-wave reader
+    if recorded.pop("engine", ""):  # keeps such a seat pending, never lost (``review_pause._remote_engine_seat``)
+        raise ValueError("recorded review seat ran on a remote engine this collector does not restore")
     slot = ReviewSlot(**{**recorded, "route": ReviewRouteKind(recorded["route"])})
     slot = recorded_review_slot(request, slot, operation, manifest.get("review_operation_binding"))
     expected = review_operation_binding(request, slot, operation)
@@ -866,7 +866,7 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
         if fact == COLLECTED:
             from ouroboros.review_seat_outcome import publish_seat_execution
 
-            publish_seat_execution(request, slot, actor, usage_ctx)
+            publish_seat_execution(request, slot, actor, usage_ctx, last_execution=usage_ctx is not None)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         slot = ReviewSlot(slot_id=str(row.get("slot_id") or row.get("slot") or ""),
                           model=str(row.get("model") or row.get("model_id") or ""))
@@ -1281,7 +1281,8 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
     The handshake is the engine's non-generative protocol negotiation (an HTTP
     POST); nothing else here sends, starts, cancels, acknowledges or retires.
     ``None`` means the run is still live, or its official answer, or the earlier
-    answer a verdict needs beside it, cannot be read now (a later pass reads it).
+    answer a verdict needs beside it, cannot be read now (a later pass reads it),
+    or a legacy successor recorded over its stop carries the seat on (never joined here).
     A saved final whose earlier answer was never looked for (a checkpoint kept
     before the look existed) or whose look failed for now has that one read taken
     here, against its own terminal, before it can count.
@@ -1303,8 +1304,8 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
 
     from ouroboros.execution_domain import run_gateway
 
-    try:  # the engine the seat's invocation was bound to (``execution_domain``)
-        gateway = run_gateway(invocation, read_owned_gateway)
+    try:  # the engine the seat's invocation was bound to (``execution_domain``), its handshake bounded like the reads
+        gateway = run_gateway(invocation, lambda: read_owned_gateway(timeout_sec=_OBSERVE_TIMEOUT_SEC), timeout_sec=_OBSERVE_TIMEOUT_SEC)
     except Exception:
         log.debug("attach-only review observation: daemon unavailable", exc_info=True)
         return None
@@ -1317,6 +1318,9 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         detail = complete_terminal_facts(gateway, run_id, detail)
         summary = custody.summary_of(detail)
         state = str(summary.get("state") or "")
+        successor = custody.invocation_record(root, custody.idempotency_key("review_continue", invocation.get("invocation_id"), run_id))
+        if state != "succeeded" and successor and successor.get("state") != "failed_definite":
+            return None  # a legacy successor recorded over this stop carries the seat on: never the stop as its end
         observed = final_attempt_facts(detail, run_id)
         routes = (invocation.get("request") or {}).get("harnesses") or []
         requested_route = str(routes[0]) if len(routes) == 1 else ""
