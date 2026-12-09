@@ -1,4 +1,4 @@
-"""Serve the pinned kit tools over stdio, sharing a file-mutation lock within one PLE trial."""
+"""Serve the pinned kit tools over stdio; the trial's relay owns each complete file mutation."""
 
 from __future__ import annotations
 
@@ -7,24 +7,21 @@ from pathlib import Path
 
 
 def main() -> None:
-    import fcntl  # the entry runs in Linux; importing the module elsewhere needs no POSIX APIs
-
     sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))  # python -I omits the script directory
     import task_mcp
 
-    lock_path = Path(sys.argv[1])  # supplied by the adapter under the private trial root
+    def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> list[dict]:
+        """One relay request, so the read, the replacement and every part of the write stay in the relay's hands
+        even if this process goes away while the write is still being acknowledged."""
+        path = task_mcp.resolve(path)
+        reply = task_mcp.relay(
+            "edit_file", path=path, old_text=old_text, new_text=new_text, replace_all=bool(replace_all),
+        )
+        if not reply.get("ok"):
+            raise ValueError(reply.get("error"))
+        return task_mcp.text(f"replaced {reply['replaced']} occurrence(s) in {path}")
 
-    def serialized(handler):
-        def call(**arguments):
-            # Each stdio call can start a new process. Hold the same lock from before the first relay read
-            # until after the write's reply; closing the descriptor releases it, including on exceptions.
-            with lock_path.open("ab") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                return handler(**arguments)
-        return call
-
-    for name in ("write_file", "edit_file"):
-        task_mcp.HANDLERS[name] = serialized(task_mcp.HANDLERS[name])
+    task_mcp.HANDLERS["edit_file"] = edit_file  # write_file already goes as one request, which the relay locks
     task_mcp.main()
 
 

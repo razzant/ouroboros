@@ -867,6 +867,37 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
             thread.join()
 
 
+@pytest.mark.parametrize("required", [False, True])
+def test_recovery_of_loopback_model_not_listed_in_no_proxy(monkeypatch, tmp_path, required):
+    import httpcore
+
+    from ouroboros import capability_evidence as ce
+    from ouroboros.llm_probe import upstream_transport_reachable
+    from tests._ollama import TARGET
+
+    monkeypatch.setattr("httpx._utils.getproxies", lambda: {"http": "http://proxy.invalid", "no": "127.0.0.1"})
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "capability-evidence")
+    if required:
+        monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
+    else:
+        monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
+    target = {**TARGET, "base_url": "http://127.0.0.2:11434/v1"}
+    seen = []
+
+    def reply(transport, request):  # keep the real client's mounts; replace only the network exchange
+        assert not isinstance(transport._pool, httpcore.HTTPProxy)
+        seen.append((request.method, request.url.path))
+        payload = {"/api/version": {"version": "0.40.16"},
+                   "/api/show": {"model_info": {"general.architecture": "text"}, "capabilities": ["completion"]}}
+        return httpx.Response(200, json=payload[request.url.path])
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reply)
+    llm = types.SimpleNamespace(_resolve_remote_target=lambda _: target, _no_proxy_timeout=LLMClient._no_proxy_timeout)
+    observed = upstream_transport_reachable(llm, target["requested_model"], timeout=2)
+    assert observed["program"] == "ollama" and observed["model"] == target["resolved_model"]
+    assert seen == [("GET", "/api/version"), ("POST", "/api/show")]
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_without_the_required_proxy_flag_a_one_shot_client_reads_no_proxy_and_keeps_its_direct_transport(
     monkeypatch, asynchronous

@@ -1,193 +1,158 @@
-"""Two native workers reach the PLE task container through separate stdio processes: their file edits must both land."""
+"""The PLE relay keeps accepted file mutations in order even across a worker disconnect."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import contextlib
 import json
-import select
-import subprocess
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from types import SimpleNamespace
+import os
+from contextlib import asynccontextmanager, suppress
+from urllib.parse import urlsplit
 
+import httpx
 import pytest
 
 from devtools.benchmarks.ple import policy
+from devtools.benchmarks.ple.vendor import taskbridge
 
-fcntl = pytest.importorskip("fcntl", reason="the PLE container uses POSIX flock")
-
-START = "alpha\nbeta\n"
 PATH = "/app/notes.txt"
-WAIT_SEC = 20  # one bound for every wait of a process answer or a request the relay holds
+WAIT = 20
 
 
-class Relay:
-    """A stand-in for the kit's relay; hold a selected file response while the worker owns the mutation."""
+class Evaluator:
+    """A synthetic task file and the evaluator's result frames. An unanswered write keeps its real request id."""
 
-    def __init__(self, content: str):
-        self.files = {PATH: content.encode()}
-        self.hold_route = None
-        self.session = SimpleNamespace(workdir="/app", mcp_servers=[])
-        self.log: list[tuple[str, str]] = []
-        self.arrived, self.release = threading.Event(), threading.Event()
-        relay = self
+    def __init__(self, data, hold=None):
+        self.data, self.hold = data, hold
+        self.log, self.frames = [], asyncio.Queue()
+        self.held, self.arrived = None, asyncio.Event()
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
+    def __aiter__(self):
+        return self
 
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                route = self.path.rsplit("/", 1)[-1]
-                if route == "read_file":
-                    data = relay.files[body["path"]]  # as they stand on arrival, whatever is written before the reply
-                    relay.log.append(("read", ""))
-                    reply = {"ok": True, "content_b64": base64.b64encode(data).decode(), "size": len(data)}
-                else:
-                    data = base64.b64decode(body["content_b64"])
-                    relay.log.append(("write", data.decode()))
-                    relay.files[body["path"]] = data
-                    reply = {"ok": True, "size": len(data)}
-                if route == relay.hold_route:
-                    relay.arrived.set()
-                    if not relay.release.wait(WAIT_SEC):
-                        reply = {"ok": False, "error": "fixture wait expired"}
-                raw = json.dumps(reply).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+    async def __anext__(self):
+        return await self.frames.get()
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/token"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def hold(self, helper: "Helper", old: str, new: str) -> None:
-        """Starts a worker's edit and holds its read on the way back, so it stays inside the lock."""
-        self.arrived.clear()
-        self.hold_route = "read_file"
-        helper.call_edit(old, new)
-        assert self.arrived.wait(WAIT_SEC)
-        self.hold_route = None
-
-    def close(self) -> None:
-        """Stops the stand-in relay and joins its thread: a thread left running is a red suite here."""
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
-
-    @property
-    def text(self) -> str:
-        return self.files[PATH].decode()
-
-
-class Helper:
-    """One stdio server process, started from its configured row as a native worker's tool call starts it."""
-
-    def __init__(self, config: dict):
-        self.proc = subprocess.Popen(
-            [config["command"], *config["args"]], env=config["env"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        )
-        try:
-            self.send({"jsonrpc": "2.0", "id": 0, "method": "ping"})
-            assert self.reply()["result"] == {}  # the process is up before any race starts
-        except BaseException:
-            self.close()
-            raise
-
-    def send(self, message: dict) -> None:
-        self.proc.stdin.write(json.dumps(message).encode() + b"\n")
-        self.proc.stdin.flush()
-
-    def call(self, tool: str, **arguments) -> None:
-        self.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": tool, "arguments": arguments}})
-
-    def call_edit(self, old: str, new: str) -> None:
-        self.call("edit_file", path=PATH, old_text=old, new_text=new)
-
-    def reply(self) -> dict:
-        ready = select.select([self.proc.stdout], [], [], WAIT_SEC)[0]
-        assert ready, "the stdio server did not answer in time"
-        return json.loads(self.proc.stdout.readline())
-
-    def result(self) -> dict:
-        return self.reply()["result"]
-
-    def close(self) -> None:
-        self.proc.stdin.close()  # EOF ends the server's read loop
-        try:
-            self.proc.wait(timeout=WAIT_SEC)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()  # only this handle's process
-            self.proc.wait(timeout=WAIT_SEC)
-        finally:
-            self.proc.stdout.close()
-
-
-@contextlib.contextmanager
-def workers(*trials: Path):
-    """Start the adapter's configured stdio command for each worker. Dispose of only these fixtures."""
-    relay, helpers = Relay(START), []
-    try:
-        for trial in trials:
-            trial.mkdir(exist_ok=True)
-            config = policy.mcp_servers(relay, trial)[0]
-            helpers.append(Helper(config))
-        yield relay, helpers
-    finally:
-        relay.release.set()  # a request still held returns before its worker is asked to end
-        for helper in helpers:
-            helper.close()
-        relay.close()
-
-
-@pytest.mark.parametrize("operation", ["edit_file", "write_file"])
-def test_trial_lock_is_held_during_the_relay_operation(tmp_path, operation):
-    with workers(tmp_path) as (relay, (helper,)):
-        if operation == "edit_file":
-            relay.hold(helper, "alpha", "ALPHA")
+    async def send(self, frame):
+        msg = json.loads(frame)
+        assert msg["path"] == PATH
+        self.log.append(msg["type"] + ("+" if msg.get("append") else ""))
+        if self.log[-1] == self.hold:
+            self.held, self.hold = msg, None
+            self.arrived.set()
         else:
-            relay.hold_route = "write_file"
-            helper.call(operation, path=PATH, content="new contents")
-            assert relay.arrived.wait(WAIT_SEC)
-        with (tmp_path / "container-files.lock").open("ab") as lock, pytest.raises(BlockingIOError):
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        relay.release.set()
-        assert not helper.result()["isError"]
+            self.answer(msg)
+        # Do not wait here: doing so would serialize *all* requests in the kit's send lock.
+
+    def answer(self, msg):
+        if msg["type"] == "read_file":
+            result = {"content_b64": base64.b64encode(self.data).decode()}
+        else:
+            assert msg["type"] == "write_file"
+            data = base64.b64decode(msg["content_b64"])
+            self.data = self.data + data if msg["append"] else data
+            result = {}
+        self.frames.put_nowait(json.dumps({"type": "result", "id": msg["id"], "ok": True,
+                                          "size": len(self.data), **result}))
 
 
-def test_two_workers_editing_different_parts_keep_both_edits(tmp_path):
-    with workers(tmp_path, tmp_path) as (relay, (first, second)):
-        relay.hold(first, "alpha", "ALPHA")
-        second.call_edit("beta", "BETA")
-        relay.release.set()
-        assert not any(helper.result()["isError"] for helper in (first, second))
-        assert relay.text == "ALPHA\nBETA\n"
+@asynccontextmanager
+async def trial(data=b"alpha\nbeta\n", hold=None):
+    evaluator = Evaluator(data, hold)
+    session = taskbridge.Session(evaluator, {"instruction": "fixture", "workdir": "/app"})
+    second = asyncio.Event()
+
+    class ObservedRelay(policy.Relay):
+        calls = 0
+
+        async def _route(self, *args):
+            self.calls += 1
+            if self.calls == 2:
+                # Observe the second request *after* its handler has run to the first await that blocks.
+                asyncio.get_running_loop().call_soon(second.set)
+            return await super()._route(*args)
+
+    reader = asyncio.create_task(session._read())
+    try:
+        async with ObservedRelay(session) as relay, httpx.AsyncClient(trust_env=False, timeout=WAIT) as client:
+            yield evaluator, relay, client, second
+    finally:
+        reader.cancel()
+        with suppress(asyncio.CancelledError):
+            await reader
 
 
-def test_write_file_takes_the_same_lock_as_edit_file(tmp_path):
-    whole = "alpha\nbeta\ngamma\n"
-    with workers(tmp_path, tmp_path) as (relay, (first, second)):
-        relay.hold(first, "alpha", "ALPHA")
-        second.call("write_file", path=PATH, content=whole)
-        relay.release.set()
-        assert not any(helper.result()["isError"] for helper in (first, second))
-    # The edit holds the lock from its read to its write; the other process's write waits for both.
-    assert relay.log == [("read", ""), ("write", "ALPHA\nbeta\n"), ("write", whole)]
+async def stdio_edit(relay, old, new):
+    row = policy.mcp_servers(relay)[0]
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "TEMP", "TMP", "TMPDIR") if k in os.environ}
+    proc = await asyncio.create_subprocess_exec(row["command"], *row["args"], env={**env, **row["env"]},
+                                                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "edit_file", "arguments": {
+        "path": PATH, "old_text": old, "new_text": new}}}
+    try:
+        out, _ = await proc.communicate(json.dumps(request).encode() + b"\n")
+        assert proc.returncode == 0
+        return json.loads(out)["result"]
+    finally:
+        if proc.returncode is None:
+            proc.kill()  # this fixture's own subprocess only, if the test is interrupted
+            await proc.wait()
 
 
-def test_another_trial_does_not_wait_on_this_trials_edit(tmp_path):
-    """Trials share no lock, so each edit lands on the bytes its worker read: the last write stands."""
-    with workers(tmp_path / "one", tmp_path / "two") as (relay, (first, second)):
-        relay.hold(first, "alpha", "ALPHA")
-        second.call_edit("beta", "BETA")
-        assert not second.result()["isError"]  # returned while the first trial's read is still held
-        assert relay.log[1:] == [("read", ""), ("write", "alpha\nBETA\n")]
-        relay.release.set()
-        assert not first.result()["isError"]
-        assert relay.text == "ALPHA\nbeta\n"
+def test_two_stdio_workers_editing_different_parts_keep_both_edits():
+    async def run():
+        async with trial(hold="write_file") as (ev, relay, _, second):
+            a = asyncio.create_task(stdio_edit(relay, "alpha", "ALPHA"))
+            await ev.arrived.wait()
+            b = asyncio.create_task(stdio_edit(relay, "beta", "BETA"))
+            await second.wait()
+            assert ev.log == ["read_file", "write_file"]
+            ev.answer(ev.held)
+            for result in await asyncio.gather(a, b):
+                assert result == {"isError": False, "content": [{"type": "text", "text": f"replaced 1 occurrence(s) in {PATH}"}]}
+            assert ev.log == ["read_file", "write_file", "read_file", "write_file"]
+            assert ev.data == b"ALPHA\nBETA\n"
+
+    asyncio.run(asyncio.wait_for(run(), WAIT))
+
+
+@pytest.mark.parametrize("following", ["write_file", "edit_file"])
+def test_disconnected_writer_finishes_before_the_next_mutation(monkeypatch, following):
+    monkeypatch.setattr(taskbridge, "WRITE_CHUNK", 8)  # same kit chunk/ack loop, small ordinary file
+
+    async def run():
+        async with trial(hold="write_file+") as (ev, relay, client, second):
+            url = urlsplit(relay.url)
+            _, writer = await asyncio.open_connection(url.hostname, url.port)
+            try:
+                body = json.dumps({"path": PATH, "content_b64": base64.b64encode(b"abcdefghEND").decode()}).encode()
+                writer.write(f"POST {url.path}/write_file HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                await writer.drain()
+                await ev.arrived.wait()  # first chunk applied, second accepted but unacknowledged
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            fields = ({"content_b64": base64.b64encode(b"new").decode()} if following == "write_file"
+                      else {"old_text": "END", "new_text": "end"})
+            later = asyncio.create_task(client.post(relay.url + "/" + following, json={"path": PATH, **fields}))
+            await second.wait()
+            assert ev.log == ["write_file", "write_file+"]
+            ev.answer(ev.held)
+            reply = (await later).json()
+            assert reply == ({"ok": True, "size": 3} if following == "write_file" else {"ok": True, "replaced": 1})
+            assert ev.data == (b"new" if following == "write_file" else b"abcdefghend")
+
+    asyncio.run(asyncio.wait_for(run(), WAIT))
+
+
+def test_ambiguous_edit_requires_replace_all_and_retains_utf8_bytes():
+    async def run():
+        async with trial("one, one\n".encode()) as (ev, relay, client, _):
+            args = {"path": PATH, "old_text": "one", "new_text": "один"}
+            url = relay.url + "/edit_file"
+            assert not (await client.post(url, json=args)).json()["ok"]
+            assert ev.data == b"one, one\n"
+            assert (await client.post(url, json={**args, "replace_all": True})).json() == {"ok": True, "replaced": 2}
+            assert ev.data == "один, один\n".encode()
+
+    asyncio.run(asyncio.wait_for(run(), WAIT))

@@ -26,10 +26,10 @@ the native policy applies, an empty starter list and disabled web search.
 The trial's default reasoning effort also applies to its packet reviewer.
 Specialized calls such as the Safety Supervisor retain their own effort policy.
 
-The only local proxy exceptions are `127.0.0.1` and `localhost` for the
-isolated server and relay. One-shot model calls and model recovery probes
-also honor the kit's proxy. The kit's container and egress policy enforce the
-competition boundary.
+The launcher puts `127.0.0.1` and `localhost` in `NO_PROXY` for its isolated
+server and relay. Compatible model sends and their recovery probes use the
+same route: loopback stays direct, and remote calls honor the configured proxy.
+The kit's container and egress policy enforce the competition boundary.
 
 The work's tools are a positive set, `policy.WORK_TOOLS`: finishing, context
 compaction, the tool catalog and its calls, and coordination of native
@@ -55,11 +55,13 @@ container. When an application returns a result only as an embedded binary
 resource, the native marker points at a service copy on the serve host that the
 task cannot open. Use the application's own export into the task container, or a
 text or table selection it offers, when one is available; do not repeat a
-command that already had its effect just to obtain the answer. No host file tool
-is part of the work's surface. The adapter serializes the kit's `edit_file` and
-`write_file` calls across all workers of one trial. Two edits to different parts
-of the same file therefore both survive. Reads stay concurrent; shell and
-application writes do not participate in this lock.
+command that already had its effect just to obtain the answer. The task cannot
+read files on the serve host.
+
+Within a trial, the relay handles one `write_file` or `edit_file` at a time.
+It waits for the evaluator to acknowledge the last chunk before admitting the
+next edit, even if the original caller disconnects. Plain reads, shell commands
+and writes made by applications do not take this lock.
 
 The time left when the task is admitted sets its execution budget. The
 runtime begins finalizing one grace period before that budget ends and stops

@@ -144,16 +144,16 @@ def test_entry_manifest_binds_install_and_serve(tmp_path):
     assert sorted(p.name for p in target.iterdir()) == ["install.sh", "serve.py", "submission.yaml"]
 
 
-def test_mcp_configs_use_only_the_session_relay(tmp_path):
+def test_mcp_configs_use_only_the_session_relay():
     """App URLs remain on the evaluator side, even when the app name needs a slug."""
     task = {"instruction": "verbatim", "workdir": "/app", "mcp_servers": [
         {"name": "My app", "url": "http://task-container:1234/mcp/"},
         {"name": "my_app", "url": "http://task-container:3456/mcp/"},
     ]}
     session = taskbridge.Session(None, task)
-    relay = taskbridge.Relay(session)
+    relay = policy.Relay(session)
     relay.url = "http://127.0.0.1:12345/relay"
-    servers = policy.mcp_servers(relay, tmp_path)
+    servers = policy.mcp_servers(relay)
     assert len({row["id"] for row in servers}) == 3
     assert servers[0]["env"]["TASK_WORKDIR"] == "/app"
     assert servers[1]["url"] == relay.url + "/mcp/My%20app/"

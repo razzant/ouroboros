@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import importlib
+import json
 import pkgutil
 import re
 import sys
@@ -45,7 +47,7 @@ WORK_TOOLS = frozenset({
 })
 # The bundled skills that register model tools; a trial turns them off before admission.
 HOST_SKILLS = ("unix_computer_use", "windows_computer_use", "ui_look")
-# The kit's task server behind one file lock per trial (container_mcp.py); vendor bytes stay unchanged.
+# The kit's task server (container_mcp.py); vendor bytes stay unchanged.
 TASK_MCP = Path(__file__).resolve().parent / "container_mcp.py"
 
 
@@ -119,16 +121,68 @@ def world_id(name: str) -> str:
     return f"w_{slug[:13].rstrip('_')}_{digest}"
 
 
-def mcp_servers(relay: taskbridge.Relay, trial: Path) -> list[dict]:
-    """``trial`` is the trial's private directory: it holds the container server's file lock, which its own
-    processes share and no other trial does."""
+class Relay(taskbridge.Relay):
+    """Serialize a trial's file mutations through their last acknowledgement, even if the caller disconnects."""
+
+    def __init__(self, session: taskbridge.Session):
+        super().__init__(session)
+        self._mutation = asyncio.Lock()
+
+    async def _route(self, method, path, query, headers, body):
+        if method == "POST" and path == f"/{self.token}/edit_file":
+            return await self._edit(body)
+        if method == "POST" and path == f"/{self.token}/write_file":
+            async with self._mutation:
+                return await super()._route(method, path, query, headers, body)
+        return await super()._route(method, path, query, headers, body)
+
+    async def _edit(self, body: bytes):
+        try:
+            fields = json.loads(body or b"{}")
+        except ValueError:
+            fields = None
+        if not isinstance(fields, dict):
+            return 400, {"Content-Type": "application/json"}, b'{"error": "the body is a JSON object"}'
+        try:
+            result = {"ok": True, "replaced": await self._replace(fields)}
+        except taskbridge.TaskError as exc:
+            result = {"ok": False, "error": str(exc)}
+        return 200, {"Content-Type": "application/json"}, json.dumps(result).encode()
+
+    async def _replace(self, fields: dict) -> int:
+        path, old, new = fields.get("path"), fields.get("old_text"), fields.get("new_text")
+        if not all(isinstance(value, str) for value in (path, old, new)):
+            raise taskbridge.TaskError("edit_file: path, old_text and new_text are text")
+        async with self._mutation:
+            raw = await self.session.read_file(path)  # kit checks the evaluator's status and single-read bound
+            try:
+                current = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise taskbridge.TaskError(f"edit_file: {path} is not UTF-8 text") from None
+            count = current.count(old) if old else 0
+            if count == 0:
+                raise taskbridge.TaskError(f"old_text was not found in {path}")
+            if count > 1 and not fields.get("replace_all"):
+                raise taskbridge.TaskError(
+                    f"old_text appears {count} times in {path}; give more context or set replace_all"
+                )
+            # The stdio tool submits a base64 write bounded by MAX_BODY. Do not build a larger replacement here.
+            size = len(raw) + count * (len(new.encode()) - len(old.encode()))
+            if 4 * ((size + 2) // 3) > taskbridge.MAX_BODY:
+                raise taskbridge.TaskError("edited file exceeds the relay write limit")
+            await self.session.write_file(path, current.replace(old, new))
+            return count
+
+
+def mcp_servers(relay: taskbridge.Relay) -> list[dict]:
+    """The container server's own tools and one row per task application, all reached through this relay."""
     rows = [{
         "id": "container",
         "name": "PLE task container",
         "enabled": True,
         "transport": "stdio",
         "command": sys.executable,
-        "args": ["-I", "-B", str(TASK_MCP), str(trial / "container-files.lock")],
+        "args": ["-I", "-B", str(TASK_MCP)],
         "env": {"TASK_RELAY_URL": relay.url, "TASK_WORKDIR": relay.session.workdir},
         "schemas_at_start": True,
     }]
@@ -148,8 +202,9 @@ def mcp_servers(relay: taskbridge.Relay, trial: Path) -> list[dict]:
 def description(session: taskbridge.Session, servers: list[dict]) -> str:
     apps = ", ".join(f'{row["id"]} ({row["name"]})' for row in servers[1:])
     app_instruction = f" Task application MCP servers are available as {apps}." if apps else ""
+    timed = "timed " if session.deadline is not None else ""
     return (
-        "You are completing a timed PLE engineering task. "
+        f"You are completing a {timed}PLE engineering task. "
         f"The input files and deliverables are in the evaluator's task container at {session.workdir}. "
         "Use the container MCP tools for shell and file access. Its shell starts in that directory "
         "on every call. The task MCP tools, finishing and your native helpers are your whole tool surface here; "
