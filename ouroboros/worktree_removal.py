@@ -7,6 +7,7 @@ the root's stat, so a new process must try again. No timer or shared retry count
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -68,15 +69,24 @@ def is_initializing_worktree_lock(worktree: Path, stderr: str = "") -> bool:
     return any(line.strip().lower() == "lock reason: initializing" for line in (stderr or "").splitlines())
 
 
-def remove_worktree(git: Callable[..., Tuple[int, str]], worktree: Path) -> Tuple[int, str]:
-    """``git worktree remove --force <worktree>`` through ``git`` (the caller's Git: ``git(*args)`` answers its exit
-    code and error text). A worktree Git refuses to remove because its lock still reads ``initializing`` (an
-    interrupted ``git worktree add``) is removed with ``--force --force``, after one ``git worktree unlock`` when that
-    still fails. Returns the last attempt's answer."""
-    code, error = git("worktree", "remove", "--force", str(worktree))
+def remove_worktree(worktree: Path, *, cwd: Any = None, git: Optional[Callable[..., Tuple]] = None,
+                    timeout: float = 30) -> Tuple[int, str]:
+    """``git worktree remove --force <worktree>`` through ``git`` (the caller's Git: ``git(*args)`` answers
+    ``(code, ..., error text)``), else plain ``git`` in ``cwd`` bounded at ``timeout`` seconds. A worktree Git refuses
+    to remove because its lock still reads ``initializing`` (an interrupted ``git worktree add``) is removed with
+    ``--force --force``, after one ``git worktree unlock`` when that still fails. Returns the last attempt's code and
+    error text."""
+    def run(*args: str) -> Tuple[int, str]:
+        if git is not None:
+            code, *_, error = git(*args)
+            return code, error
+        done = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
+        return done.returncode, done.stderr
+
+    code, error = run("worktree", "remove", "--force", str(worktree))
     if code and is_initializing_worktree_lock(worktree, error):
-        code, error = git("worktree", "remove", "--force", "--force", str(worktree))
+        code, error = run("worktree", "remove", "--force", "--force", str(worktree))
         if code:
-            git("worktree", "unlock", str(worktree))
-            code, error = git("worktree", "remove", "--force", "--force", str(worktree))
+            run("worktree", "unlock", str(worktree))
+            code, error = run("worktree", "remove", "--force", "--force", str(worktree))
     return code, error

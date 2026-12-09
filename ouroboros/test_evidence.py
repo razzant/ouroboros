@@ -814,11 +814,6 @@ def sweep_abandoned_preflight_trees(repo: Path, *, min_age_sec: float = 3600.0) 
 
     now, uid, removed = time.time(), getattr(os, "getuid", lambda: None)(), 0
     repo_worktrees = _repo_worktrees_registry(Path(repo))
-
-    def git(*args: str) -> tuple:
-        done = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, timeout=15)
-        return done.returncode, done.stderr
-
     for parent in dict.fromkeys((default_temp_parent(), session_scratch_parent())):
         if not parent.is_dir():
             continue
@@ -862,7 +857,7 @@ def sweep_abandoned_preflight_trees(repo: Path, *, min_age_sec: float = 3600.0) 
                         gd = (gd if gd.is_absolute() else (wt / gd)).resolve(strict=False)
                         if gd == repo_worktrees or not gd.is_relative_to(repo_worktrees):
                             continue
-                        code, error = remove_worktree(git, wt)
+                        code, error = remove_worktree(wt, cwd=repo, timeout=15)
                         if code and not ("is not a working tree" in (error or "").lower() and not gd.exists()):
                             continue
                 if retained:

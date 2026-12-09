@@ -323,12 +323,7 @@ def _remove_checkout(entry: pathlib.Path) -> str:
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
             from ouroboros.worktree_removal import remove_worktree
-
-            def git(*args: str) -> tuple:
-                code, _out, error = _git_bytes(common, ["--git-dir", str(common), *args])
-                return code, error.decode("utf-8", "replace") if isinstance(error, (bytes, bytearray)) else str(error)
-
-            rc, err = remove_worktree(git, repo)
+            rc, err = remove_worktree(repo, git=lambda *args: _git_bytes(common, ["--git-dir", str(common), *args]))
             if rc:
                 return f"{entry.name}: Git worktree removal failed: {err.strip()}"
     elif left := _preparation_left(entry):

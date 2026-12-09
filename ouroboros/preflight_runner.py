@@ -968,12 +968,7 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
         return
     if worktree_added and worktree not in kept:
         from ouroboros.worktree_removal import remove_worktree
-
-        def git(*args: str) -> tuple:
-            done = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, timeout=30)
-            return done.returncode, done.stderr
-
-        code, error = remove_worktree(git, worktree)
+        code, error = remove_worktree(worktree, cwd=repo, timeout=30)
         if code:
             retain_tree(temp_root, f"git worktree removal failed: {error}")
             return
