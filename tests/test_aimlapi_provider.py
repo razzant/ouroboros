@@ -138,3 +138,67 @@ def test_model_picker_lists_only_chat_completions_rows():
     assert [item["id"] for item in items] == ["google/gemini-3.8-flash"]
     assert str(seen[0].url) == "https://api.aimlapi.com/v1/models"
     assert seen[0].headers["authorization"] == f"Bearer {_KEY}"
+
+
+def _sse(*frames):
+    return "".join(f"data: {frame if isinstance(frame, str) else json.dumps(frame)}\n\n" for frame in frames)
+
+
+def _stream_frames(meta_usage):
+    head = {"id": "gen-1", "object": "chat.completion.chunk", "created": 0, "model": "anthropic/claude-sonnet-5.5",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ready"}, "finish_reason": None}]}
+    last = {"id": "gen-1", "object": "chat.completion.chunk", "created": 0, "model": "anthropic/claude-sonnet-5.5",
+            "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 19, "completion_tokens": 5, "total_tokens": 24}}
+    if meta_usage is not None:
+        last["meta"] = {"model": "anthropic/claude-sonnet-5.5", "provider": "opentree", "usage": meta_usage}
+    return head, last
+
+
+def _streamed_usage(monkeypatch, body):
+    seen = _recording_client(monkeypatch, lambda _request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body.encode()))
+    target = resolve_target("aimlapi::anthropic/claude-sonnet-5.5", {"AIMLAPI_API_KEY": _KEY})
+    client = LLMClient()
+    stream = LLMClient._new_remote_client(target).chat.completions.create(
+        model=target["resolved_model"], messages=[{"role": "user", "content": "Reply with the single word: ready."}],
+        stream=True, stream_options={"include_usage": True})
+    from ouroboros.llm_stream import consume_stream
+
+    assembled = consume_stream(stream)
+    _msg, usage = client._normalize_remote_response(assembled.model_dump(), target, skip_cost_fetch=True,
+                                                     wire_completion=assembled)
+    assert json.loads(seen[0].content)["stream"] is True
+    return usage
+
+
+@pytest.mark.parametrize(("meta_usage", "expected"), [
+    ({"credits_used": 187, "usd_spent": 0.0000935}, 0.0000935),
+    ({"credits_used": 0, "usd_spent": 0}, 0.0),
+])
+def test_streamed_cost_is_read_from_the_last_frame_meta(monkeypatch, meta_usage, expected):
+    usage = _streamed_usage(monkeypatch, _sse(*_stream_frames(meta_usage), "[DONE]"))
+    assert usage["cost"] == expected
+    assert usage["cost"] is not None  # a reported zero is a zero, not unknown
+    assert usage["cost_final"] is True
+
+
+@pytest.mark.parametrize("meta_usage", [None, {"credits_used": 187}, {"usd_spent": None}, {"usd_spent": "n/a"}])
+def test_streamed_cost_without_a_usable_amount_stays_unknown(monkeypatch, meta_usage):
+    usage = _streamed_usage(monkeypatch, _sse(*_stream_frames(meta_usage), "[DONE]"))
+    assert usage["cost"] is None
+    assert usage["cost_final"] is False
+
+
+def test_a_stream_cut_before_the_amount_leaves_the_cost_unknown(monkeypatch):
+    from ouroboros.llm_stream import IncompleteProviderStream
+
+    head, _last = _stream_frames({"usd_spent": 0.0000935})
+    with pytest.raises(IncompleteProviderStream) as cut:
+        _streamed_usage(monkeypatch, _sse(head))
+    # The frame that would carry meta.usage.usd_spent never arrived: the failure settles without an amount.
+    from ouroboros._usage_response import usage_from_failure
+
+    _facts, cost, final = usage_from_failure({}, getattr(cut.value, "stream_usage", None))
+    assert cost is None
+    assert final is False
