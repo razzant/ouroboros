@@ -394,7 +394,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                 and (not row.settled or still_continuable(
                     drive_root, row, live_task_ids, recoverable_handles=recoverable_handles))):
             unsettled_projects.add(key)
-    from ouroboros.remote_workspace import copy_due, owns_remote_copy, room_owed
+    from ouroboros.remote_retirement import copy_due, disposal_owed, owns_remote_copy, room_owed
 
     registrations = [*(row for row in snapshot
                        if (row.project_owned and row.project_id
@@ -402,8 +402,8 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                        # a remote run's host folder whose retention has ended and removal is due: its engine's pass
                        or (owns_remote_copy(row) and not copy_due(drive_root, row, live_task_ids=live_task_ids,
                                                                    recoverable_handles=recoverable_handles))
-                       # or whose files it left there only for want of room here may come now: the durable sweep alone
-                       or (pending is not None and room_owed(drive_root, row))),
+                       # or what waits there for room may come or its discard Let them go freed: the durable sweep alone
+                       or (pending is not None and (room_owed(drive_root, row) or disposal_owed(drive_root, row)))),
                      *(row for row in owed_rows
                        if (registration_engine(row), str(row.get("project_id") or "")) not in unsettled_projects)]
     outcomes: List[Dict[str, Any]] = []
@@ -502,12 +502,12 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
         if registrations or settlement_pending:
             _custody().retire_settled_registrations(drive_root, gateway, live_task_ids=live_task_ids,
                                                   recoverable_handles=recoverable_handles)
-        from ouroboros.remote_workspace import owns_remote_copy, retire_settled_copies
+        from ouroboros.remote_retirement import owns_remote_copy, retire_settled_copies
 
         copies = [row for row in registrations if owns_remote_copy(row)]
         if copies and (attach_remote() if callable(attach_remote) else attach_remote):
             outcomes.extend(retire_settled_copies(drive_root, copies, live_task_ids=live_task_ids,
-                                                  recoverable_handles=recoverable_handles))
+                                                  recoverable_handles=recoverable_handles, gateway=gateway))
     finally:
         try:
             if gateway is not None:

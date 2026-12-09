@@ -812,7 +812,8 @@ def test_a_backup_write_failure_is_typed_and_the_pair_converges_after_another_wr
     import ouroboros.usage_accounting as accounting
     from supervisor import state
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
 
     def settle(task: str) -> None:

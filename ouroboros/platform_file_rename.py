@@ -1,8 +1,9 @@
 """Native atomic publication without replacement, and exchange of two existing names.
 
 Used for Project registry commits when a concurrently returned original must win,
-for ownership of the compatible POSIX writer name, for Reset's set-aside of projects and
-for publishing a cloned Project. A missing primitive is reported here (``UNAVAILABLE_ERRNOS``),
+for ownership of the compatible POSIX writer name, for Reset's set-aside of projects,
+for publishing a cloned Project and for a task file placed under a name no entry has
+(``publish_exclusive``). A missing primitive is reported here (``UNAVAILABLE_ERRNOS``),
 never emulated; each caller owns what it may do instead on such a volume.
 """
 from __future__ import annotations
@@ -57,3 +58,50 @@ def rename_exclusive(src: pathlib.Path, dst: pathlib.Path, *, exchange=False) ->
     if result:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(dst))
+
+
+class LinkRefused(PermissionError):
+    """A hard link refused with EPERM where the exclusive rename is unavailable too (``publish_exclusive``): nothing
+    was placed, and ``strerror`` names both refusals. EPERM does not prove that no other writer or policy holds the
+    name, so this is no leave to replace it."""
+
+
+def publish_exclusive(temporary: pathlib.Path, target: pathlib.Path) -> str:
+    """Give ``temporary``'s bytes the name ``target`` only while no entry has it (``FileExistsError`` otherwise): a hard
+    link, else (a volume without links: ``winerror`` 1 or 50 on a Windows FAT or exFAT one) an exclusive rename, each
+    the platform's own (Windows ``os.rename``). "" once placed. A POSIX volume that refuses both as unsupported
+    (``UNAVAILABLE_ERRNOS``: a Mac's exFAT, some network mounts) places nothing and answers why: a rename over a name
+    found free could replace bytes another writer (``write_file``) put there in that instant, and each caller decides
+    what it may do instead. A link refused with EPERM, a ``PermissionError`` a file's flags or a policy answer too,
+    proves no such volume: the exclusive rename may still place the bytes, and where it is unavailable as well nothing
+    is placed and ``LinkRefused`` (that ``PermissionError``) names both refusals. Every other failure raises. A task's
+    two publishers of immutable names place through it (``delegate_folder_results._claim``, an immutable
+    ``artifacts.copy_file_to_task_artifacts``): neither replaces an entry another writer made first under a name it
+    takes. Where this answers why it placed nothing, the folder publisher places nothing, and an immutable copy
+    replaces as every copy did before, promising no writer its file; on ``LinkRefused`` both place nothing: the folder
+    publisher keeps the result in its capture, and the copy fails, replacing nothing."""
+    def name(exc: OSError) -> str:
+        return errno.errorcode.get(getattr(exc, "errno", None) or 0, type(exc).__name__)
+
+    try:
+        os.link(temporary, target)
+        return ""
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in {errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM, errno.EXDEV, errno.ENOSYS} \
+                and getattr(exc, "winerror", None) not in (1, 50):  # a bad name stays its own error (winerror 123)
+            raise
+        linked, refused = name(exc), (exc if exc.errno == errno.EPERM else None)
+    try:
+        rename_exclusive(temporary, target)
+        return ""
+    except OSError as exc:
+        if exc.errno == errno.EEXIST or isinstance(exc, FileExistsError):
+            raise FileExistsError(errno.EEXIST, "taken", str(target)) from exc
+        why = f"neither a hard link ({linked}) nor an exclusive rename ({name(exc)})"
+        if refused is not None and exc.errno in UNAVAILABLE_ERRNOS:  # never read as leave to replace
+            raise LinkRefused(refused.errno, why, str(target)) from exc
+        if os.name == "nt" or exc.errno not in UNAVAILABLE_ERRNOS:
+            raise
+        return why

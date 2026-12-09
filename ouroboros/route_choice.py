@@ -711,9 +711,13 @@ def _cognition(metadata: Mapping) -> Tuple[dict, str]:
 
 
 def opening_role(ctx: Any) -> str:
-    """The role a turn opened on when it carried no model of its own: a nanny of a following parent follows
+    """The role a turn opened on when it carried no model of its own: an explicit follow Main
+    carrier follows Main without overwriting ``model_role``; a nanny of a following parent follows
     that parent's role; a role-named task (a consciousness wake) its slot; everything else Main."""
     metadata = _metadata(ctx)
+    lead = lead_snapshot(metadata.get(LEAD_KEY))
+    if lead and lead.get("source") == "main":
+        return "main"
     cognitive, kind = _cognition(metadata)
     if kind == "agent_session" and cognitive.get("follows_role"):
         return str(cognitive["follows_role"])
@@ -767,6 +771,9 @@ def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admissi
     delegated = str(task_metadata.get("delegation_role") or "").lower() == "subagent"
     cognitive, kind = _cognition(task_metadata)
     if not delegated:
+        lead = lead_snapshot(task_metadata.get(LEAD_KEY))
+        if lead and lead.get("source") == "main":
+            return
         carrier = task_lead(task_metadata)
         if carrier:
             ctx.task_model_override, ctx.task_use_local_override = carrier["model"], carrier["use_local"]

@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-This part gives me the face my owner sees: one build-free SPA serves desktop, browser, Docker, Telegram, phone and Linux fallback, with rooms, the composer, cards, widgets, the dashboard, logs, costs, files, extensions and settings; visual and interaction rules live in [DESIGN](../DESIGN.md) and client meaning in [CLIENT_CONTRACT](../CLIENT_CONTRACT.md). The browser paints host-stamped placement, outcome, receipts and liveness; text, timing and client lists grant no authority.
+I serve desktop, browser, Docker, Telegram, phone and Linux fallback with one build-free SPA: rooms, composer, cards, widgets, dashboard, logs, costs, files, extensions and settings. [DESIGN](../DESIGN.md) owns visuals/interactions, [CLIENT_CONTRACT](../CLIENT_CONTRACT.md) client meaning. The browser paints host-stamped placement, outcome, receipts and liveness. Text, timing and client lists confer no authority.
 
 ### SPA shape and host bridges
 
@@ -85,7 +85,7 @@ Matched `client_message_id` retires `Sending...`; same-room `initialization_noti
 
 #### Task cards, errors and reason lines
 
-`card_model.js` header; DESIGN "A work's model on its card".
+`card_model.js` header (`data-live-model` row in `.chat-live-foot` above `data-live-meta`, `.btn.btn-sm.btn-default` / `.btn-warn`, `workModelControl`); DESIGN "A work's model on its card".
 
 `log_events.js` reduces Chat/Logs cards (five DESIGN §4 task words; no actions/notifications; compact headlines hide raw codes; inter-task delivery in receiver `task_message_injected` and sender `task_message_routed`): only authoritative task facts set terminal state (step failures stay in details), and untyped Logs alone use keyword severity without expanding events. `task_checkpoints.js` owns labels and `taskCheckpointIdentity` (crossings differ by bound/threshold, keep historical labels and persist in Events/Logs, not Chat replay; checkpoints and `context_reclaim` show only in expanded cards). `service_stop` links that launch's files; replayed calls keep typed `ok`/`level` and start proves no liveness. `swarm_fanout` with `role="delegated_run"` denotes a run, not a child; child failures stay local, and only `task_incident` raises urgent toasts.
 

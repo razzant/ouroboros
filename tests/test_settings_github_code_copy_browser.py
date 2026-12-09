@@ -67,7 +67,7 @@ def github_settings(subscription_ui, monkeypatch, tmp_path):
     # Leave validation, writing, readback and Git's local config change real.
     monkeypatch.setattr(settings, "_build_network_meta", lambda *_args: {})
     monkeypatch.setattr(settings, "_has_started_agent_tasks", lambda: False)
-    for target in ("supervisor.state.refresh_budget_from_settings", "supervisor.queue.refresh_timeouts_from_settings",
+    for target in ("supervisor.queue.refresh_timeouts_from_settings",
                    "ouroboros.extension_loader.reload_all", "ouroboros.mcp_client.configuration_changed"):
         monkeypatch.setattr(target, lambda *_args, **_kwargs: None)
     monkeypatch.setattr(settings, "_start_supervisor_if_needed_for_request", lambda *_args, **_kwargs: None)

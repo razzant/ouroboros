@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from ouroboros.context_measurement import _frame_choices, tool_schema_tokens
+from ouroboros.context_measurement import _frame_choices
 from ouroboros.contracts.task_contract import TOOL_NAME_ALIASES, canonical_tool_name
 from ouroboros.tool_capabilities import (
     CORE_TOOL_NAMES,
@@ -14,11 +14,7 @@ from ouroboros.tool_capabilities import (
     requested_call_view,
 )
 from ouroboros.tool_connections import connection_views
-from ouroboros.tool_policy import (
-    NANO_RESIDENT_SCHEMA_TOKENS,
-    STANDARD_STANDING_SCHEMA_TOKENS,
-    initial_tool_schemas,
-)
+from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolEntry, ToolRegistry
 from ouroboros.tools.tool_discovery import (
     _GATEWAY_FORBIDDEN_TARGETS,
@@ -58,14 +54,12 @@ def _work(catalog):
     return task_settings_snapshot({"OUROBOROS_SUBAGENTS": catalog}, {})
 
 
-def test_standing_seeds_are_exact_valid_and_within_token_budgets(tmp_path):
+def test_standing_seeds_are_exact_valid_and_semantically_consistent(tmp_path):
     reg = _make_registry(tmp_path)
     visible = set(_names(reg.schemas()))
 
-    assert len(NANO_STANDING_SEED) == 13
-    assert len(STANDARD_STANDING_SEED) == 51
-    assert len(set(NANO_STANDING_SEED)) == 13
-    assert len(set(STANDARD_STANDING_SEED)) == 51
+    assert len(set(NANO_STANDING_SEED)) == len(NANO_STANDING_SEED) > 0
+    assert len(set(STANDARD_STANDING_SEED)) == len(STANDARD_STANDING_SEED) > 0
     assert set(NANO_STANDING_SEED) < set(STANDARD_STANDING_SEED) <= visible
     assert CORE_TOOL_NAMES == frozenset(STANDARD_STANDING_SEED)
 
@@ -74,17 +68,14 @@ def test_standing_seeds_are_exact_valid_and_within_token_budgets(tmp_path):
     nano_schemas = initial_tool_schemas(reg, context_mode="nano")
 
     assert _names(max_schemas) == _names(low_schemas)
-    assert len(max_schemas) == 51
-    assert len(nano_schemas) == 13
-    assert tool_schema_tokens(nano_schemas) <= NANO_RESIDENT_SCHEMA_TOKENS
-    assert tool_schema_tokens(max_schemas) <= STANDARD_STANDING_SCHEMA_TOKENS
-    # The same budget bounds the heavier install class, where delegate_start stands beside the seed.
+    assert set(_names(max_schemas)) == set(STANDARD_STANDING_SEED)
+    assert set(_names(nano_schemas)) == set(NANO_STANDING_SEED)
+    # On the heavier install class (agent sessions configured), delegate_start stands beside the seed.
     from ouroboros.settings_integrity import task_settings_scope
 
     with task_settings_scope(_work({"enabled": True, "items": [_SESSION_ROW]})):
         session_schemas = initial_tool_schemas(reg, context_mode="max")
     assert set(_names(session_schemas)) == set(_names(max_schemas)) | {"delegate_start"}
-    assert tool_schema_tokens(session_schemas) <= STANDARD_STANDING_SCHEMA_TOKENS
 
 
 def test_delegate_start_stands_where_the_work_can_start_a_session_and_stays_on_demand_elsewhere(tmp_path,

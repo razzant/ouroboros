@@ -34,6 +34,7 @@ from ouroboros.reference_books import (
     BODY_MAP_TEXT, BOOK_ENTRYPOINTS, RULED_TEXTS, UnmeasuredText, body_map_sizes, chapters_over_one_read,
     revision_body_map_sizes, ruled_text_sizes, text_name,
 )
+from tests._first_request_budget import first_request_bytes
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 BASE_REF_ENV = "OURO_SIZE_RATCHET_BASE_REF"
@@ -102,6 +103,11 @@ def book_growth_verdict(book_id: str, base, tip, mode: str) -> tuple[bool, str]:
     if mode == "warn":
         return True, (f"{name} grows by {tip - base} bytes; advisory for outside contributors and forks. "
                       "Official maintainers will make room at integration.")
+    if book_id.startswith("first_request_"):
+        return False, (f"{name} grew by {tip - base} bytes ({base} -> {tip}); a change ends the assembled first "
+                       "request (messages + tools[]) no larger than at its base, so pay in the same surface as "
+                       "DEVELOPMENT \"Paying down a size cap\" says "
+                       "(the owner's book-growth label on the PR is the only exception).")
     return False, (f"{name} grew by {tip - base} bytes ({base} -> {tip}); a change ends BIBLE.md, the prompts "
                    "and the Body Map no larger than at its base, so pay in the same text as DEVELOPMENT "
                    "\"Paying down a size cap\" says "
@@ -149,6 +155,25 @@ def test_a_change_does_not_grow_bible_or_the_prompts(capsys):
         for text_id, path in RULED_TEXTS.items()])
 
 
+@pytest.mark.size_ratchet
+def test_a_change_does_not_grow_first_request_low_max(capsys):
+    """Pairwise tip <= base non-growth check over the full assembled Low and Max first requests (messages + facts + tools[])."""
+    _assert_no_unapproved_growth(capsys, [
+        ("first_request_low", "ouroboros/context.py",
+         lambda ref: first_request_bytes(REPO, "first_request_low", ref)),
+        ("first_request_max", "ouroboros/context.py",
+         lambda ref: first_request_bytes(REPO, "first_request_max", ref)),
+    ])
+
+
+@pytest.mark.size_ratchet
+def test_a_change_does_not_grow_first_request_nano(capsys):
+    """Pairwise tip <= base non-growth check over the full assembled Nano first request (messages + tools[])."""
+    _assert_no_unapproved_growth(capsys, [
+        ("first_request_nano", "ouroboros/context.py",
+         lambda ref: first_request_bytes(REPO, "first_request_nano", ref))])
+
+
 # ---------------------------------------------------------------- the decision, unmarked
 
 @pytest.mark.parametrize("base,tip,mode,passes,said", [
@@ -167,6 +192,83 @@ def test_book_growth_verdict(base, tip, mode, passes, said):
     verdict = book_growth_verdict(BODY_MAP_TEXT, base, tip, mode)
     assert verdict[0] is passes
     assert (said in verdict[1]) if said else verdict[1] == ""
+
+
+@pytest.mark.size_ratchet
+def test_first_request_ratchet_is_symmetric_across_git_and_archive_and_includes_connections():
+    """Symmetry + wording guard for 4A: identical revision in a git checkout vs git archive
+    produces 0-byte self-bias across Low, Max and Nano (including Connections + first facts row)."""
+    import subprocess
+    from tests._first_request_budget import _cached_revision_sizes
+
+    ok, msg = book_growth_verdict("first_request_low", 1000, 1001, "block")
+    assert not ok and "assembled first request" in msg
+    sizes_head = _cached_revision_sizes(str(REPO.resolve()), "HEAD")
+    assert sizes_head is not None
+    assert sizes_head["first_request_low"] > 100_000
+    assert sizes_head["first_request_max"] > 100_000
+    assert sizes_head["first_request_nano"] > 50_000
+    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(REPO), capture_output=True, text=True).stdout.strip()
+    if not dirty:
+        sizes_tip = _cached_revision_sizes(str(REPO.resolve()), "")
+        assert sizes_tip == sizes_head, f"self-bias between checkout and git archive: {sizes_tip} vs {sizes_head}"
+
+
+def test_first_request_ratchet_handles_unicode_windows_paths_and_broken_bases(tmp_path):
+    """Fast default-lane checks for 4A: Unicode Windows paths normalize identically at both JSON depths,
+    genuinely absent entry-point APIs return None, and broken transitive imports raise UnmeasuredText."""
+    import json as _json
+    from tests._first_request_budget import _measure_tree
+
+    # 1. Unicode Windows path normalization at single and nested JSON depths (ensure_ascii=False + True).
+    def _variants(s: str) -> list[str]:
+        forms = []
+        for ensure_ascii in (False, True):
+            j1 = _json.dumps(s, ensure_ascii=ensure_ascii)[1:-1]
+            j2 = _json.dumps(j1, ensure_ascii=ensure_ascii)[1:-1]
+            for cand in (j2, j1, s):
+                if cand and cand not in forms:
+                    forms.append(cand)
+        return sorted(forms, key=len, reverse=True)
+
+    p1 = r"C:\Users\Антон\src\Ouroboros"
+    p2 = r"C:\Users\Антон\AppData\Local\Temp\ob-ratchet-base-12345678.noindex\repo"
+    for a, b in (
+        (_json.dumps({"msg": _json.dumps({"repo_dir": p1}, ensure_ascii=False)}, ensure_ascii=False),
+         _json.dumps({"msg": _json.dumps({"repo_dir": p2}, ensure_ascii=False)}, ensure_ascii=False)),
+        (_json.dumps({"repo_dir": p1}, ensure_ascii=False), _json.dumps({"repo_dir": p2}, ensure_ascii=False)),
+    ):
+        for tok in _variants(p1):
+            a = a.replace(tok, "<RATCHET_PATH>")
+        for tok in _variants(p2):
+            b = b.replace(tok, "<RATCHET_PATH>")
+        assert a == b and "Антон" not in a
+
+    # 2. Missing entry-point file -> None (legacy revision absent).
+    absent_repo = tmp_path / "absent_repo"
+    (absent_repo / "ouroboros").mkdir(parents=True)
+    assert _measure_tree(absent_repo, "absent") is None
+
+    # 3. Present entry-point files with broken transitive internal import -> UnmeasuredText (never None).
+    broken_repo = tmp_path / "broken_repo"
+    (broken_repo / "ouroboros").mkdir(parents=True)
+    (broken_repo / "ouroboros" / "__init__.py").write_text("", encoding="utf-8")
+    (broken_repo / "ouroboros" / "context.py").write_text(
+        "import ouroboros.missing_internal_dep\ndef _capture_context_core(): pass\n_build_context_fit_plan = None\n",
+        encoding="utf-8",
+    )
+    (broken_repo / "ouroboros" / "context_fit.py").write_text("def build_context_fit_plan(): pass\n", encoding="utf-8")
+    (broken_repo / "ouroboros" / "tool_policy.py").write_text("def initial_tool_schemas(): pass\n", encoding="utf-8")
+    (broken_repo / "ouroboros" / "settings_integrity.py").write_text(
+        "def task_settings_scope(): pass\ndef task_settings_snapshot(): pass\n", encoding="utf-8"
+    )
+    (broken_repo / "ouroboros" / "loop_messages.py").write_text("def context_facts_line(): pass\n", encoding="utf-8")
+    (broken_repo / "ouroboros" / "context_measurement.py").write_text("def measure_main_fit(): pass\n", encoding="utf-8")
+    (broken_repo / "ouroboros" / "send_clock.py").write_text(
+        "def main_clock_policy(): pass\ndef render_clock_note(): pass\n", encoding="utf-8"
+    )
+    with pytest.raises(UnmeasuredText):
+        _measure_tree(broken_repo, "broken")
 
 
 def _book_tree(root, chapter="# One\n\nWhat this part gives me.\n", atlas=True):
@@ -625,3 +727,12 @@ def test_the_verdict_names_bible_and_the_prompts():
         True, "Prompts grows by 5 bytes; the repository owner approved it (book-growth label).")
     passes, said = book_growth_verdict("constitution", 10, 11, "block")
     assert not passes and said.startswith("BIBLE.md grew by 1 bytes (10 -> 11)") and "same text" in said
+    for req_id, label in (
+        ("first_request_low", "Assembled first request (Low)"),
+        ("first_request_max", "Assembled first request (Max)"),
+        ("first_request_nano", "Assembled first request (Nano)"),
+    ):
+        ok, msg = book_growth_verdict(req_id, 1000, 1001, "block")
+        assert not ok and msg.startswith(f"{label} grew by 1 bytes (1000 -> 1001)")
+        assert book_growth_verdict(req_id, 1000, 1001, "approved")[0] is True
+        assert book_growth_verdict(req_id, 1000, 1000, "block") == (True, "")

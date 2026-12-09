@@ -300,3 +300,19 @@ def receipt_size_bytes(message: Mapping[str, Any]) -> int:
     raw = message.get(RESPONSES_RECEIPT_KEY) if isinstance(message, Mapping) else None
     encoded = raw.get("items_json") if isinstance(raw, Mapping) else None
     return len(encoded.encode("utf-8")) if isinstance(encoded, str) else 0
+
+
+def reasoning_receipt_bytes(message: Mapping[str, Any]) -> int:
+    """UTF-8 bytes contributed by ``reasoning`` items in a validated Responses receipt (size only)."""
+    validated = validated_items(message)
+    if validated is None:
+        return 0
+    raw, items = validated
+    encoded = raw.get("items_json")
+    if not isinstance(encoded, str):
+        return 0
+    non_r = [item for item in items if not (isinstance(item, Mapping) and item.get("type") == "reasoning")]
+    if len(non_r) == len(items):
+        return 0
+    total_bytes = len(encoded.encode("utf-8"))
+    return max(0, total_bytes - (len(_items_json(non_r).encode("utf-8")) if non_r else 0))

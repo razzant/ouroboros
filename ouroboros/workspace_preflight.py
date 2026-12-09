@@ -642,7 +642,7 @@ def _host_tools() -> str:
 
 def session_environment_facts(copy_root: Any, *, data_root: Any, body: bool = False,
                               environment_note: str = SNAPSHOT_ENVIRONMENT_NOTE, write_root: Any = None,
-                              service: ServiceDirectories = ServiceDirectories()) -> str:
+                              service: ServiceDirectories = ServiceDirectories(), remote: bool = False) -> str:
     """The PROJECT ENVIRONMENT facts of one writable session's private copy (#1775).
 
     Facts, never commands or an install (owner 3B): the copy's own dependency files
@@ -660,22 +660,22 @@ def session_environment_facts(copy_root: Any, *, data_root: Any, body: bool = Fa
     """
     try:
         return _environment_facts(pathlib.Path(copy_root), data_root, body, environment_note,
-                                  pathlib.Path(write_root if write_root is not None else copy_root), service)
+                                  pathlib.Path(write_root if write_root is not None else copy_root), service, remote=remote)
     except Exception as exc:  # e.g. an unreadable folder in the copy
         logging.getLogger(__name__).warning("Session environment facts unavailable", exc_info=True)
-        granted = ("\n" + session_service_facts(service, data_root).rstrip("\n")) if service.scratch else ""
+        granted = ("\n" + session_service_facts(service, data_root, remote=remote).rstrip("\n")) if service.scratch else ""
         return (f"\n\nPROJECT ENVIRONMENT facts unavailable ({type(exc).__name__}: {exc}); nothing was "
                 "installed for this session: read the copy's own files and report that gap rather than guess."
                 + granted)
 
 
 def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environment_note: str,
-                       start: pathlib.Path, service: ServiceDirectories) -> str:
+                       start: pathlib.Path, service: ServiceDirectories, *, remote: bool = False) -> str:
     from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME, scratch_fact
 
     if start.resolve() != root.resolve():  # started in a folder of its copy, it may write only there
         environment_note = (f"outside every Git working tree, as disposable process state "
-                            f"({scratch_fact(granted=service.scratch)}), "
+                            f"({scratch_fact(granted=service.scratch, remote=remote)}), "
                             f"since this session writes only in {start}, a folder of the copy")
     files = _dependency_files(root)
     shown = "; ".join(f"{path} {digest}" for path, digest in files[:_LISTED_DEPENDENCY_FILES])
@@ -689,7 +689,7 @@ def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environme
               "none known to the host for this project: use its own documentation, and report a gap "
               "rather than guess commands")
     launcher = (f"- Verification launcher: this copy's own {root / 'scripts' / 'safe_test.py'} "
-                f"({scratch_fact(launcher=True, granted=service.scratch)}); its --evidence-dir for evidence the "
+                f"({scratch_fact(launcher=True, granted=service.scratch, remote=remote)}); its --evidence-dir for evidence the "
                 f"host retains is {start / EVIDENCE_DIRNAME}.\n") if body else ""
     return (
         ENVIRONMENT_FACTS_HEADING +
@@ -697,16 +697,18 @@ def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environme
         f"- Environment in this copy: {state}. Build one only when a check needs it, from this copy's own "
         f"files and {environment_note}; never from or into another checkout's environment; then give the "
         "verification command its absolute interpreter.\n"
-        f"- Bootstrap recipe: {recipe}.\n" + launcher + session_service_facts(service, data_root) +
+        f"- Bootstrap recipe: {recipe}.\n" + launcher + session_service_facts(service, data_root, remote=remote) +
         "- Tools on the host process's PATH at start (your session's PATH may differ; check before relying "
         f"on one): {_host_tools()}."
     )
 
 
-def session_service_facts(service: ServiceDirectories, data_root: Any) -> str:
+def session_service_facts(service: ServiceDirectories, data_root: Any, *, remote: bool = False) -> str:
     """The lines naming what a writable session may write outside its copy: its engine's grant, the
     scratch the host owns at full access, or the typed limitation, each scratch declared disposable
-    before use, then the shared download cache, by the very folders a grant permits."""
+    before use, then the shared download cache, by the very folders a grant permits. On a ``remote`` engine each
+    named folder is this run's own on the engine's host (``remote_workspace``: made empty, removed with the run's host
+    folder), so nothing there is called shared or durable."""
     from ouroboros.delegate_start_instructions import DISPOSABLE_SCRATCH, scratch_fact
 
     cache = package_downloads_root(data_root)
@@ -714,18 +716,27 @@ def session_service_facts(service: ServiceDirectories, data_root: Any) -> str:
     links = "" if sys.platform == "darwin" else "; with it set UV_LINK_MODE=copy so no installed file is shared"
     held = (f"the scratch {service.scratch} for disposable process state (test temporaries, package-manager "
             f"temporaries through TMPDIR, build output and tool caches, a folder session's environment), "
-            f"{DISPOSABLE_SCRATCH}.")
+            + ("this run's own folder on the engine's host, removed with its host folder and never captured."
+               if remote else f"{DISPOSABLE_SCRATCH}."))
     grant = (f"- Writes your engine grants this run outside this copy (execution.auxiliaryWritableRoots): {held} "
              "The three download-cache folders are listed below.\n" if service.roots else
              "- Outside this copy the host made this run's own scratch; no engine grant is sent, since full "
              f"access already reaches it: {held}\n" if service.scratch else
              f"- Outside this copy: no disposable scratch could be made for this run ({service.limitation}); keep "
-             f"disposable process state outside every Git working tree ({scratch_fact()}), where nothing owns "
+             f"disposable process state outside every Git working tree ({scratch_fact(remote=remote)}), where nothing owns "
              "or removes it, and report that gap.\n" if service.limitation.startswith(SCRATCH_UNAVAILABLE) else
              f"- Writes outside this copy: your engine grants this run none ({service.limitation}), so your "
              "harness may refuse the scratch and download cache named here; when a check needs one and it is "
              "refused, report that limitation rather than widen access or work around it.\n"
              if service.limitation else "")
+    if remote:  # what a remote host holds for this run lives and goes with the run (HOST PATH MAP places it)
+        return (grant + ("- Download caches on the engine's host: this run's own folders, empty at start, removed with "
+                         "its host folder and never shared across sessions: "
+                         + ", ".join(f"{variable}={path}" for (_name, variable), path in zip(_CACHE_VARIABLES, caches))
+                         + f"{links}.\n" if service.roots else
+                         "- Download cache: the Ouroboros host's package-download cache is local to that computer and "
+                         "is not mounted on this remote engine; keep any tool caches in disposable scratch outside "
+                         "every Git working tree.\n"))
     return (grant +
             "- Shared download cache (Ouroboros-owned, shared across sessions; the one durable place outside "
             "this copy your package manager may write, through it only; that manager locks it, and it is pruned "

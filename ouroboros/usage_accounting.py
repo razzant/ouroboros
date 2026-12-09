@@ -272,6 +272,7 @@ class AttemptRequest:
     alternate_clock_free_sha256: Optional[str] = None
     effort: Optional[Dict[str, Any]] = None
     allow_live_fetch: bool = True
+    require_fresh_pricing: bool = False  # a binding decision's quote: no catalog past its TTL prices it (unknown)
     provider_receipt_binding: Optional[Dict[str, str]] = None
     # The local serving tokenizer's observation of this candidate, never a density forecast.
     prompt_tokens_exact: Optional[int] = None
@@ -492,7 +493,7 @@ def _merge_scope(request: AttemptRequest) -> Tuple[AttemptRequest, UsageScope]:
         request = replace(request, task_id=scope.task_id, root_task_id=scope.root_task_id)
     return request, scope
 from ouroboros._usage_cache_splits import (  # noqa: F401,E402  (re-exported seam)
-    invalidate_task_cache_splits, last_task_cache_split, reservation_cache_ttl,
+    invalidate_task_cache_splits, last_task_cache_split, reservation_cache_ttl, reservation_cache_usage,
     reset_task_cache_splits as _reset_task_cache_splits, stash_task_cache_split)
 
 
@@ -592,27 +593,17 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
     normalized_model = normalize_model_identity(str(request.model or "").lstrip("~"))
     if provider in {"openai", "openrouter"} and normalized_model.startswith("openai/"):
         prompt_tokens = (prompt_tokens * 11 + 9) // 10
-    cache_write_tokens = prompt_tokens if normalized_model.startswith("anthropic/") else 0
-    cached_tokens = 0
-    if cache_write_tokens:
-        # Price the task's OWN last observed split, not a full write every round;
-        # a missing, stale or other-model split keeps today's full-write reservation.
-        cached_tokens = min(prompt_tokens, last_task_cache_split(
-            request.task_id, request.model, provider=request.provider,
-            processing_mode=request.submitted_processing_mode) or 0)
-        cache_write_tokens = prompt_tokens - cached_tokens
     pricing_mode = "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode
     return estimate_cost_optional(
         request.model,
         prompt_tokens,
         max(0, int(request.max_completion_tokens or 0)),
-        cache_usage={"cache_write_tokens": cache_write_tokens,
-                     "cached_tokens": cached_tokens,
-                     "prompt_cache_ttl": reservation_cache_ttl(request) if cache_write_tokens else None},
+        cache_usage=reservation_cache_usage(request, prompt_tokens),
         allow_live_fetch=request.allow_live_fetch and (not request.estimate_ordinary_pool or allow_ordinary_lookup),
         provider=request.provider, has_nontext_input=request.has_nontext_input,
         **({"processing_mode": pricing_mode} if pricing_mode else {}),
         **({"routing_pinned": request.provider_routing_pinned} if request.provider_routing_pinned is not None else {}),
+        **({"require_fresh": True} if request.require_fresh_pricing else {}),
     )
 
 
@@ -630,19 +621,21 @@ _SUBSCRIPTION_OR_LOCAL = frozenset({"claudexor", "local"})  # the owned subscrip
 
 def paid_admission(provider: Any, bound: Any, *, billed: bool = False) -> bool:
     """Whether one attempt needs PAID admission, the only kind a reached GLOBAL limit refuses
-    (owner 2A, 04.11; BIBLE P8). A known price decides: positive pays, a known $0 does not. An
-    unknown price pays on every API provider; on the subscription engine or the local lane it does
-    not, unless that route's own receipts already carried cash (``billed``: refused from the next
-    call). The ledger keeps an unknown price unknown either way."""
-    if bound is not None:
-        return float(bound) > 0
-    return billed or str(provider or "").strip().lower() not in _SUBSCRIPTION_OR_LOCAL
+    (owner 2A, 04.11; BIBLE P8). A known positive price pays. A known $0 does not, nor does an
+    unknown price on the subscription engine or the local lane (on every API provider it pays),
+    unless that route's own receipts already carried cash (``billed``: refused from the next call,
+    so a tariff that turns paid overshoots by one call). The ledger keeps an unknown price unknown."""
+    if billed or bound is not None and float(bound) > 0:
+        return True
+    return bound is None and str(provider or "").strip().lower() not in _SUBSCRIPTION_OR_LOCAL
 
 
 def _paid_at_limit(view: Any, provider: Any, bound: Any, model: Any) -> bool:
-    """``paid_admission`` inside the money transaction; a route's evidence is its model summary's settled cash."""
-    unpriced_free = bound is None and str(provider or "").strip().lower() in _SUBSCRIPTION_OR_LOCAL
-    return paid_admission(provider, bound, billed=unpriced_free and view.bucket("model", str(model or "")).cash[0] > 0)
+    """``paid_admission`` inside the money transaction; a route's evidence is its model summary's settled cash, read
+    where it can decide: a known $0, or an unknown price on the subscription engine or the local lane."""
+    free = (bound is None and str(provider or "").strip().lower() in _SUBSCRIPTION_OR_LOCAL
+            or bound is not None and float(bound) <= 0)
+    return paid_admission(provider, bound, billed=free and view.bucket("model", str(model or "")).cash[0] > 0)
 
 
 def _check_dispatch_fences(scope: UsageScope, root: pathlib.Path) -> None:
@@ -688,8 +681,7 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
     _check_dispatch_fences(scope, root)
     acquire = send_acquisition(lambda: _check_dispatch_fences(scope, root))
     # Pricing I/O stays outside the monetary transaction.
-    bound = _reservation_cost(request)
-    pricing_known, attempt_id = bound is not None, uuid.uuid4().hex
+    bound, attempt_id = _reservation_cost(request), uuid.uuid4().hex
 
     def reserve():
         nonlocal scope
@@ -718,11 +710,11 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
                         "model": str(request.model or ""),
                         "provider": str(request.provider or "unknown"),
                         "reservation_upper_bound_usd": bound,
-                        "pricing_known": pricing_known,
+                        "pricing_known": bound is not None,
                         "reservation_basis": (
                             "opaque_unknown"
                             if request.force_unknown_reservation and bound is None
-                            else ("unknown_pricing" if not pricing_known
+                            else ("unknown_pricing" if bound is None
                             else ("explicit_upper_bound" if request.max_budget_usd is not None else "linear_pricing")
                             )
                         ),
@@ -779,7 +771,16 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
                     },
                 )
 
-    retry_presend(reserve, check=False)
+    try:
+        retry_presend(reserve, check=False)
+    except BudgetExceeded as refused:
+        # The reached limit refused an unknown ordinary-pool price: one second look, its tariff read outside the
+        # money transaction (``allow_ordinary_lookup``), decided again; nothing changes while there is room (#5062).
+        if refused.limit_scope != "global" or bound is not None or not (
+                request.estimate_ordinary_pool and request.allow_live_fetch):
+            raise
+        bound = _reservation_cost(request, allow_ordinary_lookup=True)
+        retry_presend(reserve, check=False)
     bucket = _ATTEMPT_COLLECTOR.get()
     if bucket is not None:
         bucket.append(attempt_id)
