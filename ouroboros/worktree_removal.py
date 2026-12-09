@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.utils import utc_now_iso
 
@@ -48,3 +48,35 @@ def retired(row: Dict[str, Any], data_root: Any) -> None:
 
     _failed_here.pop(str(row.get("path") or ""), None)
     artifact_changed(data_root, immediate=True)
+
+
+def is_initializing_worktree_lock(worktree: Path, stderr: str = "") -> bool:
+    """True only when a worktree's Git lock reason is strictly ``initializing``."""
+    git_entry = Path(worktree) / ".git"
+    try:
+        if git_entry.is_file() and not git_entry.is_symlink():
+            first = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.lower().startswith("gitdir:"):
+                raw = first.split(":", 1)[1].strip()
+                gd = Path(raw)
+                gd = gd if gd.is_absolute() else (Path(worktree) / gd)
+                locked = gd / "locked"
+                if locked.is_file() and not locked.is_symlink():
+                    return locked.read_text(encoding="utf-8", errors="replace").strip().lower() == "initializing"
+    except (OSError, IndexError):
+        pass
+    return any(line.strip().lower() == "lock reason: initializing" for line in (stderr or "").splitlines())
+
+
+def remove_worktree(git: Callable[..., Tuple[int, str]], worktree: Path) -> Tuple[int, str]:
+    """``git worktree remove --force <worktree>`` through ``git`` (the caller's Git: ``git(*args)`` answers its exit
+    code and error text). A worktree Git refuses to remove because its lock still reads ``initializing`` (an
+    interrupted ``git worktree add``) is removed with ``--force --force``, after one ``git worktree unlock`` when that
+    still fails. Returns the last attempt's answer."""
+    code, error = git("worktree", "remove", "--force", str(worktree))
+    if code and is_initializing_worktree_lock(worktree, error):
+        code, error = git("worktree", "remove", "--force", "--force", str(worktree))
+        if code:
+            git("worktree", "unlock", str(worktree))
+            code, error = git("worktree", "remove", "--force", "--force", str(worktree))
+    return code, error

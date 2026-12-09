@@ -31,8 +31,10 @@ from ouroboros import (
     task_source_store as tss,
     task_source_views as tsv,
     test_environment,
+    test_evidence,
     workspace_residual as wr,
     workspace_residual_seat as wrs,
+    worktree_removal,
 )
 from ouroboros.store import open_store
 from ouroboros.task_results import load_task_result
@@ -193,7 +195,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     # Exact lock reason check: "initializing manually" is NOT treated as initializing.
     manual_wt = tmp_path / "manual_locked_wt"
     _git(repo, "worktree", "add", "--lock", "--reason", "initializing manually", "-B", "b-manual", str(manual_wt))
-    assert not wr.is_initializing_worktree_lock(manual_wt, "fatal: ... lock reason: initializing manually")
+    assert not worktree_removal.is_initializing_worktree_lock(manual_wt, "fatal: ... lock reason: initializing manually")
 
     checkout_entry = tmp_path / "checkouts" / "seat-1"
     checkout_wt = checkout_entry / "repo.noindex"
@@ -218,7 +220,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
 
     live_w = test_environment.gate_root()
     live_container = live_w.parent
-    wr.stamp_preflight_owner(live_container)
+    test_evidence.stamp_preflight_owner(live_container)
     _git(repo, "worktree", "add", "--force", "-B", "b-live", str(live_w / "repo"))
 
     retained_w = test_environment.gate_root()
@@ -242,7 +244,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
 
     walked, walk = [], test_environment.retention_markers
     monkeypatch.setattr(test_environment, "retention_markers", lambda root: walked.append(root) or walk(root))
-    assert wr.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
+    assert test_evidence.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
     assert retained_container in walked and live_container not in walked  # a live owner's tree is never walked
     assert not dead_container.exists()
     assert live_container.is_dir()
@@ -785,7 +787,7 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     old = time.time() - 7200.0
     for c in (foreign_c, gitless_c):
         os.utime(c, (old, old))
-    assert wr.sweep_abandoned_preflight_trees(repo_b, min_age_sec=3600.0) == 1
+    assert test_evidence.sweep_abandoned_preflight_trees(repo_b, min_age_sec=3600.0) == 1
     assert foreign_c.is_dir() and (foreign_c / SCRATCH_WORKSPACE / "repo").is_dir()
     assert not gitless_c.exists()
 
@@ -1692,7 +1694,7 @@ def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept
     def tree(*reasons, owner=True, live=False):
         w = test_environment.gate_root()
         if owner and live:
-            wr.stamp_preflight_owner(w.parent)
+            test_evidence.stamp_preflight_owner(w.parent)
         elif owner:
             (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
                 json.dumps({"pid": 99999996, "birth": "dead"}), encoding="utf-8")
@@ -1714,7 +1716,7 @@ def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept
         os.utime(c, (day_old, day_old))
     os.utime(young, (two_hours, two_hours))
 
-    assert wr.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
+    assert test_evidence.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
     assert not swept.exists()
     held = {young: reaped[:1], kept: (reaped[0], "explicit preflight debug retention"),
             diagnostic: ("explicit diagnostic destination inside scratch: KEY",),

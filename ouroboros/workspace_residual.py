@@ -17,13 +17,10 @@ from ouroboros.workspace_residual_git import (
     ResidualCaptureRefused as ResidualCaptureRefused,
     capture_git_commits,
     inspect_and_stage_workspace_path,
-    is_initializing_worktree_lock as is_initializing_worktree_lock,
     safe_checkout_work,
     safe_git_diffs,
     safe_index_path,
     safe_staged_diverging_paths,
-    stamp_preflight_owner as stamp_preflight_owner,
-    sweep_abandoned_preflight_trees as sweep_abandoned_preflight_trees,
 )
 
 log = logging.getLogger(__name__)

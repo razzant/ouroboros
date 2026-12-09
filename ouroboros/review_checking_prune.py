@@ -322,14 +322,13 @@ def _remove_checkout(entry: pathlib.Path) -> str:
             if not _checkout_registration_gone(repo):
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
-            rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", str(repo)])
-            err_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err)
-            from ouroboros.workspace_residual import is_initializing_worktree_lock
-            if rc and is_initializing_worktree_lock(repo, err_text):
-                rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
-                if rc:
-                    _git_bytes(common, ["--git-dir", str(common), "worktree", "unlock", str(repo)])
-                    rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
+            from ouroboros.worktree_removal import remove_worktree
+
+            def git(*args: str) -> tuple:
+                code, _out, error = _git_bytes(common, ["--git-dir", str(common), *args])
+                return code, error.decode("utf-8", "replace") if isinstance(error, (bytes, bytearray)) else str(error)
+
+            rc, err = remove_worktree(git, repo)
             if rc:
                 return f"{entry.name}: Git worktree removal failed: {err.strip()}"
     elif left := _preparation_left(entry):
