@@ -523,9 +523,18 @@ def _manual_pricing(model: str, settings: Optional[Mapping[str, Any]] = None) ->
     for sep in ("::", "/"):
         if sep in identity:
             wanted.add(identity.split(sep, 1)[-1].strip())
-    entry = next((value for key, value in table.items()
-                  if isinstance(value, Mapping)
-                  and (normalize_model_identity(str(key)) in wanted or str(key).strip() in wanted)), None)
+    # Most specific key wins over a less specific one whatever the table order: a route key (``provider::model``,
+    # ``provider/model``) prices its route even when a bare model name is also listed; equal specificity keeps
+    # table order.
+    entry, best = None, None
+    for position, (key, value) in enumerate(table.items()):
+        if not isinstance(value, Mapping):
+            continue
+        stripped, normalized = str(key).strip(), normalize_model_identity(str(key))
+        if normalized in wanted or stripped in wanted:
+            specificity = (stripped.count("::") + stripped.count("/"), len(normalized))
+            if best is None or specificity > best[0]:
+                entry, best = value, (specificity, position)
     if not isinstance(entry, Mapping):
         return None
 

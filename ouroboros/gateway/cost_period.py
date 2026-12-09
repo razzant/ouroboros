@@ -115,10 +115,12 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
         if priced:
             return priced
         # A route no catalogue prices can still carry the owner's own tariff: the same four-class tuple
-        # divides the recorded total by class instead of leaving the whole call unshared.
-        if model not in manuals:
-            manuals[model] = _manual_pricing(model)
-        return manuals[model]
+        # divides the recorded total by class instead of leaving the whole call unshared. Looked up by the
+        # full route (``provider/model``), so a route-keyed tariff wins over a bare-name one just as in pricing.
+        full_route = f"{route}/{model}"
+        if full_route not in manuals:
+            manuals[full_route] = _manual_pricing(full_route)
+        return manuals[full_route]
 
     def entry(model: str) -> Dict[str, Any]:
         return models.setdefault(model or "unattributed", {
