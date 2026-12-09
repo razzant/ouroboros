@@ -585,7 +585,7 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     listing. A drive added without a publication, a changed retention setting, a new server generation
     and a young drive reaching its retention instant each make the next pass walk again; a pass stopped
     by the generation token records no rest."""
-    from ouroboros import headless, maintenance_retirement, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, maintenance_retirement, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -597,8 +597,8 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     monkeypatch.setattr("ouroboros.retention.time.time", lambda: clock[0])
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings, compared = [], []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     verdict = task_custody.rested_verdict
     monkeypatch.setattr(task_custody, "rested_verdict", lambda rested, parent, task_id, *a: compared.append(task_id) or verdict(rested, parent, task_id, *a))
     old = "2026-01-01T00:00:00+00:00"  # ten days before the clock: past retention
@@ -680,7 +680,7 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
     and is looked at by the next. The publication is best-effort: a root nothing imported gets no store
     built for it, and a store that cannot take the write loses nothing (the creator still returns the
     drive; the layout directory's moved mtime makes the next pass walk whole, as every pass did before)."""
-    from ouroboros import headless, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -688,8 +688,8 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
     monkeypatch.setattr(sm, "DATA_DIR", data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings, compared = [], []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     verdict = task_custody.rested_verdict
     monkeypatch.setattr(task_custody, "rested_verdict",
                         lambda rested, parent, task_id, *a: compared.append(task_id) or verdict(rested, parent, task_id, *a))
@@ -727,10 +727,10 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
         if not published:
             published.append(at_work("late"))
         return names(base)
-    monkeypatch.setattr(headless, "_drive_names", listing_with_an_arrival)
+    monkeypatch.setattr(drive_pruning, "_drive_names", listing_with_an_arrival)
     sm._run_drive_custody_pass()
     assert published and arrivals() == ["headless_tasks/late"] and rest(), "a publication during the walk survives it"
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     listings.clear(), compared.clear()
     sm._run_drive_custody_pass()
     assert listings == [] and set(compared) <= {"late"} and arrivals() == [] and rest(), "the next pass looks at it alone"
@@ -765,7 +765,7 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     import sqlite3
     import time
 
-    from ouroboros import headless, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -773,8 +773,8 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     monkeypatch.setattr(sm, "DATA_DIR", data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings = []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     (data / "state" / "headless_tasks").mkdir(parents=True)
 
     def arrivals():

@@ -571,6 +571,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/git_observation.py" = "D18"
 "ouroboros/headless.py" = "D17"
 "ouroboros/headless_status.py" = "D17"
+"ouroboros/drive_pruning.py" = "D17"
 "ouroboros/history_retention.py" = "D17"
 "ouroboros/i18n_memory.py" = "D12"
 "ouroboros/workspace_patch_capture.py" = "D17"

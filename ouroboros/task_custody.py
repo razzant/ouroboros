@@ -1286,7 +1286,7 @@ def layout_basis(parent: pathlib.Path, base: pathlib.Path, days: int) -> Dict[st
 def record_drive_arrival(canonical: pathlib.Path, base: pathlib.Path, task_id: str) -> bool:
     """A drive creator's publication once its drive exists under the layout directory BASE: the
     layout's next lap looks at this drive alone instead of walking the layout (``layout_basis``,
-    ``headless._prune_drives``). Best-effort, never the creator's failure and never its wait: a store
+    ``drive_pruning._prune_drives``). Best-effort, never the creator's failure and never its wait: a store
     that is absent (a root nothing imported yet), busy, migrating, retired or foreign takes no row,
     and the layout directory's moved mtime makes the next lap walk whole, as every lap did before the
     publication existed. The write spends no acquisition budget: a missed publication costs one whole
