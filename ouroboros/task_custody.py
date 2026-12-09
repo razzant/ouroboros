@@ -68,7 +68,20 @@ file's location, and refuses a conflicting identity instead of downgrading it.
 
 from __future__ import annotations
 
-import contextlib, contextvars, copy, errno, hashlib, json, logging, os, pathlib, shutil, sqlite3, threading, time, uuid
+import contextlib
+import contextvars
+import copy
+import errno
+import hashlib
+import json
+import logging
+import os
+import pathlib
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
 from typing import Any, Callable, ContextManager, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.task_results import load_task_result, validate_task_id, write_task_result
@@ -90,7 +103,8 @@ _TRASH_DIR = pathlib.Path("state") / "custody_trash"
 UNREAD_MAIL_KINDS = frozenset({"owner_text", "task_message", "quiz_answer", "quiz_closed", "card_input", "relay_entry"})
 OWNER_MAIL_KINDS = frozenset({"owner_text", "quiz_answer", "quiz_closed", "card_input"})  # what the owner authored
 # A store's own bookkeeping and non-deliverable subtrees (inputs, media, sources).
-_STORE_BOOKKEEPING = frozenset({".artifact_manifest.json", ".artifact_manifest.json.lock", ".scratch_manifest.json", "verification_receipts.jsonl"})
+_STORE_BOOKKEEPING = frozenset({".artifact_manifest.json", ".artifact_manifest.json.lock",
+                                ".scratch_manifest.json", "verification_receipts.jsonl"})
 _STORE_INPUT_SUBTREES = frozenset({"attachments", "chat_media", "source_handles"})
 _SETTLED = frozenset({"completed", "failed", "cancelled", "rejected_duplicate"})
 _INPUT_FIELDS = ("task_contract", "attachment_manifest", "attachment_manifest_ref", "metadata")
@@ -168,7 +182,8 @@ _HELD_CUSTODY_PATHS = threading.local()
 def holds_task_custody_lock(drive_root: Any, task_id: str) -> bool:
     """True when this thread already holds ``task_id``'s custody lock under ``drive_root``."""
     tid = validate_task_id(task_id)
-    return bool(getattr(_HELD_CUSTODY_PATHS, "counts", {}).get(os.path.abspath(str(custody_anchor(drive_root, tid) / "task_results" / f"{tid}.custody.lock"))))
+    lock = custody_anchor(drive_root, tid) / "task_results" / f"{tid}.custody.lock"
+    return bool(getattr(_HELD_CUSTODY_PATHS, "counts", {}).get(os.path.abspath(str(lock))))
 
 
 @contextlib.contextmanager
@@ -1077,7 +1092,8 @@ def _input_closure(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, c
 def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, live: LiveProbe,
                       staging: pathlib.Path, admission_rollback: bool, stop=None,
                       adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Liveness, durable settledness, copy-back, pending refs and private staging; raises ``_Retained``."""
+    """Everything outside the locks: liveness, durable settledness, copy-back, pending refs and
+    private staging; nothing served is written. Raises ``_Retained``."""
     from ouroboros.owner_mailbox import settled_mailbox_cleanup_allowed
     from ouroboros.task_results import cancellation_blocks_child_result
 
@@ -1090,7 +1106,8 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
     status = str(current.get("status") or "")
     if isinstance(current.get("owner_keep"), dict):
         raise _Retained("owner_keep")
-    if admission_rollback and not child and not current.get("started_at") and status not in {"running", "interrupted"}:
+    if admission_rollback and not child and not current.get("started_at") \
+            and status not in {"running", "interrupted"}:
         return {"task_id": task_id, "current": current, "plan": [], "rollback": True, "live": live,
                 "basis": attempt_basis(current), "revision": custody_revision(current)}
     if status not in _SETTLED:
@@ -1114,8 +1131,9 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
         raise _Retained("call_inventory_pending")
     if not unread_mail_rows(drive, task_id)[1]:
         raise _Retained("unread_mailbox_unreadable")  # a torn mailbox stages nothing (the closure is Phase A's)
-    return {"task_id": task_id, "current": current, "plan": _child_store_plan(canonical, drive, task_id, current, child, staging / task_id),
-            "basis": attempt_basis(current), "live": live, "revision": custody_revision(current), "call_inventory_mtime_ns": calls}
+    plan = _child_store_plan(canonical, drive, task_id, current, child, staging / task_id)
+    return {"task_id": task_id, "current": current, "plan": plan, "basis": attempt_basis(current), "live": live,
+            "revision": custody_revision(current), "call_inventory_mtime_ns": calls}
 
 
 def _calls_revision(drive: pathlib.Path, task_id: str) -> Optional[int]:
@@ -1133,8 +1151,12 @@ def _receipts_identity(drive: pathlib.Path, task_id: str) -> Optional[tuple]:
     return _identity(verification_receipts_path(drive, task_id))
 
 
-def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dict[str, Any], closed: Callable[[], bool]) -> int:
-    """Phase A, under the occupant's custody lock: verify revision, carry closure/QA, publish and record revision."""
+def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dict[str, Any],
+                     closed: Callable[[], bool]) -> int:
+    """Phase A, under the occupant's custody lock: re-check the row, union receipts, carry the
+    input closure and raw QA, publish, write once from the row-locked CURRENT and verify the
+    re-read row; ``closed()`` is re-asked before each of those effects. Records the revision
+    Phase B must still see. Returns files published."""
     from ouroboros.history_retention import raw_evidence_custodied
     from ouroboros.outcome_receipt_store import publish_verification_receipt_union
 
@@ -1167,7 +1189,8 @@ def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dic
     fence()
     from ouroboros.task_source_export import child_container_error_reason, merge_child_container
     c_stamps: List[Any] = []
-    carried += merge_child_container(canonical, drive, task_id, stamp_out=c_stamps, error_cls=lambda exc: _Retained(child_container_error_reason(exc)))
+    carried += merge_child_container(canonical, drive, task_id, stamp_out=c_stamps,
+                                     error_cls=lambda exc: _Retained(child_container_error_reason(exc)))
     prepared["container_stamp"] = c_stamps[0] if c_stamps else None
     source = drive / _ARTIFACTS_DIR / task_id
     published = _publish(canonical, task_id, prepared["plan"])
@@ -1208,7 +1231,8 @@ def _recheck_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Di
         if rows or current.get("started_at") or load_task_result(drive, task_id, strict=True):
             raise _Retained("admission_rollback_evidence")
         return
-    if _owner_mail_fields(current, capture_owner_mail(canonical, task_id)) or _mail_fields(current, rows, prepared["inputs"]):
+    if (_owner_mail_fields(current, capture_owner_mail(canonical, task_id))
+            or _mail_fields(current, rows, prepared["inputs"])):
         raise _Retained("unread_mailbox_uncustodied")  # late mail: the next pass unions and carries it
     if _receipts_identity(drive, task_id) != prepared["receipts"]:
         raise _Retained("verification_receipts_uncustodied")
@@ -1235,7 +1259,11 @@ def _require_not_live(task_ids: List[str], live: LiveProbe) -> None:
 # Retentions a later pass would meet again until an input of the settlement changes; the rest
 # (a live or unknown owner, a busy lock, a closed generation, a race, an unreadable row, an
 # I/O error) is attempted again on the next pass.
-TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy", "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed", "copy_source_in_use", "call_inventory_changed", "task_result_unreadable", "review_environment_held", "copy_records_unreadable", "copy_records_changed", "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied", "adoption_deferred", "child_container_changed"})
+TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy",
+                                   "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed", "copy_source_in_use",
+                                   "call_inventory_changed", "task_result_unreadable", "review_environment_held", "copy_records_unreadable", "copy_records_changed",
+                                   "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied",
+                                   "adoption_deferred", "child_container_changed"})
 
 
 def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path, drive: pathlib.Path) -> list:
@@ -1255,7 +1283,11 @@ def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path,
         return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
 
     c_db = drive / _ARTIFACTS_DIR / task_id / "source_handles" / "sources.sqlite"
-    return json.loads(json.dumps([signature(parent, task_id), identity(task_dir), identity(drive / "state" / "current.sqlite"), log_identity(drive / "state" / "current.sqlite"), identity(c_db), log_identity(c_db), identity(drive / "observability" / "calls" / task_id), identity(_mailbox_path(parent, task_id)), identity(_mailbox_path(drive, task_id)), str(__version__)], default=str))
+    return json.loads(json.dumps([
+        signature(parent, task_id), identity(task_dir), identity(drive / "state" / "current.sqlite"),
+        log_identity(drive / "state" / "current.sqlite"), identity(c_db), log_identity(c_db),
+        identity(drive / "observability" / "calls" / task_id), identity(_mailbox_path(parent, task_id)),
+        identity(_mailbox_path(drive, task_id)), str(__version__)], default=str))
 
 
 def layout_basis(parent: pathlib.Path, base: pathlib.Path, days: int) -> Dict[str, Any]:
@@ -1356,7 +1388,18 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                        guard: Optional[Guard] = None, stop: Optional[Callable[[], bool]] = None,
                        admission_rollback: bool = False, report: Optional[Dict[str, Any]] = None,
                        owed: Any = None, adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Delete one of TASK's own execution drives once settled, adopted and verified; see module docstring."""
+    """The one decision to delete one of TASK's own execution drives; see the module docstring.
+
+    ``live(task_id)`` is the caller's supervisor probe (True live, False proven not live,
+    None unknown); without one nothing is deleted. ``guard()`` is the supervisor's
+    ownership interlock (its queue lock, yielding False once the generation closed): the
+    final census, probe and move happen inside it. ``stop()`` closes a maintenance
+    generation between phases. ``admission_rollback`` additionally lets a never-started
+    task's drive go without a settled row. Returns ``{"status": "removed" | "retained",
+    "reason", "published"}`` and, given a prune ``report``, records a kept drive and Phase B's step seconds
+    (``under_q_sec``, on the event of a pass that writes its ``headless_task_drive_prune`` event, never its job row). ``owed``: the pass's one
+    read of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
+    """
     canonical = pathlib.Path(canonical_root).resolve(strict=False)
     tid = validate_task_id(task_id)
     drive = pathlib.Path(drive).resolve(strict=False)
