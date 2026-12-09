@@ -28,6 +28,10 @@ class ResidualCaptureRefused(ValueError):
         self.reason = reason
 
 
+class ResidualCopyFailed(ResidualCaptureRefused):
+    """An entry that opened but whose bytes could not be copied to its private stage: a failed write, never a skip."""
+
+
 _MAX_COMMIT_CAPTURE_BYTES = 64 * 1024 * 1024
 _SAFE_GIT_FLAGS = (
     "-c", "core.fsmonitor=false",
@@ -313,20 +317,16 @@ def inspect_and_stage_workspace_path(
             with fh:
                 mode_bits = stat.S_IMODE(opened_st.st_mode)
                 hasher, size = hashlib.sha256(), 0
-                fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                dst_open = os.fdopen(fd, "wb")
-                try:
-                    while block := fh.read(1 << 20):
-                        hasher.update(block)
-                        size += len(block)
-                        dst_open.write(block)
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        dst_open.close()
+                try:  # from creating the stage to closing it: a failure here is a failed copy
+                    with os.fdopen(os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as dst_open:
+                        while block := fh.read(1 << 20):
+                            hasher.update(block)
+                            size += len(block)
+                            dst_open.write(block)
+                except OSError as exc:
                     with contextlib.suppress(OSError):
                         stage_path.unlink()
-                    raise
-                dst_open.close()
+                    raise ResidualCopyFailed("capture_unproven", f"workspace path {rel} not copied: {exc}") from exc
                 return {
                     "type": "file",
                     "mode": mode_bits,
@@ -427,8 +427,8 @@ def capture_workspace_to_container(
     skip_untakeable: bool = False,
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``.
-    ``skip_untakeable``: an entry it cannot take (a populated gitlink, a folder, a special entry, one it cannot read)
-    is left out and the others are saved; a write the store refuses still raises."""
+    ``skip_untakeable``: an entry it cannot take (a populated gitlink, a folder, a special entry, one it cannot open)
+    is left out and the others are saved; an opened entry it fails to copy, or a write the store refuses, raises."""
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
     tid, c_path = _container_target(data_root, task_id, f"{path}:{source_tag}")
@@ -444,8 +444,8 @@ def capture_workspace_to_container(
             stage_file = stage_root / f"blob-{idx}"
             try:
                 info = inspect_and_stage_workspace_path(path, rel, stage_file)
-            except ResidualCaptureRefused:
-                if not skip_untakeable:
+            except ResidualCaptureRefused as exc:
+                if not skip_untakeable or isinstance(exc, ResidualCopyFailed):
                     raise
                 continue
             kind = info["type"]
@@ -755,10 +755,11 @@ def prepare_review_seat_release(
 ) -> Dict[str, Any]:
     """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt.
     ``receipt``: the seat's own durable capture receipt; the residual capture saves every ordinary file it can read
-    that the receipt's patch left out, skipping what it cannot take (a populated gitlink, a link's target, a special
-    entry, either side of a file replaced by a folder) and the installation settings the receipt names. It refuses, and
-    the seat stays for a later pass, when the store refuses a write, and as for any copy when Git cannot list or record
-    its work or a repository lies among its ignored entries."""
+    that the receipt's patch left out, skipping what it cannot open or take (a populated gitlink, a link's target, a
+    special entry, either side of a file replaced by a folder) and the installation settings the receipt names. It
+    refuses, and the seat stays for a later pass, when an opened file cannot be copied or the store refuses a write,
+    when an untracked repository lies in it that the receipt neither names nor holds as evidence, and as for any copy
+    when Git cannot list or record its work or a repository lies among its ignored entries."""
     from ouroboros.delegate_named_evidence import INSTALLATION_SETTINGS_GAP
     from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
     from ouroboros.utils import atomic_write_json
@@ -778,9 +779,15 @@ def prepare_review_seat_release(
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         work = safe_checkout_work(area, git_meta)
         if receipt is not None:  # installation settings its own receipt names are never copied
-            private = {str(row.get("path") or "") for row in receipt.get("gaps") or ()
-                       if isinstance(row, dict) and row.get("reason") == INSTALLATION_SETTINGS_GAP}
+            gaps = [row for row in receipt.get("gaps") or () if isinstance(row, dict)]
+            private = {str(row.get("path") or "") for row in gaps if row.get("reason") == INSTALLATION_SETTINGS_GAP}
             work = {**work, **{key: [rel for rel in work[key] if rel not in private] for key in ("tracked", "untracked")}}
+            named = {str(row.get("path") or "").rstrip("/") for row in gaps}
+            kept = _capture_directory(home, marker) / "files"  # what the seat's own capture holds whole (its evidence)
+            if any(rel.endswith("/") and rel.rstrip("/") not in named and not os.path.lexists(kept / rel / ".git")
+                   and is_nested_repository_entry(area, rel)
+                   for rel in work["untracked"]):  # a repository neither capture represents holds, as for any copy
+                return {"ok": False, "reason": "nested_repository"}
         if not work.get("tip"):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         commit_base = _seat_commit_base(area, work, marker)
