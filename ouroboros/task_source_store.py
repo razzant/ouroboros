@@ -508,7 +508,6 @@ def _upsert_source(
         "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL) ON CONFLICT(rel_path) DO UPDATE SET category=excluded.category, "
         "source_id=excluded.source_id, sha256=excluded.sha256, size=excluded.size, stored_at=excluded.stored_at, "
         "retired_at=NULL, retired_reason=NULL, retired_note=NULL", (norm_rel, str(category), str(source_id), digest, size, now))
-    conn.execute("DELETE FROM meta WHERE key = 'unlink_pending'")
 
 
 def _write_row(
@@ -850,19 +849,6 @@ def verify_source_sha256(
         return True
 
 
-def _vacuum_container(conn: sqlite3.Connection, *, max_pages: int = 4096) -> bool:
-    conn.executescript(f"PRAGMA incremental_vacuum({max(1, int(max_pages))});")
-    rem = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-    had = conn.execute("SELECT 1 FROM meta WHERE key = 'vacuum_pending' AND value = '1'").fetchone() is not None
-    if (rem > 0) != had:
-        with _rollback_on_error(conn):
-            if rem > 0:
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', '1')")
-            else:
-                conn.execute("DELETE FROM meta WHERE key = 'vacuum_pending'")
-    return rem == 0
-
-
 def get_source_bytes(
     drive_root: Any, task_id: str, rel_path: Any, *, include_retired: bool = False, container_path: Any = None,
     max_bytes: Optional[int] = None, lock_timeout_sec: float = 30.0,
@@ -887,7 +873,8 @@ def _snapshot_bytes(snap: Tuple[int, str, Iterator[bytes]], norm_rel: str, *, ma
 
 
 def retire_source(drive_root: Any, task_id: str, rel_path: Any, *, reason: str, note: str = "", container_path: Any = None) -> bool:
-    """Logically retire ``rel_path``, free unreferenced chunks, and incrementally vacuum."""
+    """Logically retire ``rel_path``, free unreferenced chunks, and give their pages back to the file system
+    (``PRAGMA incremental_vacuum``: every free page, best effort; a refused vacuum leaves them for the next retire)."""
     norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
     with _container_lock(db_path, create_parent=False) as locked:
         if not locked:
@@ -906,90 +893,11 @@ def retire_source(drive_root: Any, task_id: str, rel_path: Any, *, reason: str, 
                                  (_utc_now_iso(), str(reason), str(note), norm_rel))
                     conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
                     _delete_orphan_pieces(conn)
-                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', '1')")
                 else:
                     conn.execute("ROLLBACK")
             with contextlib.suppress(sqlite3.Error):
-                _vacuum_container(conn)
+                conn.executescript("PRAGMA incremental_vacuum;")
             return True
-
-
-def _unlink_with_retry(path: pathlib.Path, *, attempts: int = 5) -> bool:
-    for attempt in range(attempts):
-        try:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(path)
-            return True
-        except PermissionError:
-            if attempt + 1 >= attempts:
-                return False
-            time.sleep(0.05 * (attempt + 1))
-        except OSError:
-            return not path.exists()
-    return not path.exists()
-
-
-def _unlink_container_unlocked(target: pathlib.Path) -> bool:
-    if target.exists() and not _unlink_with_retry(target):
-        return False
-    return all(not (p.exists() and not _unlink_with_retry(p)) for p in (pathlib.Path(f"{target}{s}") for s in ("-wal", "-shm", "-journal")))
-
-
-def retry_unlink_empty_container(db_path: pathlib.Path, *, lock_timeout_sec: float = 1.0) -> Optional[bool]:
-    """Retry unlinking an empty ``unlink_pending='1'`` container; ``None`` if active rows arrived."""
-    target = pathlib.Path(db_path)
-    with _container_lock(target, create_parent=False, timeout_sec=lock_timeout_sec) as locked:
-        if not locked or not target.exists():
-            return True
-        conn = _connect(target, create=False, readonly=True)
-        if conn is None:
-            return _unlink_container_unlocked(target)
-        with contextlib.closing(conn):
-            pend = conn.execute("SELECT value FROM meta WHERE key = 'unlink_pending'").fetchone()
-            if conn.execute("SELECT COUNT(*) FROM source WHERE retired_at IS NULL").fetchone()[0] > 0 or not (pend and pend[0] == "1"):
-                return None
-        return _unlink_container_unlocked(target)
-
-
-def vacuum_pending_container(db_path: pathlib.Path, *, lock_timeout_sec: float = 1.0, max_pages: int = 4096) -> Optional[bool]:
-    """Reclaim remaining free pages in a ``vacuum_pending='1'`` container; ``None`` if none pending."""
-    target = pathlib.Path(db_path)
-    with _container_lock(target, create_parent=False, timeout_sec=lock_timeout_sec) as locked:
-        if not locked:
-            return None
-        conn = _connect(target, create=False)
-        if conn is None:
-            return None
-        with contextlib.closing(conn):
-            pending = conn.execute("SELECT value FROM meta WHERE key = 'vacuum_pending'").fetchone()
-            return _vacuum_container(conn, max_pages=max_pages) if (pending or [None])[0] == "1" else None
-
-
-def delete_source(drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None, lock_timeout_sec: float = 30.0) -> bool:
-    """Delete one source row, GC orphan pieces, and unlink DB when zero active rows remain."""
-    norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
-    with _container_lock(db_path, create_parent=False, timeout_sec=lock_timeout_sec) as locked:
-        if not locked:
-            return False
-        conn = _connect(db_path, create=False, drive_root=drive_root)
-        if conn is None:
-            return False
-        empty = False
-        with contextlib.closing(conn):
-            with _rollback_on_error(conn):
-                conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
-                if not conn.execute("DELETE FROM source WHERE rel_path = ?", (norm_rel,)).rowcount:
-                    conn.execute("ROLLBACK")
-                    return False
-                _delete_orphan_pieces(conn)
-                empty = conn.execute("SELECT COUNT(*) FROM source").fetchone()[0] == 0
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", ("unlink_pending" if empty else "vacuum_pending",))
-            if not empty:
-                with contextlib.suppress(sqlite3.Error):
-                    _vacuum_container(conn)
-        if empty:
-            return _unlink_container_unlocked(db_path)
-    return True
 
 
 def has_source_container(task_dir: Any) -> bool:

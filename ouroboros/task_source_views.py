@@ -19,9 +19,6 @@ from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
 log = logging.getLogger(__name__)
-_UNREADABLE_LOGGED: set = set()
-
-
 class ContainerEntryStat:
     """Minimal stat-compatible descriptor for a worked copy inside ``sources.sqlite``."""
 
@@ -174,77 +171,6 @@ def container_handle_bytes(root: Any, task_id: str, rel_path: str, *, max_bytes:
         raise
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise _translate_container_error(exc, rel_path) from exc
-
-
-def container_member_bytes(root: Any, task_id: str, member: Dict[str, Any]) -> bytes:
-    """Read verified checkpoint bytes for a packed-candidate member from ``sources.sqlite``."""
-    from ouroboros.evidence_packs import EvidenceCorrupt
-
-    try:
-        raw = tss.get_source_bytes(root, task_id, member["path"], container_path=member["source"])
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        raise _translate_container_error(exc, member["path"]) from exc
-    if raw is None:
-        raise EvidenceCorrupt(f"evidence_corrupt: container member missing: {member['path']}")
-    return raw
-
-
-def container_loose_checkpoints(
-    root: Any, task_id: str, worked_copy_fn: Callable[[str, str], Optional[str]], saved_states: bool, seen: set,
-) -> List[Dict[str, Any]]:
-    """Return packable/saved-state checkpoint descriptors from ``sources.sqlite`` excluding ``seen`` basenames."""
-    db_path = tss.container_path_for_task(root, task_id)
-    if not db_path.is_file():
-        return []
-    retired = retired_keys(root, task_id)
-    out: List[Dict[str, Any]] = []
-    for row in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY, container_path=db_path):
-        parts = pathlib.PurePosixPath(row["path"]).parts
-        if len(parts) != 3 or row_retired(retired, row["path"], row["sha256"]):
-            continue
-        name = parts[2]
-        if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
-            continue
-        out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"],
-                    "source": db_path, "container": True})
-    return out
-
-
-def _log_unreadable_once(key: Any, exc: BaseException) -> None:
-    if str(key) not in _UNREADABLE_LOGGED:
-        _UNREADABLE_LOGGED.add(str(key))
-        log.warning("Source container %s is unreadable; the packer skips it until it reads: %s", key, exc)
-
-
-def container_has_packable_rows(root: Any, task_id: str) -> bool:
-    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending cleanup.
-
-    An unreadable container is not packable (logged once per container per process); the next readable pass
-    picks it up.
-    """
-    from ouroboros.saved_state_retirement import worked_copy
-
-    db_path = tss.container_path_for_task(root, task_id)
-    try:
-        if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
-            return True
-        with tss._ro_conn(root, task_id, db_path) as (conn, _db, _rel):
-            if conn is None:
-                return False
-            return bool(conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone())
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        _log_unreadable_once(db_path, exc)
-        return False
-
-
-def has_packable_container(task_dir: Any) -> bool:
-    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows; False when it is unreadable."""
-    try:
-        parsed = _artifact_path_parts(pathlib.Path(task_dir))
-        return tss.has_source_container(task_dir) if parsed is None else container_has_packable_rows(parsed[0], parsed[1])
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        _log_unreadable_once(pathlib.Path(task_dir) / "source_handles" / tss.SOURCE_CONTAINER_NAME, exc)
-        return False
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
@@ -456,40 +382,6 @@ def read_source_head(folder: pathlib.Path, rel_path: str, size: int) -> bytes:
             if len(buf) >= size:
                 break
     return bytes(buf[:size])
-
-
-def retry_pending_container_unlink(
-    root: Any, task_id: str, *, revision: str, sweep: Any, report: Dict[str, Any], unlink_phase: Any, task_packable: Any,
-) -> None:
-    """Retry unlinking an empty container or incrementally vacuuming freed pages under custody/store barriers."""
-    from ouroboros.evidence_packer import plan_reader_proof, task_stamps
-    from ouroboros.task_custody import task_custody_lock
-
-    db_path = tss.container_path_for_task(root, task_id)
-    if not db_path.is_file() or not container_has_packable_rows(root, task_id):
-        return
-    plan_proof = plan_reader_proof(sweep.portion.get(task_id))
-    with task_custody_lock(root, task_id) as acquired:
-        if not acquired:
-            report["deferred"] = 1
-            return
-        with unlink_phase(root) as (allowed, txn):
-            packable = txn is not None and task_packable(txn, task_id, **({} if plan_proof is None else {"plan_proof": plan_proof}))
-            if not (allowed and packable and task_stamps(root, task_id, txn=txn, plan_proof=plan_proof) == revision):
-                report["deferred"] = 1
-                return
-            try:
-                res = tss.retry_unlink_empty_container(db_path, lock_timeout_sec=1.0)
-                if res is None:
-                    res = tss.vacuum_pending_container(db_path, lock_timeout_sec=1.0)
-            except (PermissionError, tss.ContainerLockBusy):
-                res = False
-        if res is True:
-            report["unlinked"] = int(report.get("unlinked") or 0) + 1
-        elif res is False:
-            report["busy"] = int(report.get("busy") or 0) + 1
-        else:
-            report["deferred"] = 1
 
 
 def _holds_artifacts(drive: pathlib.Path) -> bool:
