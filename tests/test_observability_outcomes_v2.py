@@ -444,6 +444,33 @@ def test_a_call_container_that_refuses_the_write_leaves_the_call_recorded(tmp_pa
         assert read_blob_ref(tmp_path, body) == {"message": {"content": f"held {index}"}}
 
 
+@pytest.mark.parametrize("damage", ["future_schema", "foreign_file"])
+def test_a_call_container_of_another_schema_or_program_leaves_the_call_recorded(tmp_path, monkeypatch, damage):
+    import contextlib
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
+    from ouroboros.llm_observability import persist_observed_call
+
+    task = f"task-{damage.replace('_', '-')}"
+    persist_call(tmp_path, task_id=task, call_id="c0", call_type="llm_response", payload={"message": {"content": "0"}})
+    container = tss.call_container_path(tmp_path, task)
+    with contextlib.closing(sqlite3.connect(str(container))) as conn:
+        if damage == "future_schema":
+            conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+            conn.commit()
+        else:
+            conn.execute("PRAGMA application_id = 1")
+    before = container.read_bytes()
+    receipt = persist_observed_call(tmp_path, payload={"message": {"content": "after"}}, task_id=task,
+                                    call_id="c1", call_type="llm_response")
+    assert receipt["manifest_ref"]["sha256"], receipt
+    body = json.loads(pathlib.Path(receipt["manifest_ref"]["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
+    assert pathlib.Path(body["path"]).is_file(), "the refused container's call is published as a loose file"
+    assert read_blob_ref(tmp_path, body) == {"message": {"content": "after"}}
+    assert container.read_bytes() == before, "the file that is not this body's container is left as it was"
+
+
 def test_loop_outcome_distinguishes_success_empty_and_provider_failure():
     ok = derive_loop_outcome("done", {"rounds": 1}, {"tool_calls": []})
     assert ok["outcome_axes"]["execution"]["status"] == EXECUTION_OK
