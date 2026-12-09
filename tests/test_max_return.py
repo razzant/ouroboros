@@ -206,11 +206,16 @@ def work(tmp_path, monkeypatch, request):
                 dispatched(ua.PhysicalAttemptCapture(attempt, request.model, request.provider, "dispatched",
                                                      "canonical_json_v1", **facts))
                 rows, fit = deepcopy(kwargs["messages"]), request.physical_context
-                told = next(row["content"] for row in reversed(rows) if str(row.get("content")).startswith("[CONTEXT_FACTS]"))
+                told = next(
+                    match.group(1)
+                    for row in reversed(rows)
+                    if str(row.get("content")).startswith("[CONTEXT_FACTS]")
+                    and (match := re.search(r"\| mode ([^|]+?) \|", str(row["content"])))
+                )
                 f.sent.append(SimpleNamespace(model=kwargs["model"], route=fit.route_fp, mode=fit.rendered_mode,
                                               profile=fit.profile, account=getattr(fit, "dispatch_account", ""),
                                               rows=rows, system=rows[0], text=json.dumps(rows[1:], ensure_ascii=False),
-                                              told=re.search(r"\| mode ([^|]+?) \|", told).group(1)))
+                                              told=told))
                 reply = next(replies)
                 message = reply(kwargs) if callable(reply) else deepcopy(reply)
                 ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
