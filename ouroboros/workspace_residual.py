@@ -113,7 +113,10 @@ def _private_index(area: pathlib.Path, env: Dict[str, str]):
 
 
 def find_changed_gitlinks(path: pathlib.Path, op_env: Dict[str, str]) -> List[str]:
-    """Return tracked ``160000`` gitlink paths holding files, symlinks, special entries, or non-empty dirs."""
+    """Return tracked ``160000`` gitlink paths holding files, symlinks, special entries, or non-empty dirs.
+    A link by its own lstat (a Windows junction too) is held without being listed."""
+    from ouroboros.delegate_named_evidence import _linked_stat
+
     ls_s = _git(path, "ls-files", "-s", "-z", env=op_env).stdout
     found: List[str] = []
     for chunk in ls_s.split(b"\0"):
@@ -128,7 +131,7 @@ def find_changed_gitlinks(path: pathlib.Path, op_env: Dict[str, str]) -> List[st
         except OSError:
             found.append(rel)
             continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        if _linked_stat(st) or not stat.S_ISDIR(st.st_mode):
             found.append(rel)
             continue
         try:
