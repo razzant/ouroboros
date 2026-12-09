@@ -329,6 +329,33 @@ def test_a_damaged_or_busy_call_container_is_passed_over_and_never_breaks_a_dige
     assert served["source"]["plane"] == "canonical", "once the container answers again, a proven miss reaches the owner"
 
 
+def test_a_call_container_another_program_or_an_unfinished_first_write_left_is_passed_over(planes, monkeypatch):
+    """A file at a call container's address that is not (or not yet) this store's container — another program's
+    database, or the page a first write leaves before its schema — never hides a body another task's container holds;
+    when no other answers, the address stays good and the lookup says it cannot be learned now."""
+    import contextlib
+    import sqlite3
+
+    from ouroboros import observability, task_source_store as tss
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    helper = _registry(_contexts(planes)["helper"])
+    held = observability.write_blob(planes["helper"], {"held": "helper call body"}, task_id="z-healthy")
+    foreign = tss.call_container_path(planes["helper"], "a-foreign")
+    with contextlib.closing(sqlite3.connect(foreign)) as other:
+        other.execute("PRAGMA application_id = 1234")
+        other.execute("CREATE TABLE notes(text)")
+        other.commit()
+    unfinished = tss.call_container_path(planes["helper"], "b-unfinished")
+    with contextlib.closing(sqlite3.connect(unfinished)) as first:
+        first.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        first.execute("VACUUM")
+    status, result = _query(helper, op="blob", sha256=held["sha256"])
+    assert status == "ok" and result["data"] == {"held": "helper call body"}, result
+    status, waiting = _query(helper, op="blob", sha256=hashlib.sha256(b"held nowhere").hexdigest())
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+
+
 def test_a_call_container_body_past_the_byte_limit_is_named_too_large_as_a_loose_one_is(planes, monkeypatch):
     """The digest-only lookup's byte limit is a fact about the request: a body past it is refused with that limit,
     whether it lies loose or in a call container, and is never reported as a container that cannot answer."""

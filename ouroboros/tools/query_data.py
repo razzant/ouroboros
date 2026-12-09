@@ -238,8 +238,8 @@ def _call_container_blob(plane_root, ref, admit):
     ``admit`` (its refusal propagates); a view whose skeleton lies loose in this plane is spliced with the parts that
     task's container holds. One that cannot answer is passed over; when no other answers, its error is
     raised as ``EvidenceUnavailable`` (``busy`` or ``damaged``), so a container that could not be read is never
-    taken for a proven absence."""
-    from ouroboros.evidence_packs import EvidenceCorrupt, EvidenceUnavailable, _shared_whole
+    taken for a proven absence. The request's own byte limit is raised as it is, as for a loose body."""
+    from ouroboros.evidence_packs import EvidenceUnavailable, _shared_whole
     from ouroboros.observability import container_blob_bytes
 
     try:
@@ -247,7 +247,7 @@ def _call_container_blob(plane_root, ref, admit):
             names = sorted(entry.name[:-len(".sqlite")] for entry in entries if entry.name.endswith(".sqlite"))
     except (FileNotFoundError, NotADirectoryError):
         return None
-    error = None
+    error = limit = None
     for task_id in names:
         try:
             raw = container_blob_bytes(plane_root, ref, expected_kind=ref["kind"], max_bytes=sql.MAX_BYTES,
@@ -258,11 +258,16 @@ def _call_container_blob(plane_root, ref, admit):
             raise
         except FileNotFoundError:  # a part of its skeleton that nothing holds: this container does not answer
             continue
-        except (OSError, EvidenceCorrupt, sqlite3.Error) as exc:  # the byte limit and a wrong kind are the request's
-            error = error or exc
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if type(exc) is ValueError:  # the reader's plain refusal of the request (its byte limit), not a
+                limit = limit or exc  # container's state: a foreign file or a corrupt row raises a subclass
+            else:
+                error = error or exc
             continue
         if raw is not None:
             return raw
+    if limit is not None:
+        raise limit
     if error is not None:
         raise EvidenceUnavailable(f"evidence_unavailable: a call container cannot answer now ({type(error).__name__})",
                                   reason="busy" if store.busy(error) else "damaged") from error
