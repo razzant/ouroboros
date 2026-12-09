@@ -2,6 +2,7 @@
 
 The parent owns waiting and cancellation. The child owns one LLM call and its
 ordinary physical-attempt ledger; no wait controller or credentials cross IPC.
+The call's rank in a local engine's queue does (``model_concurrency.owner_awaits``).
 """
 
 from __future__ import annotations
@@ -152,6 +153,7 @@ def child_main(payload_path: str) -> None:
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
+    from ouroboros.model_concurrency import owner_action_calls
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
@@ -160,6 +162,7 @@ def child_main(payload_path: str) -> None:
     receipt_id = kwargs.pop("_receipt_id")
     raw_scope = kwargs.pop("_usage_scope", None)
     subscription = kwargs.pop("_subscription")
+    awaited = kwargs.pop("_owner_awaits", False) is True  # the parent's rank; none written queues as background
     # Existing timeout regression fixture; never a provider/auth bypass.
     sleep_for = float(kwargs.pop("_test_sleep_sec", 0) or 0)
     if sleep_for > 0:
@@ -201,7 +204,8 @@ def child_main(payload_path: str) -> None:
                 "route": {}, "unknown": False, "control_reason": "", "model_result": None}
     restored = UsageScope(**raw_scope) if raw_scope is not None else None
     scope = usage_scope(restored) if restored is not None else contextlib.nullcontext()
-    with scope, capture_attempt_ids() as attempts:
+    rank = owner_action_calls() if awaited else contextlib.nullcontext()
+    with scope, rank, capture_attempt_ids() as attempts:
         try:
             envelope["text"], envelope["usage"] = LLMClient().vision_query(**kwargs)
         except BaseException as exc:
@@ -300,6 +304,7 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool, **kw
     """Run exactly one killable child; every retry remains the parent's decision. ``None`` (a
     subscription call no task clock bounds) waits without a timeout: Stop reaches it through the
     control watcher below, Panic through the tracked process tree."""
+    from ouroboros.model_concurrency import owner_awaits
     from ouroboros.tools.shell import _tracked_subprocess_run
 
     poll = kwargs.pop("model_poll_control", None)
@@ -307,7 +312,8 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool, **kw
     kwargs.pop("model_operation_observer", None)
     role = str(kwargs.get("model_role") or "vision")
     receipt_id = new_call_id("vision_child")
-    payload = {**kwargs, "_receipt_id": receipt_id, "_subscription": subscription}
+    # The child holds none of this context: its model call queues on a local engine with this call's rank.
+    payload = {**kwargs, "_receipt_id": receipt_id, "_subscription": subscription, "_owner_awaits": owner_awaits()}
     scope = current_usage_scope()
     if scope is not None:
         payload["_usage_scope"] = {**vars(scope), "drive_root": str(scope.drive_root) if scope.drive_root else None}

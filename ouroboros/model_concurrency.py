@@ -104,8 +104,9 @@ def capacity_refusal(usage: object) -> bool:
 def owner_action_calls():
     """Rank the calls made in this context as a turn the owner awaits: an action the owner took and waits for the
     answer of outside a turn (the Settings Test, of the built-in model ``local_model_probe`` and of a provider or the
-    owner's own server ``llm_probe.probe_provider_readiness``). It queues with the owner's turns in arrival order, a
-    background holder gives it the slot, and it is never cut for another."""
+    owner's own server ``llm_probe.probe_provider_readiness``), or a call of such a turn or action carried to another
+    process (``owner_awaits``). It queues with the owner's turns in arrival order, a background holder gives it the
+    slot, and it is never cut for another."""
     token = _AWAITED.set(True)
     try:
         yield
@@ -124,6 +125,13 @@ def _owner_awaits() -> bool:
         return owner_awaits_current_call()
     except Exception:
         return False
+
+
+def owner_awaits() -> bool:
+    """The rank of this context, for a call carried to another process: that process holds none of this one's turn,
+    so the call takes this rank with it and is made there under ``owner_action_calls`` when it is true
+    (``tools.vision_process``)."""
+    return _owner_awaits()
 
 
 class _LocalRoute:
