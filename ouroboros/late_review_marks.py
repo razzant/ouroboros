@@ -628,7 +628,7 @@ def replay_owed_late_reviews(drive_root: Any, *, stop: Any = None) -> Dict[str, 
         duty = next((row[key] for key in ("record", "left_review") if isinstance(row.get(key), dict)), None)
         if duty is None:
             report["retired"] += _owed(drive_root, duty_id, None)
-        elif row.get("after_end") and ended_task_row(drive_root, str(duty.get("task_id") or "")) is None:
+        elif row.get("after_end") and not _author_gone(drive_root, duty, row):
             report["waiting"] += 1
         else:
             report[_settle_owed(drive_root, duty_id, row, stop)] += 1
@@ -714,6 +714,25 @@ def _owed(drive_root: Any, mark_id: str, row: Optional[Dict[str, Any]], *, repla
         log.warning("late review %s: its owed row could not be %s", mark_id,
                     "kept; nothing durable owes it now" if row is not None else "discharged", exc_info=True)
         return False
+
+
+def _author_gone(drive_root: Any, duty: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """Whether the author an after-end duty waits for can no longer collect: its task's terminal row is recorded; or,
+    for a wave nobody collected (``left="uncollected"``: a pseudo-owner, and a task that wrote no row, never get one),
+    the derived pass's own rule under the duty's controller (``review_owner_custody._uncollected_reason``), whose
+    reason the mark then states instead of the one guessed when the duty was written."""
+    task_id = str(duty.get("task_id") or "")
+    if ended_task_row(drive_root, task_id) is not None:
+        return True
+    if duty.get("left") != "uncollected":
+        return False
+    from types import SimpleNamespace
+
+    from ouroboros.review_owner_custody import _uncollected_reason  # D15->D06 is lazy-only
+
+    if reason := _uncollected_reason(drive_root, SimpleNamespace(task_id=task_id), row.get("controller")):
+        duty["reason"] = reason
+    return bool(reason)
 
 
 def ended_task_row(drive_root: Any, task_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:

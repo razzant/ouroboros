@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 from ouroboros import review_ledger
 from ouroboros.review_continuation import continuable_seats
@@ -159,3 +161,24 @@ def test_a_death_that_closes_a_paid_wave_with_a_kept_answer_owes_its_mark_before
     assert "not collected in full before its author's task ended" in marks[0]["text"]
     assert _owed(tmp_path) == {} and late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0
     assert len([mark for mark in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(mark)]) == 1
+
+
+@pytest.mark.parametrize("owner", ["unknown", "dead"])
+def test_a_death_closed_wave_whose_task_wrote_no_row_does_not_wait_for_one(tmp_path, monkeypatch, owner):
+    """The duty an owner's death writes waits for its task's end; a wave whose task never wrote a row would wait for
+    a terminal row forever. It follows the derived pass's rule: collected at $0 once the process that bought it is
+    proven gone, left owed while that is unknown (a living task's row keeps it waiting: the test above)."""
+    from ouroboros import late_review_marks, review_operation, store
+    from ouroboros.late_review_marks import OWED_SET
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+
+    _dead_owners_paid_wave(tmp_path)
+    assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
+    [duty_id] = _owed(tmp_path)
+    monkeypatch.setattr(review_operation, "controller_state", lambda *_a, **_k: owner)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    assert (list(_owed(tmp_path)) == [duty_id]) is (owner == "unknown")
+    if owner == "dead":  # collected: its frozen publication is what stays owed until a room is proven
+        with store.open_store(tmp_path, write=False) as txn:
+            [row] = txn.set_rows(OWED_SET).values()
+        assert "the process that bought it ended and no task holds it" in row["record"]["lines"][0]
