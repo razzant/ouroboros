@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from ouroboros.model_wait import budget_paused_seconds, native_sleep_started_at, settle_execution_carry
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT
+from ouroboros.usage_origin import payer_root
 from supervisor.events_budget import budget_fence_selected, budget_hold_fact
 from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
@@ -650,8 +651,9 @@ _PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by t
 
 
 def _payer(row: Dict[str, Any]) -> pathlib.Path:
-    """The ledger a queued row's money is decided on: its own payer root (``budget_drive_root``), else the pool's."""
-    return pathlib.Path(row.get("budget_drive_root") or _pool().DRIVE_ROOT)
+    """The ledger a queued row's money is decided on: its payer (``usage_origin.payer_root``: the row's, else its
+    metadata's, as its worker reads it), else the pool's own root."""
+    return pathlib.Path(payer_root(row, _pool().DRIVE_ROOT))
 
 
 def _asked(row: Dict[str, Any], remaining: float) -> bool:

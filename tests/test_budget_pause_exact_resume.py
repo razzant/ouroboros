@@ -303,9 +303,9 @@ def test_a_resume_reads_the_money_of_its_payer_root(tmp_path, monkeypatch, spent
     assert (refusal or {}).get("error") == ("budget_still_exhausted" if spent == "payer" else None)
 
 
-def _two_roots(tmp_path, monkeypatch, model):
+def _roots(tmp_path, monkeypatch, model):
     """A supervisor whose own data root is ``own`` and a payer root beside it (a split-root row's
-    ``budget_drive_root``), a $5 total budget from the environment and ``model`` as Main; the payer's exact pause."""
+    ``budget_drive_root``), a $5 total budget from the environment and ``model`` as Main."""
     from ouroboros import usage_store
 
     own = tmp_path / "supervisor"
@@ -320,22 +320,36 @@ def _two_roots(tmp_path, monkeypatch, model):
     for root in (own, payer):
         (root / "state").mkdir(exist_ok=True)
         usage_store.migrate_from_journal(root)
-    task, _row = _parked(payer, monkeypatch, extra={"budget_drive_root": str(payer)})
+    return queue, workers, own, payer
+
+
+def _named(payer, carried):
+    """A row's payer as its producer names it: on the row, or only in its metadata (``usage_origin.payer_root``)."""
+    named = {"budget_drive_root": str(payer)}
+    return named if carried == "row" else {"metadata": named}
+
+
+def _two_roots(tmp_path, monkeypatch, model, carried="row"):
+    """``_roots`` and the payer's exact pause of a row naming that payer as ``carried`` says."""
+    queue, workers, own, payer = _roots(tmp_path, monkeypatch, model)
+    task, _row = _parked(payer, monkeypatch, extra=_named(payer, carried))
     return queue, workers, own, payer, task
 
 
+@pytest.mark.parametrize("carried", ["row", "metadata"])
 @pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
-def test_an_exact_resume_reads_a_tariff_only_where_its_payer_is_spent(tmp_path, monkeypatch, spent):
+def test_an_exact_resume_reads_a_tariff_only_where_its_payer_is_spent(tmp_path, monkeypatch, spent, carried):
     """B2 (#5062): the owner's exact Resume reads, off the queue lock and on its request's thread, the tariff of what it
     starts only at its payer's reached limit, the ledger its grant decides on: a $0 route spent on the payer is granted
     at the first press from that read, never answered ``tariff_reading``; a funded payer reads no tariff, whatever the
-    supervisor's own root has spent."""
+    supervisor's own root has spent. P1: a payer the row names only in its metadata is the same payer, as its worker
+    reads it: the Resume finds its saved pause and its money there."""
     import threading
 
     from ouroboros.control_actor import owner_door
     from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
 
-    queue, _workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/free-model")
+    queue, _workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/free-model", carried)
     _charge_elsewhere(payer if spent == "payer" else own, 5)
     tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
     with owner_door("api_task_resume"):
@@ -346,17 +360,19 @@ def test_an_exact_resume_reads_a_tariff_only_where_its_payer_is_spent(tmp_path, 
         [("vendor/free-model", threading.current_thread().name)] if spent == "payer" else [])
 
 
+@pytest.mark.parametrize("carried", ["row", "metadata"])
 @pytest.mark.parametrize("spent", ["supervisor_root", "payer_after_grant"])
-def test_the_queue_decides_a_granted_resume_on_its_payer_root(tmp_path, monkeypatch, spent):
+def test_the_queue_decides_a_granted_resume_on_its_payer_root(tmp_path, monkeypatch, spent, carried):
     """B3 (#5062): the queue's at-limit pass decides each row on its own payer root: an exact Resume granted on a funded
     payer keeps its grant through assignment though the supervisor's own root is spent, and a payer whose money is
-    spent after the grant returns it to its exact pause though the supervisor's root is funded."""
+    spent after the grant returns it to its exact pause though the supervisor's root is funded. P1: the same for a
+    payer the row names only in its metadata (the grant, the pass and the revocation read one payer)."""
     from ouroboros import budget_pause
     from ouroboros.control_actor import owner_door
     from tests._budget_pause_exact_helpers import _idle_worker
     from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
 
-    queue, workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/paid-model")
+    queue, workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/paid-model", carried)
     if spent == "supervisor_root":
         _charge_elsewhere(own, 5)
     tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
@@ -374,6 +390,40 @@ def test_the_queue_decides_a_granted_resume_on_its_payer_root(tmp_path, monkeypa
     else:
         assert pause["state"] == budget_pause.STATE_PAUSED, pause
         assert (pause.get("grant") or {}).get("revoke_reason") == "budget_exhausted_before_dispatch", pause
+
+
+@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_a_queued_row_is_decided_on_its_payer_however_its_producer_names_it(tmp_path, monkeypatch, spent, carried):
+    """P1 (#5062): the queue reads a row's payer as its worker does (``usage_origin.payer_root``: the row's
+    ``budget_drive_root``, else its metadata's), so a paid row is decided on that payer's ledger in either form: spent
+    only on the supervisor's own root, it is dispatched; spent on its payer, it is paused before dispatch on that
+    payer's record, and the owner's Resume releases it on that same record, nothing written to the supervisor's root."""
+    from ouroboros.control_actor import owner_door
+    from ouroboros.task_results import load_task_result
+    from tests._budget_pause_exact_helpers import _idle_worker
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    queue, workers, own, payer = _roots(tmp_path, monkeypatch, "vendor/paid-model")
+    _charge_elsewhere(payer if spent == "payer" else own, 5)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    row = {"id": "split", "type": "task", "chat_id": 0, "admitted_dispatch": "none", "priority": 1,
+           **_named(payer, carried)}
+    workers.PENDING.append(row)
+    sent = []
+    _idle_worker(workers, sent)
+    for _ in range(2):  # a cold tariff is warmed by the first tick and answers the second
+        workers.assign_tasks()
+        assert tariffs.settled()
+    if spent == "supervisor_root":
+        assert [task["id"] for task in sent] == ["split"] and workers.PENDING == []
+        return
+    assert sent == [] and row["_budget_pause"]["status"] == "paused_before_dispatch"
+    assert load_task_result(payer, "split")["resource_limit"]["status"] == "paused_before_dispatch"
+    with owner_door("api_task_resume"):
+        assert queue.resume_budget_paused_task("split").get("ok") is True
+    assert load_task_result(payer, "split")["resource_limit"]["status"] == "resumed"
+    assert load_task_result(own, "split") is None, "the supervisor's own root holds none of this row's money"
 
 
 def test_resume_refuses_while_money_is_still_exhausted(tmp_path, monkeypatch):

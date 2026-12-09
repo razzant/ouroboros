@@ -66,6 +66,7 @@ from ouroboros.subagents import (
     envelope_from_task,  # noqa: F401 -- the agent module keeps its historical import surface for the dispatch leaf
 )
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
+from ouroboros.usage_origin import payer_root
 from ouroboros.project_placement import live_card_origin_meta
 from ouroboros.subagent_messages import subagent_message_meta
 
@@ -782,7 +783,8 @@ class OuroborosAgent:
             else None,
             workspace_mode=str(task.get("workspace_mode") or ""),
             memory_mode=str(task.get("memory_mode") or ""),
-            budget_drive_root=str(task_metadata.get("budget_drive_root") or ""),  # the payer bound at start
+            # The payer bound at start: the task's, else this runner's own budget root (empty: the drive is the payer).
+            budget_drive_root=str(payer_root(task, getattr(self.env, "budget_drive_root", None)) or ""),
             project_id=_resolved_project_id,
             task_metadata=task_metadata,
             executor_ref=task_metadata.get("executor_ref") if isinstance(task_metadata.get("executor_ref"), dict) else {},
@@ -1031,7 +1033,7 @@ class OuroborosAgent:
         from ouroboros.usage_origin import task_usage_scope
 
         metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-        budget_root = task.get("budget_drive_root") or metadata.get("budget_drive_root") or self.env.drive_root
+        budget_root = payer_root(task, getattr(self.env, "budget_drive_root", None) or self.env.drive_root)
         if task.get("_is_direct_chat") and fresh_input(task) and not budget_asked_at_door(task):
             from ouroboros.usage_admission import start_gate_refuses
             if start_gate_refuses(task, budget_root, start_settings):  # a $0 route still answers at the limit

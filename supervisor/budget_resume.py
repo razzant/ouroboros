@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from ouroboros.control_actor import observed_control_stop, owner_door_bound, resume_author
 from ouroboros.delegate_recovery import owner_restart_in_progress
+from ouroboros.usage_origin import payer_root
 from ouroboros.work_stop import (
     SELECTION_KEY, clear_refusal, continuation_refusal, hold_fact, release_refusal, retain_consumed_selection,
 )
@@ -907,7 +908,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     if previous and task.get("_budget_pause") is pause and (
             not isinstance(previous, dict) or not previous.get("pause_id") or previous["pause_id"] == pause_id):
         return {"ok": False, "error": "selection_authority_changed"}  # a staged wake still owns this point
-    result_root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
+    result_root = pathlib.Path(payer_root(task, q.DRIVE_ROOT))  # its payer: its saved pause and its money
     if refusal := release_refusal(observed_control_stop(
             result_root, task, budget=q.BUDGET_ROOT_FENCES), resume_author()):
         return refusal
@@ -1262,7 +1263,7 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str) -> bool:
     if handoff is None:
         return False
     task_id = str(task.get("id") or "")
-    result_root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
+    result_root = pathlib.Path(payer_root(task, q.DRIVE_ROOT))  # where its grant was written: its payer's record
     prior_pause = dict(handoff.get("pause") or {}) if isinstance(handoff.get("pause"), dict) else {}
     expected_pause_id = str(handoff.get("pause_id") or "").strip()
     handoff_grant_id = str(handoff.get("grant_id") or "")

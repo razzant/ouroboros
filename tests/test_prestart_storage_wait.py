@@ -1271,13 +1271,14 @@ def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts
     assert done["task_id"] == "S" and done["reason_code"] == "budget_exhausted"
 
 
-@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("carried", ["row", "metadata", "runner"])
 @pytest.mark.parametrize("spent", ["payer", "this_root"])
 def test_the_start_gate_judges_a_turn_on_its_payer_roots_ledger(lane, monkeypatch, tmp_path, carried, spent):
     """A turn charged to another data root (its ``budget_drive_root``, on the row or only in its metadata) is judged on
     that root's ledger, by the funded read and by the one question alike, as the rest of its start reads it, never on
     the root this process binds (``supervisor.state.DRIVE_ROOT``): spent there, it is refused; spent only here, it
-    starts."""
+    starts. A turn that names none is charged to its runner's own budget root before the runner's drive (``runner``:
+    a split runner, P1, ``usage_origin.payer_root``)."""
     import os
     import pathlib
 
@@ -1294,8 +1295,10 @@ def test_the_start_gate_judges_a_turn_on_its_payer_roots_ledger(lane, monkeypatc
     usage_store.migrate_from_journal(payer)
     usage_store.migrate_from_journal(lane.root)
     _spend(payer if spent == "payer" else lane.root, 5.0)
-    task = {**lane.task, **({"budget_drive_root": str(payer)} if carried == "row"
-                            else {"metadata": {"budget_drive_root": str(payer)}})}
+    named = {"budget_drive_root": str(payer)}
+    task = {**lane.task, **({} if carried == "runner" else named if carried == "row" else {"metadata": named})}
+    if carried == "runner":  # the pool built this runner on the payer's root (``worker_process.run_worker_task``)
+        monkeypatch.setattr(lane.host.env, "budget_drive_root", payer, raising=False)
     start = task_settings_snapshot({}, os.environ)
     if spent == "payer":
         assert lane.host._prepare_task_start(task, start) is None  # refused

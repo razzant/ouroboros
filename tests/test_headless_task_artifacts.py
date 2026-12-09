@@ -918,12 +918,14 @@ def test_startup_prune_removes_only_old_terminal_task_scratch(tmp_path):
     assert any(item["task_id"] == "freshterminal" and item["reason"] == "younger_than_retention" for item in report["skipped"])
 
 
-@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("carried", ["row", "metadata", "runner"])
 @pytest.mark.parametrize("spent", ["parent", "child"])
 def test_external_child_task_budget_uses_parent_drive_state(tmp_path, monkeypatch, carried, spent):
     """The payer bound at the task's start (``budget_drive_root``, on the row or only in its metadata, as the start gate
     and the reservation read it) is the one the context's room and its tool context read, so the loop's paid stop asks
-    the ledger the reservation charges (S4/B6, #5062): the parent's room, never the child's execution root's."""
+    the ledger the reservation charges (S4/B6, #5062): the parent's room, never the child's execution root's. A task
+    that names none is paid by the runner's own budget root (``runner``: a split runner the pool built on the parent's
+    root, ``worker_process.run_worker_task``), before its execution drive (P1, ``usage_origin.payer_root``)."""
     from ouroboros import usage_accounting
     from ouroboros.agent import Env, OuroborosAgent
 
@@ -955,16 +957,18 @@ def test_external_child_task_budget_uses_parent_drive_state(tmp_path, monkeypatc
     monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
     monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **kwargs: ([], {}))
 
-    agent = OuroborosAgent(Env(repo_dir=repo, drive_root=child))
+    runner_root = parent if carried == "runner" else None  # a split runner's own budget root
+    agent = OuroborosAgent(Env(repo_dir=repo, drive_root=child, budget_drive_root=runner_root))
+    named = {"budget_drive_root": str(parent)}
     ctx, _messages, cap_info = agent._prepare_task_context({
         "id": "budget-task",
         "type": "task",
         "text": "x",
-        **({"budget_drive_root": str(parent)} if carried == "row" else {"metadata": {"budget_drive_root": str(parent)}}),
+        **({} if carried == "runner" else named if carried == "row" else {"metadata": named}),
     })
 
     assert cap_info["budget_remaining"] == (1.0 if spent == "parent" else 10.0)
-    assert ctx.task_metadata["budget_drive_root"] == str(parent)
+    assert ctx.task_metadata.get("budget_drive_root") == (None if carried == "runner" else str(parent))
     assert ctx.budget_drive_root == str(parent), "the loop's paid stop asks this ledger (loop_budget._next_round_pays)"
 
 
