@@ -555,7 +555,9 @@ async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts
                                 *, route: dict | None = None, check: Callable | None = None, cut=None,
                                 waited: bool = False):
     """Same queue with cancellable async waits, with no orphan acquiring thread. A cancellation in line comes before its
-    send began, so the dispatched attempt ends unsent (``_usage_wait.presend_gate``), as the sync wait's does."""
+    send began, so the dispatched attempt ends unsent (``_usage_wait.presend_gate``). In the sync sender
+    (``limit_physical_send``) only a repeat's wait watches its caller (``cancel_event``) and ends unsent
+    (``ModelSlotCancelled``) once that caller left; a first send's sync wait does not watch its caller."""
     from ouroboros._usage_wait import presend_gate
 
     engine = not _managed(route) and _local_engine(use_local, route)

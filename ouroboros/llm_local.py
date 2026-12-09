@@ -384,8 +384,9 @@ class _LocalLaneMixin:
         with this candidate's own facts (``llm_attempt.bound_reply_allowance``).
 
         A caller decides ``measure`` from ``model_concurrency.measurement_slot``, which admits this count
-        before its connection opens: ``False`` is the once-only form's busy slot, where the count is advice
-        and the provider-clean candidate keeps its estimate with no connection at all.
+        before its connection opens: ``False`` is the once-only form's busy slot, where the count is advice,
+        or a server with no window confirmed at the send's endpoint, which is sent no count
+        (``_prepared_local_candidate``); the provider-clean candidate keeps its estimate with no connection at all.
         """
         from ouroboros.local_model import get_manager
 

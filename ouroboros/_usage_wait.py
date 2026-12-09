@@ -306,7 +306,8 @@ async def presend_off_loop(function, *args, on_cancel=None, **kwargs):
 
 
 class PresendReadCancelled(asyncio.CancelledError):
-    """Cancellation at a read-only gate, before the bound generation sender can run."""
+    """Cancellation before the bound generation sender can run: at a read-only gate, or while its send waits in line
+    for its slot (``presend_gate``); its ledger reason keeps this one name for both."""
 
     def __init__(self, attempt_id: str, *args):
         super().__init__(*args)
