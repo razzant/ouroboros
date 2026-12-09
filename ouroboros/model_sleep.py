@@ -160,7 +160,7 @@ def sleep_text(wake: List[Dict[str, Any]], mark: Any = str) -> str:
 
 
 def letter_waits(recipient: Any, writer: str) -> str:
-    """A writer's receipt (``tools.core._forward_to_worker``): the sentence saying that this letter waits for its
+    """A writer's receipt (``tools.core_task_mail._forward_to_worker``): the sentence saying that this letter waits for its
     recipient's wake, ``""`` when the recipient is not asleep in its own model sleep or the letter wakes it.
 
     Read from the recipient's effective record the writer already loaded, no further read: a warm sleep's selection

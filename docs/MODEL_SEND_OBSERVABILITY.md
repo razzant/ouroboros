@@ -403,7 +403,7 @@ text only until a work has it narrowed for its window. On Anthropic routes the b
 as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
 changing context's common opening, and the mark other works can use ends the head on a
 work's first request and that opening on later ones
-(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.1 "Prompt caching"). The
+(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.6 "Prompt caching"). The
 order and the cuts are the transport's: the canonical messages, and with them the
 comparison below, do not see them; `sent` records them. Before
 a Main candidate is dispatched, the host compares it with
