@@ -495,9 +495,9 @@ def test_no_process_holds_a_copy_of_the_budget_limit():
     assert "resolve_total_budget_usd" in inspect.getsource(state.budget_remaining)
 
 
-@pytest.mark.parametrize(("launch", "saved"), [("", 1), ("50", None), ("5", 30), ("0", 30)],
+@pytest.mark.parametrize(("launch", "saved"), [(None, 1), ("50", None), ("5", 30), ("0", 30), ("", 30)],
                          ids=["undone_save", "launch_value", "undone_save_over_launch_value",
-                              "undone_save_over_unbounded_launch"])
+                              "undone_save_over_unbounded_launch", "undone_save_over_blank_launch"])
 def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row_client, monkeypatch, launch, saved):
     """B4 (#5062): a worker gets the owner's saved ``TOTAL_BUDGET`` as a settings projection in its environment, and that
     projection is no launch value of its own. Once the save is undone (the verified document has no key) the worker,
@@ -505,7 +505,8 @@ def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row
     save's number. An operator's own launch value (an environment-only Docker or headless install) still answers,
     in the worker as in the server, through a real save of another setting, and comes back when a saved budget over it
     is undone (#5212): the server, a worker born before the save and one born during it, before and after its next
-    task's reload, all resolve the launch value again, a non-positive one keeping its meaning (no limit)."""
+    task's reload, all resolve the launch value again, a non-positive one keeping its meaning (no limit) and a blank one
+    (``TOTAL_BUDGET=`` as a Compose file passes an unset variable) naming none: the default."""
     import json
     import os
 
@@ -518,7 +519,7 @@ def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row
     client, path, _app = row_client
     for key in (PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV, "TOTAL_BUDGET"):
         monkeypatch.delenv(key, raising=False)
-    if launch:
+    if launch is not None:
         monkeypatch.setenv("TOTAL_BUDGET", launch)  # the operator's own variable at launch
     document = json.loads(path.read_text(encoding="utf-8"))
     del document["TOTAL_BUDGET"]
@@ -529,7 +530,7 @@ def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row
     expected = shown if shown > 0 else None  # a non-positive budget is no limit
     assert resolve_total_budget_usd() == expected
     # The launch value, respelled 5.0 by the projection, stays the operator's, never our mirror an older body handed
-    # this environment (a rollback keeps it) would drop; the default projected without one is ours.
+    # this environment (a rollback keeps it) would drop; the default projected without one, or over a blank, is ours.
     assert ("TOTAL_BUDGET" in projected_settings(os.environ)) is not bool(launch)
     workers = [dict(os.environ)]  # a worker started at boot inherits this projection
     if saved is None:

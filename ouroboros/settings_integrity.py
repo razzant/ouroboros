@@ -149,11 +149,13 @@ def _value_digest(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
-def _projected_text(key: str, value) -> str | None:
-    """The text a projection writes for ``value`` (``config.apply_settings_to_env``): a budget of 5 or 30 as ``5.0``."""
+def _projected_text(key: str, value, *, named: bool = False) -> str | None:
+    """The text a projection writes for ``value`` (``config.apply_settings_to_env``): a budget of 5 or 30 as ``5.0``.
+    ``named``: ``None`` for a text naming no value of its type (a blank budget), whose projection is our fallback."""
     from ouroboros import config
 
-    return config.setting_env_text(key, config._coerce_setting_value(key, value))
+    typed = config._coerce_setting_value(key, value, fallback=config._NO_VALUE if named else None)
+    return None if typed is config._NO_VALUE else config.setting_env_text(key, typed)
 
 
 def projected_settings(environ: Mapping) -> dict:
@@ -168,8 +170,9 @@ def operator_cap_inputs(environ: Mapping, *, record: Mapping | None = None, raw:
 
     These non-secret inputs ride the existing projection record to child processes. A changed variable is
     independent; an unchanged mirror (including a projected absence) is not a launch choice of its own.
-    Without a record, equality with the already-read document is the legacy mirror convention; a known
-    empty record distinguishes an independent launch input even when it matches the saved number.
+    Without a record, equality with the already-read document, as written or as a projection spells it, is the
+    legacy mirror convention; a known empty record distinguishes an independent launch input even when it matches
+    the saved number.
     """
     record = _projection_record(environ) if record is None else record
     shadowed = record.get(_SHADOWED_CAP_INPUTS) if record else None
@@ -225,8 +228,9 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
     for a text naming no value and what the deployment policy supplied stay ours; ``true`` written ``True`` and the
     default spelled the operator's way stay theirs.
 
-    A recorded projection distinguishes an unchanged operator input from our mirror even if the document agrees.
-    An unrecorded legacy input still recognizes equality with the document as a mirror, not as operator proof."""
+    A recorded projection distinguishes an unchanged or only respelled operator input from our mirror even if the
+    document agrees. An unrecorded legacy input still recognizes equality with the document as a mirror, not as
+    operator proof."""
     from ouroboros.configured_subagents import SUBAGENTS_SETTING
     from ouroboros.server_runtime import MODEL_SLOT_KEYS
     from ouroboros.settings_defaults import settings_env_keys
@@ -260,10 +264,11 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
         if not theirs:
             record[key] = _value_digest(value)
     for key, original in caps.items():
-        # The launch input as the projection spells it (5 as 5.0) stays the operator's, so an older body handed this
-        # environment reads it as one; only a value that shadows it is our mirror, kept with the launch input.
+        # A launch input the projection only respelled (5 as 5.0) stays the operator's, so an older body handed this
+        # environment reads it as one; a value that shadows it, or our fallback for a text naming none, is our
+        # mirror, kept with the launch input.
         if (value := environ.get(key)) == original or (
-                None not in (value, original) and value == _projected_text(key, original)):
+                None not in (value, original) and value == _projected_text(key, original, named=True)):
             continue
         record[key] = _value_digest(value) if value is not None else None
         if original is not None:
