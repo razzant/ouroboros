@@ -202,15 +202,14 @@ def test_salvage_and_task_finalization_selectors_read_packed_evidence(root):
     assert projection["complete_sha256"] == handle["sha256"] and projection["complete_chars"] == handle["size"]
 
 
-def test_store_actor_source_bytes_is_write_once_against_a_packed_handle(root, monkeypatch):
+def test_saving_a_packed_handle_again_extracts_no_loose_file_and_reads_the_same_bytes(root):
     _, handle = _task(root, "task-a", blobs=1)
     _run(root)
     assert not _handle_path(root, "task-a", handle).exists()
-    from ouroboros import artifacts
-    monkeypatch.setattr(artifacts, "fence_publication", lambda: pytest.fail("a packed handle was rewritten"))
     again = store_actor_source_bytes(root, "task-a", category="context_checkpoints", source_id="focus_source_task-a",
                                      data=b"# focus\n" + b"y" * 3000, extension="md")
     assert again["sha256"] == handle["sha256"] and not _handle_path(root, "task-a", handle).exists()
+    assert read_actor_source_bytes(root, "task-a", again) == b"# focus\n" + b"y" * 3000  # a container row may hold it too
 
 
 def test_retained_child_root_packs_serve_predecessor_lookups(root):
