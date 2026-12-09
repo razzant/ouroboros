@@ -384,7 +384,8 @@ def test_the_unknown_close_signals_no_unproven_companion_and_sweeps_no_port(laun
     monkeypatch.setattr(launcher, "_shutdown_event", threading.Event())
     monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: events.append("tray"))
     monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
-    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: events.append(("own", reason)))
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process",
+                        lambda reason, bounded=False: events.append(("own", reason)))
     monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: events.append(("pid", pid)))  # nothing signalled
     monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: events.append(("port", port)))
     monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
@@ -415,7 +416,7 @@ def test_the_panic_exit_ends_the_process_whatever_its_cleanup_raises(launcher_ro
     (data / "state/extension_companions.json").write_text(json.dumps(companions), encoding="utf-8")
     events = []
 
-    def record(reason):
+    def record(reason, bounded=False):
         events.append(("own", reason))
         if fault == "record":
             raise OSError(5, "state unreadable")
@@ -490,7 +491,7 @@ def _companion_close(launcher, monkeypatch, procs, ports, pinned=True):
     if pinned:
         monkeypatch.setattr(platform_layer, "request_process_tree_kill", request)
     monkeypatch.setattr(platform_layer, "kill_process_on_port", swept.append)
-    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: [])
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason, bounded=False: [])
     monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
     launcher._kill_orphaned_children(reason="panic_input_unreadable", ports=ports)
     return signalled, swept
@@ -741,9 +742,9 @@ def test_the_limited_close_stops_the_recorded_server_over_a_ledger_it_cannot_wai
     assert "Shared daemon custody unavailable; stopping only the recorded server" in caplog.text
 
 
-def test_the_recorded_servers_cleanup_reads_the_ledger_within_the_limited_cap(monkeypatch, tmp_path):
-    """#5015 r5b R5-3: that lookup reads at most ``LIMITED_LEDGER_CAP``; a larger ledger is unreadable (unconfirmed),
-    while the other callers keep reading the whole of it."""
+def test_the_limited_closes_daemon_lookup_reads_the_ledger_within_its_cap(monkeypatch, tmp_path):
+    """#5015 r5b R5-3, r6 B: the limited close's lookup reads at most ``LIMITED_LEDGER_CAP``; a larger ledger is
+    unreadable (unconfirmed), while every other caller keeps reading the whole of it."""
     import launcher
     from ouroboros import process_custody
 
@@ -756,6 +757,80 @@ def test_the_recorded_servers_cleanup_reads_the_ledger_within_the_limited_cap(mo
     with pytest.raises(OSError, match="unreadable"):
         launcher._retained_shared_daemon_pids(bounded=True)
     assert launcher._retained_shared_daemon_pids() == set()
+
+
+@pytest.fixture
+def server_with_child():
+    """A recorded server stand-in in its own session and its child in that group: a descendant the server's ordinary
+    stop (group and tree) ends with it, and a stop of the root alone leaves. Teardown ends the group before the
+    server is reaped: until then its PID, so the group's id, stays this test's own."""
+    import signal
+
+    script = ("import subprocess, sys, time; child = subprocess.Popen([sys.executable, '-c', 'import time; "
+              "time.sleep(120)']); print(child.pid, flush=True); time.sleep(120)")
+    proc = subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdout=subprocess.PIPE, text=True)
+    try:
+        child = int(proc.stdout.readline() or 0)
+        time.sleep(0.3)  # ps reports a stable command line once the interpreter started
+        yield proc, child
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=10)
+        proc.stdout.close()
+
+
+def _gone(pid, within):
+    """True once ``pid`` names no process (a killed orphan is reaped by init) within ``within`` seconds."""
+    deadline = time.monotonic() + within
+    while True:
+        try:
+            os.kill(pid, 0)  # an existence probe: no signal is sent
+        except (ProcessLookupError, PermissionError):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("close", ["startup", "close", "limited"])
+def test_only_the_limited_close_caps_the_recorded_servers_ledger_read(monkeypatch, tmp_path, caplog, server_with_child,
+                                                                      close):
+    """#5015 r6 B: the ledger cap is the limited close's (``ports=False``: an input or receipt it cannot read). The
+    ordinary start (``_pre_generation_cleanup``'s first step) and close read a valid ledger of any size, as before r5b,
+    so the recorded server's stop ends its group and tree. Over the cap only the limited close stops the recorded
+    server alone and says so; its child is left running (guard). The real cleanup and lookup run, neither stubbed."""
+    import logging
+    import multiprocessing
+
+    import launcher
+    from ouroboros import process_custody
+
+    server, child = server_with_child
+    data = tmp_path / "data"
+    (data / "state").mkdir(parents=True)
+    monkeypatch.setattr(launcher, "DATA_DIR", data)
+    monkeypatch.setattr(launcher, "PORT_FILE", data / "state" / "server_port")
+    monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
+    record = _record(launcher, data, server)
+    process_custody.ledger_path(data).write_text(json.dumps({"pid": 1, "purpose": "other"}) + "\n" * 64,
+                                                 encoding="utf-8")
+    monkeypatch.setattr(process_custody, "LIMITED_LEDGER_CAP", 64)  # a valid ledger larger than the cap
+    with caplog.at_level(logging.WARNING):
+        if close == "startup":
+            assert launcher._cleanup_recorded_server_process("startup") == []
+        else:
+            launcher._kill_orphaned_children(**({"reason": "panic_input_unreadable", "ports": False}
+                                                if close == "limited" else {}))
+    assert child > 0 and not record.exists(), "the recorded server's stop is confirmed and its record retired"
+    root_only = "Shared daemon custody unavailable; stopping only the recorded server" in caplog.text
+    if close == "limited":
+        assert (root_only, _gone(child, 0.5)) == (True, False)
+    else:
+        assert (root_only, _gone(child, 5)) == (False, True), \
+            f"the ordinary {close} stopped only the recorded server over a valid ledger above the cap: its child lives"
 
 
 class _Parked(BaseException):

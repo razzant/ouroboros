@@ -253,6 +253,66 @@ def test_a_hung_captured_walk_holds_the_coordinator_only_for_its_bound(stopped_w
     assert not press.is_alive()
 
 
+@pytest.mark.parametrize("run", ["thread", "inline"])
+def test_the_coordinator_is_released_only_after_the_bootstrap_stop_requests(stopped_world, monkeypatch, run):
+    """#5015 r6 A: the coordinator's census and exit 99 follow the bootstrap stop requests as they follow the captured
+    walk: a frozen POSIX launcher's bootstrap child has no guardian once the launcher is gone. With no thread for the
+    coordinator, its inline run follows both (guard)."""
+    from ouroboros import server_control
+
+    bg, events, exited = stopped_world
+    released, coordinator = threading.Event(), server_control.execute_panic_stop
+
+    def execute_panic_stop(*args, **kwargs):
+        released.set()
+        return coordinator(*args, **kwargs)
+
+    def bootstrap_requests(**_kw):  # a coordinator released before them starts while this waits
+        events.append(("bootstrap requests", "after the coordinator" if released.wait(2) else "first"))
+        return []
+
+    def refused(**_kw):
+        raise RuntimeError("fixture: no thread for the stop's owner")
+
+    if run == "inline":
+        thread = background.threading.Thread
+        monkeypatch.setattr(background.threading, "Thread",
+                            lambda **kw: refused() if kw.get("name") == "ouroboros-indicator-panic" else thread(**kw))
+    monkeypatch.setattr(server_control, "execute_panic_stop", execute_panic_stop)
+    monkeypatch.setattr("ouroboros.launcher_bootstrap.stop_bootstrap_commands", bootstrap_requests)
+    monkeypatch.setattr(background, "CAPTURED_STOP_WAIT_SEC", 30, raising=False)  # its bound decides nothing here
+    # The press's source sidecar would race the released coordinator for a lock whose stale check probes this PID.
+    monkeypatch.setattr("ouroboros.panic_source.record_source", lambda *a, **kw: None)
+    bg.request_panic()
+    assert exited.wait(10) and "census" in events
+    assert ("bootstrap requests", "first") in events, "the coordinator was released before the bootstrap stop requests"
+
+
+def test_a_hung_bootstrap_stop_request_holds_the_coordinator_only_for_its_bound(stopped_world, monkeypatch):
+    """#5015 r6 A: a bootstrap stop request issues a native stop and never waits; were one to hang, the coordinator
+    still starts once its bound has passed, as after a hung walk (guard)."""
+    bg, events, exited = stopped_world
+    hanging, release = threading.Event(), threading.Event()
+
+    def bootstrap_requests(**_kw):
+        hanging.set()
+        release.wait(10)
+        return []
+
+    monkeypatch.setattr("ouroboros.launcher_bootstrap.stop_bootstrap_commands", bootstrap_requests)
+    monkeypatch.setattr(background, "CAPTURED_STOP_WAIT_SEC", 0.2, raising=False)
+    press = threading.Thread(target=bg.request_panic, name="fixture-press", daemon=True)
+    try:
+        press.start()
+        assert hanging.wait(5)
+        assert exited.wait(5), "a hung bootstrap stop request parked the accepted Panic before its coordinator"
+        assert not release.is_set() and "census" in events
+    finally:
+        release.set()
+        press.join(5)
+    assert not press.is_alive()
+
+
 def test_windows_job_error_still_requests_the_captured_process(stopped_world, monkeypatch):
     import sys
     from ouroboros import platform_layer

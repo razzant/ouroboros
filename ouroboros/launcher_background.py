@@ -720,7 +720,7 @@ class Background:
         Accepted under the terminal lock, the one every exit decides under (``leave``, ``end_process``), and refused
         once a POSIX handoff's exec was decided (``_SourceHandoff.commit``): an accepted Panic is never cut or replaced.
         Between the latch and the coordinator (or its inline run) nothing logs or waits on disk or a lock; it waits
-        for the captured walk, bounded; the log lines come last, bounded: a stalled log holds no stop (#5015).
+        for the captured stop requests, bounded; the log lines come last, bounded: a stalled log holds no stop (#5015).
         """
         from ouroboros.launcher_bootstrap import source_handoff
 
@@ -733,7 +733,7 @@ class Background:
         walked, notes = threading.Event(), []  # notes: (line, exception), logged last
         from ouroboros.config import DATA_DIR
 
-        def stop() -> None:  # after the captured walk: the census could end the server before its tree is captured
+        def stop() -> None:  # after the captured stops: the census could end the server before its tree is captured
             walked.wait(CAPTURED_STOP_WAIT_SEC)
             from ouroboros.server_control import execute_panic_stop
 
@@ -763,14 +763,14 @@ class Background:
                     kill_process_tree(proc)
         except Exception as exc:
             notes.append(("Captured server stop request failed; installation Panic continues.", exc))
-        finally:
-            walked.set()
-        try:
-            from ouroboros.launcher_bootstrap import stop_bootstrap_commands
+        finally:  # the bootstrap requests too, before the coordinator: a frozen POSIX child has no guardian (#5015)
+            try:
+                from ouroboros.launcher_bootstrap import stop_bootstrap_commands
 
-            notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
-        except Exception as exc:
-            notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
+                notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
+            except Exception as exc:
+                notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
+            walked.set()
         if inline is not None:
             inline()  # never returns: thread admission failure cannot turn the owner gesture into a no-op
         request_tray_cleanup()

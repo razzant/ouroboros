@@ -386,7 +386,7 @@ def _confirm_gone(pid: int, timeout: float = 5.0) -> bool:
     return True
 
 
-def _cleanup_recorded_server_process(reason: str = "preflight") -> list[int]:
+def _cleanup_recorded_server_process(reason: str = "preflight", bounded: bool = False) -> list[int]:
     """Stop the generation recorded in server_process.json; return the PIDs still unresolved.
 
     Only a positively identified server is signalled, and its record retires only after
@@ -413,7 +413,7 @@ def _cleanup_recorded_server_process(reason: str = "preflight") -> list[int]:
     pgid = int(record.get("pgid") or 0)
     log.info("Stopping recorded server process pid=%d pgid=%d (%s)", pid, pgid, reason)
     try:
-        retained = _retained_shared_daemon_pids(bounded=True)
+        retained = _retained_shared_daemon_pids(bounded)  # capped only for the limited close (#5015)
         if not IS_WINDOWS and pgid > 0 and pgid != current_process_group_id():
             terminate_process_group_id(pgid, exclude_pids=retained)
             time.sleep(0.5)
@@ -722,8 +722,8 @@ def _await_generation_endpoint(proc, *, port_file_cleared: bool, abort_event=Non
 def _kill_orphaned_children(reason: str = "window_close", ports: bool = True) -> None:
     """Shared close/Panic final cleanup (not the startup stray sweep); ``proven``: the limited close's proof (#5015)."""
     from ouroboros.process_custody import stop_proven_companions as proven
-    kill_runtime_orphans(_data_root(), _cleanup_recorded_server_process, reason=reason, log=log, ports=ports,
-                         proven=proven)
+    cleanup = _cleanup_recorded_server_process if ports else lambda r: _cleanup_recorded_server_process(r, bounded=True)
+    kill_runtime_orphans(_data_root(), cleanup, reason=reason, log=log, ports=ports, proven=proven)
 
 
 def _panic_exit(sweep: bool = True) -> None:
