@@ -284,7 +284,10 @@ def _export_drive(drive: pathlib.Path, kind: str, report: Dict[str, Any]) -> Non
     """One drive's share of the export for an older body: its task containers' rows
     (``task_source_export.export_for_older_body``). The call-body export of the drive's private call containers is
     called here too, with ``(drive, kind, report)``, once call bodies live in them."""
+    from ouroboros.observability import export_call_bodies_for_older_body
+
     task_source_export.export_for_older_body(drive, kind, report)
+    export_call_bodies_for_older_body(drive, kind, report)
 
 
 def export_sources_for_older_body(root: Any, kind: Optional[str], repo_dir: Any = None, *, head: str = "",

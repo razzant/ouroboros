@@ -1036,7 +1036,7 @@ def record_start_requested(drive_root: Any, *, gateway: Any = None, registration
 
             try:
                 stored, held = stored_request(drive_root, body, heads)
-                ref = write_blob(pathlib.Path(drive_root), stored, kind="json")
+                ref = write_blob(pathlib.Path(drive_root), stored, kind="json", task_id=payload.get("task_id"))
             except Exception:
                 log.warning("delegate custody request body could not be stored", exc_info=True)
                 return False

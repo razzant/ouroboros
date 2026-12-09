@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros import artifacts, headless, maintenance_jobs, observability, source_retention, task_custody
+from ouroboros import (
+    artifacts, child_promotion_retry, headless, maintenance_jobs, observability, source_retention, task_custody,
+)
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._store_shared import result_signature
 
@@ -46,6 +48,19 @@ def test_persisted_input_contract_retains_exact_sources_after_gc(tmp_path, count
         assert Path(row["abs_path"]).read_text(encoding="utf-8").startswith("exact input ")
 
 
+def as_an_earlier_body_wrote_it(drive):
+    """The drive's call bodies as a body before private call containers left them: loose files only (the export a
+    switch to such a body writes), no call container. Its legacy loose and packed promotion paths stay supported."""
+    import shutil
+
+    from ouroboros import task_source_export as tse
+
+    report = {}
+    observability.export_call_bodies_for_older_body(drive, tse.STEP_1, report)
+    assert not report.get("skipped_containers"), report
+    shutil.rmtree(drive / "observability" / "call_containers")
+
+
 def _inventory(tmp_path, fault="missing"):
     parent, task = tmp_path / "canonical", "inventory-repair"
     child = headless.prepare_task_drive(parent, task, "empty")
@@ -54,6 +69,7 @@ def _inventory(tmp_path, fault="missing"):
                                    payload={"tool": "read_file", "result": f"exact {index}"})
     call = observability.persist_call(child, task_id=task, call_id="broken", call_type="tool_call",
                                       payload={"tool": "read_file", "result": "repairable original"})
+    as_an_earlier_body_wrote_it(child)
     manifest = json.loads(Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))
     blob = Path(manifest["full_payload_ref"]["path"])
     exact = blob.read_bytes()
@@ -122,6 +138,106 @@ def test_unchanged_missing_inventory_waits_for_real_repair_without_rewalk_or_gc(
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
     observability.retry_pending_child_ref_promotions(parent)
     assert task not in (maintenance_jobs.job(parent, source_retention.MEMO_JOB) or {}).get("observed", {})
+
+
+def _view(turn):
+    return {"messages": [{"role": "system", "content": "SYSTEM " * 400}, {"role": "user", "content": f"turn {turn}"}],
+            "tools": [{"type": "function", "function": {"name": f"tool_{n}", "parameters": {"type": "object"}}}
+                      for n in range(3)]}
+
+
+def _calls(child, task, layout):
+    """Two request views and a tool call, whose bodies the child holds in its call container, as loose files an
+    earlier body wrote, or both (the second view's skeleton in the container, the parts it shares loose)."""
+    payloads = {"view-1": _view(1), "tool": {"tool": "read_file", "result": "exact tool bytes"}, "view-2": _view(2)}
+    for call_id, payload in payloads.items():
+        observability.persist_call(child, task_id=task, call_id=call_id,
+                                   call_type="tool_call" if call_id == "tool" else "llm_request", payload=payload)
+        if layout == "loose" and call_id == "view-2" or layout == "mixed" and call_id == "tool":
+            as_an_earlier_body_wrote_it(child)
+    return payloads
+
+
+def _parent_reads_every_body(parent, task, payloads):
+    for call_id, payload in payloads.items():
+        manifest = json.loads((parent / "observability/calls" / task / f"{call_id}.json").read_text(encoding="utf-8"))
+        assert observability.read_blob_ref(parent, manifest["full_payload_ref"]) == payload, call_id
+
+
+@pytest.mark.parametrize("layout", ["container", "loose", "mixed"])
+def test_a_childs_call_bodies_reach_the_parent_from_its_call_container_loose_files_or_both(tmp_path, layout):
+    from ouroboros import task_source_store as tss
+
+    parent, task = tmp_path / "canonical", f"promoted-{layout}"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payloads = _calls(child, task, layout)
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    report = observability.retry_pending_child_ref_promotions(parent)  # the history walk runs off the copy
+    assert report["completed"] == [task], (report, load_task_result(parent, task)["child_ref_promotion"])
+    rows = {row["path"] for row in tss.list_sources(parent, task, category=tss.OBSERVABILITY_BLOB_CATEGORY,
+                                                     container_path=tss.call_container_path(parent, task))}
+    if layout == "container":
+        loose = {path.name for path in (parent / "observability/blobs").glob("*.gz")}  # the manifests' versions
+        assert rows and not {f"{name}.gz" for name in rows} & loose, "rows of the parent's call container, no file"
+        assert any(name.endswith(".json.shared") for name in rows), "a view promoted as a skeleton stays one"
+    elif layout == "loose":
+        assert not rows, "a child an earlier body wrote is promoted as loose files, as before"
+    else:
+        assert rows and any((parent / "observability/blobs").iterdir())
+    assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    _parent_reads_every_body(parent, task, payloads)
+
+
+def test_a_killed_promotion_of_call_container_rows_resumes_and_completes(tmp_path, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    parent, task = tmp_path / "canonical", "promotion-killed"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payloads = _calls(child, task, "container")
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    store, stored = observability._store_bodies, []
+
+    def killed_on_the_third(drive, *args, **kwargs):
+        if Path(drive) == parent and len(stored) == 2:
+            raise Killed()
+        stored.append(drive)
+        return store(drive, *args, **kwargs)
+
+    headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    with monkeypatch.context() as kill:
+        kill.setattr(observability, "_store_bodies", killed_on_the_third)
+        with pytest.raises(Killed):
+            observability.retry_pending_child_ref_promotions(parent)
+    assert len(stored) == 2, "two bodies reached the parent's call container before the kill"
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    _parent_reads_every_body(parent, task, payloads)
+
+
+def test_a_call_container_row_the_child_lost_is_remembered_until_the_container_changes(tmp_path):
+    from ouroboros import task_source_store as tss
+
+    parent, task = tmp_path / "canonical", "row-repair"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    call = observability.persist_call(child, task_id=task, call_id="broken", call_type="tool_call",
+                                      payload={"tool": "read_file", "result": "repairable row"})
+    body = json.loads(Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
+    name, container = observability.call_body_name(body["sha256"], "json"), tss.call_container_path(child, task)
+    exact = observability.container_blob_bytes(child, body)
+    observability.write_blob(child, {"keeps": "the container alive"}, task_id=task)
+    assert tss.delete_source(child, task, name, container_path=container)
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
+    state = load_task_result(parent, task)["child_ref_promotion"]
+    assert state["unavailable_refs"][0]["reason"] == "source_missing"
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
+    observability._store_bodies(child, task, {name: exact})  # the row is back: the container file changed
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    assert observability.read_blob_ref(parent, body) == {"tool": "read_file", "result": "repairable row"}
 
 
 def test_explicit_retry_metadata_new_call_and_new_release_recheck_sources(tmp_path, monkeypatch):
@@ -304,13 +420,13 @@ def test_stop_during_basis_check_prevents_retry_of_failed_diagnostic_append(tmp_
     monkeypatch.setattr(utils, "append_jsonl", fail_first)
     observability.retry_pending_child_ref_promotions(parent)
     assert len(attempts) == 1
-    closed, path_fact = [], source_retention._path_fact
+    closed, path_fact = [], child_promotion_retry._path_fact
     def close_during_basis(path):
         fact = path_fact(path)
         closed.append(True)
         return fact
     with monkeypatch.context() as closing:
-        closing.setattr(source_retention, "_path_fact", close_during_basis)
+        closing.setattr(child_promotion_retry, "_path_fact", close_during_basis)
         report = observability.retry_pending_child_ref_promotions(parent, stop=lambda: bool(closed))
     assert report["deferred"] == [task] and closed
     assert len(attempts) == 1, "a failed prior append is no permission to write after the run closed"
@@ -325,7 +441,7 @@ def test_canonical_transient_io_is_not_reclassified_as_missing_child_or_negative
     local = parent / "observability/blobs" / blob.name
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_bytes(exact)
-    identity = source_retention._path_fact(local)
+    identity = child_promotion_retry._path_fact(local)
     opened, gzip_open = [], gzip.open
     def transient_open(path, mode="rb", *args, **kwargs):
         if Path(path) == local and "r" in mode:
@@ -341,7 +457,7 @@ def test_canonical_transient_io_is_not_reclassified_as_missing_child_or_negative
         first = len(opened)
         assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
         assert len(opened) > first
-    assert not blob.exists() and source_retention._path_fact(local) == identity
+    assert not blob.exists() and child_promotion_retry._path_fact(local) == identity
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
 
@@ -436,12 +552,12 @@ def test_transient_artifact_copy_error_is_never_a_stable_failure(tmp_path, monke
 
 def test_repair_between_failed_artifact_read_and_memo_cannot_be_cached(tmp_path, monkeypatch):
     parent, _child, task, source, exact = _immutable_artifact(tmp_path)
-    remember = source_retention.remember_unavailable_retry
+    remember = child_promotion_retry.remember_unavailable_retry
     def repair_then_remember(*args, **kwargs):
         source.write_bytes(exact)
         return remember(*args, **kwargs)
     with monkeypatch.context() as repairing:
-        repairing.setattr(source_retention, "remember_unavailable_retry", repair_then_remember)
+        repairing.setattr(child_promotion_retry, "remember_unavailable_retry", repair_then_remember)
         assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
 
@@ -571,6 +687,7 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
     child = headless.prepare_task_drive(parent, task, "empty")
     call = observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call",
                                       payload={"tool": "read_file", "result": "exact bytes behind a busy catalog"})
+    as_an_earlier_body_wrote_it(child)
     payload = json.loads(Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
     loose = Path(payload["path"])
     exact = packs.read_loose_gzip(loose)
@@ -639,6 +756,7 @@ def test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers(tmp_pat
     child = headless.prepare_task_drive(parent, task, "empty")
     neighbour = observability.persist_call(child, task_id="neighbour", call_id="call", call_type="tool_call",
                                            payload={"tool": "read_file", "result": "bytes only a neighbour's pack holds"})
+    as_an_earlier_body_wrote_it(child)
     payload = json.loads(Path(neighbour["manifest_ref"]["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
     exact = packs.read_loose_gzip(Path(payload["path"]))
     write_task_result(child, "neighbour", "completed", result="answer", artifact_status="ready")

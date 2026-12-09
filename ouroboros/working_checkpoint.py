@@ -353,7 +353,7 @@ def defer_packed_parts():
 
 
 def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = None) -> Dict[str, Any]:
-    """Expand a ``working_shared_v1`` file from CAS; ``task_id`` is only a lookup hint.
+    """Expand a ``working_shared_v1`` file from CAS; ``task_id`` (else the task its state names) is a lookup hint.
 
     ``SharedValueMissing`` keeps the original-prompt or terminal path. ``EvidenceUnavailable``
     propagates so recovery keeps the exact locator. Neither yields a partial continuation.
@@ -363,6 +363,9 @@ def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = 
 
     from ouroboros.evidence_packs import SidecarCorrupt, blob_bytes
     from ouroboros.shared_values import SharedValueMissing, expand
+
+    state = wrapper.get("state")
+    task_id = task_id or (state.get("task_id") if isinstance(state, dict) else None)  # its parts' call container
 
     def part(digest: str) -> Any:
         try:
@@ -375,7 +378,7 @@ def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = 
         except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ValueError(f"damaged working checkpoint part {digest}") from exc
 
-    return expand(wrapper.get("state"), part)
+    return expand(state, part)
 
 
 def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str = "",
