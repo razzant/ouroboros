@@ -1574,6 +1574,52 @@ def test_one_strict_send_is_never_cut_and_a_send_no_cut_reached_keeps_its_error(
         far.close()
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_yield_carries_the_time_since_its_send_began(monkeypatch, isolated_queue, asynchronous):
+    """A cut send whose sender measures no time of its own (the built-in model's, native Ollama's) carries on its yield
+    the time since its send began: ``limit_physical_send`` stamps the start, ``_yielded`` gives it to
+    ``_usage_response.stamp_physical_timing``. On one clock both read, a send cut 250 ms after it began records 250. The
+    real-path tests accept 0, which Windows' 15.6 ms clock can measure; a stamp that always wrote 0, or one that ignored
+    the start, would pass them (Astra, hf-fu2), never this."""
+    from ouroboros import _usage_response, llm_attempt, net_transport
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    class Clock:  # the monotonic clock of the start stamp and of the yield's timing, moved by hand; the rest is ``time``
+        now = 500.0
+
+        def monotonic(self):
+            return self.now
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    clock = Clock()
+    for module in (mc, _usage_response):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    near, far = socket.socketpair()
+
+    def send():  # a background send to the built-in model whose cut shuts its connection 250 ms after it began
+        cut = net_transport._SEND_CUT.get()
+        cut.record(near)
+        clock.now += 0.25
+        cut.cut()
+        raise ConnectionError("the connection its cut shut")
+
+    async def send_async():
+        send()
+
+    try:
+        sender = mc.limit_physical_send(ENGINE, send_async if asynchronous else send)
+        with pytest.raises(YieldedToOwnerTurn) as raised:
+            asyncio.run(sender()) if asynchronous else sender()
+    finally:
+        near.close()
+        far.close()
+    timing = getattr(raised.value, "_physical_timing", None)
+    assert timing is not None and timing["duration_ms"] == 250, timing
+
+
 def test_a_cut_after_the_connection_closed_severs_nothing_and_an_answer_stays_its_own():
     """Review r6 (Б2): ``SendCut.severed`` says the cut shut a live connection of this send. One its client already
     closed (a refusal or an answer read whole) is no cut, recorded before the cut or after it, and the send's error
