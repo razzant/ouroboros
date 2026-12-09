@@ -874,6 +874,46 @@ def test_the_minds_turns_are_only_what_it_emitted(main_loop):
     assert any(row.get("tool_call_id") == "restore" for row in f.ctx.messages) and preamble in json.dumps(f.ctx.messages)
 
 
+def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(main_loop, tmp_path):
+    """A work saved before notes returned as host rows resumes holding two notes as ``assistant`` rows (their old
+    label) and a fold it queued on that very view, naming the first. The next request applies that fold on the view
+    it was chosen on (the role change would move the note's positional id), then carries the second note as the host's
+    input with its text and metadata unchanged (``context_renewal.notes_as_input``); a later fold can name it."""
+    from ouroboros.tools.compact_context import _compact_context, record_context_view, view_notes
+    from tests._working_notes import _note, _undated
+
+    f = main_loop
+    older, newer = (_undated(_note(tmp_path / name, text, name)) for name, text in (
+        ("a", "First legacy finding."), ("b", "Second legacy finding.")))
+    assert older["role"] == newer["role"] == "assistant"
+    f.messages = [*f.messages, older, newer]
+    record_context_view(f.ctx, f.messages, [])  # the saved work's last observed view
+    named = next(note["id"] for note in view_notes(f.messages) if note["first_line"] == "First legacy finding.")
+    assert "Working view requested" in _compact_context(f.ctx, working_note="The first finding stands.",
+                                                        replace_note_ids=[named])
+    receipts = []
+
+    def name_the_other(kwargs):
+        receipts.append(deepcopy(f.ctx._context_view_receipt))
+        inspected = json.loads(next(m["content"] for m in kwargs["messages"] if m.get("tool_call_id") == "inspect"))
+        unit = next(row["unit_id"] for row in inspected["units"] if row.get("first_line") == "Second legacy finding.")
+        return call("compact_context", {"working_note": "Both findings stand.", "replace_note_ids": [unit]}, "merge")
+
+    f.run([call("compact_context", {"inspect": True}, "inspect"), name_the_other, {"content": "done"}])
+    block = lambda row: {k: v for k, v in row["content"][0].items() if k != "cache_control"}  # noqa: E731
+    capsules = [row for row in f.inputs[0]["messages"] if isinstance(row.get("content"), list)
+                and isinstance(row["content"][0], dict) and "_context_capsule" in row["content"][0]]
+    assert receipts[0]["status"] == "applied" and receipts[0]["replaced_notes"]["notes"][0]["unit_id"] == named
+    shown = {row["content"][0]["text"].partition("\n")[2]: row for row in capsules}
+    assert set(shown) == {"The first finding stands.", "Second legacy finding."}
+    assert all(row["role"] == "user" for row in capsules)
+    assert block(shown["Second legacy finding."]) == newer["content"][0]  # same bytes, metadata and hash: role only
+    assert shown["The first finding stands."]["content"][0]["text"].startswith("[Self-authored working note, written ")
+    assert f.ctx._context_view_receipt["status"] == "applied"
+    assert not any(row.get("content") and block(row) == newer["content"][0] for row in f.inputs[-1]["messages"]
+                   if isinstance(row.get("content"), list) and isinstance(row["content"][0], dict))
+
+
 def _plain(rows):
     """A request's rows as a provider's cache compares them: the host's cache marks and text-block wrapping aside."""
     def row(message):

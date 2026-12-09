@@ -962,6 +962,8 @@ def run_llm_loop(
                             emit_progress=emit_progress, tool_schemas=tool_schemas))
                     tools._ctx.messages = messages
                     limit_ctx.messages = messages  # WA2: provider-death finalize must salvage the COMPACTED transcript
+                    from ouroboros.context_renewal import notes_as_input
+                    notes_as_input(limit_ctx)  # a note a work saved before notes returned as host rows: after the fold
 
                     prepare_acceptance_observation(ctx, llm_trace, incoming_messages, messages)
                     seal_task_transcript(messages)
