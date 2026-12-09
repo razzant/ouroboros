@@ -387,9 +387,9 @@ def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, mo
     assert (task_dir / streamed["path"]).read_bytes() == b"tool output"
     assert artifacts.read_actor_source_bytes(data, tid, streamed) == b"tool output"
     # The rollback export for an older body, through the switch's own entry, follows the same link.
-    from ouroboros import store_switch
+    from ouroboros import store_switch, task_source_export as tse
 
-    exported = store_switch._export_source_containers(data, check_space=True)
+    exported = store_switch.export_sources_for_older_body(data, tse.BEFORE_CONTAINERS)
     assert exported["status"] == "restored" and not exported.get("skipped_containers"), exported
     assert (task_dir / ref["path"]).read_bytes() == payload
     assert (elsewhere / ("" if linked == "task_folder" else f"artifacts/{tid}/") / ref["path"]).read_bytes() == payload
@@ -840,7 +840,7 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False})
     monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
-    monkeypatch.setattr(store_switch, "_target_file_bytes_probe", lambda *_a: ("absent", None))
+    monkeypatch.setattr(store_switch, "target_file_bytes", lambda *_a: None)  # a target without containers
     # An app-id-only corrupt container is skipped and recorded (left on disk), the switch proceeds; a 0-byte container
     # alone succeeds and later accepts writes.
     res_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))
@@ -1141,7 +1141,7 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
         tsv.verify_virtual_retained_handle(data, tid_lr, rel_lr, "0" * 64, target_lr)
 
     # A damaged loose copy is not removed on write, and the rollback sizing and export leave a present loose file alone.
-    assert tse._container_pending_bytes(data, tid_lr, tss.container_path_for_task(data, tid_lr), (tss.CHECKPOINT_CATEGORY,)) == 0
+    assert tse._container_pending_bytes(data, tid_lr, tss.container_path_for_task(data, tid_lr)) == 0
     assert tse.container_pending_restore_bytes([data]) >= 0
     loose_lr.unlink()
 
@@ -1155,7 +1155,7 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
         (task_dir / "workspace_residual").mkdir(parents=True, exist_ok=True)
         (task_dir / "workspace_residual" / "sub").symlink_to(outside)
         sym_db = tss.container_path_for_task(data, tid_sym)
-        assert tse._container_pending_bytes(data, tid_sym, sym_db, (tss.CHECKPOINT_CATEGORY,)) == 0
+        assert tse._container_pending_bytes(data, tid_sym, sym_db) == 0
         report = {"packs": 0, "handles": 0, "bytes": 0}
         tse.materialize_containers_for_older_body([data], report)
         assert tid_sym not in [item["task_id"] for item in report.get("skipped_containers", [])]
@@ -1277,7 +1277,7 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
         tse.merge_child_container(canonical, bad_child, tid)
     with pytest.raises(ValueError, match="reserved source container path"):
         tse._materialize_container_rows(bad_child, tid, tss.container_path_for_task(bad_child, tid),
-                                        {"packs": 0, "handles": 0, "bytes": 0}, categories=None)
+                                        {"packs": 0, "handles": 0, "bytes": 0})
     with pytest.raises(ValueError, match="checkpoint path outside"):
         tse.validate_container_namespace("workspace_residual/cp.json", tss.CHECKPOINT_CATEGORY)
     with pytest.raises(ValueError, match="unsupported container category"):
@@ -1497,8 +1497,8 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     loose_m.parent.mkdir(parents=True, exist_ok=True)
     loose_m.write_bytes(b'{"v":2}\n')
     res_db = tss.container_path_for_task(res_root, res_tid)
-    assert tse._container_pending_bytes(res_root, res_tid, res_db, None) == 0
-    tse._materialize_container_rows(res_root, res_tid, res_db, {"packs": 0, "handles": 0, "bytes": 0}, categories=None)
+    assert tse._rows_to_write(res_root, res_tid, res_db, None) == []
+    tse._materialize_container_rows(res_root, res_tid, res_db, {"packs": 0, "handles": 0, "bytes": 0})
     assert tse.container_pending_restore_bytes([res_root]) == 0  # residual rows are outside the rollback export
     assert loose_m.read_bytes() == b'{"v":2}\n'
 

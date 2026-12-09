@@ -17,6 +17,9 @@ SOURCE_CONTAINER_FILES = frozenset({
 SCHEMA_VERSION = 1
 _CONTAINER_APP_ID = 0x4F555453  # 'OUTS'
 CHECKPOINT_CATEGORY = "context_checkpoints"
+# Call bodies live in a task's private call container, never in the public one. The name is also the marker a version
+# switch reads in a target's own copy of this file: a body that names it reads every container this one writes.
+OBSERVABILITY_BLOB_CATEGORY = "observability_blob"
 MIN_CHUNK_BYTES = 16384
 MAX_CHUNK_BYTES = 131072
 ANCHOR_MASK = 255

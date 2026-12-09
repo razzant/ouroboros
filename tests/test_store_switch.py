@@ -1118,7 +1118,7 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     artifacts.store_actor_source_bytes(root, "t-late-ckpt", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
     with monkeypatch.context() as scoped:
         scoped.setattr(store_bindings, "export_for_older_body", lambda *_a, **_kw: {"status": "completed"})
-        scoped.setattr(tse, "materialize_containers_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        scoped.setattr(tse, "export_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
         c_fail = store_switch.switch_at_restart(root, repo, census)
     assert c_fail["status"] == "no_intent" and c_fail["source_containers"]["status"] == "failed", c_fail
     assert "disk full" in c_fail["source_containers"]["error"]
@@ -1147,7 +1147,8 @@ def test_store_switch_hardening_and_preflight_abandonment(target_repo, tmp_path,
     repo, _old, new = target_repo
     git(repo, "checkout", "-q", "--detach", new)
 
-    # 1. Stale switch_receipt.json does not hide an ENOSPC export failure under T2 switch_at_restart.
+    # 1. A stale switch_receipt.json does not hide an ENOSPC export failure under T2 switch_at_restart: the failure is
+    #    this switch's recorded step, and the switch proceeds (an export never refuses a rollback).
     root_stale = _bound_root(tmp_path / "stale")
     artifacts.store_actor_source_bytes(root_stale, "t-stale", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
     receipt_p = root_stale / store_switch.RECEIPT_REL
@@ -1156,15 +1157,17 @@ def test_store_switch_hardening_and_preflight_abandonment(target_repo, tmp_path,
     census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
     with monkeypatch.context() as scoped:
         scoped.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
-        scoped.setattr(tse, "materialize_containers_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+        scoped.setattr(tse, "export_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
         stale_out = store_switch.switch_at_restart(root_stale, repo, census, restart_drained=True)
-    assert stale_out["status"] == "failed" and "No space left on device" in stale_out["error"], stale_out
+    assert stale_out["status"] == "switched", stale_out
+    step = json.loads(receipt_p.read_text(encoding="utf-8"))["steps"]["source_containers"]
+    assert step["status"] == "failed" and "No space left on device" in step["error"], step
 
     # 2. restart_preflight: a failed container export is recorded and the restart goes on; the bindings export stays.
     root_pre = _bound_root(tmp_path / "pre")
     artifacts.store_actor_source_bytes(root_pre, "t-pre", category="context_checkpoints", source_id="c3", data=b"{}", extension="json")
     with monkeypatch.context() as scoped:
-        scoped.setattr(tse, "materialize_containers_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        scoped.setattr(tse, "export_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
         msg = store_switch.restart_preflight(root_pre, repo)
     assert msg == ""
     assert store_bindings.completed_export(root_pre) is not None
@@ -1185,8 +1188,7 @@ def test_rollback_export_skips_and_records_a_container_it_cannot_read(target_rep
     bad_db.parent.mkdir(parents=True, exist_ok=True)
     bad_db.write_bytes(b"not a database at all, but long enough to be read as one" * 20)
     before = bad_db.read_bytes()
-    assert tse.container_pending_restore_bytes([root]) == len(b'{"ok":1}')
-    out = store_switch._export_source_containers(root, check_space=True)
+    out = store_switch.export_sources_for_older_body(root, tse.BEFORE_CONTAINERS)
     assert out["status"] == "restored" and out["handles"] == 1, out
     assert [item["task_id"] for item in out["skipped_containers"]] == ["t-bad"] and out["skipped_containers"][0]["error"]
     task_dir = root / "task_results" / "artifacts" / "t-ok"
@@ -1214,29 +1216,30 @@ def test_managed_rollback_skips_a_task_folder_it_cannot_enter_and_exports_the_re
     shut = root / "task_results" / "artifacts" / "t-shut" / "source_handles"
     loose = root / "task_results" / "artifacts" / "t-ok" / ref["path"]
     shut.chmod(0)
+    at_reset = []
     try:
         with monkeypatch.context() as mp:
             mp.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False,
                                                                   "threads": False, "dialogue": False})
             mp.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
             mp.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
-            mp.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
-            ok, message, deferred = store_switch.switch_or_reset(root, repo, target_sha=old, target_ref="older", reason="t",
-                                                                 door="ui_rollback", reset=lambda: (True, "ok"))
+            ok, message, deferred = store_switch.switch_or_reset(
+                root, repo, target_sha=old, target_ref="older", reason="t", door="ui_rollback",
+                reset=lambda: (at_reset.append(loose.read_bytes()), (True, "ok"))[1])
     finally:
         shut.chmod(0o755)
     assert ok and not deferred, message
-    assert loose.read_bytes() == b'{"ok":1}'
+    assert at_reset == [b'{"ok":1}']  # a known target is exported while this body still runs, before the reset
     rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     skipped = [item for row in rows if row.get("type") == "source_containers_export_failed" and row.get("step") == "export"
                for item in row.get("skipped_containers") or ()]
     assert [item["task_id"] for item in skipped] == ["t-shut"], rows
 
 
-@pytest.mark.parametrize("destination_free", [390_000, 5_000])
-def test_rollback_space_check_reads_the_volume_the_export_writes_to(target_repo, tmp_path, monkeypatch, destination_free):
-    """``task_results`` linked to another volume: little room at the data root does not refuse the rollback when the
-    destination has room; too little room at the destination still refuses it, naming the bytes."""
+def test_a_rollback_is_never_refused_for_room_and_exports_through_a_linked_task_results(target_repo, tmp_path,
+                                                                                      monkeypatch):
+    """``task_results`` linked to another volume and no free room reported anywhere: no space check refuses the
+    rollback, and the checkpoint is written back at its logical address through the link."""
     from collections import namedtuple
 
     from ouroboros import artifacts
@@ -1244,7 +1247,7 @@ def test_rollback_space_check_reads_the_volume_the_export_writes_to(target_repo,
 
     repo, old, new = target_repo
     git(repo, "checkout", "-q", "--detach", new)
-    root, elsewhere = tmp_path / "data", tmp_path / "roomy-volume"
+    root, elsewhere = tmp_path / "data", tmp_path / "other-volume"
     root.mkdir()
     elsewhere.mkdir()
     _junction_or_link(root / "task_results", elsewhere)
@@ -1253,35 +1256,24 @@ def test_rollback_space_check_reads_the_volume_the_export_writes_to(target_repo,
     ref = artifacts.store_actor_source_bytes(root, "t-linked", category="context_checkpoints", source_id="c0", data=raw,
                                              extension="txt")
     usage = namedtuple("usage", "total used free")
-    destination = elsewhere.resolve()
-
-    def disk_usage(path):
-        at = pathlib.Path(path).resolve()
-        free = destination_free if at == destination or destination in at.parents else 1_000
-        return usage(400_000, 400_000 - free, free)
-
     with monkeypatch.context() as mp:
-        mp.setattr(store_switch.shutil, "disk_usage", disk_usage)
+        mp.setattr(store_switch.shutil, "disk_usage", lambda _path: usage(400_000, 400_000, 0))
         mp.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False,
                                                               "threads": False, "dialogue": False})
         mp.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
         mp.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
-        mp.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
         ok, message, _deferred = store_switch.switch_or_reset(root, repo, target_sha=old, target_ref="older", reason="t",
                                                               door="ui_rollback", reset=lambda: (True, "ok"))
-    loose = root / "task_results" / "artifacts" / "t-linked" / ref["path"]
-    if destination_free > len(raw):
-        assert ok, message
-        assert loose.read_bytes() == raw
-    else:
-        assert not ok and f"free space {destination_free}" in message and f"{len(raw)} bytes" in message, message
-        assert not loose.exists()
+    assert ok, message
+    assert (root / "task_results" / "artifacts" / "t-linked" / ref["path"]).read_bytes() == raw
+    assert (elsewhere / "artifacts" / "t-linked" / ref["path"]).read_bytes() == raw
 
 
-def test_an_unknown_probe_neither_refuses_nor_skips_the_working_trees_own_check(target_repo, tmp_path, monkeypatch):
-    """An "unknown" probe at the door exports nothing before the reset and refuses nothing; once the reset left a
-    working tree without the reader, the containers are written back best effort. An unreadable HEAD at the restart
-    exit takes the same working-tree check."""
+def test_a_target_whose_file_cannot_be_read_is_exported_from_the_working_tree_after_the_reset(target_repo, tmp_path,
+                                                                                              monkeypatch):
+    """The target's own ``task_source_store.py`` cannot be read (Git timed out): nothing is exported before the reset
+    and nothing is refused; the reset's working tree, without the reader, is exported after it. An unreadable HEAD at
+    the restart exit takes the same working-tree reading."""
     from ouroboros import artifacts
 
     repo, _old, new = target_repo
@@ -1289,16 +1281,20 @@ def test_an_unknown_probe_neither_refuses_nor_skips_the_working_trees_own_check(
     root = _bound_root(tmp_path)
     ref = artifacts.store_actor_source_bytes(root, "t-unk", category="context_checkpoints", source_id="c0", data=b'{"u":1}', extension="json")
     loose = root / "task_results" / "artifacts" / "t-unk" / ref["path"]
+    at_reset = []
+
+    def unreadable(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["git"], 30)
+
     with monkeypatch.context() as mp:
         mp.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False})
         mp.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
         mp.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
-        mp.setattr(store_switch, "_target_file_bytes_probe", lambda *_a: ("unknown", None))
-        assert store_switch._seam_needs_container_export(repo, new, {"facts": False}) is False
-        assert store_switch._seam_needs_container_export(repo, new, {"facts": True}) is True
-        ok, _message, deferred = store_switch.switch_or_reset(root, repo, target_sha=new, target_ref="HEAD", reason="t",
-                                                              door="ui_rollback", reset=lambda: (True, "ok"))
-    assert ok and not deferred and loose.read_bytes() == b'{"u":1}'
+        mp.setattr(store_switch, "target_file_bytes", unreadable)
+        ok, _message, deferred = store_switch.switch_or_reset(
+            root, repo, target_sha=new, target_ref="HEAD", reason="t", door="ui_rollback",
+            reset=lambda: (at_reset.append(loose.exists()), (True, "ok"))[1])
+    assert ok and not deferred and at_reset == [False] and loose.read_bytes() == b'{"u":1}'
 
     loose.unlink()
     (repo / ".git" / "HEAD").write_text("ref: refs/heads/missing-branch\n", encoding="utf-8")
@@ -1306,6 +1302,62 @@ def test_an_unknown_probe_neither_refuses_nor_skips_the_working_trees_own_check(
     out = store_switch.switch_at_restart(root, repo, census, restart_drained=True)
     assert out["status"] == "no_intent" and out["source_containers"]["status"] == "restored", out
     assert loose.read_bytes() == b'{"u":1}'
+
+
+def test_the_export_reads_what_a_target_holds_from_its_own_task_source_store(target_repo):
+    """No such file: a body before containers; the file without the marker: a step 1 body; the marker: a body that
+    reads every container this one writes (this tree itself is one: an update between such bodies exports nothing)."""
+    from ouroboros import task_source_export as tse
+
+    repo, old, new = target_repo
+    current = (REPO / "ouroboros" / "task_source_store.py").read_bytes()
+    assert store_switch.container_target_kind(current) == tse.CURRENT
+    target = repo / "ouroboros" / "task_source_store.py"
+    target.write_text('CHECKPOINT_CATEGORY = "context_checkpoints"\n', encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "step 1")
+    step_1 = git(repo, "rev-parse", "HEAD")
+    target.write_bytes(current)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "current")
+    head = git(repo, "rev-parse", "HEAD")
+    assert [store_switch._target_kind(repo, sha) for sha in (old, new, step_1, head)] == [
+        tse.BEFORE_CONTAINERS, tse.BEFORE_CONTAINERS, tse.STEP_1, tse.CURRENT]
+    assert store_switch._working_tree_kind(repo) == tse.CURRENT
+
+
+def test_a_switch_export_writes_what_the_older_body_reopens_and_nothing_for_a_current_one(tmp_path, monkeypatch):
+    """A step 1 body gets the captures it may still open: a run's capture not yet applied or disposed and every
+    capture of a task that is not over; an applied capture of a finished task and the checkpoints (it reads them in
+    the container) stay in the container. A body before containers gets the checkpoints too. A current body gets
+    nothing. No row is deleted."""
+    from ouroboros import artifacts, delegate_custody as custody, task_results, task_source_export as tse
+    from ouroboros import task_source_store as tss
+
+    root = _bound_root(tmp_path)
+    cp = artifacts.store_actor_source_bytes(root, "t-run", category="context_checkpoints", source_id="c0",
+                                            data=b'{"cp":1}', extension="json")
+    for tid, rel, raw in (("t-run", "delegated_runs/run-pending/after-0", b"pending"),
+                          ("t-run", "delegated_runs/run-applied/after-0", b"applied"),
+                          ("t-live", "delegated_runs/run-live/before-0", b"live")):
+        tss.put_source(root, tid, rel, raw, category=tse.CAPTURE_CATEGORY, source_id=rel.split("/")[1])
+    runs = {run: custody.RunCustody(run_id=run, task_id="t-run", patch_captured=True, patch_disposed=disposed)
+            for run, disposed in (("run-pending", ""), ("run-applied", "applied"))}
+    monkeypatch.setattr(custody, "replay", lambda _drive: runs)
+    monkeypatch.setattr(task_results, "load_task_result",
+                        lambda _drive, tid, **_kw: {"status": "completed" if tid == "t-run" else "running"})
+    run_dir, live_dir = (root / "task_results" / "artifacts" / tid for tid in ("t-run", "t-live"))
+
+    assert store_switch.export_sources_for_older_body(root, tse.CURRENT)["status"] == "nothing_to_export"
+    assert not (run_dir / "delegated_runs").exists() and not (live_dir / "delegated_runs").exists()
+    out = store_switch.export_sources_for_older_body(root, tse.STEP_1)
+    assert out["status"] == "restored" and out["handles"] == 2 and not out.get("skipped_containers"), out
+    assert (run_dir / "delegated_runs/run-pending/after-0").read_bytes() == b"pending"
+    assert (live_dir / "delegated_runs/run-live/before-0").read_bytes() == b"live"
+    assert not (run_dir / "delegated_runs/run-applied").exists() and not (run_dir / cp["path"]).exists()
+    out = store_switch.export_sources_for_older_body(root, tse.BEFORE_CONTAINERS)
+    assert out["handles"] == 1 and (run_dir / cp["path"]).read_bytes() == b'{"cp":1}', out
+    assert tss.get_source_bytes(root, "t-run", "delegated_runs/run-applied/after-0") == b"applied"
 
 
 def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path, monkeypatch):
@@ -1348,15 +1400,13 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
             wal_reader.execute("ROLLBACK")
         wal_reader.close()
 
-    # 2. rev_parse and target_file_bytes handle subprocess.TimeoutExpired cleanly; an "unknown" container-reader probe
-    #    reads as a reader present, so neither the door nor the seam preflight exports or refuses.
+    # 2. A Git command that times out: rev_parse names no commit; a target file read raises (it never reads as a file
+    #    the target lacks), and the export's reading of the target is "unknown", left to the working tree after the reset.
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 30)))
     assert store_switch.rev_parse(repo, "HEAD") == ""
-    assert store_switch.target_file_bytes(repo, "HEAD", "ouroboros/store.py") is None
-    assert store_switch._source_container_reader_state(repo, "HEAD") == "unknown"
-    assert store_switch.lacks_source_container_reader(repo, "HEAD") is False
-    no_needs = {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False}
-    assert store_switch._preflight_container_export(root, no_needs, [], repo, "HEAD") == ""
+    with pytest.raises(subprocess.TimeoutExpired):
+        store_switch.target_file_bytes(repo, "HEAD", "ouroboros/store.py")
+    assert store_switch._target_kind(repo, "HEAD") is None
 
 
 def test_switch_at_restart_reset_interrupted_under_a_checkout_without_container_reader(target_repo, tmp_path, monkeypatch):

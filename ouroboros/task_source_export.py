@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import pathlib
 import sqlite3
 import stat
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import confined_files as cf, source_retention, task_source_store as tss, utils  # noqa: F401
 from ouroboros import task_source_views as tsv
@@ -18,6 +19,8 @@ from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
 CAPTURE_CATEGORY = "delegated_capture"  # a delegated run's captured files, at ``delegated_runs/<run>/...``
+# What a body that a version switch starts reads of the task containers (``store_switch.container_target_kind``).
+BEFORE_CONTAINERS, STEP_1, CURRENT = "before_containers", "step_1", "current"
 
 _RESERVED_FILENAMES_CF = frozenset({
     ".artifact_manifest.json",
@@ -100,9 +103,9 @@ def _skip_record(task_id: str, db_path: pathlib.Path, exc: BaseException) -> Dic
 
 
 def _rows_to_write(
-    root: pathlib.Path, tid: str, db_path: pathlib.Path, categories: Optional[Iterable[str]],
+    root: pathlib.Path, tid: str, db_path: pathlib.Path, wanted: Optional[Callable[[Dict[str, Any]], bool]],
 ) -> List[Tuple[Dict[str, Any], pathlib.Path]]:
-    """The active, not retired rows of CATEGORIES (every category when None), each with its loose target in the task's
+    """The active, not retired rows ``wanted`` accepts (every row when None), each with its loose target in the task's
     own folder (``db_path``'s, a linked ``task_results`` or task folder followed), whose target is absent or, for a
     checkpoint whose name carries its digest, holds other bytes: what the export writes and the sizing sums. A present
     target that holds the row's bytes, or any present non-checkpoint target, is left alone. A row outside its
@@ -110,11 +113,10 @@ def _rows_to_write(
     from ouroboros.artifacts import stream_artifact_file
     from ouroboros.source_retention import source_handle_digest
 
-    allowed_cats = set(categories) if categories is not None else None
     retired = tsv.retired_keys(root, tid)
     pending = []
     for row in tss.list_sources(root, tid, include_retired=False, container_path=db_path):
-        if (allowed_cats is not None and row["category"] not in allowed_cats) or tsv.row_retired(retired, row["path"], row["sha256"]):
+        if (wanted is not None and not wanted(row)) or tsv.row_retired(retired, row["path"], row["sha256"]):
             continue
         parts = validate_container_namespace(row["path"], row["category"], ValueError)
         digest = source_handle_digest(row["path"]) if row["category"] == CHECKPOINT_CATEGORY else None
@@ -127,8 +129,8 @@ def _rows_to_write(
 
 
 def _materialize_container_rows(
-    root: pathlib.Path, task_id: str, db_path: pathlib.Path, report: Dict[str, Any], *,
-    categories: Optional[Iterable[str]] = None,
+    root: pathlib.Path, task_id: str, db_path: pathlib.Path, report: Dict[str, Any],
+    wanted: Optional[Callable[[Dict[str, Any]], bool]] = None,
 ) -> None:
     """Write each ``_rows_to_write`` row back as its loose file under the container lock (the store's read verifies
     every piece and the whole-source SHA-256; ``utils.write_bytes_atomic`` writes a temp and renames it over a damaged
@@ -137,7 +139,7 @@ def _materialize_container_rows(
     with tss._container_lock(db_path, create_parent=False) as locked:
         if not locked:
             return
-        rows = _rows_to_write(root, tid, db_path, categories)
+        rows = _rows_to_write(root, tid, db_path, wanted)
         if rows:
             report["packs"] += 1
         for row, target in rows:
@@ -149,22 +151,20 @@ def _materialize_container_rows(
             report["bytes"] += int(row["size"])
 
 
-def container_pending_restore_bytes(
-    roots: Iterable[Any], *, categories: Optional[Iterable[str]] = (CHECKPOINT_CATEGORY,),
-) -> int:
+def container_pending_restore_bytes(roots: Iterable[Any]) -> int:
     """Raw bytes of the checkpoint rows a rollback export would write. A container that cannot be read is skipped
     (the export skips and records it the same way)."""
     total = 0
     for root, task_id, db_path in _iter_task_containers(roots, strict=True):
         try:
-            total += _container_pending_bytes(pathlib.Path(root), task_id, db_path, categories)
+            total += _container_pending_bytes(pathlib.Path(root), task_id, db_path)
         except _container_errors():
             continue
     return total
 
 
-def _container_pending_bytes(root_p: pathlib.Path, task_id: str, db_path: pathlib.Path, categories: Optional[Iterable[str]]) -> int:
-    return sum(int(row["size"]) for row, _target in _rows_to_write(root_p, validate_task_id(task_id), db_path, categories))
+def _container_pending_bytes(root_p: pathlib.Path, task_id: str, db_path: pathlib.Path) -> int:
+    return sum(int(row["size"]) for row, _target in _rows_to_write(root_p, validate_task_id(task_id), db_path, _is_checkpoint))
 
 
 def container_restore_checkpoint_handles(roots: Iterable[Any], report: Dict[str, Any]) -> None:
@@ -177,7 +177,69 @@ def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str
     ``report["skipped_containers"]``; the others are exported and its bytes stay on disk."""
     for root, task_id, db_path in _iter_task_containers(roots, strict=True):
         try:
-            _materialize_container_rows(root, task_id, db_path, report, categories=(CHECKPOINT_CATEGORY,))
+            _materialize_container_rows(root, task_id, db_path, report, _is_checkpoint)
+        except _container_errors() as exc:
+            report.setdefault("skipped_containers", []).append(_skip_record(task_id, db_path, exc))
+
+
+def _is_checkpoint(row: Dict[str, Any]) -> bool:
+    return row["category"] == CHECKPOINT_CATEGORY
+
+
+def _open_capture_dirs(drive: pathlib.Path, report: Dict[str, Any]) -> set:
+    """``(task id, capture folder name)`` of every delegated run on ``drive`` whose capture is not yet applied or
+    disposed (``patch_captured`` without ``patch_disposed``). A custody that cannot be read is recorded in
+    ``report["skipped_containers"]`` and names none."""
+    from ouroboros import delegate_custody as custody
+
+    try:
+        return {(run.task_id, custody.delegated_capture_dir(drive, run.task_id, custody.capture_key(run)).name)
+                for run in custody.replay(drive).values() if run.patch_captured and not run.patch_disposed}
+    except _container_errors() as exc:
+        report.setdefault("skipped_containers", []).append(_skip_record("", custody.event_log_path(drive), exc))
+        return set()
+
+
+def _task_over(drive: pathlib.Path, task_id: str) -> bool:
+    """Whether ``task_id``'s result on ``drive`` is terminal. An absent or unreadable result reads as not over, so its
+    captures are written."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
+
+    try:
+        result = load_task_result(drive, task_id, strict=True)
+    except _container_errors():
+        return False
+    return isinstance(result, dict) and result.get("status") in _TRULY_TERMINAL_STATUSES
+
+
+def export_for_older_body(drive: Any, target_kind: str, report: Dict[str, Any]) -> None:
+    """The task containers' share of the export at a version switch (``store_switch.export_sources_for_older_body`` decides
+    ``target_kind``): for a body ``BEFORE_CONTAINERS`` every active, not retired checkpoint; for it and a ``STEP_1``
+    body the captures an older body may still open, every ``delegated_capture`` row of a run whose capture is not yet
+    applied or disposed and of every task that is not over. Each is written as its loose file at its logical address
+    (``_materialize_container_rows``). A ``CURRENT`` body reads the containers: nothing is written. A container that
+    cannot be read or written is skipped and listed in ``report["skipped_containers"]``; no row is ever deleted."""
+    drive = pathlib.Path(drive)
+    open_captures: Optional[set] = None
+    over: Dict[str, bool] = {}
+
+    def wanted(task_id: str, row: Dict[str, Any]) -> bool:
+        nonlocal open_captures
+        if row["category"] == CHECKPOINT_CATEGORY:
+            return target_kind == BEFORE_CONTAINERS
+        if row["category"] != CAPTURE_CATEGORY or target_kind == CURRENT:
+            return False
+        if open_captures is None:
+            open_captures = _open_capture_dirs(drive, report)
+        if (task_id, cf.relative_parts(row["path"])[1]) in open_captures:
+            return True
+        if task_id not in over:
+            over[task_id] = _task_over(drive, task_id)
+        return not over[task_id]
+
+    for root, task_id, db_path in _iter_task_containers([drive], strict=True):
+        try:
+            _materialize_container_rows(root, task_id, db_path, report, functools.partial(wanted, task_id))
         except _container_errors() as exc:
             report.setdefault("skipped_containers", []).append(_skip_record(task_id, db_path, exc))
 
