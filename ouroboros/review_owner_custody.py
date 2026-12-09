@@ -361,36 +361,32 @@ def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, st
     return report
 
 
-def held_review_notice(roots: Iterable[Any], task_ids: Iterable[str]) -> str:
-    """A resumed task's own paid waves review custody still holds outside this process, in the custody note's words
-    (``review_pause.left_review_custody_note``) with the $0 way to collect each: a fact for its restore notice. Nothing
-    is launched, parked or woken, and no other task's wave is named. ``""`` when there is none or it cannot be read."""
-    import json
-
+def held_review_notice(roots: Iterable[Any], task_id: str) -> str:
+    """The resumed task's own paid waves review custody still holds outside this process, as facts for its restore
+    notice: each wave's surface, attempt number and when it was bought, then what happens to one it does not collect.
+    No other task's wave (a predecessor's included) is named; nothing is launched, parked or woken, and no call is
+    prescribed. ``""`` when there is none or it cannot be read."""
     from ouroboros import review_pause
     from ouroboros.review_operation import attempt_owner_controller, controller_state
     from ouroboros.review_state import load_state
-    from ouroboros.tools.review_collection import reference_for
 
-    own, lines = {str(task) for task in task_ids if task}, []
+    lines = []
     for root in dict.fromkeys(str(root) for root in roots if root):
         try:
             for attempt in load_state(pathlib.Path(root)).get_active_attempts():
                 surface = next((name for name, tools in review_pause._LEFT_TOOLS.items() if attempt.tool_name in tools), "")
                 owner = attempt_owner_controller(attempt)
-                if (not attempt.paid or not surface or str(attempt.task_id or "") not in own
+                if (not task_id or not attempt.paid or not surface or str(attempt.task_id or "") != task_id
                         or (owner is not None and controller_state(owner) == "local")):
                     continue
-                reissue = {"commit": "commit_reviewed", "skill": "skill_review"}.get(surface, "review_change")
-                reference = reference_for({"record_id": str(attempt.review_record_id or ""), "task_id": attempt.task_id,
-                                           "surface": surface}, attempt if surface == "commit" else None)
-                lines.append(f"\n- the paid {surface} review (attempt #{attempt.attempt}, reference {json.dumps(reference)}): "
-                             f"re-issue {reissue}(review_reference=that reference) to collect what its reviewers recorded at $0")
+                lines.append(f"\n- the paid {surface} review, attempt #{attempt.attempt}, bought "
+                             f"{attempt.started_ts or attempt.ts or 'at a time not recorded'}")
         except Exception:
-            log.debug("held review waves of %s unreadable at %s", sorted(own), root, exc_info=True)
+            log.debug("held review waves of %s unreadable at %s", task_id, root, exc_info=True)
     return ("" if not lines else "\n[Review custody] Paid reviews of this task that this process does not hold are still "
-            "in review custody (a restart or new execution); nothing was committed or applied, and nothing continues by "
-            "itself. A seat without a recorded outcome stays unknown and is never sent again:" + "".join(lines))
+            "in review custody; nothing was committed or applied, and nothing continues by itself:" + "".join(lines)
+            + "\nA wave this task does not collect is delivered as a late-review mark in the room the work came from "
+            "after the task ends.")
 
 
 def _uncollected_reason(drive_root: Any, attempt: Any, owner: Any) -> str:

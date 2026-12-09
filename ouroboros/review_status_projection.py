@@ -509,14 +509,6 @@ def _review_status_actor_summary(attempt: Any) -> Dict[str, Any]:
     }
 
 
-def _buyer_gone(attempt: Any) -> bool:
-    """Whether the process that bought ``attempt``'s review is proven gone: no live worker of it will settle it."""
-    from ouroboros.review_operation import attempt_owner_controller, controller_state
-
-    owner = attempt_owner_controller(attempt)
-    return owner is not None and controller_state(owner) == "dead"
-
-
 def _attempt_kind(attempt: Any) -> str:
     """What kind of attempt this row is, in the words the status line uses."""
     return {"review_result": "result review", "review_skill": "skill review",
@@ -583,10 +575,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['no_counted_reviewers']}."),
             "review_late_result_pending": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
-                + ("The process that bought it ended, so it does not land by itself while this task runs: re-issue the commit with its "
-                   "review_reference to collect what its reviewers recorded at $0; a seat without a recorded outcome "
-                   "stays unknown." if _buyer_gone(ca) else
-                   "The pending result settles into the ledger when it lands; retry the commit afterwards.")),
+                "The pending result settles into the ledger when it lands; retry the commit afterwards."),
             "result_unanswered": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. A result review counts only a "
                 "PASS/FAIL answer; each seat's error is recorded in the attempt."),

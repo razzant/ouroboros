@@ -799,8 +799,8 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
         root, task_id=task_id or "review", call_id=f"{operation}_prompt")
     request = ReviewRequest(**prompt["request"])
     recorded = dict(prompt["slot"])
-    # A seat on a named remote engine (``route.engine``; "" is the owned one) is not restored here; the left-wave reader
-    if recorded.pop("engine", ""):  # keeps such a seat pending, never lost (``review_pause._remote_engine_seat``)
+    # A seat on a named remote engine (``route.engine``; "" is the owned one) is not restored here: its collector types
+    if recorded.pop("engine", ""):  # it lost with this cause, and the rest of its wave is read as usual
         raise ValueError("recorded review seat ran on a remote engine this collector does not restore")
     slot = ReviewSlot(**{**recorded, "route": ReviewRouteKind(recorded["route"])})
     slot = recorded_review_slot(request, slot, operation, manifest.get("review_operation_binding"))
@@ -829,8 +829,9 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
 
 def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row: dict,
                                   retry_key: str, usage_ctx: Any = None, root_task_id: str = "",
-                                  review_contract: str = "", attempt: Any = None) -> dict:
-    """Collect a frozen consumer row using its recorded assignment, never current slots. A seat its own ``attempt``
+                                  review_contract: str = "", attempt: Any = None, unattended: bool = False) -> dict:
+    """Collect a frozen consumer row using its recorded assignment, never current slots (``unattended``: the after-end
+    pass's final collection, which leaves Settings' last execution alone). A seat its own ``attempt``
     verifiably reserved and has not reached yet (``_unreached_reservation``) keeps the state its row records: no loss.
     A reserved seat that stamped no controller of its own is read under its ``attempt``'s owner
     (``attempt_owner_controller``): a reader in another process never takes an owner still working for dead.
@@ -866,7 +867,7 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
         if fact == COLLECTED:
             from ouroboros.review_seat_outcome import publish_seat_execution
 
-            publish_seat_execution(request, slot, actor, usage_ctx, last_execution=usage_ctx is not None)
+            publish_seat_execution(request, slot, actor, usage_ctx, last_execution=not unattended)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         slot = ReviewSlot(slot_id=str(row.get("slot_id") or row.get("slot") or ""),
                           model=str(row.get("model") or row.get("model_id") or ""))
@@ -1281,8 +1282,7 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
     The handshake is the engine's non-generative protocol negotiation (an HTTP
     POST); nothing else here sends, starts, cancels, acknowledges or retires.
     ``None`` means the run is still live, or its official answer, or the earlier
-    answer a verdict needs beside it, cannot be read now (a later pass reads it),
-    or a legacy successor recorded over its stop carries the seat on (never joined here).
+    answer a verdict needs beside it, cannot be read now (a later pass reads it).
     A saved final whose earlier answer was never looked for (a checkpoint kept
     before the look existed) or whose look failed for now has that one read taken
     here, against its own terminal, before it can count.
@@ -1318,9 +1318,6 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         detail = complete_terminal_facts(gateway, run_id, detail)
         summary = custody.summary_of(detail)
         state = str(summary.get("state") or "")
-        successor = custody.invocation_record(root, custody.idempotency_key("review_continue", invocation.get("invocation_id"), run_id))
-        if state != "succeeded" and successor and successor.get("state") != "failed_definite":
-            return None  # a legacy successor recorded over this stop carries the seat on: never the stop as its end
         observed = final_attempt_facts(detail, run_id)
         routes = (invocation.get("request") or {}).get("harnesses") or []
         requested_route = str(routes[0]) if len(routes) == 1 else ""

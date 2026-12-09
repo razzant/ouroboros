@@ -842,37 +842,27 @@ def _stopped_detail():
             "primaryOutput": {"text": "", "truncated": False}}
 
 
-@pytest.mark.parametrize("successor", ["none", "recorded", "refused"])
-def test_a_stop_with_a_legacy_successor_recorded_over_it_keeps_the_seat_pending(tmp_path, forbid_effects, monkeypatch,
-                                                                                  successor):
-    """A successor an older host recorded over the stopped run carries the seat on: the stop is not its end, and the
-    attach-only read keeps the seat pending; nothing joins or starts a run. With no successor, or one the engine
-    refused, the stop is the seat's outcome. The read's handshake is bounded like the run read."""
+def test_an_attach_only_read_of_a_stop_is_bounded_and_the_stop_is_the_seats_outcome(tmp_path, forbid_effects,
+                                                                                      monkeypatch):
+    """The attach-only read's handshake is bounded like the run read; a stopped run's stop is its seat's outcome, with
+    the engine's own words, and nothing joins or starts a run."""
     bounds = []
     calls = _observe(monkeypatch, _stopped_detail(), bounds)
     _started(tmp_path, run_id="run-stopped")
-    if successor != "none":
-        token = custody.idempotency_key("review_continue", "inv-op-session", "run-stopped")
-        custody.emit(tmp_path, custody.START_REQUESTED, {
-            "invocation_id": token, "task_id": TASK, "operation_id": "op-session", "slot_id": "s", "surface": SURFACE,
-            "root_task_id": TASK, "request": {"continueFrom": "run-stopped"}})
-        if successor == "refused":
-            custody.emit(tmp_path, custody.START_FAILED, {"invocation_id": token, "task_id": TASK, "definite": True,
-                                                          "error": "route refused"})
     run = _session_run()
     run["actors"][0]["pending_invocation_id"] = "inv-op-session"  # the stopped run's own start
     actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
     assert bounds and set(bounds) == {review_operation._OBSERVE_TIMEOUT_SEC}
-    if successor == "recorded":
-        assert fact == "deferred" and actor["operation_state"] in {"pending_dispatch", "in_flight"}
-    else:
-        assert fact == "collected" and actor["status"] == "error" and actor["reported_cause"]
+    assert fact == "collected" and actor["status"] == "error" and actor["reported_cause"]
     assert not [call for call in calls if call[0] not in {"handshake", "get_run", "artifact", "close"}]
 
 
-def test_an_unattended_collection_leaves_settings_last_execution_alone(tmp_path, monkeypatch):
-    """A seat collected with no live context (the after-end pass) never overwrites the catalog seat's last execution
-    in Settings; the same collection for a live author still records it."""
+def test_only_the_final_after_end_collection_leaves_settings_last_execution_alone(tmp_path, monkeypatch):
+    """The after-end pass's final collection (``_left_seats(final=True)``) collects unattended and never overwrites the
+    catalog seat's last execution in Settings; the living author's left-wave settle and a Continue successor's attach
+    (``_left_seats`` with no live context either) record it, as does a collection with a live context."""
+    from ouroboros import review_pause
+
     run = _session_run()
     request = ReviewRequest(**copy.deepcopy(run["request"]))
     roster = copy.deepcopy(run["slot_roster"][0])
@@ -885,11 +875,15 @@ def test_an_unattended_collection_leaves_settings_last_execution_alone(tmp_path,
     monkeypatch.setattr("ouroboros.reviewer_slot_config.record_reviewer_slot_executions",
                         lambda *a, **k: written.append(a) or {})
     monkeypatch.setattr("ouroboros.subagent_metric_events.review_execution", lambda *_a, **_k: None)
-    identity = dict(task_id=TASK, surface=SURFACE, row=run["actors"][0], retry_key="wave-session")
-    review_operation.collect_recorded_review_actor(tmp_path, **identity)
+    record, _published = _left_wave(tmp_path, monkeypatch, [{**run["actors"][0], "operation_state": "in_flight",
+                                                             "late_result_pending": True}])
+    review_pause._left_seats(record, final=True)
     assert written == []
-    review_operation.collect_recorded_review_actor(tmp_path, **identity, usage_ctx=_ctx(tmp_path))
+    review_pause._left_seats(record)
     assert len(written) == 1
+    review_operation.collect_recorded_review_actor(tmp_path, task_id=TASK, surface=SURFACE, row=run["actors"][0],
+                                                   retry_key="wave-session", usage_ctx=_ctx(tmp_path))
+    assert len(written) == 2
 
 
 def _left_wave(tmp_path, monkeypatch, rows):
@@ -948,22 +942,24 @@ def test_a_read_that_may_succeed_later_keeps_the_final_duty_owed(tmp_path, monke
         assert status == "saved" and "could not be read" in published[0]["lines"][0]
 
 
-@pytest.mark.parametrize("engine", ["vps", ""])
-def test_a_seat_saved_on_a_remote_engine_stays_pending_and_its_wave_waits(tmp_path, monkeypatch, engine):
-    """The recorded-assignment reader does not restore a seat on a named remote engine; the late path never declares
-    that seat lost: it is not collected, stays pending, and its wave waits. A seat on the owned engine is collected."""
+def test_a_seat_saved_on_a_remote_engine_is_final_with_its_cause_and_its_wave_is_delivered(tmp_path, monkeypatch):
+    """The recorded-assignment reader does not restore a seat on a named remote engine: the late path's collector types
+    that seat lost with that cause, the wave's other seats are read, and the mark names the seat and why."""
     from ouroboros import review_pause
 
-    record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1")])
-    monkeypatch.setattr("ouroboros.observability.read_call_payload", lambda *_a, **_k: ({}, {"slot": {"engine": engine}}, {}))
-    read = []
-    monkeypatch.setattr("ouroboros.review_operation.collect_recorded_review_actor", lambda _root, **identity: read.append(
-        1) or {"status": "ok", "raw_text": "[]", "operation_state": "settled"})
-    status = review_pause.ended_left_review(record)
-    if engine:
-        assert status == "waiting" and read == [] and published == []
-    else:
-        assert status == "saved" and read == [1] and len(published) == 1
+    record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1"), _pending("s2")])
+    run = _session_run()
+    monkeypatch.setattr("ouroboros.observability.read_call_payload", lambda *_a, **_k: (
+        {}, {"request": copy.deepcopy(run["request"]), "slot": {**run["slot_roster"][0], "engine": "vps"}}, {}))
+    real = review_operation.collect_recorded_review_actor
+    monkeypatch.setattr("ouroboros.review_operation.collect_recorded_review_actor", lambda root, **identity: (
+        real(root, **identity) if identity["row"]["slot_id"] == "s1"
+        else {"status": "ok", "raw_text": "[]", "operation_state": "settled"}))
+    assert review_pause.ended_left_review(record) == "saved" and len(published) == 1
+    lines = published[0]["lines"]
+    remote = next(line for line in lines if "(seat s1)" in line)
+    assert "remote engine" in remote, lines
+    assert any("(seat s2)" in line and "outcome unknown" not in line for line in lines), lines
 
 
 def test_a_final_record_keeps_the_engines_reason_and_a_lost_seats_own_cause(tmp_path):

@@ -948,8 +948,9 @@ def _formed_no_record(record: Dict[str, Any], attempt: Any) -> bool:
 def _left_seats(record: Dict[str, Any], *, final: bool = False, stop: Any = None) -> Tuple[Any, List[Dict[str, Any]], str]:
     """``(attempt row, seats, gap)`` of one left wave: every seat of its recorded roster with its own
     recorded outcome, a still-owed seat collected at $0; ``gap`` names an unreadable record. The final collection
-    (``final``, ``ended_left_review``) asks ``stop`` before each seat it collects and lets a read that may succeed later
-    (an ``OSError`` other than a missing file) raise: its duty stays owed rather than closing on that gap."""
+    (``final``, ``ended_left_review``) asks ``stop`` before each seat it collects, collects unattended (Settings' last
+    execution stays), and lets a read that may succeed later (an ``OSError`` other than a missing file) raise: its duty
+    stays owed rather than closing on that gap."""
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_operation import collect_recorded_review_actor
 
@@ -965,25 +966,12 @@ def _left_seats(record: Dict[str, Any], *, final: bool = False, stop: Any = None
             seats.append(_left_seat(kind, slot_id, row, collect_recorded_review_actor(
                 drive, task_id=task_id, surface=kind, row=row, retry_key=retry_key,
                 root_task_id=str(attempt.root_task_id or ""), review_contract=str(attempt.review_contract_fingerprint or ""),
-                attempt=attempt) if _row_is_pending(row) and not _remote_engine_seat(drive, task_id, row) else row))
+                attempt=attempt, unattended=final) if _row_is_pending(row) else row))
     except Exception as exc:  # an unreadable record: every seat stays unknown, said in the mark itself
         if final and (isinstance(exc, _StopAsked) or isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)):
             raise
         gap = f"{type(exc).__name__}: {exc}"
     return attempt, seats, gap
-
-
-def _remote_engine_seat(drive: Any, task_id: str, row: Dict[str, Any]) -> bool:
-    """A seat whose saved assignment names a remote engine (``route.engine``), which the recorded-assignment reader does
-    not restore (``review_operation.recorded_review_assignment``): its row stays as recorded, pending, and its wave waits;
-    it is never declared lost here. Unreadable is not remote: the collector's own reading of it stands."""
-    from ouroboros.observability import read_call_payload
-
-    try:
-        _manifest, prompt, _refs = read_call_payload(drive, task_id=task_id or "review", call_id=f"{row.get('operation_id')}_prompt")
-        return bool(((prompt or {}).get("slot") or {}).get("engine"))
-    except Exception:
-        return False
 
 
 def _left_seat(kind: str, slot_id: str, row: Dict[str, Any], actor: Dict[str, Any]) -> Dict[str, Any]:
@@ -1186,8 +1174,9 @@ def _seat_words(seat: Dict[str, Any]) -> str:
 
     state, status = str(seat.get("operation_state") or ""), str(seat.get("status") or "")
     # Composed once no live drain of its author can collect it: a seat with no terminal record yet is unknown.
-    if state in {"pending_dispatch", "in_flight", "custody_lost"} or seat.get("late_result_pending"):
-        return "outcome unknown (no retained outcome; never sent again)"
+    if state in {"pending_dispatch", "in_flight", "custody_lost"} or seat.get("late_result_pending"):  # a lost one says why
+        why = " ".join(str(seat.get("reported_cause") or seat.get("error") or "").split()) if state == "custody_lost" else ""
+        return f"outcome unknown ({why or 'no retained outcome'}; never sent again)"
     if state == "not_dispatched" or status == "not_dispatched":
         return "not sent"
     raw = str(seat.get("raw_text") or "")
