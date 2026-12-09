@@ -1107,8 +1107,12 @@ def _capture_context_core(
     from ouroboros.contracts.task_constraint import normalize_task_constraint
 
     bound = normalize_task_constraint(task.get("task_constraint") or getattr(ctx, "task_constraint", None))
+    avail_fn = getattr(tool_registry, "available_tools", None)
+    can_search_skills = bool(callable(avail_fn) and "skill_search" in set(avail_fn()))
     installed_skills = "" if declared else _build_installed_skills_section(
-        context_env, skills=skills, first_view=ctx, selected_skill=bound.skill_name if bound and bound.has_selected_skill else "")
+        context_env, skills=skills, first_view=ctx,
+        selected_skill=bound.skill_name if bound and bound.has_selected_skill else "",
+        include_available_sources=can_search_skills)
     if installed_skills:
         dynamic_parts.append(installed_skills)
     dynamic_parts.extend([
@@ -1116,12 +1120,6 @@ def _capture_context_core(
                                                 lambda text: snapshot_labelled(text, captured_at))]),
         build_runtime_section(env, task, ctx=ctx, captured_at=captured_at, supplementary_messages_out=supplementary_messages,
                               canonical_readers=shown_readers, owner_rows=owner_rows),
-        (
-            "## Task Contract Discipline\n\n"
-            "For non-trivial work, state your success criteria early in your plan or reasoning, "
-            "then keep tool use, artifact production, and the final claim aligned with the "
-            "visible task_contract."
-        ),
     ])
 
     if str(task.get("type") or "") == "evolution":

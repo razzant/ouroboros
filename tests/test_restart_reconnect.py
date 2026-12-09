@@ -294,7 +294,7 @@ def test_auto_resume_skips_owner_restart_no_resume_flag(tmp_path, monkeypatch):
 
     assert snapshot.is_file(), "the Restart holds were not published"
     assert not flag.exists()
-    assert not compat_flag.exists()
+    assert compat_flag.read_bytes() == b""  # the old byte's file, emptied in place
 
 
 def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture

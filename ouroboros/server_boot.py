@@ -46,12 +46,44 @@ def prepare_process_scope(root: pathlib.Path) -> None:
         log.warning("Local remote-engine cleanup after Panic is not confirmed", exc_info=True)
 
 
+def warm_skill_source_caches(root: pathlib.Path) -> Optional[threading.Thread]:
+    """Refresh absent or stale hub/git source snapshots off the boot path so Turn-0 catalogs stay warm."""
+    if os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1":
+        return None
+    from ouroboros.installation_stop import installation_panic
+
+    try:
+        if installation_panic(root, strict=True):
+            return None
+    except Exception:
+        return None
+
+    def _warm() -> None:
+        try:
+            from ouroboros.skill_source_catalog import _stale, read_snapshot, refresh_source
+            from ouroboros.skill_source_git import read_meta, refresh_in_background
+            from ouroboros.skill_sources import load_sources
+
+            for row in load_sources():
+                if row.get("kind") not in {"hub", "git"}:
+                    continue
+                if read_snapshot(root, row) is None or _stale(read_meta(root, row)):
+                    refresh_in_background(root, row, refresh_source)
+        except Exception:
+            log.debug("Background skill source cache warm failed", exc_info=True)
+
+    thread = threading.Thread(target=_warm, daemon=True, name="skill-sources-warm")
+    thread.start()
+    return thread
+
+
 def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> None:
     """The skills part of startup: the built-in source's work on this data root, then the starter
     installer for a new install that skips onboarding (``skill_starter.skills_startup``)."""
     from ouroboros.skill_starter import skills_startup
 
     skills_startup(root, settings, provider_ready=provider_ready)
+    warm_skill_source_caches(root)
 
 
 def reconcile_projects(root: pathlib.Path) -> None:

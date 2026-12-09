@@ -187,6 +187,113 @@ def test_source_launcher_cold_start_switches_inside_the_launcher_process(scene):
     _adopted_tree_checks(scene)
 
 
+@pytest.mark.parametrize("handed_off", [True, False])
+def test_a_switch_hands_the_launcher_it_starts_the_panic_mark_of_the_handoff(tmp_path, monkeypatch, handed_off):
+    """#5015 r4 F5, r5 A-R5-6: launcher.py's REAL prologue over the real hook. A source handoff's successor that meets
+    an armed switch in its first package import is replaced before ``main()``: the launcher started in its place is
+    handed the predecessor's Panic mark beside the marker it counts by, as this one was, so its starts stay automatic
+    and a newer Panic stops them. Both are the successor's alone: a child the switch itself starts (its dependency
+    install) sees neither. A mark without its marker is not handed on, and the new launcher's children see neither."""
+    from ouroboros.launcher_bootstrap import LAUNCHER_HANDOFF_ENV, PANIC_CARRIED_ENV, handed_panic_input
+    from tests import body_candidate_support
+
+    prologue, boundary, _rest = (pathlib.Path(__file__).resolve().parents[1] / "launcher.py").read_text(
+        encoding="utf-8").partition("\nfrom ouroboros.config import (")
+    assert boundary, "the prologue ends at launcher.py's first module-level package import"
+    monkeypatch.setattr(body_candidate_support, "LAUNCHER_PY", prologue + f"""
+from ouroboros import mod_a
+
+with open(os.environ["TOY_REPORT"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"gen": mod_a.GEN, "mark": _handed_mark, "handed_off": _reset_legacy_input, "left": [
+        name for name in ({LAUNCHER_HANDOFF_ENV!r}, {PANIC_CARRIED_ENV!r}) if name in os.environ],
+        "argv": sys.argv[1:]}}) + "\\n")
+""")
+    scene, mark = Scene(tmp_path, monkeypatch), {"dev": 1, "inode": 2, "mtime_ns": 3, "ctime_ns": 4, "size": 6}
+    scene.commit()
+    handoff, seen = scene.authorize(), tmp_path / "switch-child-saw.json"
+    handoff["deps_command"] = [sys.executable, "-c", "import json, os, sys; open(sys.argv[1], 'w').write(json.dumps("
+                               "[name for name in sys.argv[2:] if name in os.environ]))",
+                               str(seen), LAUNCHER_HANDOFF_ENV, PANIC_CARRIED_ENV]
+    body_switch.write_handoff(str(body_adoption.helper_dir(scene.data)), handoff)
+    scene.arm()
+
+    booted = scene.boot("--no-ui", entry="launcher.py", **{PANIC_CARRIED_ENV: json.dumps(mark)},
+                        **({LAUNCHER_HANDOFF_ENV: "1"} if handed_off else {}))
+
+    assert booted.returncode == 0, booted.stderr
+    assert json.loads(seen.read_text(encoding="utf-8")) == [], "the switch's own child sees neither name"
+    assert [(row["gen"], row["left"]) for row in scene.reports()] == [("GEN_CAND", [])], "one launcher, past the switch"
+    told = scene.reports()[0]
+    assert handed_panic_input(told["mark"], told["handed_off"]) == (mark if handed_off else None)
+    assert told["argv"] == ["--no-ui"], "this helper hands the launcher's own command line on: owner intent"
+    _adopted_tree_checks(scene)
+
+
+_OLDER_HANDOVER = '''def _handover():
+    """An authorizing body older than the handed mark (3efc708e): the command line and the environment only."""
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            stream.flush()
+    if os.environ.get("OUROBOROS_MANAGED_BY_LAUNCHER") == "1":
+        os._exit(RESTART_EXIT_CODE)
+    argv = [sys.executable, *sys.orig_argv[1:]]
+    if sys.platform == "win32":
+        os._exit(_wait_as_parent(argv, dict(os.environ)))
+    os.execv(sys.executable, argv)
+
+'''
+
+
+def test_an_older_switch_helper_starts_the_handed_launcher_automatic(tmp_path, monkeypatch):
+    """#5015 r5b X2: launcher.py's REAL prologue over the real hook, with the switch helper an OLDER authorizing body
+    captured: it restarts the launcher from ``sys.orig_argv`` and the environment, which hold neither the mark nor
+    its marker. The launcher it starts does not depend on that mark: it starts automatic, so it looks at Panic's
+    durable input before any start and stays stopped over a standing one (fail closed)."""
+    import logging
+
+    from ouroboros.launcher_bootstrap import (
+        LAUNCHER_HANDOFF_ENV,
+        PANIC_CARRIED_ENV,
+        automatic_launch_allowed,
+        handed_panic_input,
+        parse_launch_options,
+    )
+    from tests import body_candidate_support
+
+    prologue, boundary, _rest = (pathlib.Path(__file__).resolve().parents[1] / "launcher.py").read_text(
+        encoding="utf-8").partition("\nfrom ouroboros.config import (")
+    assert boundary, "the prologue ends at launcher.py's first module-level package import"
+    monkeypatch.setattr(body_candidate_support, "LAUNCHER_PY", prologue + """
+from ouroboros import mod_a
+
+with open(os.environ["TOY_REPORT"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"gen": mod_a.GEN, "mark": _handed_mark, "handed_off": _reset_legacy_input,
+                         "argv": sys.argv[1:]}) + "\\n")
+""")
+    scene = Scene(tmp_path, monkeypatch)
+    scene.commit()
+    handoff, helper = scene.authorize(), body_adoption.helper_dir(scene.data)
+    captured = (helper / "switch.py").read_text(encoding="utf-8")
+    start = captured.index("def _handover():")
+    (helper / "switch.py").write_text(captured[:start] + _OLDER_HANDOVER + captured[captured.index("\ndef ", start):],
+                                      encoding="utf-8")
+    body_switch.write_handoff(str(helper), handoff)
+    scene.arm()
+
+    booted = scene.boot("--no-ui", entry="launcher.py", **{PANIC_CARRIED_ENV: json.dumps({}), LAUNCHER_HANDOFF_ENV: "1"})
+
+    assert booted.returncode == 0, booted.stderr
+    [told] = scene.reports()
+    assert told["gen"] == "GEN_CAND", "one launcher, past the switch"
+    assert handed_panic_input(told["mark"], told["handed_off"]) is None, "the older helper handed no mark on"
+    intent = parse_launch_options(told["argv"]).launch_intent
+    standing = tmp_path / "standing"
+    (standing / "state").mkdir(parents=True)
+    (standing / "state" / "panic_stop.flag").write_text("panic", encoding="utf-8")
+    assert intent == "automatic", told["argv"]
+    assert automatic_launch_allowed(intent, standing, logging.getLogger("x2")) is False
+
+
 def test_launcher_managed_server_hands_over_with_exit_42_and_leaves_dependencies_to_the_launcher(scene, tmp_path):
     scene.commit()
     handoff = scene.authorize()

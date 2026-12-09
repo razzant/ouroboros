@@ -1214,8 +1214,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
 
 
 def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: str = "",
-                  owner_words: str = "", scope: str = "work", project_id: str = "", model_as_typed: bool = False,
-                  route_options: object = None, route_scope: str = "work", route: str = "", why: str = "") -> str:
+                  owner_words: str = "", scope: str = "work", project_id: object = "", model_as_typed: bool = False,
+                  route_options: object = None, route_scope: str = "work", route: str = "", why: str = "", match_model: str = "") -> str:
     """LLM-driven model/effort switch (Constitution P5: LLM-first).
 
     Stored in ToolContext, applied on the next LLM call in the loop. ``primary``
@@ -1247,13 +1247,13 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
 
     if ro_arg_err := switch_model_route_options_args_error(route_options, route_scope, route):
         return refuse(ctx, ro_arg_err)
-    if scope not in {"work", "room", "new", "main"} or (project_id and scope != "room"):
-        return refuse(ctx, "scope must be work, room, new or main; project_id belongs to room only.")
+    if scope not in {"work", "room", "new", "main"} or ((project_id or match_model) and scope != "room"):
+        return refuse(ctx, "scope must be work, room, new or main; project_id and match_model belong to room only.")
     if (owner_words or scope != "work") and primary:
         return refuse(ctx, "primary return/wait acts on this work; omit owner_words, scope and project_id.")
     ro_kw = dict(route_options=route_options, route_scope=route_scope, route=route, why=why)
     if owner_words or scope != "work":
-        return run_cited_switch_with_route_options(ctx, cited_switch=cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw)
+        return run_cited_switch_with_route_options(ctx, cited_switch=cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw, match_model=match_model)
     requested_primary = str(primary or "").strip().lower()
     route_rec = getattr(ctx, "primary_route", None)
     if requested_primary and (requested_primary not in ("return", "wait") or model):

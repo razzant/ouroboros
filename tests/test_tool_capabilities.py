@@ -900,3 +900,17 @@ def test_every_catalog_that_names_extract_pdf_text_names_read_archive():
     assert not missing, missing
     assert "read_archive" in caps.CORE_TOOL_NAMES and "extract_pdf_text" not in caps.CORE_TOOL_NAMES
     assert "read_archive" not in caps.NANO_STANDING_SEED
+
+
+def test_skill_discovery_tools_reach_subagents_without_entering_inert_or_standing_seeds():
+    """Subagents can inspect installed skills and connected sources (list_skills, skill_search), while
+    skill_search stays out of INERT_READ_TOOLS (it refreshes caches) and out of standing schema seeds."""
+    import ouroboros.tool_capabilities as caps
+
+    for name in ("list_skills", "skill_search"):
+        assert name in caps.LOCAL_READONLY_SUBAGENT_TOOL_NAMES
+        assert name in caps.ACTING_SUBAGENT_TOOL_NAMES
+    assert "skill_search" not in caps.INERT_READ_TOOLS
+    assert "skill_search" not in caps.STANDARD_STANDING_SEED
+    assert "skill_search" not in caps.NANO_STANDING_SEED
+    assert "skill_install" not in caps.LOCAL_READONLY_SUBAGENT_TOOL_NAMES

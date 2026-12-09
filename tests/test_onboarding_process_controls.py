@@ -79,6 +79,7 @@ def startup_controls(native_guard, tmp_path, monkeypatch):  # noqa: F811 - impor
         monkeypatch.setattr(git_ops, name, getattr(git_ops, name))
     app = Starlette(routes=[Route('/api/command', api_command, methods=['POST']), WebSocketRoute('/ws', ws_endpoint)])
     app.state.startup_owner_command = server._startup_owner_command
+    app.state.drive_root = data  # as server.py pins it: a door and its stop keep one data folder (#5015)
     try:
         with TestClient(app) as client:
             yield SimpleNamespace(server=server, client=client, app=app, data=data, repo=repo,
@@ -256,7 +257,7 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
             if thread.name.startswith('panic-'):
                 thread.join(timeout=5)
                 assert not thread.is_alive()
-    assert response.status_code == 200 and response.json() == {'status': 'ok'}
+    assert response.status_code == 200 and response.json() == {'status': 'ok', 'persisted': True}  # saved (#5015)
     assert exits == [99]
     assert (obj.data / 'state/panic_stop.flag').read_text(encoding="utf-8") == 'panic'
     assert stops[0] == ('daemon_request', True)
@@ -327,7 +328,8 @@ def test_onboarding_finishing_before_background_dispatch_reuses_live_consumer(st
     obj.app.state.startup_owner_command = admit
     try:
         response = obj.client.post('/api/command', json={'cmd': command})
-        assert response.status_code == 200 and response.json() == {'status': 'ok'}
+        saved = {'persisted': True} if command == '/panic' else {}  # Panic's stop saved for the next start (#5015)
+        assert response.status_code == 200 and response.json() == {'status': 'ok', **saved}
         updates = bridge.get_updates(0, timeout=0)
         if command == '/panic':
             # The authenticated emergency door must not wait for the later
@@ -344,7 +346,8 @@ def test_onboarding_finishing_before_background_dispatch_reuses_live_consumer(st
         if thread.ident is not None:
             thread.join(timeout=2)
         assert not thread.is_alive()
-    assert not (obj.data / 'state/panic_stop.flag').exists()
+    # The Panic door saves its stop itself before it replies; a Restart saves none (#5015).
+    assert (obj.data / 'state/panic_stop.flag').exists() is (command == '/panic')
 
 
 def test_onboarding_restart_refusal_keeps_core_and_source(startup_controls, monkeypatch, caplog):
@@ -400,5 +403,10 @@ def test_panic_ignores_an_ordinary_command_boot_precondition(startup_controls, m
 
     calls = []
     monkeypatch.setattr(server_control, 'request_panic', lambda *a, **kw: calls.append('panic') or True)
+
+    async def saved(**_kw):  # the stubbed request saves nothing; its answer is tested elsewhere (#5015)
+        return True
+
+    monkeypatch.setattr(server_control, 'panic_input_confirmed', saved)
     response = startup_controls.client.post('/api/command', json={'cmd': '/panic', 'if_boot': []})
     assert response.status_code == 200 and calls == ['panic']

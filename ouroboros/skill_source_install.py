@@ -889,7 +889,7 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
                  reason: str = "", task_id: str = "", turn_on_when_ready: bool = True,
                  rows: Optional[List[Dict[str, Any]]] = None, repo_dir: Optional[pathlib.Path] = None,
                  progress: Optional[Callable[[str], None]] = None,
-                 check: str = "review", check_notes: str = "",
+                 check: str = "review", check_notes: str = "", cyber: Optional[bool] = None,
                  expected_source_key: str = "", expected_digest: str = "",
                  version: str = "", starter_reset_id: str = "", starter_adopt: bool = False) -> Dict[str, Any]:
     """Install one catalog item (inside the lane). A ``review`` result carries ``needs_review``
@@ -924,7 +924,7 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
 
     if managed := install_refusal(drive_root, plan["name"]):  # before settling, landing or replacing anything
         raise SkillInstallError("managed_by_deployment", managed, 403)
-    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id)
+    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, cyber=cyber)
     lands_here = row["kind"] != "registry" and not starter_reset_id and all(
         plan.get(key) is None for key in ("registry_landing", "own_landing", "journal_landing"))
     if not plan.get("retained") and (plan.get("occupant") or lands_here and plan["name"]
@@ -1067,7 +1067,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                      actor: str = "owner", reason: str = "", task_id: str = "",
                      rows: Optional[List[Dict[str, Any]]] = None, repo_dir: Optional[pathlib.Path] = None,
                      progress: Optional[Callable[[str], None]] = None,
-                     check: str = "review", check_notes: str = "", skip_review: bool = False) -> Dict[str, Any]:
+                     check: str = "review", check_notes: str = "", skip_review: bool = False, cyber: Optional[bool] = None) -> Dict[str, Any]:
     """Apply one update choice (inside the lane): ``replace``, ``keep`` or ``merge``."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.skill_loader import find_skill
@@ -1092,7 +1092,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                                 local_digest=current)
     if (record.get("source") or {}).get("kind") == "registry":
         return _update_registry(drive_root, name, mode=mode, digest=digest, repo_dir=repo_dir, progress=progress,
-                                acceptance_options={"check": check, "check_notes": check_notes,
+                                acceptance_options={"check": check, "check_notes": check_notes, "cyber": cyber,
                                                     "skip_review": skip_review, "task_id": task_id})
     plan = _candidate_plan(drive_root, name, record, rows, repo_dir)
     item = plan["item"]
@@ -1106,7 +1106,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                                                                        "digest": item["digest"]}}
     if mode == "merge":
         return _start_merge(drive_root, name, record, plan, loaded, repo_dir, actor=actor)
-    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, skip_review=skip_review)
+    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, skip_review=skip_review, cyber=cyber)
     settle_before_replacement(drive_root, name)
     record = read_install_record(pathlib.Path(drive_root), name) or record
     plan["update"] = True
