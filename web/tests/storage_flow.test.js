@@ -725,38 +725,6 @@ test('Storage flow keeps an outdated read said when the refreshed answer holds n
     assert.equal(mount.querySelector('[data-storage-door]').hidden, false);
 });
 
-test('Storage flow reads an open page again while a place\'s line says running, and rests at that pass\'s end', async (t) => {
-    const { mount, routes, calls, timers, show, start } = openStorage(t);
-    const at = '2026-11-29T09:00:03Z';
-    const compression = { id: 'record_compression', state: 'done', at, compressed: 3, saved_bytes: null };
-    const body = (packing) => response(storageBody({ free: idleFree, removers: { archives: [{ id: 'evidence_packing', at, ...packing }, compression] },
-        count: { started_at: at, finished_at: at, bytes: 1, files: 1, unreadable: 0, places: [{ id: 'archives', group: 'work', bytes: 1, files: 1, parts: [] }] } }));
-    const line = () => mount.querySelector('[data-storage-places]').textContent;
-    const reads = () => calls.filter((url) => url.startsWith(storageUrl)).length;
-    // Every read of this page names the count it holds.
-    const answer = (packing) => { for (const url of [storageUrl, `${storageUrl}?count=${encodeURIComponent(at)}`]) routes.set(url, body(packing)); };
-    answer({ state: 'running', observed_at: at, waiting: 2, last_error: { class: 'OSError', at } });
-    start();
-    await settle();
-    assert.match(line(), /Evidence packing: running, seen /);
-    assert.doesNotMatch(line(), /OSError/);
-    assert.deepEqual([timers.polls(), timers.watches()], [0, 1], 'another process\'s pass is watched, not polled as this page\'s own work');
-    answer({ state: 'pending', waiting: 2 });
-    await timers.fire(5000);
-    await settle();
-    assert.match(line(), /Evidence packing: waiting to continue, 2 left · Compression: 3 files compressed/);
-    assert.deepEqual([timers.polls(), timers.watches()], [0, 0], 'nothing runs: the page rests');
-    const rested = reads();
-    answer({ state: 'running', observed_at: at });
-    show('storage');
-    await settle();
-    assert.equal(reads(), rested + 1, 'the shown tab reads its facts once');
-    assert.equal(timers.watches(), 1);
-    show('logs');
-    assert.equal(timers.watches(), 0, 'a tab off screen watches nothing');
-    assert.ok(calls.every((url) => !/measure|free\b/.test(url)), 'reading again measures and frees nothing');
-});
-
 test('Storage flow clears its poll while a POST is out, so the POST\'s own answer is the next truth', async (t) => {
     const { mount, routes, calls, timers, start } = openStorage(t);
     routes.set(storageUrl, response({ ...readyBody(2), counting }));

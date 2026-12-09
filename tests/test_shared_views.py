@@ -11,11 +11,11 @@ import stat
 
 import pytest
 
-from ouroboros import evidence_packer as packer
 from ouroboros import evidence_packs as packs
 from ouroboros import observability as obs
 from ouroboros.observability import _json_bytes
 from ouroboros.shared_values import SharedValueMissing, token_digests
+from tests import _legacy_packs as legacy
 
 TOOLS = [{"type": "function", "function": {"name": f"tool_{i}", "description": "Ω " * 40 + str(i),
                                              "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
@@ -223,9 +223,8 @@ def test_the_packer_keeps_the_whole_and_every_part_and_retires_the_placement(roo
     _task_row(root, "settled")
     wholes = {manifest1["full_payload_ref"]["sha256"], manifest2["full_payload_ref"]["sha256"]}
     parts = {p["sha256"] for m in (manifest1, manifest2) for p in m.get("shared_parts", [])}
-    report = packer.run_pass(root)
-    assert report["packed"] == 1
-    sidecar = packs.published_generations(root, "settled")[0]
+    assert legacy.pack_settled(root)["packed"] == 1
+    [(_pack, sidecar)] = packs.list_sidecars(root, names=set(packs._task_sidecar_names(root, "settled")))
     members = {m["sha256"] for m in sidecar["members"]}
     assert wholes <= members and parts <= members and len(members) == len(wholes | parts)
     assert not any(packs.shared_placement_path(root, sha).exists() for sha in wholes), "placements retired"
@@ -243,7 +242,6 @@ def test_the_packer_keeps_the_whole_and_every_part_and_retires_the_placement(roo
     for sha in wholes:
         loose = root / "observability" / "blobs" / f"{sha}.json.gz"
         assert hashlib.sha256(packs.read_loose_gzip(loose)).hexdigest() == sha
-    assert packer.run_pass(root)["packed"] == 0
 
 
 def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(root):
@@ -256,8 +254,7 @@ def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(ro
     shared_parts = {p["sha256"] for p in manifest_settled["shared_parts"]}
     live_parts = {p["sha256"] for p in manifest_live["shared_parts"]}
     assert shared_parts < live_parts, "each task lists every part it uses once: reachability is per task"
-    report = packer.run_pass(root)
-    assert report["packed"] == 1 and report["kept"] == len(shared_parts), "parts the live task lists stay loose"
+    assert legacy.pack_settled(root)["packed"] == 1
     settled_ref = manifest_settled["full_payload_ref"]
     assert not packs.shared_placement_path(root, settled_ref["sha256"]).exists(), "the settled view's placement retired"
     assert all((root / "observability" / "blobs" / f"{sha}.json.gz").is_file() for sha in shared_parts)
@@ -270,37 +267,11 @@ def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(ro
         (root / "observability" / "blobs" / f"{sha}.json.gz").unlink()
     assert packs.blob_bytes(root, manifest_live["full_payload_ref"]) == live_whole, "parts come from the other task's pack"
     _task_row(root, "live")
-    members = packs.loose_members(root, "live", missing=(missing := []))
-    assert not missing and {m["sha256"] for m in members} == live_parts | {manifest_live["full_payload_ref"]["sha256"]}
-    assert packer.run_pass(root)["packed"] == 1
+    members = legacy.task_members(root, "live")  # every member's bytes at hand, loose or packed
+    assert {m["sha256"] for m in members} == live_parts | {manifest_live["full_payload_ref"]["sha256"]}
+    assert legacy.pack_settled(root)["packed"] == 1
     assert not packs.shared_placement_path(root, manifest_live["full_payload_ref"]["sha256"]).exists()
     assert packs.blob_bytes(root, manifest_live["full_payload_ref"]) == live_whole
-
-
-def test_a_missing_part_is_reported_missing_and_a_damaged_one_refuses_the_pack(root):
-    _refs, manifest, _ = _persist(root, "llm_1_request", _view(_transcript(2)), task_id="gap")
-    _task_row(root, "gap")
-    part = manifest["shared_parts"][-1]
-    part_path = root / "observability" / "blobs" / f"{part['sha256']}.json.gz"
-    kept = part_path.read_bytes()
-    with gzip.open(part_path, "wb") as handle:
-        handle.write(b"damaged")
-    packs.ensure_index(root)  # as a pass does first: only an index can say no pack holds a sound copy of the part
-    with pytest.raises(packs.EvidenceCorrupt):
-        packs.write_pack(root, "gap", 1, packs.loose_members(root, "gap"))
-    part_path.unlink()
-    (packs.packs_dir(root) / packs.INDEX_NAME).unlink()
-    # A pass builds the index first (``pack_sweep``); only through it can this direct call prove the part absent.
-    with pytest.raises(packs.EvidenceUnavailable):
-        packs.loose_members(root, "gap", missing=[])
-    packs.ensure_index(root)
-    members = packs.loose_members(root, "gap", missing=(missing := []))
-    assert missing == [("json", part["sha256"], part["size"])]
-    assert any(m["source"].name.endswith(packs.SHARED_PLACEMENT_SUFFIX) for m in members)
-    with pytest.raises(FileNotFoundError):
-        packs.write_pack(root, "gap", 1, members)  # the whole cannot be spliced without the part
-    part_path.write_bytes(kept)
-    assert packer.run_pass(root)["packed"] == 1
 
 
 def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path):
@@ -318,8 +289,8 @@ def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path):
     ref = manifest["full_payload_ref"]
     assert ref["path"].endswith(f"{ref['sha256']}.json.gz") and not pathlib.Path(ref["path"]).exists()
     assert packs.shared_placement_path(parent, ref["sha256"]).is_file(), "the parent holds the placement, not a materialized whole"
-    members = packs.loose_members(parent, task, missing=(missing := []))
-    assert not missing and {p["sha256"] for p in manifest["shared_parts"]} < {m["sha256"] for m in members}, "every part came along"
+    members = legacy.task_members(parent, task)  # the members whose bytes the parent holds
+    assert {p["sha256"] for p in manifest["shared_parts"]} < {m["sha256"] for m in members}, "every part came along"
 
 
 def test_a_child_whose_later_call_sorts_first_is_promoted_complete_in_one_pass(root, tmp_path):
@@ -375,7 +346,7 @@ def test_a_child_view_beside_a_packed_task_proves_each_shared_part_once_then_che
     settled = _transcript(2)
     _persist(root, "llm_1_request", _view(settled), task_id="settled")
     _task_row(root, "settled")
-    assert packer.run_pass(root)["packed"] == 1  # the shared parts are pack members only now
+    assert legacy.pack_settled(root)["packed"] == 1  # the shared parts are pack members only now
     task = "promoted"
     child = headless.prepare_task_drive(root, task, "empty")
     views = [_view(settled[:2] + [{"role": "user", "content": f"Question {index}"}]) for index in range(3)]

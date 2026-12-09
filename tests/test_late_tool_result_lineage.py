@@ -212,9 +212,9 @@ def test_continue_admission_holds_while_the_predecessors_timed_out_call_still_ru
 
 
 def test_evidence_packing_keeps_late_manifests_loose_and_the_source_readable(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer
     from ouroboros.late_tool_results import late_settlement, record_call_id
     from ouroboros.observability import call_manifest_path
+    from tests import _legacy_packs as legacy
 
     registry, slow = _timed_out(tmp_path, monkeypatch, task_id="packed-task")
     slow.release.set()
@@ -225,7 +225,7 @@ def test_evidence_packing_keeps_late_manifests_loose_and_the_source_readable(tmp
     blob = manifest["redacted_projection_ref"]
     loose_blob = tmp_path / "observability" / "blobs" / f"{blob['sha256']}.{blob['kind']}.gz"
     assert loose_blob.is_file()
-    report = evidence_packer.run_pass(tmp_path)
+    report = legacy.pack_settled(tmp_path)
     assert report["packed"] >= 1 and not loose_blob.exists(), report
     timeout_id = record_call_id("tool_timeout", settled["invocation_id"])
     for call_id in (ref["call_id"], timeout_id):

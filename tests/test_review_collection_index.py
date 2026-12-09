@@ -250,8 +250,6 @@ def test_combined_upgrade_keeps_question_duty_and_lazy_review_selection(subtests
         for boot in [False, True]:
             tmp_path = next(case_paths)
             with subtests.test(shape=shape, boot=boot):
-                from ouroboros import evidence_packer, evidence_packs
-
                 asked, quiet = _question_document("asked"), document("quiet", result="closed history")
                 _legacy_store(tmp_path, asked, quiet, owned_root=tmp_path, shape=shape)
                 with store.open_store(tmp_path, write=False) as txn:
@@ -269,18 +267,6 @@ def test_combined_upgrade_keeps_question_duty_and_lazy_review_selection(subtests
                         assert txn.row(tid, "review_collection_pending") == (0 if shape == "review-v2" else None)
                 assert set(obligations.members(tmp_path, "owner_questions")) == {"asked"}
                 assert "review_collection_pending" not in store.FLAG_COLUMNS.values()
-                # The upgraded rows pack (NULL or 0: no body with the selector recorded an open review); the
-                # owner-question duty grants no authority to block packing. A selector of 1 does, and only because
-                # it names a review that may still read the task's loose handles (evidence pack idiom).
-                rows = evidence_packer.task_rows(tmp_path, ["quiet", "asked"])
-                proofs = {tid: evidence_packer.plan_reader_proof(row) for tid, row in rows.items()}
-                with store.open_store(tmp_path, write=False) as txn:
-                    assert all(evidence_packs.task_packable(txn, tid, plan_proof=proof) for tid, proof in proofs.items())
-                with store.open_store(tmp_path, write=True) as txn:
-                    txn.conn.execute("UPDATE tasks SET review_collection_pending=1 WHERE task_id='quiet'")
-                with store.open_store(tmp_path, write=False) as txn:
-                    assert not evidence_packs.task_packable(txn, "quiet", plan_proof=proofs["quiet"])
-                    assert evidence_packs.task_packable(txn, "asked", plan_proof=proofs["asked"])
                 task_store.patch_document(tmp_path, "asked", lambda row: {**row, "owner_quiz": {"q": {"state": "closed"}}})
                 assert obligations.members(tmp_path, "owner_questions") == {}
 

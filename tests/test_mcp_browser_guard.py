@@ -616,16 +616,13 @@ def test_file_intake_offers_what_read_file_reads_in_a_folder_it_may_only_search(
 
 def _packed_checkpoint(data, task_id, raw):
     """A checkpoint handle of ``task_id`` kept only in its evidence pack, as the packer leaves a finished task's."""
-    from ouroboros import evidence_packs
+    from tests import _legacy_packs as legacy
 
     ref = artifacts.store_actor_source_bytes(data, task_id, category="context_checkpoints", source_id="checkpoint",
                                              data=raw, extension="json", loose=True)
     loose = task_artifact_dir_path(data, task_id) / ref["path"]
-    pack, sidecar = evidence_packs.write_pack(data, task_id, 1, [{
-        "sha256": ref["sha256"], "size": len(raw), "kind": evidence_packs.CHECKPOINT, "path": ref["path"],
-        "source": loose}])
-    evidence_packs.ensure_index(data)  # the pass's one rebuild, before its writer (``index_upsert``)
-    evidence_packs.index_upsert(data, pack, sidecar)
+    pack, sidecar = legacy.write_pack(data, task_id, 1, [legacy.member(raw, path=ref["path"])])
+    legacy.index(data, pack, sidecar)
     loose.unlink()
     return loose, pack
 

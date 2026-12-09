@@ -161,7 +161,7 @@ ouroboros/ — agent core and shared runtime (§6)
   deadline_utils.py — deadline parsing, transport-vs-logical wait seam
   evidence_part_cache.py — reuse of verified shared parts by physical root within one bounded scope (PERSISTENCE)
   observability.py, redaction.py, source_retention.py, shared_values.py — private CAS (gzip-1, hardlinks), redaction, source retention, `$shared` dedupe (§10; PERSISTENCE)
-  evidence_packs.py, evidence_packer.py, evidence_pack_publication.py, evidence_index_retry.py, evidence_xz.py, unpack_evidence.py — per-task XZ packs: sweep, pair recovery, index retries, seek, verify, standalone restore (§5); missing ≠ `evidence_corrupt` (PERSISTENCE)
+  evidence_packs.py, evidence_index_retry.py, evidence_xz.py, unpack_evidence.py — frozen per-task XZ packs read where they lie: readers, seek, the index and its `evidence_index` maintenance job with its witnesses, standalone restore (§5); missing ≠ `evidence_corrupt` (PERSISTENCE)
   finalization_timing.py — `task_finalization_timing` (§6)
   model_send_seal.py, context_assembly_trace.py — `model-visible ⟺ logged` seal; proven source contributions (docs/MODEL_SEND_OBSERVABILITY.md)
   process_logging.py, browser_output.py — bounded `server.log`/`agent_stdout.log`; Playwright stderr joins buffer (stdout stays protocol)

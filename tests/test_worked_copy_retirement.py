@@ -188,11 +188,11 @@ def test_a_link_with_a_saved_state_name_is_never_followed_or_removed(root, tmp_p
 
 
 def test_packing_leaves_saved_states_loose_for_their_retirer(root):
-    from ouroboros.evidence_packs import loose_members
+    from tests import _legacy_packs as legacy
 
     handles = _task(root, "packed")
     copies, sources = _copies(handles), _sources(handles)
-    names = {pathlib_name(member["path"]) for member in loose_members(root, "packed") if member.get("path")}
+    names = {pathlib_name(member["path"]) for member in legacy.task_members(root, "packed") if member.get("path")}
     assert names == {path.name for path in sources}
     assert not names & {path.name for path in copies}
 
@@ -384,14 +384,14 @@ def test_an_unreadable_or_missing_queue_lends_everything(root):
 
 
 def test_a_near_miss_name_is_a_source_kept_and_packed(root):
-    from ouroboros.evidence_packs import loose_members
+    from tests import _legacy_packs as legacy
 
     handles = _task(root, "near")
     near = _file(handles / "context_checkpoints" / f"owner-wait-notes-x-{SHA}.json", "notes")
     notes = _file(handles / "context_checkpoints" / f"working-notes-{SHA}.json", "working notes")
     _prune(root)
     assert near.exists() and notes.exists()
-    packed = {pathlib_name(member["path"]) for member in loose_members(root, "near") if member.get("path")}
+    packed = {pathlib_name(member["path"]) for member in legacy.task_members(root, "near") if member.get("path")}
     assert {near.name, notes.name} <= packed
 
 
@@ -568,8 +568,9 @@ def test_only_read_file_asks_for_the_record_of_a_missed_name(root):
     assert materialize_path(copy.with_name(f"owner-wait-{'e' * 32}-{SHA}.json"), explain=True) is None
 
 
-def test_a_saved_state_an_earlier_pack_holds_is_the_packers_to_unlink(root, monkeypatch):
+def test_a_saved_state_an_earlier_pack_holds_is_restored_and_retired_naming_its_pack(root, monkeypatch):
     from ouroboros import evidence_packs, saved_state_retirement
+    from tests import _legacy_packs as legacy
 
     import hashlib
 
@@ -580,7 +581,7 @@ def test_a_saved_state_an_earlier_pack_holds_is_the_packers_to_unlink(root, monk
     packed = _file(addressed("packed before", "6"), "packed before")
     with monkeypatch.context() as older_body:  # a body before this change packed every handle
         older_body.setattr(saved_state_retirement, "worked_copy", lambda folder, name: None)
-        evidence_packs.pack_task(root, "prepacked")
+        legacy.pack_task(root, "prepacked")
     assert not packed.exists()
     from ouroboros import store
     from ouroboros.saved_state_retirement import WORKED_COPIES
@@ -589,9 +590,6 @@ def test_a_saved_state_an_earlier_pack_holds_is_the_packers_to_unlink(root, monk
     assert evidence_packs.materialize_handle(root, "prepacked", f"source_handles/context_checkpoints/{packed.name}")
     with store.open_store(root, write=False) as txn:
         assert (txn.get_row(WORKED_COPIES, "prepacked") or {}).get("settled_at"), "written back: owed again, with a date"
-    evidence_packs.pack_task(root, "prepacked")
-    assert not packed.exists(), "the packer unlinks a loose copy of a member it already holds, as before"
-    assert evidence_packs.materialize_handle(root, "prepacked", f"source_handles/context_checkpoints/{packed.name}")
     fresh = _file(addressed("never packed", "7"), "never packed")
     assert _prune(root)["removed"] == 2 and not packed.exists() and not fresh.exists()
     lines = {line["name"]: line for line in _ledger(handles)}
@@ -1032,6 +1030,7 @@ def test_a_retired_line_names_the_pack_generation_that_holds_the_bytes(root, mon
     import hashlib
 
     from ouroboros import evidence_packs, saved_state_retirement
+    from tests import _legacy_packs as legacy
 
     handles = _task(root, "multigen")
 
@@ -1041,9 +1040,9 @@ def test_a_retired_line_names_the_pack_generation_that_holds_the_bytes(root, mon
     with monkeypatch.context() as older_body:  # a body before this change packed every handle, one generation a pass
         older_body.setattr(saved_state_retirement, "worked_copy", lambda folder, name: None)
         _file(addressed("first generation", "8"), "first generation")
-        evidence_packs.pack_task(root, "multigen")
+        legacy.pack_task(root, "multigen")
         second = _file(addressed("second generation", "9"), "second generation")
-        evidence_packs.pack_task(root, "multigen")
+        legacy.pack_task(root, "multigen")
     assert (root / "observability" / "packs" / "multigen.2.xz").exists() and not second.exists()
     assert evidence_packs.materialize_handle(root, "multigen", f"source_handles/context_checkpoints/{second.name}")
     assert _prune(root)["removed"] == 1 and not second.exists()
@@ -1057,6 +1056,7 @@ def test_a_partial_pack_listing_holds_the_saved_states_and_a_whole_one_names_the
     import hashlib
 
     from ouroboros import evidence_packs, saved_state_retirement, store
+    from tests import _legacy_packs as legacy
 
     handles = _task(root, "partial")
 
@@ -1066,9 +1066,9 @@ def test_a_partial_pack_listing_holds_the_saved_states_and_a_whole_one_names_the
     with monkeypatch.context() as older_body:  # a body before #3789 packed every handle, one generation a pass
         older_body.setattr(saved_state_retirement, "worked_copy", lambda folder, name: None)
         first = _file(addressed("first generation", "8"), "first generation")
-        evidence_packs.pack_task(root, "partial")
+        legacy.pack_task(root, "partial")
         _file(addressed("second generation", "9"), "second generation")
-        evidence_packs.pack_task(root, "partial")
+        legacy.pack_task(root, "partial")
     rel = f"source_handles/context_checkpoints/{first.name}"
     assert evidence_packs.materialize_handle(root, "partial", rel) and first.exists()
     sidecars = [evidence_packs.packs_dir(root) / evidence_packs.sidecar_name("partial", generation) for generation in (1, 2)]
@@ -1105,6 +1105,7 @@ def test_an_index_that_recorded_an_unreadable_sidecar_answers_no_whole_listing_t
     import hashlib
 
     from ouroboros import evidence_packs, saved_state_retirement
+    from tests import _legacy_packs as legacy
 
     handles = _task(root, "validated")
     text = "packed by an older body"
@@ -1112,10 +1113,10 @@ def test_an_index_that_recorded_an_unreadable_sidecar_answers_no_whole_listing_t
     with monkeypatch.context() as older_body:  # a body before #3789 packed every handle
         older_body.setattr(saved_state_retirement, "worked_copy", lambda folder, name: None)
         _file(first, text)
-        evidence_packs.pack_task(root, "validated")
+        legacy.pack_task(root, "validated")
     notes = hashlib.sha256(b"notes").hexdigest()
     _file(handles / "context_checkpoints" / f"working-notes-{notes}.json", "notes")  # a source: generation 2
-    evidence_packs.pack_task(root, "validated")
+    legacy.pack_task(root, "validated")
     assert evidence_packs.materialize_handle(root, "validated", f"source_handles/context_checkpoints/{first.name}")
     sidecar = evidence_packs.packs_dir(root) / evidence_packs.sidecar_name("validated", 1)
     intact = sidecar.read_bytes()

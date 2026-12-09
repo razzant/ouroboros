@@ -10,6 +10,7 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros import observability
 from ouroboros.delegate_pending import request_body
+from tests import _legacy_packs as legacy
 from tests._delegated_transport_shared import (
     _LiveRunStub, _nanny_ctx, _select_transport_access,
     _owned_gateway_uses_each_test_transport,  # noqa: F401 -- autouse fixture
@@ -339,7 +340,8 @@ def test_a_legacy_request_whose_body_cannot_be_located_now_keeps_its_shape_owed(
         row["request"].pop("request_shape", None)
         txn.put_row("custody_open", key, row)
     ref = row["request"]["request_ref"]
-    evidence_packs.write_pack(tmp_path, "other", 1, [ref])
+    raw = evidence_packs.blob_bytes(tmp_path, {**ref, "encoding": "gzip"})
+    legacy.write_pack(tmp_path, "other", 1, [{**{key: ref[key] for key in ("sha256", "kind", "size")}, "data": raw}])
     evidence_packs.ensure_index(tmp_path)
     Path(ref["path"]).unlink()
     held, release = threading.Event(), threading.Event()

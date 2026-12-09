@@ -150,22 +150,6 @@ def _materialize_container_rows(
             report["bytes"] += int(row["size"])
 
 
-def container_pending_restore_bytes(roots: Iterable[Any]) -> int:
-    """Raw bytes of the checkpoint rows a rollback export would write. A container that cannot be read is skipped
-    (the export skips and records it the same way)."""
-    total = 0
-    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        try:
-            total += _container_pending_bytes(pathlib.Path(root), task_id, db_path)
-        except _container_errors():
-            continue
-    return total
-
-
-def _container_pending_bytes(root_p: pathlib.Path, task_id: str, db_path: pathlib.Path) -> int:
-    return sum(int(row["size"]) for row, _target in _rows_to_write(root_p, validate_task_id(task_id), db_path, _is_checkpoint))
-
-
 def container_restore_checkpoint_handles(roots: Iterable[Any], report: Dict[str, Any]) -> None:
     materialize_containers_for_older_body(roots, report)
 

@@ -513,15 +513,13 @@ def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
 def _hand_off_stores(root: pathlib.Path) -> str:
     """Return the root and its retained drives to compatible journal and Project lock formats."""
     try:
-        from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal
+        from ouroboros import dialogue_store, project_registry_recovery, store_journal
 
         for drive in (root, *store_import.descendant_drives(root)):
             project_registry_recovery.hand_off(drive)
             store.hand_off(drive)
             dialogue_store.hand_off(drive)
             store_journal.prepare_evidence_index(drive, handoff=True)  # a rebuildable cache: never refuses
-            if drive != root:
-                evidence_packer.enroll_observed_child(drive, canonical=root)
         usage_store.hand_off(root)
     except (OSError, sqlite3.Error, store.StoreError, UsageAccountingError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
@@ -641,11 +639,10 @@ def _nothing_to_export(root: pathlib.Path) -> bool:
 def _preflight(
     root: pathlib.Path, needs: Dict[str, bool], receipt: Dict[str, Any], roots: Sequence[pathlib.Path],
 ) -> str:
-    """The exporters' own refusals, then the free space the export needs: the handles' raw bytes
-    the restore writes, the money journal (bounded by the store file) and the largest single
-    result file (one atomic temp file at a time). A real ENOSPC still arrives as ``OSError``."""
-    required = {"handles": evidence_packs.pending_restore_bytes(root) if needs["handles"] else 0,
-                "largest_result": _largest_result_bytes(roots) if needs["facts"] else 0, "money": 0}
+    """The exporters' own refusals, then the free space the export needs: the money journal (bounded by the store
+    file) and the largest single result file (one atomic temp file at a time). A real ENOSPC still arrives as
+    ``OSError``, the restore of packed handles' among them (``evidence_packs.restore_checkpoint_handles``)."""
+    required = {"largest_result": _largest_result_bytes(roots) if needs["facts"] else 0, "money": 0}
     if needs["facts"]:
         # The custody chain the old body will read must hold every event the store reduced: the
         # outbox is appended and verified empty before any store is set aside.

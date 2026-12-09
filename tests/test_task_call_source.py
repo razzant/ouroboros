@@ -29,7 +29,7 @@ def _call(ctx, **arguments):
 
 
 def test_digest_addressed_source_uses_redacted_projection_after_promotion_pack_and_cleanup(tmp_path):
-    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
 
     parent = tmp_path / "data"
     parent.mkdir()
@@ -49,15 +49,14 @@ def test_digest_addressed_source_uses_redacted_projection_after_promotion_pack_a
     assert copied and copied["child_ref_promotion"]["status"] == "complete"
     manifest_ref = copied["trace_refs"]["tool_call_refs"][0]["manifest_ref"]
 
-    members = packs.loose_members(parent, task_id)
+    members = legacy.task_members(parent, task_id)
     assert members
-    pack_path, sidecar = packs.write_pack(parent, task_id, 1, members)
-    packs.ensure_index(parent)  # the pass's one rebuild, before its writer (``index_upsert``)
-    packs.index_upsert(parent, pack_path, sidecar)
+    pack_path, sidecar = legacy.write_pack(parent, task_id, 1, members)
+    legacy.index(parent, pack_path, sidecar)
     for member in members:
-        source = Path(member["source"])
-        if source.is_file() and source.is_relative_to(parent / "observability/blobs"):
-            source.unlink()
+        for source in member.get("loose", [])[:1]:  # the copy the old writer read: the gzip, else the placement
+            if source.is_file() and source.is_relative_to(parent / "observability/blobs"):
+                source.unlink()
     report = prune_headless_task_drives(parent, retention_days=7, now=4_000_000_000.0, live=lambda _task: False)
     assert any(row["task_id"] == task_id for row in report["pruned"])
     assert not child.exists()

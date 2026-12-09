@@ -884,9 +884,8 @@ BOOT = BootDocument()
 
 
 def job_facts(root: Any) -> Dict[str, Dict[str, Any]]:
-    """``{name: {state, done, total}}`` of the store's named jobs for the health document, a running row with its
-    process as seen now (``maintenance_jobs.observed``): one indexed read without waiting; an unpublished, absent or
-    busy store reads ``{}``."""
+    """``{name: {state, done, total}}`` of the store's named jobs for the health document: one indexed read without
+    waiting; an unpublished, absent or busy store reads ``{}``."""
     from ouroboros import maintenance_jobs, store
 
     try:
@@ -895,7 +894,7 @@ def job_facts(root: Any) -> Dict[str, Dict[str, Any]]:
     except Exception:
         return {}
     return {name: {"state": row.get("state"), "done": row.get("done"), "total": row.get("total")}
-            for name, row in ((name, maintenance_jobs.observed(name, row)) for name, row in rows.items())}
+            for name, row in rows.items()}
 
 
 def boot_document(root: Any, app_state: Any = None, *, jobs: bool = True) -> Dict[str, Any]:

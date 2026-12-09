@@ -9,8 +9,9 @@ import json
 
 import pytest
 
-from ouroboros import evidence_packer as packer, evidence_packs as packs
+from ouroboros import evidence_packs as packs
 from ouroboros.artifacts import store_actor_source_bytes
+from tests import _legacy_packs as legacy
 from tests._source_store_helpers import delete_retained_source
 from tests.test_evidence_packs import _handle_path, _result, root as root  # noqa: F401  (the shared fixture)
 
@@ -27,7 +28,7 @@ def test_a_successor_reads_its_predecessors_packed_sources_and_a_lost_one_fails_
                                    data=data, extension="json")
     _result(root, "pred", "failed")
     assert read_actor_source_bytes(root, "pred", ref) == data
-    assert packer.run_pass(root)["packed"] == 1
+    assert legacy.pack_settled(root)["packed"] == 1
     assert not _handle_path(root, "pred", ref).exists() and packs.handle_info(root, "pred", ref["path"])["loose"] is False
     assert read_actor_source_bytes(root, "pred", ref) == data  # a verified pack member: the same exact bytes
     lost = store_actor_source_bytes(root, "pred", category="context_checkpoints", source_id="plan-author-y",

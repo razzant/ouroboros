@@ -1,4 +1,4 @@
-"""Tests for Fork 2A residual custody, adopt-first recovery, packer census, maintenance order, worktree locks, and store switches."""
+"""Tests for Fork 2A residual custody, adopt-first recovery, maintenance order, worktree locks, and store switches."""
 
 from __future__ import annotations
 
@@ -16,8 +16,6 @@ from ouroboros import (
     artifacts,
     body_candidate,
     drive_pruning,
-    evidence_packer,
-    evidence_packs,
     headless,
     maintenance,
     observability,
@@ -94,39 +92,10 @@ def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
     assert (load_task_result(canonical, "task-batch-10") or {}).get("result") == "ANS-10"
 
 
-def test_evidence_packer_refreshes_legacy_backfill_and_keeps_manifest_unknown_monotonic(tmp_path, monkeypatch):
-    root = tmp_path / "data"
-    root.mkdir()
-    with open_store(root, write=True):
-        pass
-
-    backfill_state = {"active": True}
-    monkeypatch.setattr(evidence_packer, "keep_rows", lambda *_a, **_k: {"t-live": ("running", None, 0, 0, None)})
-    monkeypatch.setattr(evidence_packer, "_legacy_keep_rows", lambda *_a, **_k: ({}, backfill_state["active"]))
-
-    def fail_manifest(_root, task_id):
-        if task_id == "t-live":
-            raise OSError("held manifest")
-        return []
-
-    monkeypatch.setattr(evidence_packs, "manifest_blob_refs", fail_manifest)
-
-    sweep = evidence_packer.PackSweep(root)
-    sweep.take_keep()
-    assert sweep.legacy_backfill is True
-    assert sweep._manifest_unknown is True
-    assert sweep.unknown is True
-
-    backfill_state["active"] = False
-    sweep.refresh_legacy_backfill()
-    # Even once legacy_backfill finishes, _manifest_unknown stays True monotonically.
-    assert sweep.legacy_backfill is False
-    assert sweep._manifest_unknown is True
-    assert sweep.unknown is True
-
-
 def test_maintenance_job_order_and_promotion_slice_cursor(tmp_path, monkeypatch):
-    assert maintenance.JOB_NAMES.index("child_ref_promotion") < maintenance.JOB_NAMES.index("runtime_retirement")
+    # Promotion runs in a lane of its own, never in the ordinary lane's order before retirement.
+    assert maintenance.lane_of("child_ref_promotion") == "promotion"
+    assert maintenance.lane_of("runtime_retirement") == "ordinary"
 
     parent = tmp_path / "data"
     parent.mkdir()

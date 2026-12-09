@@ -265,9 +265,8 @@ def test_a_dead_controllers_pointer_is_removed_never_settled(tmp_path):
 def test_a_row_an_older_body_flagged_with_nothing_open_is_written_back_and_packs(tmp_path):
     """Both directions: a terminal row whose stored review_collection_pending is 1 only because an older body
     flagged it for its acceptance collection (here a closed acceptance pointer) is written back to 0 by one
-    pass and becomes packable, its body untouched; a row with an open live pointer keeps its 1."""
+    pass, its body untouched; a row with an open live pointer keeps its 1."""
     from ouroboros import store
-    from ouroboros.evidence_packs import task_packable
 
     prepare_startup_state(tmp_path)
     closed = {"op-closed": {"state": "closed", "surface": "task_acceptance", "retry_key": "task_acceptance:closed",
@@ -287,8 +286,6 @@ def test_a_row_an_older_body_flagged_with_nothing_open_is_written_back_and_packs
     report = review_operation.retire_dead_review_pointers(tmp_path)
     assert report["reclassified"] == ["old-flag"] and report["retired"] == [], report
     assert (column("old-flag"), column("open-review")) == (0, 1)
-    with store.open_store(tmp_path, write=False) as txn:
-        assert task_packable(txn, "old-flag") and not task_packable(txn, "open-review")
     assert review_operation.retire_dead_review_pointers(tmp_path)["reclassified"] == []
     assert load_task_result(tmp_path, "old-flag")["review_operations"] == closed
 

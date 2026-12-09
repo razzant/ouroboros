@@ -84,9 +84,10 @@ def test_failed_blob_publication_retains_child_until_retry(tmp_path, monkeypatch
 def test_a_retry_after_the_parent_packed_its_copies_reads_each_member_once(tmp_path, monkeypatch):
     """The maintenance retry re-walks a child whose bytes the parent's packer already holds: each member is
     decoded once, as its node's destination proof or a view's own read, never again by the same node."""
-    from ouroboros import evidence_packer, utils
+    from ouroboros import utils
     from ouroboros import evidence_packs as packs
     from ouroboros.task_results import write_task_result
+    from tests import _legacy_packs as legacy
 
     parent, task = tmp_path / "canonical", "packed-retry"
     child = headless.prepare_task_drive(parent, task, "empty")
@@ -109,7 +110,7 @@ def test_a_retry_after_the_parent_packed_its_copies_reads_each_member_once(tmp_p
     with monkeypatch.context() as failure:
         failure.setattr(utils, "replace_atomic", fail_once)
         assert headless.retry_child_task_refs(parent, child, task)["child_ref_promotion"]["status"] == "incomplete"
-    assert evidence_packer.run_pass(parent)["packed"] == 1  # the parent's copies are pack members only now
+    assert legacy.pack_settled(parent)["packed"] == 1  # the parent's copies are pack members only now
     members = {(packs.pack_name(sidecar["task_id"], sidecar["generation"]), member["offset"])
                for _path, sidecar in packs.list_sidecars(parent) for member in sidecar["members"]}
     reads = count_packed_reads(monkeypatch)

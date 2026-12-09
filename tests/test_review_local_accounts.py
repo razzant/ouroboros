@@ -25,6 +25,7 @@ from tests.test_main_authored_context import call
 from tests.test_review_view_integration import _three, _capture, _index, harness as _harness, staged_body as _staged_body
 from tests.test_review_history_view import record_view
 from tests.test_plan_dispute_history import _state, RATIONALE, OWNER_CHOICES
+from tests._source_store_helpers import delete_source
 
 harness = _harness
 staged_body = _staged_body
@@ -218,11 +219,10 @@ def test_grouped_closed_history_keeps_current_open_fact_and_exact_paid_artifacts
 
 
 def test_multiple_note_selection_loss_restores_sources_with_gap(harness):
-    from ouroboros import task_source_store as tss
     ctx, _ = _three(harness)
     before, _, _, _, receipt, _ = two_folds(ctx)
     ref = receipt["selected_review_history_view"]["source_ref"]
-    tss.delete_source(ctx.drive_root, ctx.task_id, ref["path"])
+    delete_source(ctx.drive_root, ctx.task_id, ref["path"])
     cold = _capture(harness.make_ctx())
     assert "REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE" in str(cold)
     assert [row for row in cold if view.REVIEW_HISTORY_MESSAGE_KEY in row] == [

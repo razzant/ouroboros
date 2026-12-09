@@ -15,7 +15,8 @@ import pytest
 
 from ouroboros.startup_migrations import prepare_startup_state
 from ouroboros.task_results import write_task_result
-from tests._source_store_helpers import retained_source_exists
+from tests import _legacy_packs as legacy
+from tests._source_store_helpers import delete_source, retained_source_exists
 from tests.test_worked_copy_retirement import DAYS, SHA, _file, _iso, _ledger
 
 TASK = "run"
@@ -492,10 +493,9 @@ def test_a_partial_pack_listing_holds_a_running_works_states_and_a_whole_one_nam
     _first, first = _park(root, attempt=1)
     with monkeypatch.context() as older_body:  # a body before #3789 packed every handle, one generation a pass
         older_body.setattr(saved_state_retirement, "worked_copy", lambda folder, name: None)
-        older_body.setattr(evidence_packs, "task_packable", lambda txn, task_id: True)  # and unlinked a live row's too
-        evidence_packs.pack_task(root, TASK)
+        legacy.pack_task(root, TASK)
         _park(root, attempt=1)
-        evidence_packs.pack_task(root, TASK)
+        legacy.pack_task(root, TASK)
     rel = f"source_handles/context_checkpoints/{first.name}"
     assert evidence_packs.materialize_handle(root, TASK, rel) and first.exists()
     write_task_result(root, TASK, "running", task_attempt=2)
@@ -518,8 +518,7 @@ def test_a_tasks_only_unreadable_pack_sidecar_holds_its_states_and_the_pass_keep
     _first, first = _park(root, attempt=1)
     with monkeypatch.context() as older_body:  # a body before #3789 packed every handle
         older_body.setattr(saved_state_retirement, "worked_copy", lambda folder, name: None)
-        older_body.setattr(evidence_packs, "task_packable", lambda txn, task_id: True)  # and unlinked a live row's too
-        evidence_packs.pack_task(root, TASK)
+        legacy.pack_task(root, TASK)
     assert evidence_packs.materialize_handle(root, TASK, f"source_handles/context_checkpoints/{first.name}")
     write_task_result(root, TASK, "running", task_attempt=2)
     sidecar = evidence_packs.packs_dir(root) / evidence_packs.sidecar_name(TASK, 1)
@@ -545,7 +544,7 @@ def test_a_tasks_only_unreadable_pack_sidecar_holds_its_states_and_the_pass_keep
 
 
 def test_the_passs_own_read_of_a_wait_head_is_no_change_and_a_new_write_is(root, monkeypatch):
-    from ouroboros import evidence_packs, saved_state_retirement, task_source_store as tss
+    from ouroboros import evidence_packs, saved_state_retirement
 
     _running(root, attempt=1)
     _read, read = _park(root, attempt=1)
@@ -553,7 +552,7 @@ def test_the_passs_own_read_of_a_wait_head_is_no_change_and_a_new_write_is(root,
     for target in (read, written):
         rel = f"source_handles/context_checkpoints/{target.name}"
         evidence_packs.materialize_handle(root, TASK, rel)
-        tss.delete_source(root, TASK, rel)
+        delete_source(root, TASK, rel)
     write_task_result(root, TASK, "running", task_attempt=2)
     _park(root, attempt=2, state="resumed")
     _pass(root)

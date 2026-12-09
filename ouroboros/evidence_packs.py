@@ -17,15 +17,19 @@ import zlib
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import evidence_index_retry as index_retry
-from ouroboros import evidence_pack_publication as publication
 from ouroboros.evidence_index_retry import IndexRebuildBlocked as IndexRebuildBlocked
 from ouroboros import store
-from ouroboros.evidence_part_cache import PART_CACHE_BYTES as PART_CACHE_BYTES, active_part_cache, part_cache_scope as part_cache_scope, remember_part as remember_part
-from ouroboros.evidence_xz import FRAME_KEY, ORIGIN, frame_at, frame_map, verified_bytes, verify_frames
+from ouroboros.evidence_part_cache import (
+    PART_CACHE_BYTES as PART_CACHE_BYTES,
+    active_part_cache,
+    part_cache_scope as part_cache_scope,
+    remember_part as remember_part,
+)
+from ouroboros.evidence_xz import ORIGIN, frame_at, frame_map, verified_bytes
 from ouroboros.evidence_xz import EvidenceCorrupt as EvidenceCorrupt
 from ouroboros.evidence_xz import PackReader as _PackReader
 from ouroboros.shared_values import splice_chunks
-from ouroboros.utils import _atomic_overwrite, atomic_write_json, fsync_folder, replace_atomic, utc_now_iso, write_bytes_atomic
+from ouroboros.utils import fsync_folder, replace_atomic, utc_now_iso, write_bytes_atomic
 
 PACKS_REL = pathlib.Path("observability/packs")
 INDEX_NAME = "index.sqlite"
@@ -45,7 +49,6 @@ BLOB_KINDS = frozenset({"json", "txt", "bin"})
 #: ``<sha256>.json.shared.gz``: a request view's skeleton, each repeated element a blob of its own
 #: (``observability.write_shared_blob``); ``blob_bytes`` splices the exact whole back and verifies it.
 SHARED_PLACEMENT_SUFFIX = ".shared.gz"
-USAGE_ARCHIVE_REL = pathlib.Path("archive/usage_ledger")
 _APPLICATION_ID = {store.TIER_ENFORCED: 0x4F555045, store.TIER_NAME: 0x4F55504E}  # 'OUPE' / 'OUPN'
 _FRAMES_TABLE = """CREATE TABLE IF NOT EXISTS xz_frames (
   task_id TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -157,7 +160,7 @@ def _own_sidecar(name: str, task_id: str) -> bool:
 
 def _task_sidecar_names(root: Any, task_id: str) -> Iterator[str]:
     """This task's sidecar names, generation after generation, found by their spelling instead of listing
-    the directory. The packer gives a task the first free generation after its newest and no published name
+    the directory. The archives' writer gave a task the first free generation after its newest and no published name
     is ever removed, so the task's occupied generations run from 1 (a torn pack, or a homonym's sidecar
     such as ``a.2`` generation 1 for ``a``, occupies one too) and the first free one ends them."""
     directory, generation = packs_dir(root), 1
@@ -220,35 +223,6 @@ def member_bytes(pack_path: pathlib.Path, member: Dict[str, Any], *, anchor: Any
             return verified_bytes(stream, offset, size, sha, pack_path.name)
 
 
-def verify_pack(pack_path: pathlib.Path, sidecar: Dict[str, Any]) -> None:
-    """Re-read the pack from disk: the file's sha256 and EVERY member's size and sha256."""
-    digest = hashlib.sha256()
-    with open(pack_path, "rb") as handle:
-        while chunk := handle.read(_READ_CHUNK):
-            digest.update(chunk)
-        if handle.tell() != sidecar["packed_total"] or digest.hexdigest() != sidecar.get("pack_sha256"):
-            raise EvidenceCorrupt(f"evidence_corrupt: pack file size or sha256 mismatch: {pack_path.name}")
-        if FRAME_KEY in sidecar:
-            frames = frame_map(sidecar)
-            if not frames:
-                raise EvidenceCorrupt(f"evidence_corrupt: invalid XZ frame map: {pack_path.name}")
-            handle.seek(0)
-            verify_frames(handle, sidecar, frames, pack_path.name)
-            return
-    reader = _PackReader(pack_path)  # a private cursor: verification never shares a resolver's position
-    for member in sorted(sidecar["members"], key=lambda item: int(item["offset"])):
-        member_digest, seen = hashlib.sha256(), [0]
-
-        def sink(chunk: bytes) -> None:
-            member_digest.update(chunk)
-            seen[0] += len(chunk)
-
-        reader.read_at(int(member["offset"]), int(member["size"]), sink)
-        if seen[0] != int(member["size"]) or member_digest.hexdigest() != member["sha256"]:
-            raise EvidenceCorrupt(f"evidence_corrupt: member {member['sha256'][:12]} of {pack_path.name} failed verification")
-
-
-
 def index_tier(root: pathlib.Path) -> str:
     from ouroboros.platform_layer import kernel_file_locks_enforced
 
@@ -259,7 +233,7 @@ _damaged = index_retry.damaged  # SQLite's verdict on the file itself, which the
 
 
 def mark_if_damaged(root: Any, exc: Optional[BaseException]) -> None:
-    """Leave ``DAMAGED_MARK`` for the packing pass when ``exc`` is that verdict on ``root``'s index (best effort)."""
+    """Leave ``DAMAGED_MARK`` for the index job when ``exc`` is that verdict on ``root``'s index (best effort)."""
     if _damaged(exc):
         with contextlib.suppress(OSError):  # a root may be read-only: the read's answer stands either way
             (packs_dir(root) / DAMAGED_MARK).touch()
@@ -321,12 +295,6 @@ def _index_wait(wait_sec: float = INDEX_WAIT_SEC) -> float:
     return store.bounded_wait(min(wait_sec, INDEX_WAIT_SEC))
 
 
-def index_retry_blocked(root: Any, retry: Any) -> bool:
-    root = pathlib.Path(root)
-    return index_retry.blocked(retry, directory=packs_dir(root), lock=root / "state" / INDEX_LOCK_NAME,
-                               stale_sec=_INDEX_LOCK_STALE_SEC, index=packs_dir(root) / INDEX_NAME)
-
-
 @contextlib.contextmanager
 def _index_rebuild_lock(root: pathlib.Path):
     held = False
@@ -341,9 +309,8 @@ def _index_rebuild_lock(root: pathlib.Path):
 
 
 def ensure_index(root: Any) -> Optional[Dict[str, Any]]:
-    """The cache's one builder, run by the pass holding the root's ``packs_sweep.lock`` (``evidence_packer.pack_sweep``,
-    a retained child's ``repair_children``), behind which every sidecar publication and the debt its writers left wait.
-    A cache marked (``DAMAGED_MARK``), failing its O(1) facts or that the builder cannot open but for contention
+    """The cache's one builder, run by the maintenance job ``evidence_index`` (``evidence_index_retry.run``) on the root
+    and on each retained child it owes; the sidecars it reads are frozen (no body writes a pack). A cache marked (``DAMAGED_MARK``), failing its O(1) facts or that the builder cannot open but for contention
     (``_usable``) is rebuilt from the sidecars, one at a time, into a private file that must pass a whole-file check
     before it replaces the old one under the index lock (a usable index another builder published meanwhile wins, with
     its later writes; only a replaced index with journals is removed before rename): its facts, one ``index_rebuilt``
@@ -414,16 +381,16 @@ def ensure_index(root: Any) -> Optional[Dict[str, Any]]:
 
 
 def index_owed(root: Any) -> bool:
-    """Whether the packing pass owes ``root`` a rebuild, by stats alone: packs exist and the index file is missing, or
+    """Whether the index job owes ``root`` a rebuild, by stats alone: packs exist and the index file is missing, or
     ``DAMAGED_MARK`` is there: a read met the O(1) facts failing or damage behind them (``open_index``; never a reader's
-    own failure to open it), boot met incompatible WAL it could not demote, a switch could not hand it off, or the pass
-    could not finish a rebuild of a cache known unusable or a write the cache refused as damaged (``owe_index``)."""
+    own failure to open it), boot met incompatible WAL it could not demote, a switch could not hand it off, or the job
+    could not finish a rebuild of a cache known unusable (``owe_index``)."""
     directory = packs_dir(root)
     return directory.is_dir() and ((directory / DAMAGED_MARK).exists() or not (directory / INDEX_NAME).exists())
 
 
 def owe_index(root: Any) -> bool:
-    """Durably owe the packing pass one rebuild of ``root``'s index (``index_owed``): the mark, then its directory's
+    """Durably owe the index job one rebuild of ``root``'s index (``index_owed``): the mark, then its directory's
     sync. ``True`` only when both were confirmed; a refusal of either (a full or read-only volume) owes nothing for
     sure, and the caller keeps what depended on the debt. The cache itself is never removed for it."""
     directory = packs_dir(root)
@@ -438,7 +405,7 @@ def owe_index(root: Any) -> bool:
 @contextlib.contextmanager
 def open_index(root: Any, *, write: bool = False, wait_sec: float = INDEX_WAIT_SEC) -> Iterator[sqlite3.Connection]:
     """One transaction under the name lock, narrowed by the caller's acquisition budget. A cache marked, or whose O(1)
-    facts fail (``_index_valid``), is ``EvidenceUnavailable`` until the pass's rebuild (``ensure_index``): that, like
+    facts fail (``_index_valid``), is ``EvidenceUnavailable`` until the job's rebuild (``ensure_index``): that, like
     SQLite's verdict that the live file is damaged, leaves ``DAMAGED_MARK``, best effort; a caller's failed statement,
     another tier or its own failure to open the file marks nothing. Until then a read by sha alone is unavailable, while
     a task's own sidecars still answer (``_own_placements``). ``store.StoreBusy`` on contention."""
@@ -450,9 +417,9 @@ def open_index(root: Any, *, write: bool = False, wait_sec: float = INDEX_WAIT_S
             marked = (path.parent / DAMAGED_MARK).exists()
             if marked or not _index_valid(path, tier, wait_sec=wait_sec, reader=not write):
                 if not marked:
-                    with contextlib.suppress(OSError):  # the pass's due fact; a read-only root keeps the answer
+                    with contextlib.suppress(OSError):  # the job's due fact; a read-only root keeps the answer
                         (path.parent / DAMAGED_MARK).touch()
-                raise EvidenceUnavailable("evidence_unavailable: the evidence index awaits the packing pass's rebuild",
+                raise EvidenceUnavailable("evidence_unavailable: the evidence index awaits its rebuild by maintenance",
                                           reason="damaged")
             try:
                 with contextlib.closing(store.connect(path, tier, wait_sec=wait_sec)) as conn:
@@ -463,22 +430,8 @@ def open_index(root: Any, *, write: bool = False, wait_sec: float = INDEX_WAIT_S
                 raise
     except (OSError, sqlite3.DatabaseError) as exc:
         if not write and ((isinstance(exc, EvidenceUnavailable) and exc.reason == "damaged") or _damaged(exc)):
-            from ouroboros.evidence_packer import enroll_observed_child
-            enroll_observed_child(root)  # after releasing the index lock; no read ever runs the builder
+            index_retry.enroll_observed(root)  # after releasing the index lock; no read ever runs the builder
         raise
-
-
-def index_upsert(root: Any, pack_path: pathlib.Path, sidecar: Dict[str, Any]) -> None:
-    """Record one verified pack by its keys (the pass, after its one ``ensure_index``). A cache owed a rebuild (marked,
-    missing, unusable: ``open_index``) or damaged behind its facts is owed it durably (``owe_index``): that rebuild reads
-    this sidecar, its members loose until then (``pack_task``). Rows SQLITE_FULL rolls back leave the cache answering
-    every row it holds: that raises, as contention and an unconfirmed debt do, and the caller keeps its receipt."""
-    try:
-        with open_index(root, write=True) as conn:
-            _index_rows(conn, pack_path, sidecar)
-    except (OSError, sqlite3.Error) as exc:
-        if not ((isinstance(exc, EvidenceUnavailable) and exc.reason == "damaged") or _damaged(exc)) or not owe_index(root):
-            raise
 
 
 def _own_members(path: pathlib.Path, task_id: str) -> tuple:
@@ -595,8 +548,7 @@ def _indexed_placements(root: pathlib.Path, query: str, params: tuple, *, blob_l
                                       "the address stays good", reason=reason) from exc
         del hint_error  # release the failed statement's traceback with its read
     if unreadable:
-        from ouroboros.evidence_packer import enroll_observed_child
-        enroll_observed_child(root, recorded=recorded)  # past the index lock, as ``open_index``'s
+        index_retry.enroll_observed(root, recorded=recorded)  # past the index lock, as ``open_index``'s
         if blob_lookup:
             raise EvidenceUnavailable(f"evidence_unavailable: incomplete evidence index: {unreadable[0]}",
                                       reason="damaged")
@@ -874,8 +826,18 @@ def _handle_path(root: Any, task_id: str, rel_path: str) -> pathlib.Path:
 
 
 def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, info_only: bool = False) -> Any:
-    """Preserve admitted roots' placement authority; confine their payload opens."""
-    from ouroboros.confined_files import confined_directory, open_confined_file, physical_path, relative_parts, root_spellings
+    """Preserve admitted roots' placement authority; confine their payload opens.
+
+    Physical scratch custody alone never admits a pathname-opened SQLite index.
+    Such retained sources use confined sidecars without granting store authority.
+    """
+    from ouroboros.confined_files import (
+        confined_directory,
+        open_confined_file,
+        physical_path,
+        relative_parts,
+        root_spellings,
+    )
     from ouroboros.task_results import validate_task_id
 
     task_id = validate_task_id(task_id)
@@ -909,6 +871,7 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
     failure = c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err)
     from ouroboros.task_custody import recorded_execution_drive
     from ouroboros.task_store import read_document
+
     if root == anchor or recorded_execution_drive(read_document(anchor, task_id) or {}, root, spellings):
         located = _locate(root, task_id=task_id, rel_path=rel_path, seek=not info_only)
         if located is not None:
@@ -927,8 +890,8 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
     if directory is not None:
         try:
             errors = []  # only a name this task's generations may carry can hold its members (``_own_sidecar``)
-            for name in sorted(n for n, _ in directory.entries(include_links=True)
-                               if n.endswith(".members.json") and _own_sidecar(n, task_id)):
+            for name in sorted(name for name, _ in directory.entries(include_links=True)
+                               if name.endswith(".members.json") and _own_sidecar(name, task_id)):
                 try:
                     try:
                         handle, _ = directory.open(name)
@@ -938,11 +901,13 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
                         raise SidecarCorrupt(f"evidence_corrupt: unreadable sidecar {name}") from exc
                     if sidecar["task_id"] != task_id:
                         continue
-                    for m in sidecar["members"]:
-                        if m["kind"] == CHECKPOINT and m.get("path") == rel_path:
-                            return ({"size": int(m["size"]), "sha256": m["sha256"], "loose": False} if info_only
-                                    else member_bytes(packs_dir(root) / pack_name(task_id, sidecar["generation"]),
-                                                      _with_frame(m, frame_map(sidecar)), anchor=anchor))
+                    for member in sidecar["members"]:
+                        if member["kind"] != CHECKPOINT or member.get("path") != rel_path:
+                            continue
+                        if info_only:
+                            return {"size": int(member["size"]), "sha256": member["sha256"], "loose": False}
+                        return member_bytes(packs_dir(root) / pack_name(task_id, sidecar["generation"]),
+                                            _with_frame(member, frame_map(sidecar)), anchor=anchor)
                 except SidecarCorrupt as exc:
                     errors.append((name, exc))
             if errors:
@@ -987,7 +952,8 @@ def handle_info(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -
     if anchor is not None:
         return _confined_handle(root, task_id, rel_path, anchor, info_only=True)
     rel = pathlib.PurePosixPath(str(rel_path))
-    loose, failure = _handle_path(root, task_id, rel.as_posix()), None
+    loose = _handle_path(root, task_id, rel.as_posix())
+    failure = None
     try:
         if loose.is_file() and not loose.is_symlink():
             raw, digest = loose.read_bytes(), rel.stem.rsplit("-", 1)[-1]
@@ -1010,6 +976,7 @@ def handle_info(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -
 
 
 def packed_handle_names(root: Any, task_id: str) -> List[str]:
+    """Names of this task's packed checkpoint handles (for directory listings)."""
     return sorted(packed_handle_packs(root, task_id))
 
 
@@ -1121,7 +1088,8 @@ def materialize_path(path: pathlib.Path, *, explain: bool = False) -> Optional[p
 def _explain_retired(path: Any) -> None:
     from ouroboros.saved_state_retirement import SavedStateRetired, retired_note_for
 
-    if note := retired_note_for(path):
+    note = retired_note_for(path)
+    if note:
         raise SavedStateRetired(note)
 
 
@@ -1132,18 +1100,17 @@ def _pack_roots(root: pathlib.Path) -> List[pathlib.Path]:
 
 
 def _absent_checkpoints(root: Any, sidecar: Dict[str, Any]) -> Iterator[tuple]:
-    for m in sorted((m for m in sidecar["members"] if m["kind"] == CHECKPOINT and m.get("path")), key=lambda m: int(m["offset"])):
-        if not (target := _handle_path(root, sidecar["task_id"], m["path"])).exists():
-            yield m, target
+    for member in sorted((m for m in sidecar["members"] if m["kind"] == CHECKPOINT and m.get("path")), key=lambda m: int(m["offset"])):
+        target = _handle_path(root, sidecar["task_id"], member["path"])
+        if not target.exists():
+            yield member, target
 
 
 def restore_checkpoint_handles(root: Any) -> Dict[str, Any]:
-    """Write every packed or container checkpoint handle back to its loose name (prefix decode only; blobs stay
+    """Write every packed checkpoint handle back to its loose name (prefix decode only; blobs stay
     packed) on this root and its retained child roots; ``OSError`` on ANY failure so the switch
-    seam refuses before anything moves."""
-    from ouroboros import task_source_export as tse
-    from ouroboros.store_import import descendant_drives
-
+    seam refuses before anything moves. A container's handles are the switch's own export
+    (``store_switch._export_drive``)."""
     report = {"status": "no_packs", "handles": 0, "bytes": 0, "packs": 0}
     try:
         for candidate in _pack_roots(pathlib.Path(root)):
@@ -1156,418 +1123,10 @@ def restore_checkpoint_handles(root: Any) -> Dict[str, Any]:
                     if _restore_handle(target, b"".join(parts), member["sha256"]):
                         report["handles"] += 1
                         report["bytes"] += int(member["size"])
-        tse.container_restore_checkpoint_handles([pathlib.Path(root), *descendant_drives(pathlib.Path(root))], report)
-    except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+    except (ValueError, KeyError, TypeError) as exc:
         raise OSError(f"evidence pack restore failed: {exc}") from exc
     if report["packs"]:
         report["status"] = "restored"
-    return report
-
-
-def pending_restore_bytes(root: Any) -> int:
-    """Raw bytes of packed and container checkpoint handles whose loose file is absent (the preflight's sum)."""
-    from ouroboros import task_source_export as tse
-    from ouroboros.store_import import descendant_drives
-
-    total = 0
-    for c in _pack_roots(pathlib.Path(root)):
-        for _, s in list_sidecars(c):
-            _handle_path(c, s["task_id"], "")  # validate even a pack with no checkpoint members
-            for m, _ in _absent_checkpoints(c, s):
-                total += int(m["size"])
-    return total + tse.container_pending_restore_bytes([pathlib.Path(root), *descendant_drives(pathlib.Path(root))])
-
-
-def row_packable(status: Any, review_pending: Any, plan_pending: Any) -> bool:
-    """Terminal row with no review or council that may read loose sources."""
-    from ouroboros.task_status import SETTLED_STATUSES
-
-    return str(status) in SETTLED_STATUSES and review_pending == 0 and plan_pending == 0
-
-
-def task_packable(txn: store.Txn, task_id: str, *, plan_proof=None) -> bool:
-    from ouroboros.evidence_packer import _packable, plan_reader_row
-
-    return _packable(plan_reader_row(txn, str(task_id), plan_proof))
-
-
-def _walk_blob_refs(value: Any, out: List[Tuple[str, str, int]], seen: set) -> None:
-    if isinstance(value, dict):
-        try:
-            sha256, kind, size = blob_ref_fields(value)
-        except ValueError:
-            for item in value.values():
-                _walk_blob_refs(item, out, seen)
-            return
-        if size >= 0 and (kind, sha256) not in seen:
-            seen.add((kind, sha256))
-            out.append((kind, sha256, size))
-    elif isinstance(value, list):
-        for item in value:
-            _walk_blob_refs(item, out, seen)
-
-
-def manifest_blob_refs(root: Any, task_id: str) -> List[Tuple[str, str, int]]:
-    """``(kind, sha256, size)`` of every blob the task's call manifests reference, first appearance first."""
-    from ouroboros.deadline_utils import parse_deadline_ts
-
-    out: List[Tuple[str, str, int]] = []
-    seen: set = set()
-    manifests = []
-    directory = pathlib.Path(root) / "observability" / "calls" / str(task_id)
-    try:
-        entries = list(os.scandir(directory))
-    except FileNotFoundError:
-        return out
-    for entry in entries:
-        if entry.name.startswith(".") or not entry.name.endswith(".json"):
-            continue
-        with contextlib.suppress(FileNotFoundError, ValueError):
-            value = json.loads(pathlib.Path(entry.path).read_text(encoding="utf-8"))
-            created = parse_deadline_ts(value.get("created_at")) if isinstance(value, dict) else None
-            first = created.timestamp() if created else entry.stat(follow_symlinks=False).st_mtime_ns / 1e9
-            manifests.append((first, entry.name, value))
-    for _, _, value in sorted(manifests):
-        _walk_blob_refs(value, out, seen)
-    return out
-
-
-def loose_checkpoints(root: Any, task_id: str, *, saved_states: bool = False) -> List[Dict[str, Any]]:
-    """Task checkpoint handles (loose + ``sources.sqlite``) for packing or saved-state retirement."""
-    from ouroboros import task_source_views as tsv
-    from ouroboros.artifacts import task_artifact_dir_path
-    from ouroboros.saved_state_retirement import worked_copy
-
-    members, seen = [], set()
-    store_dir = task_artifact_dir_path(pathlib.Path(root), task_id, create=False).joinpath(*CHECKPOINTS_REL.parts)
-    try:
-        with os.scandir(store_dir) as entries:
-            for entry in sorted(entries, key=lambda e: e.name):
-                stem = entry.name.rsplit("-", 1)[-1].split(".", 1)[0]
-                if entry.is_file(follow_symlinks=False) and len(stem) == 64 and not stem.strip("0123456789abcdef") \
-                        and (worked_copy(CHECKPOINTS_REL.name, entry.name) is not None) == saved_states:
-                    seen.add(entry.name)
-                    members.append({"sha256": stem, "kind": CHECKPOINT, "size": entry.stat(follow_symlinks=False).st_size,
-                                    "path": (CHECKPOINTS_REL / entry.name).as_posix(), "source": pathlib.Path(entry.path)})
-    except FileNotFoundError:
-        pass
-    members.extend(tsv.container_loose_checkpoints(root, task_id, worked_copy, saved_states, seen))
-    return members
-
-
-def loose_members(root: Any, task_id: str, *, missing: Optional[list] = None, saved_states: bool = False) -> List[Dict[str, Any]]:
-    """Task members whose bytes are at hand (``loose_checkpoints`` + manifest blobs); absent ones go to ``missing``."""
-    root = pathlib.Path(root)
-    members = loose_checkpoints(root, task_id, saved_states=saved_states)
-    if saved_states:
-        return members
-    for kind, sha256, size in manifest_blob_refs(root, task_id):
-        loose = root / "observability" / "blobs" / f"{sha256}.{kind}.gz"
-        placement = shared_placement_path(root, sha256) if kind == "json" else loose
-        if loose.is_file():
-            members.append({"sha256": sha256, "kind": kind, "size": size, "source": loose})
-        elif placement.is_file():  # a view's loose form is its skeleton; the pack keeps the spliced whole
-            members.append({"sha256": sha256, "kind": kind, "size": size, "source": placement})
-        elif _locate(root, sha256=sha256, kind=kind) is not None:  # a shared sha is duplicated per pack
-            members.append({"sha256": sha256, "kind": kind, "size": size, "source": loose})
-        elif missing is not None:
-            missing.append((kind, sha256, size))
-    return members
-
-
-def published_generations(root: Any, task_id: str) -> List[Dict[str, Any]]:
-    """This task's published sidecars, oldest generation first: those its names spell (``_task_sidecar_names``);
-    a homonym's (``a.2`` generation 1 beside ``a``) is told by its own ``task_id``."""
-    found = [sidecar for _, sidecar in list_sidecars(root, names=set(_task_sidecar_names(root, task_id)))
-             if sidecar["task_id"] == str(task_id)]
-    return sorted(found, key=lambda sidecar: int(sidecar["generation"]))
-
-
-def _member_source_bytes(root: pathlib.Path, task_id: str, member: Dict[str, Any]) -> bytes:
-    if member["kind"] == CHECKPOINT:
-        from ouroboros import task_source_views as tsv
-        raw = tsv.container_member_bytes(root, task_id, member) if member.get("container") else member["source"].read_bytes()
-    else:
-        raw = blob_bytes(root, {"sha256": member["sha256"], "kind": member["kind"], "encoding": "gzip", "size": member["size"]})
-    if len(raw) != int(member["size"]) or hashlib.sha256(raw).hexdigest() != member["sha256"]:
-        raise EvidenceCorrupt(f"evidence_corrupt: loose member {member['sha256'][:12]} of {task_id} failed verification")
-    return raw
-
-
-def write_pack(root: Any, task_id: str, generation: int, members: List[Dict[str, Any]], *,
-               keep_receipt: bool = False) -> Tuple[pathlib.Path, Dict[str, Any]]:
-    """Fsync both temps, seal their binding under the pair's own receipt (``publication.seal``), then, under the index
-    lock, publish the pack and the sidecar LAST. Until the pack is final a failure (the lock or a rename refused) rolls
-    the pair back: no receipt, no temps, its generation free. Once it is final the receipt stays for the sweep to
-    finish, and with ``keep_receipt`` (``pack_task``) also after both renames, until its index rows are written.
-    Checkpoints lead (the sidecar's prefix rule), then blobs smallest first by ``(size, sha256)``; large generations
-    concatenate XZ streams between whole members without changing their global offsets, small ones use one stream."""
-    members = sorted(members, key=lambda m: (0, 0, "", "") if m["kind"] == CHECKPOINT
-                     else (1, int(m["size"]), m["sha256"], m["kind"]))
-    root, directory = pathlib.Path(root), packs_dir(root)
-    directory.mkdir(parents=True, exist_ok=True)
-    pack_path, sidecar_path = directory / pack_name(task_id, generation), directory / sidecar_name(task_id, generation)
-    if pack_path.exists() or sidecar_path.exists():
-        raise FileExistsError(f"evidence pack generation already occupied: {pack_path.name}")
-    publication.require_idle(directory, pack_path)
-    raw_total = sum(int(m["size"]) for m in members)
-    dict_size = dict_size_for(raw_total)
-    suffix = f".tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
-    tmp_pack, tmp_sidecar = (publication.temp_path(path, suffix) for path in (pack_path, sidecar_path))
-
-    def new_compressor():
-        return lzma.LZMACompressor(format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
-                                   filters=[{"id": lzma.FILTER_LZMA2, "preset": PRESET, "dict_size": dict_size}])
-
-    compressor, frames = new_compressor(), [[0, 0]]
-    digest, packed_total, offset, recorded = hashlib.sha256(), 0, 0, []
-    created: list = []
-    marker = publication.receipt_path(directory, pack_path)  # seal may raise after installing the receipt
-    try:
-        with open(tmp_pack, "xb") as handle, part_cache_scope():
-            created.append(tmp_pack)
-
-            def emit(chunk: bytes) -> None:
-                nonlocal packed_total
-                if chunk:
-                    handle.write(chunk)
-                    digest.update(chunk)
-                    packed_total += len(chunk)
-
-            for member in members:
-                raw = _member_source_bytes(root, task_id, member)
-                prefix = offset - frames[-1][0]
-                if raw and prefix and prefix + len(raw) > XZ_FRAME_BYTES:
-                    emit(compressor.flush())
-                    del compressor  # release the old encoder before allocating another dictionary
-                    frames.append([offset, packed_total])
-                    compressor = new_compressor()
-                emit(compressor.compress(raw))
-                recorded.append({**{key: member[key] for key in ("sha256", "kind", "size", "path") if key in member}, "offset": offset})
-                offset += len(raw)
-            emit(compressor.flush())
-            handle.flush()
-            os.fsync(handle.fileno())
-        sidecar = {"task_id": str(task_id), "generation": int(generation), "format_version": FORMAT_VERSION, "codec": CODEC,
-                   "preset": PRESET, "dict_size": dict_size, "raw_total": raw_total, "packed_total": packed_total,
-                   "pack_sha256": digest.hexdigest(), "created_at": utc_now_iso(), "members": recorded}
-        if len(frames) > 1:
-            sidecar[FRAME_KEY] = frames
-        with open(tmp_sidecar, "x", encoding="utf-8") as handle:
-            created.append(tmp_sidecar)
-            json.dump(sidecar, handle, ensure_ascii=False, indent=1)
-            handle.flush()
-            os.fsync(handle.fileno())
-        publication.seal(directory, str(task_id), generation, suffix, pack_path, sidecar_path)
-        placed = False
-        try:
-            with store.name_lock(root, INDEX_LOCK_NAME, timeout_sec=_index_wait()):  # only the renames hold it
-                replace_atomic(tmp_pack, pack_path)
-                placed = True
-                fsync_folder(directory)
-                replace_atomic(tmp_sidecar, sidecar_path)
-                fsync_folder(directory)
-        except Exception:
-            if not placed:  # nothing final: the pair rolls back here, before any other candidate
-                publication.clear(directory, marker)
-            raise
-        if not keep_receipt:
-            publication.clear(directory, marker)
-    finally:
-        if not publication.has_receipt(marker):  # including a receipt installed before seal reported an error
-            publication.discard_temps(*created)
-    return pack_path, sidecar
-
-
-def _member_key(member: Dict[str, Any]) -> tuple:
-    return member["kind"], member["sha256"], str(member.get("path") or "")
-
-
-@contextlib.contextmanager
-def _unlink_phase(root: Any) -> Iterator[tuple]:
-    """Serialize loose deletion with the switch's phase change, without creating a store: the
-    write gate's typed refusal (an export began, the boot import runs) defers the deletion."""
-    present, _ = store.probe(root)
-    if present != "present":
-        yield not (store.generation_stamped(root) or store.retired_sibling(root)), None
-        return
-    entered = False
-    try:
-        with store.open_store(root, write=True, barrier=True) as txn:
-            entered = True
-            yield True, txn
-            return
-    except (store.StoreRetired, store.StoreMigrating):
-        if entered:
-            raise
-    yield False, None
-
-
-def unlink_loose(root: Any, task_id: str, sidecars: List[Dict[str, Any]], *, revision: str, sweep,
-                 members: list) -> Dict[str, int]:
-    """Remove loose files whose bytes a VERIFIED pack (``sidecars``) holds, under the task's custody lock; a blob
-    a live task's manifests referenced at the pass's census (the sweep's keep-set) stays loose. One check of the
-    candidate under a store barrier comes first (``_unlink_phase``: the phase allows deletion, the stamp is the
-    census's and the row is still packable, ``task_packable``), and a failed check defers everything. The blobs
-    then go under no store lock (their readers go through ``blob_bytes``), then each checkpoint handle, which a
-    reader may hold by its path, under a barrier of its own that reads the phase and the row again: an export, a
-    review or a resumption that began defers the rest. After each handle's barrier but the last the pass leaves the
-    store's write lock free as long as it held it, so a waiting writer gets in at any disk speed. A busy file is
-    retried next pass."""
-    from ouroboros.evidence_packer import plan_reader_proof, task_stamps
-    from ouroboros.task_custody import task_custody_lock
-
-    root = pathlib.Path(root)
-    packed = {_member_key(m) for s in sidecars for m in s["members"]}
-    report = {"unlinked": 0, "kept": 0, "busy": 0, "deferred": 1}
-    todo = [m for m in members if _member_key(m) in packed]
-    plan_proof = plan_reader_proof(sweep.portion.get(task_id))
-
-    def still_packable(txn):
-        if txn is None:
-            return False  # absence cannot vouch for a loose reader
-        options = {} if plan_proof is None else {"plan_proof": plan_proof}
-        return task_packable(txn, task_id, **options)
-
-    def unlink(member: Dict[str, Any]) -> None:
-        from ouroboros import task_source_store as tss
-        try:
-            removed = tss.delete_source(root, task_id, member["path"], container_path=member["source"], lock_timeout_sec=1.0) if member.get("container") else (os.unlink(member["source"]) or True)
-            if removed:
-                report["unlinked"] += 1
-            elif member.get("container"):
-                report["busy"] += 1
-        except FileNotFoundError:
-            pass
-        except (PermissionError, tss.ContainerLockBusy):
-            report["busy"] += 1
-
-    with task_custody_lock(root, task_id) as acquired:
-        if not acquired:
-            return report
-        with _unlink_phase(root) as (allowed, txn):
-            if not (allowed and still_packable(txn) and task_stamps(root, task_id, txn=txn, plan_proof=plan_proof) == revision):
-                return report
-        for member in todo:
-            if member["kind"] != CHECKPOINT and member["source"].is_file():
-                if sweep.unknown or member["sha256"] in sweep.keep:
-                    report["kept"] += 1
-                else:
-                    unlink(member)
-        handles = [m for m in todo if m["kind"] == CHECKPOINT and (m.get("container") or m["source"].is_file())]
-        for index, member in enumerate(handles):
-            with _unlink_phase(root) as (allowed, txn):
-                started = time.monotonic()
-                if not allowed or not still_packable(txn):
-                    return report
-                unlink(member)
-                held = time.monotonic() - started
-            if index + 1 < len(handles):
-                time.sleep(held)
-        report["deferred"] = 0
-    return report
-
-
-def pack_task(root: Any, task_id: str, *, revision: Optional[str] = None, sweep=None) -> Dict[str, Any]:
-    """Publish and index new members, then verify every relied-on generation before unlinking loose files.
-    Revisit an older generation only while a member is loose (including a busy retry). References with
-    neither loose nor packed bytes are counted as missing."""
-    root = pathlib.Path(root)
-    from ouroboros.evidence_packer import _stamp, pack_sweep, task_rows
-
-    if sweep is None:
-        with pack_sweep(root) as sweep:
-            return pack_task(root, task_id, revision=revision, sweep=sweep)
-    if task_id not in sweep.portion:  # direct pack_task has no previously addressed portion
-        sweep.portion.update(task_rows(root, [task_id]))
-    if revision is None:
-        revision = _stamp(root, task_id, sweep.portion.get(task_id))
-    generations = published_generations(root, task_id)
-    already = {_member_key(m) for s in generations for m in s["members"]}
-    missing: list = []
-    members = loose_members(root, task_id, missing=missing)
-    # A saved state an earlier generation holds (packed before they stayed loose) leaves as it did: unlinked once verified.
-    members += [m for m in loose_members(root, task_id, saved_states=True) if _member_key(m) in already]
-    fresh = [m for m in members if _member_key(m) not in already]
-    report: Dict[str, Any] = {"task_id": str(task_id), "generation": None, "members": 0, "raw": 0, "packed": 0,
-                              "verified_bytes": 0, "missing": len(missing),
-                              "missing_bytes": sum(size for _, _, size in missing)}
-    loose = {_member_key(m) for m in members if m.get("container") or m["source"].is_file()}
-    if not fresh and not loose:
-        from ouroboros.task_source_views import retry_pending_container_unlink
-        retry_pending_container_unlink(root, task_id, revision=revision, sweep=sweep, report=report, unlink_phase=_unlink_phase, task_packable=task_packable)
-        if missing or report.get("unlinked"):  # a gap or a retried unlink: recorded, never silent
-            record_storage_pack(root, phase="packed", **report)
-        return report  # nothing can be unlinked: do not decompress historical generations
-    relied = [s for s in generations if any(_member_key(m) in loose for m in s["members"])]
-    directory, marker = packs_dir(root), None
-    if publication.waits_for(directory, str(task_id)):
-        # Both names can be visible before their directory sync succeeds. Never unlink from that pair,
-        # even when there are no fresh members left; recovery confirms its names first.
-        raise store.StoreBusy(f"an evidence pack publication of {task_id} still needs its sweep", reason="contention")
-    if fresh:
-        generation = 1 + max((int(s["generation"]) for s in generations), default=0)
-        while any((packs_dir(root) / name).exists() for name in
-                  (pack_name(task_id, generation), sidecar_name(task_id, generation))):
-            generation += 1
-        pack_path, sidecar = write_pack(root, task_id, generation, fresh, keep_receipt=True)
-        marker = publication.receipt_path(directory, pack_path)
-        report.update(generation=generation, members=len(fresh), raw=sidecar["raw_total"], packed=sidecar["packed_total"])
-        relied.append(sidecar)
-    for sidecar in relied:
-        pack_path = directory / pack_name(task_id, sidecar["generation"])
-        verify_pack(pack_path, sidecar)  # from disk, EVERY member of a relied-on generation, before any unlink
-        index_upsert(root, pack_path, {**sidecar, "verified_at": utc_now_iso()})
-        if marker is not None and marker.name == pack_path.name:
-            publication.clear(directory, marker)  # its rows are written, or an owed rebuild reads its map
-            marker = None
-        report["verified_bytes"] += int(sidecar["raw_total"])
-    write_unpacker(root)
-    sweep.take_keep()  # once a pass, outside every lock: what the first unlink waits for, the pack above does not
-    # An index owed its rebuild (a damaged write, a reader's mark) answers no read by sha: the loose files do.
-    report.update({"unlinked": 0, "deferred": 1} if index_owed(root) else
-                  unlink_loose(root, task_id, relied, revision=revision, sweep=sweep, members=members))
-    if report["members"] or report["unlinked"] or missing:  # a row records production or a gap, never a re-visit
-        record_storage_pack(root, phase="packed", **report)
-    return report
-
-def archive_usage_segments(root: Any, *, stop=None) -> Dict[str, int]:
-    """Archive usage segments with a verified size/SHA sidecar before unlink; Stop defers unstarted segments."""
-    directory = pathlib.Path(root) / USAGE_ARCHIVE_REL
-    report = {"archived": 0, "bytes": 0, "compressed": 0, "pending": 0}
-    for source in publication.listed(directory, "segment_ep", ".jsonl", (FileNotFoundError,)):  # refused, or a file: never "none"
-        if stop is not None and stop():
-            report["pending"] = 1
-            break
-        write_unpacker(root)
-        target, meta = source.with_name(source.name + ".xz"), source.with_name(source.name + ".xz.json")
-        digest, size = hashlib.sha256(), 0
-        def compress(tmp):
-            nonlocal size
-            with open(source, "rb") as reader, lzma.open(tmp, "wb", format=lzma.FORMAT_XZ, preset=PRESET) as writer:
-                while chunk := reader.read(_READ_CHUNK):
-                    digest.update(chunk)
-                    size += len(chunk)
-                    writer.write(chunk)
-            # Windows FlushFileBuffers requires a handle opened for writing.
-            with open(tmp, "rb+") as handle:
-                os.fsync(handle.fileno())
-        _atomic_overwrite(target, compress)
-        atomic_write_json(meta, {"name": source.name, "size": size, "sha256": digest.hexdigest()}, fsync=True)
-        check = hashlib.sha256()
-        with lzma.open(target, "rb") as handle:
-            while chunk := handle.read(_READ_CHUNK):
-                check.update(chunk)
-        if check.hexdigest() != digest.hexdigest():
-            raise EvidenceCorrupt(f"evidence_corrupt: archived segment {target.name} failed verification")
-        with _unlink_phase(root) as (allowed, _txn):
-            if not allowed or (stop is not None and stop()):
-                report["pending"] += 1
-                continue
-            source.unlink()
-        report["archived"] += 1
-        report["bytes"] += size
-        report["compressed"] += target.stat().st_size
     return report
 
 
@@ -1586,10 +1145,13 @@ def write_unpacker(root: Any, *, create: bool = True) -> None:
     source = pathlib.Path(__file__).parent
     changed = False
     for name, resource in ((UNPACKER_NAME, _UNPACKER_SOURCE), (README_NAME, _README_SOURCE)):
-        data, path = (source / resource).read_bytes(), directory / name
-        with contextlib.suppress(OSError):
+        data = (source / resource).read_bytes()
+        path = directory / name
+        try:
             if path.read_bytes() == data:
                 continue
+        except OSError:
+            pass
         write_bytes_atomic(path, data, fsync=True)
         changed = True
     if changed:
