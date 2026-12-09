@@ -26,7 +26,6 @@ from functools import partial
 from typing import Any
 
 from ouroboros import evidence_packs as packs, store
-from ouroboros.utils import file_identity
 
 _WALK = contextvars.ContextVar("immutable_source_retention", default=None)
 # The maintenance job whose row keeps the promotion retry's durable observations (``RetentionMemo``).
@@ -210,8 +209,11 @@ def source_handle_digest(relative) -> str:
     return match[1] if len(rel.parts) == 3 and rel.parts[0] == "source_handles" and match else ""
 
 
-def retained_actor_source_read_target(root, task_id, relative, *, target_refused=None, defer_reads=None, materialize: bool = True):
-    """Placement alias, not write authority. With a deferred-read map or ``materialize=False``, verify without extracting."""
+def retained_actor_source_read_target(root, task_id, relative, *, target_refused=None, defer_reads=None,
+                                      materialize: bool = True):
+    """Placement alias, not write authority. With a deferred-read map, resolve using only placement metadata
+    and register verification at the exact target instead of opening it; with ``materialize=False``, verify a
+    container-held handle where it is, without extracting it. A retired name still explains a miss."""
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.saved_state_retirement import retired_message
     from ouroboros.task_source_views import verify_virtual_retained_handle
@@ -226,14 +228,17 @@ def retained_actor_source_read_target(root, task_id, relative, *, target_refused
         if target_refused is not None and target_refused(target):
             return target  # let the file-admission owner publish the refusal; no materialization
         loose = path.exists() or path.is_symlink()
-        if defer_reads is not None and (loose or packs.has_packed_handle(source_root, owner, relative)):
-            defer_reads.setdefault(target, {}).setdefault(
-                digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path, restore=not loose, exact=target))
-            return target
-        if defer_reads is None and not loose and not materialize:
-            if (v_target := verify_virtual_retained_handle(source_root, owner, relative, digest, target)) is not None:
-                return v_target
-        elif defer_reads is None and (loose or packs.materialize_handle(source_root, owner, relative) is not None):
+        if defer_reads is not None:
+            if loose or packs.has_packed_handle(source_root, owner, relative):
+                defer_reads.setdefault(target, {}).setdefault(
+                    digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path,
+                                    restore=not loose, exact=target))
+                return target
+        elif not loose and not materialize:
+            virtual = verify_virtual_retained_handle(source_root, owner, relative, digest, target)
+            if virtual is not None:
+                return virtual
+        elif loose or packs.materialize_handle(source_root, owner, relative) is not None:
             _verify_retained_handle(source_root, owner, relative, digest, path)
             return path.resolve(strict=True)
         retired = retired or (path if retired_message(source_root, owner, pathlib.PurePosixPath(relative).name) else None)
@@ -274,214 +279,6 @@ def memo_epoch() -> str:
     from ouroboros import __version__
 
     return str(__version__)
-
-
-def _plain(value):
-    return json.loads(json.dumps(value, default=str))
-
-
-class RetentionMemo:
-    """The promotion retry's durable observations, one ``maintenance_jobs`` row of PARENT's store:
-    per task the basis a deterministic refusal was observed with (``observed``) and the problem
-    fact last logged (``logged``). They confer no completeness or GC authority and hold no
-    decoded source bytes; only members of the current promotions set (PRESENT) are kept, and
-    nothing is written while nothing changes, so a restart neither forgets nor rewalks them."""
-
-    def __init__(self, parent, present):
-        from ouroboros import maintenance_jobs
-
-        self.parent = pathlib.Path(parent)
-        self.present = {str(task_id) for task_id in present}
-        row = maintenance_jobs.job(self.parent, MEMO_JOB) or {}
-        self.observed = {key: value for key, value in (row.get("observed") or {}).items() if isinstance(value, dict)}
-        self.logged = dict(row.get("logged") or {})
-
-    def save(self):
-        from ouroboros import maintenance_jobs
-
-        maintenance_jobs.record(self.parent, MEMO_JOB,
-                                observed={key: value for key, value in self.observed.items() if key in self.present},
-                                logged={key: value for key, value in self.logged.items() if key in self.present})
-
-
-def retention_memo(parent, present) -> RetentionMemo:
-    return RetentionMemo(parent, present)
-
-
-def forget_retention_retry(memo, task_id):
-    if memo.observed.pop(str(task_id), None) is not None:
-        memo.save()
-
-
-def _result_facts(parent, child, task_id):
-    """The two result rows' write signatures as observations (the role their files' stats played)."""
-    from ouroboros.task_store import signature
-
-    facts = []
-    for root in (parent, child):
-        try:
-            facts.append((f"task:{task_id}@{root}", signature(root, task_id) or ("FileNotFoundError",)))
-        except Exception as exc:
-            facts.append((f"task:{task_id}@{root}", (type(exc).__name__,)))
-    return tuple(facts)
-
-
-def _path_fact(path):
-    """Cheap repair evidence includes in-place writes, not only directory changes."""
-    try:
-        stat = path.lstat()
-        return ("empty_wal",) if path.name.endswith("-wal") and stat.st_size == 0 else (*file_identity(stat), stat.st_mode)
-    except OSError as exc:
-        return ("empty_wal",) if path.name.endswith("-wal") and isinstance(exc, FileNotFoundError) else (type(exc).__name__, exc.errno)
-
-
-def _unavailable_basis(parent, child, task_id, result):
-    """Observe only the task records, inventory and failed exact source candidates.
-
-    The healthy graph is not reread. Repair of any failed candidate reopens the
-    real traversal, including blob repair without a manifest-directory change.
-    A source whose own bytes fail a retention contract (``invalid_source``) is
-    watched with the files its verdict read. Destination/write failures, transient
-    reads and contention deliberately have no negative observation.
-    """
-    import re
-
-    parent, child = pathlib.Path(parent), pathlib.Path(child)
-    promotion = result.get("child_ref_promotion") or {}
-    unavailable, pending = promotion.get("unavailable_refs") or [], promotion.get("pending_refs") or []
-    if not pending:
-        return None
-    watched = {child / "observability" / "calls" / task_id}
-    for row in pending:
-        if not isinstance(row, dict):
-            return None
-        if row.get("kind") == "history_retention_deferred" and row.get("reason") == "call_inventory_unavailable":
-            if not unavailable:
-                return None
-        elif row.get("kind") == "task_artifact" and row.get("failure_kind") == "immutable_identity_mismatch":
-            for key in ("source_path", "destination_path", "canonical_path"):
-                if not row.get(key) or not pathlib.Path(row[key]).is_absolute():
-                    return None
-                watched.add(pathlib.Path(row[key]))
-            if (not row.get("failed_path") or not row.get("failed_stamp")
-                    or _path_fact(pathlib.Path(row["failed_path"]))[:5] != tuple(row["failed_stamp"])):
-                return None  # Repair between the failed read and this observation must retry.
-        elif row.get("failure_kind") == "invalid_source":
-            paths = [row.get("path"), *(row.get("watched_paths") or [])]
-            if not all(isinstance(path, str) and pathlib.Path(path).is_absolute() for path in paths):
-                return None
-            watched.update(pathlib.Path(path) for path in paths)
-        elif row.get("kind") == "history_retention_deferred" and row.get("reason") == "call_inventory_pending":
-            if not any(isinstance(other, dict) and other.get("failure_kind") == "invalid_source" for other in pending):
-                return None  # Pending only behind a remembered deterministic failure.
-        else:
-            return None  # Transient read/write failures must remain retryable.
-    for ref in unavailable:
-        if not isinstance(ref, dict) or not ref.get("path"):
-            return None  # An unaddressed failure cannot supply repair evidence.
-        if (ref.get("reason") == "source_unreadable" and ref.get("source_error_type") not in
-                {"BadGzipFile", "EOFError", "JSONDecodeError", "UnicodeDecodeError", "ValueError", "zlib.error"}):
-            return None  # Transient read I/O can recover without changing the file.
-        owner = str(ref.get("owner_task_id") or task_id)
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", owner):
-            return None
-        digest, kind = str(ref.get("sha256") or ""), str(ref.get("kind") or "")
-        if kind == "task_source":
-            locator = pathlib.PurePosixPath(str(ref["path"]))
-            if locator.is_absolute() or ".." in locator.parts:
-                return None
-            watched.update(t for r in (parent, child) for t in (r / "task_results" / "artifacts" / owner / str(locator), r / "task_results" / "artifacts" / owner / "source_handles" / "sources.sqlite", r / "task_results" / "artifacts" / owner / "source_handles" / "sources.sqlite-wal"))
-        elif re.fullmatch(r"[0-9a-f]{64}", digest) and kind in {"json", "txt", "bin"}:
-            watched.update(root / "observability" / "blobs" / f"{digest}.{kind}.gz" for root in (parent, child))
-        elif ref.get("call_id") and re.fullmatch(r"[A-Za-z0-9_.-]+", str(ref["call_id"])):
-            watched.update(root / "observability" / "calls" / owner / f"{ref['call_id']}.json" for root in (parent, child))
-            if re.fullmatch(r"[0-9a-f]{64}", digest):
-                watched.update(pathlib.Path(manifest_version_ref(root, digest)["path"]) for root in (parent, child))
-        else:
-            return None
-        original = pathlib.Path(str(ref["path"]))
-        if original.is_absolute() and any(original.is_relative_to(root) for root in (parent, child)):
-            watched.add(original)  # Never probe an arbitrary outside locator.
-    # A repair can rewrite an existing call's refs without changing its directory.
-    # Reuse file observations, never the directory timestamp as proof of its contents.
-    try:
-        for root in (parent, child):
-            directory = root / "observability" / "calls" / task_id
-            watched.add(directory)
-            watched.update(directory.glob("*.json"))
-        facts = tuple((str(path), _path_fact(path)) for path in sorted(watched)) + _result_facts(parent, child, task_id)
-    except OSError:
-        return None
-    if any(isinstance(fact[0], str) and fact[0] not in {"FileNotFoundError", "NotADirectoryError", "empty_wal"}
-           for _path, fact in facts):
-        return None
-    return (json.dumps((pending, unavailable), sort_keys=True, default=str), facts)
-
-
-def unchanged_unavailable_retry(memo, child, task_id) -> bool:
-    """True only while the watched files and both result rows are what the remembered
-    deterministic refusal was observed with, under the same body; nothing is decoded here.
-    A changed file, row, child placement or release retries."""
-    entry = memo.observed.get(str(task_id))
-    if not entry or entry.get("epoch") != memo_epoch() or entry.get("child") != str(pathlib.Path(child).resolve()):
-        return False
-    facts = [[path, _path_fact(pathlib.Path(path))] for path, _fact in entry.get("facts") or ()
-             if not str(path).startswith("task:")]
-    return _plain([*facts, *_result_facts(memo.parent, child, task_id)]) == entry.get("facts")
-
-
-def remember_unavailable_retry(memo, child, task_id, result):
-    """Remember a deterministic refusal by its basis (``_unavailable_basis``), or forget one."""
-    from ouroboros.task_store import signature
-
-    basis = _unavailable_basis(memo.parent, child, task_id, result)
-    if basis is None:
-        forget_retention_retry(memo, task_id)
-        return
-    memo.observed[str(task_id)] = {
-        "child": str(pathlib.Path(child).resolve()), "epoch": memo_epoch(), "facts": _plain(basis[1]),
-        "signature": _plain(signature(memo.parent, task_id)), "fact": _retention_fingerprint(task_id, result)}
-    memo.save()
-
-
-def retention_logged(memo, task_id) -> bool:
-    """Whether the problem fact of the remembered refusal was logged (a failed append retries)."""
-    entry = memo.observed.get(str(task_id)) or {}
-    return bool(entry.get("fact")) and memo.logged.get(str(task_id)) == entry.get("fact")
-
-
-def _retention_fact(task_id, result):
-    from ouroboros.history_retention import retention_diagnostics, retention_summary
-
-    return {"type": "history_retention", "task_id": task_id, **retention_summary(result),
-            "diagnostics": retention_diagnostics(result),
-            **{key: result[key] for key in ("chat_id", "project_id", "parent_task_id", "root_task_id") if key in result}}
-
-
-def _retention_fingerprint(task_id, result) -> str:
-    raw = json.dumps(_retention_fact(task_id, result), ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def log_retention_change(parent, task_id, result, *, memo, stop=None):
-    """Append the task's ``history_retention`` problem fact once per distinct fact (durable dedupe)."""
-    from ouroboros.task_custody import PublicationClosed, fence_publication, publication_fence
-    from ouroboros.utils import append_jsonl, utc_now_iso
-
-    fingerprint = _retention_fingerprint(task_id, result)
-    if memo.logged.get(str(task_id)) == fingerprint:
-        return
-    try:
-        with publication_fence(stop):
-            fence_publication()
-            if append_jsonl(pathlib.Path(parent) / "logs" / "events.jsonl",
-                            {"ts": utc_now_iso(), **_retention_fact(task_id, result)}):
-                memo.logged[str(task_id)] = fingerprint
-                memo.save()
-    except PublicationClosed:
-        raise
-    except OSError:
-        pass  # A failed diagnostic append is attempted again; custody stays in the result.
 
 
 def _vouches(read, data, node) -> bool:
@@ -623,7 +420,10 @@ class RetentionWalk:
                 failures.append(exc)
         for root, path, _loose in sorted(places, key=lambda place: not place[2]):
             try:
-                return (packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task), path), root
+                # Bytes and placement come from the SAME root, so a corrupt canonical copy is
+                # repaired from the child placement instead of being read through it.
+                return (packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task),
+                        path), root
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
 
@@ -686,6 +486,8 @@ class RetentionWalk:
         except PublicationClosed:
             raise
         except OSError:
+            # Another publisher may have won a Windows create/replace race.
+            # Check the actual destination, never the retained-child fallback.
             if rel.parts[1] == "context_checkpoints":
                 from ouroboros.task_source_views import verify_parent_source_race
                 if not verify_parent_source_race(self.parent, task, ref, raw):
@@ -962,7 +764,8 @@ class RetentionWalk:
             complete = complete and not node.get("failure")
             unavailable = unavailable or node.get("failure") == "unavailable"
             remaining.extend(node["dependencies"])
-        self.state["call_inventory_preserved"], self.state["call_inventory_mtime_ns"] = complete, after
+        self.state["call_inventory_preserved"] = complete
+        self.state["call_inventory_mtime_ns"] = after
         if not complete:
             reason = ("call_inventory_changed" if before != after else "call_inventory_unreadable" if not inventory_ok
                       else "call_inventory_unavailable" if unavailable else "call_inventory_pending")
@@ -973,7 +776,8 @@ class RetentionWalk:
 
 @contextmanager
 def retention_walk(parent, child, state):
-    if (current := active_walk()) is not None:
+    current = active_walk()
+    if current is not None:
         yield current
         return
     from ouroboros import observability as obs
@@ -994,6 +798,7 @@ def retention_walk(parent, child, state):
 
 def retain_tree(value: Any, parent, child, task_id, state, *, carrier="metadata"):
     from ouroboros import observability as obs
+
     with retention_walk(parent, child, state) as walk:
         obs._rewrite_child_ref_tree(value, parent, child, task_id, state, carrier=carrier)
         walk.drain()

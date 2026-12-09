@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros import artifacts, headless, maintenance_jobs, observability, source_retention, task_custody
+from ouroboros import (
+    artifacts, child_promotion_retry, headless, maintenance_jobs, observability, source_retention, task_custody,
+)
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._store_shared import result_signature
 
@@ -304,13 +306,13 @@ def test_stop_during_basis_check_prevents_retry_of_failed_diagnostic_append(tmp_
     monkeypatch.setattr(utils, "append_jsonl", fail_first)
     observability.retry_pending_child_ref_promotions(parent)
     assert len(attempts) == 1
-    closed, path_fact = [], source_retention._path_fact
+    closed, path_fact = [], child_promotion_retry._path_fact
     def close_during_basis(path):
         fact = path_fact(path)
         closed.append(True)
         return fact
     with monkeypatch.context() as closing:
-        closing.setattr(source_retention, "_path_fact", close_during_basis)
+        closing.setattr(child_promotion_retry, "_path_fact", close_during_basis)
         report = observability.retry_pending_child_ref_promotions(parent, stop=lambda: bool(closed))
     assert report["deferred"] == [task] and closed
     assert len(attempts) == 1, "a failed prior append is no permission to write after the run closed"
@@ -325,7 +327,7 @@ def test_canonical_transient_io_is_not_reclassified_as_missing_child_or_negative
     local = parent / "observability/blobs" / blob.name
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_bytes(exact)
-    identity = source_retention._path_fact(local)
+    identity = child_promotion_retry._path_fact(local)
     opened, gzip_open = [], gzip.open
     def transient_open(path, mode="rb", *args, **kwargs):
         if Path(path) == local and "r" in mode:
@@ -341,7 +343,7 @@ def test_canonical_transient_io_is_not_reclassified_as_missing_child_or_negative
         first = len(opened)
         assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
         assert len(opened) > first
-    assert not blob.exists() and source_retention._path_fact(local) == identity
+    assert not blob.exists() and child_promotion_retry._path_fact(local) == identity
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
 
@@ -436,12 +438,12 @@ def test_transient_artifact_copy_error_is_never_a_stable_failure(tmp_path, monke
 
 def test_repair_between_failed_artifact_read_and_memo_cannot_be_cached(tmp_path, monkeypatch):
     parent, _child, task, source, exact = _immutable_artifact(tmp_path)
-    remember = source_retention.remember_unavailable_retry
+    remember = child_promotion_retry.remember_unavailable_retry
     def repair_then_remember(*args, **kwargs):
         source.write_bytes(exact)
         return remember(*args, **kwargs)
     with monkeypatch.context() as repairing:
-        repairing.setattr(source_retention, "remember_unavailable_retry", repair_then_remember)
+        repairing.setattr(child_promotion_retry, "remember_unavailable_retry", repair_then_remember)
         assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
 

@@ -144,10 +144,10 @@ def test_maintenance_job_order_and_promotion_slice_cursor(tmp_path, monkeypatch)
         })
 
     monkeypatch.setattr("ouroboros.obligations.members", lambda *_a, **_k: candidates)
-    monkeypatch.setattr("ouroboros.source_retention.retention_memo", lambda *_a, **_k: {})
-    monkeypatch.setattr("ouroboros.source_retention.unchanged_unavailable_retry", lambda *_a, **_k: False)
-    monkeypatch.setattr("ouroboros.source_retention.remember_unavailable_retry", lambda *_a, **_k: None)
-    monkeypatch.setattr("ouroboros.source_retention.log_retention_change", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.child_promotion_retry.retention_memo", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.child_promotion_retry.unchanged_unavailable_retry", lambda *_a, **_k: False)
+    monkeypatch.setattr("ouroboros.child_promotion_retry.remember_unavailable_retry", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.child_promotion_retry.log_retention_change", lambda *_a, **_k: None)
 
     clock = {"now": 0.0}
     monkeypatch.setattr(time, "monotonic", lambda: clock["now"])

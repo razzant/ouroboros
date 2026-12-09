@@ -881,7 +881,7 @@ def retry_pending_child_ref_promotions(
 ) -> Dict[str, Any]:
     """Retry only newly ledgered pending refs, never the stale child result. A member whose
     deterministic refusal was observed with unchanged inputs is left without reading its result
-    (``source_retention.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
+    (``child_promotion_retry.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
     restart neither forgets nor rewalks it). ``stop()`` closes the run, asked before every item
     and again at each publication's commit: a closed run leaves the rest ``deferred``.
 
@@ -895,7 +895,7 @@ def retry_pending_child_ref_promotions(
     from ouroboros.task_custody import own_child_drives
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.task_results import load_task_result, validate_task_id
-    from ouroboros.source_retention import (
+    from ouroboros.child_promotion_retry import (
         forget_retention_retry, log_retention_change, remember_unavailable_retry, retention_logged,
         retention_memo, unchanged_unavailable_retry,
     )
