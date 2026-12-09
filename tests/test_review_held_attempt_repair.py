@@ -399,7 +399,8 @@ def test_a_recordless_closure_leaves_a_row_that_already_closed_with_its_own_outc
 def test_a_landed_commit_with_a_seat_still_out_keeps_its_landing_when_its_wave_closes(tmp_path, monkeypatch, landed):
     """The row the post-Git writer records (``succeeded``/``commit``) while a seat is still out, its record file absent:
     once its author ended, the pass merges its seats and releases its custody with its landing intact, and its one mark
-    claims no effect of the review call; the same wave that never got an outcome of its own closes as infrastructure."""
+    claims no effect of the review call and says only that no panel record was kept (its gate formed a verdict); the
+    same wave that never got an outcome of its own closes as infrastructure, its mark saying no verdict was formed."""
     from ouroboros import review_ledger, review_pause
     from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
     from ouroboros.late_review_marks import replay_owed_late_reviews
@@ -431,3 +432,7 @@ def test_a_landed_commit_with_a_seat_still_out_keeps_its_landing_when_its_wave_c
         assert (saved.status, saved.phase, saved.block_reason) == ("failed", "infra", "infra_failure")
     [mark] = [mark for mark in ChronicleStore(world.data).active_marks(None) if is_late_review_mark(mark)]
     assert "committed or applied nothing" not in mark["text"]
+    if landed:
+        assert "No panel record was kept for it" in mark["text"] and "No panel verdict was formed" not in mark["text"]
+    else:
+        assert "No panel verdict was formed for it, and none can be formed from these answers now" in mark["text"]

@@ -1174,9 +1174,12 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
              f"held in review custody when {_UNCOLLECTED.get(str(record.get('reason')), _UNCOLLECTED['task_ended'])}; it "
              "is kept here for me to read. ") if uncollected
             else f"The paid {surface} review ({named}) {how}, kept here because its author's task ended. ")
+    # A record-less row that recorded its own outcome (``close_recordless_attempt`` keeps it) may have formed a verdict.
     head += (f"Its record now reads {outcome_words(outcome)}" if (outcome or {}).get("verdict")
+             else "No panel verdict was formed for it" if not _formed_no_record(record, attempt)
+             else "No panel record was kept for it" if getattr(attempt, "status", "reviewing") != "reviewing"
              else "No panel verdict was formed for it, and none can be formed from these answers now; a new review is "
-             "a new purchase" if _formed_no_record(record, attempt) else "No panel verdict was formed for it")
+             "a new purchase")
     head += (("; " if surface == "skill" or uncollected else "; the review call itself committed or applied nothing; ")
              + (f"per-seat attempt details are unavailable ({gap}), and the saved ledger outcome is retained." if gap and (outcome or {}).get("verdict")
                 else f"its record could not be read ({gap}), so every seat's outcome stays unknown." if gap else "each seat's recorded state follows."))
