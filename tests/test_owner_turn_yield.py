@@ -278,8 +278,9 @@ def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, m
     it (``server._process_bridge_updates``) and admits it on the call's own thread (``inline_call``), the real task
     entry (``OuroborosAgent.handle_task``) runs the call (``LiveConversationTurn.run``) with a test voice session, and
     its ordinary tool batch (``host.tool_batch``) runs a tool that asks the built-in model through the public
-    ``LLMClient.chat(use_local=True)``. With no number chosen, a background call holding the engine is cut, the call's
-    request is answered, and the background call goes again after it and is answered too (Astra's door probe, hf-fu1b).
+    ``LLMClient.chat(use_local=True)``. With no number chosen, a background call holding the engine is cut soon after the
+    call's ticket appears in the engine's queue, the call's request is answered and recorded under the call's own task,
+    and the background call goes again after it and is answered too (Astra's door probe, hf-fu1b).
     The realtime voice session itself never meets this queue (``realtime_turn``: ``use_local=False``)."""
     import copy
     import queue as call_bus
@@ -374,6 +375,15 @@ def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, m
         except BaseException as error:  # pragma: no cover - reported to the test
             errors["background"] = repr(error)
 
+    step, ticket = mc._Waiter.step, []
+
+    def stepped(waiter):  # the moment the call's ticket appears in the engine's queue, behind the background holder
+        taken = step(waiter)
+        if waiter.awaited and waiter.queued and not ticket:
+            ticket.append(time.monotonic())
+        return taken
+
+    monkeypatch.setattr(mc._Waiter, "step", stepped)
     write_task_result(root, "background", "running", root_task_id="background")
     holder = threading.Thread(target=background, name="background")
     holder.start()
@@ -384,6 +394,7 @@ def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, m
     call_id = ""
     try:
         assert holding.wait(25), errors
+        hold_began = time.monotonic()  # the engine computes for the background request from here (``_until_gone``)
         with TestClient(Starlette(routes=call_routes())) as web:
             opened = web.post("/api/call/open", json={"chat_id": 1, "client_message_id": "start",
                                                        "feature": "fixture:call"})
@@ -405,10 +416,12 @@ def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, m
     assert not errors and carrier_executor(task) == EXECUTOR_INLINE_CALL and task["metadata"]["work_kind"] == "owner"
     assert task["origin_message_ref"].get("row_sha256") and seen["usage_category"] == "task"  # the door's own message
     assert seen["voice_open"] and seen["tool_answer"] == seen["background_answer"] == "answer"
-    assert held and held[0] is not None  # the engine saw the background client leave: its send was cut
+    assert held and held[0] is not None and ticket  # the engine saw the background client leave: its send was cut
+    assert hold_began + held[0] - ticket[0] < 10, (held, ticket, hold_began)  # within 10 s of the call's ticket
     rows = attempt_rows_in_start_order(root)
-    assert [(row["task_id"] == "background", row["state"], row.get("settle_reason")) for row in rows] == [
-        (True, "settled", "yielded_to_owner_turn"), (False, "settled", None), (True, "settled", None)], rows
+    assert [(row["task_id"], row["state"], row.get("settle_reason")) for row in rows] == [
+        ("background", "settled", "yielded_to_owner_turn"), (task["id"], "settled", None),
+        ("background", "settled", None)], rows  # the call's own request, answered between the background's two
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
