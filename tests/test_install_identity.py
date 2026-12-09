@@ -373,7 +373,9 @@ def test_the_queue_never_prices_a_restored_row_on_another_installs_ledger(instal
     payer for money. In the copied queue above (B holds rows whose stored roots are A's) the pricing seam is asked
     nothing about such a row, whatever names A (its payer, or only its drive while this pool would pay it), so no read
     and no first use reaches A's ledger, funded or at this pool's reached limit; the chooser still refuses each and
-    names it, and B's own rows, on its pool and on another root of its own, are priced and dispatched as before."""
+    names it, and B's own rows, on its pool and on another root of its own, are priced and dispatched as before.
+    The decision reads a payer as the pass does (``usage_origin.payer_root``): a row naming A's ledger only in its
+    metadata is held unpriced too, and B's own payer named that way is still priced there and dispatched."""
     from ouroboros import config, usage_admission, usage_store
     from tests._budget_pause_exact_helpers import _charge_elsewhere, _install_queue
     from tests.worker_pool_support import affirm_ready
@@ -387,10 +389,12 @@ def test_the_queue_never_prices_a_restored_row_on_another_installs_ledger(instal
         _charge_elsewhere(b, 5)
     rows = {"copied": {"drive_root": str(a), "budget_drive_root": str(a)},  # its payer is A's ledger
             "copied-drive": {"drive_root": str(a)},  # its drive is A's, its payer this pool
+            "copied-payer": {"metadata": {"budget_drive_root": str(a)}},  # A's ledger named only in its metadata
             "split": {"drive_root": str(b), "budget_drive_root": str(b / "payer")},  # B's own other payer
+            "split-payer": {"metadata": {"budget_drive_root": str(b / "payer")}},  # the same, only in its metadata
             "own": {"drive_root": str(b)}}
-    for task_id, roots in rows.items():
-        write_task_result(b, task_id, "queued", result="Queued in the copy", drive_root=roots["drive_root"])
+    for task_id, roots in rows.items():  # B's own row of each, on its drive (this pool's where the row names none)
+        write_task_result(b, task_id, "queued", result="Queued in the copy", drive_root=roots.get("drive_root", str(b)))
         workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "admitted_dispatch": "none",
                                 "priority": 1, **roots})
     asked, sent = [], []
@@ -400,14 +404,15 @@ def test_the_queue_never_prices_a_restored_row_on_another_installs_ledger(instal
         return dict.fromkeys(works, False)
 
     monkeypatch.setattr(usage_admission, "global_limit_refusals", question)
-    for wid in (0, 1):
+    for wid in (0, 1, 2):
         workers.WORKERS[wid] = affirm_ready(SimpleNamespace(wid=wid, busy_task_id=None, reaping=False,
                                                             in_q=SimpleNamespace(put=lambda t: sent.append(dict(t)))))
     workers.assign_tasks()
-    assert asked == ([(b, ["own"])] if money == "reached" else []) + [(b / "payer", ["split"])]
-    assert sorted(task["id"] for task in sent) == ["own", "split"]
+    assert asked == ([(b, ["own"])] if money == "reached" else []) + [(b / "payer", ["split", "split-payer"])]
+    assert sorted(task["id"] for task in sent) == ["own", "split", "split-payer"]
     held = {task["id"]: task for task in workers.PENDING}
-    assert set(held) == {"copied", "copied-drive"} and all(task["_foreign_root_disclosed"] for task in held.values())
+    assert set(held) == {"copied", "copied-drive", "copied-payer"}
+    assert all(task["_foreign_root_disclosed"] for task in held.values())
 
 
 def test_forward_to_worker_names_a_foreign_child_mailbox_and_writes_nothing_there(installs):
