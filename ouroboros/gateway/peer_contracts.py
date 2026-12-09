@@ -257,6 +257,25 @@ class PeerChannelCheckResponse(TypedDict):
     return_check: NotRequired[Literal["verified", "unavailable", "mismatch", "unreadable", "unreported"]]
 
 
+class WindowsHostingEnableRequest(TypedDict, total=False):
+    enabled: Required[bool]
+    force: bool  # replace another program already installed as the ``ouroboros`` command
+
+
+class WindowsHostingSetupRequest(TypedDict, total=False):
+    """Setup and Copy commands: the other computer's key line and the ticked Public interfaces."""
+    key: str  # one OpenSSH public key line; a non-ASCII comment is dropped
+    interfaces: List[int]  # interface indexes whose Public network the owner ticked to make Private
+
+
+class WindowsHostingUndoRequest(TypedDict):
+    """Exactly an empty object; the recorded setup receipt says what to reverse."""
+
+
+class WindowsHostingKeyRequest(TypedDict):
+    key: str  # one OpenSSH public key line
+
+
 class PeerChannelAnnouncement(PeerChannelCheckResponse):
     changed: bool
 
