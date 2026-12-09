@@ -12,6 +12,131 @@
 "enable_tools",
 "call_tool"
 ],
+"0cf5694e9ee8": [
+"browse_page",
+"browser_action",
+"compact_context",
+"inspect_route",
+"finish_task",
+"schedule_subagent",
+"chat_history",
+"switch_model",
+"get_task_result",
+"wait_task",
+"wait_tasks",
+"await_messages",
+"read_file",
+"list_files",
+"search_code",
+"forward_to_worker",
+"github_read",
+"peek_task",
+"knowledge_read",
+"knowledge_write",
+"memory_read",
+"read_archive",
+"journal_read",
+"workpad_read",
+"query_code",
+"query_data",
+"web_search",
+"tree_note",
+"tree_read",
+"list_available_tools",
+"enable_tools",
+"call_tool",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"mcp_pinned__lookup"
+],
+"130a9889fe93": [
+"browse_page",
+"browser_action",
+"compact_context",
+"continue_in_background",
+"inspect_route",
+"finish_task",
+"start_task",
+"move_to_project",
+"tell_task",
+"schedule_subagent",
+"chat_history",
+"send_user_message",
+"switch_model",
+"get_task_result",
+"wait_task",
+"wait_tasks",
+"await_messages",
+"read_file",
+"list_files",
+"write_file",
+"edit_text",
+"search_code",
+"forward_to_worker",
+"apply_patch",
+"edit_batch",
+"peek_task",
+"knowledge_read",
+"knowledge_write",
+"memory_read",
+"read_archive",
+"update_focus",
+"journal_write",
+"journal_read",
+"workpad_read",
+"workpad_write",
+"query_code",
+"query_data",
+"run_command",
+"run_script",
+"tree_note",
+"tree_read",
+"list_available_tools",
+"enable_tools",
+"call_tool",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"mcp_pinned__lookup"
+],
+"18b65fe5f9a1": [
+"await_messages",
+"browse_page",
+"browser_action",
+"call_tool",
+"chat_history",
+"compact_context",
+"enable_tools",
+"finish_task",
+"forward_to_worker",
+"get_task_result",
+"github_read",
+"inspect_route",
+"journal_read",
+"knowledge_read",
+"knowledge_write",
+"list_available_tools",
+"list_files",
+"mcp_pinned__lookup",
+"memory_read",
+"peek_task",
+"query_code",
+"query_data",
+"read_archive",
+"read_file",
+"schedule_subagent",
+"search_code",
+"switch_model",
+"tree_note",
+"tree_read",
+"vcs_read",
+"view_image",
+"wait_task",
+"wait_tasks",
+"web_search",
+"workpad_read"
+],
 "1b4b1f200c79": [
 "browse_page",
 "compact_context",
@@ -118,51 +243,42 @@
 "raw_name": "search"
 }
 ],
-"1bcb438f6b47": [
-"apply_patch",
-"await_messages",
+"1de9326e2802": [
 "browse_page",
 "browser_action",
-"call_tool",
-"chat_history",
 "compact_context",
-"delegate_message",
-"delegate_wait",
-"edit_batch",
-"edit_text",
-"enable_tools",
-"finish_task",
-"forward_to_worker",
-"get_task_result",
-"github_read",
 "inspect_route",
-"journal_read",
-"knowledge_read",
-"knowledge_write",
-"list_available_tools",
-"list_files",
-"mcp_pinned__lookup",
-"memory_read",
-"peek_task",
-"query_code",
-"query_data",
-"read_archive",
-"read_file",
-"run_command",
-"run_script",
+"finish_task",
 "schedule_subagent",
-"search_code",
+"chat_history",
 "switch_model",
-"tree_note",
-"tree_read",
-"vcs_read",
-"verify_and_record",
-"view_image",
+"get_task_result",
 "wait_task",
 "wait_tasks",
-"web_search",
+"await_messages",
+"read_file",
+"list_files",
+"search_code",
+"forward_to_worker",
+"github_read",
+"peek_task",
+"knowledge_read",
+"knowledge_write",
+"memory_read",
+"read_archive",
+"journal_read",
 "workpad_read",
-"write_file"
+"query_code",
+"query_data",
+"web_search",
+"tree_note",
+"tree_read",
+"list_available_tools",
+"enable_tools",
+"call_tool",
+"vcs_read",
+"view_image",
+"mcp_pinned__lookup"
 ],
 "1e00d8c5f4d9": [
 "browse_page",
@@ -236,6 +352,57 @@
 "raw_name": "search"
 }
 ],
+"1e20f6fae1aa": [
+"apply_patch",
+"await_messages",
+"browse_page",
+"browser_action",
+"call_tool",
+"chat_history",
+"compact_context",
+"continue_in_background",
+"edit_batch",
+"edit_text",
+"enable_tools",
+"finish_task",
+"forward_to_worker",
+"get_task_result",
+"github_read",
+"inspect_route",
+"journal_read",
+"journal_write",
+"knowledge_read",
+"knowledge_write",
+"list_available_tools",
+"list_files",
+"mcp_pinned__lookup",
+"memory_read",
+"move_to_project",
+"peek_task",
+"query_code",
+"query_data",
+"read_archive",
+"read_file",
+"run_command",
+"run_script",
+"schedule_subagent",
+"search_code",
+"send_user_message",
+"start_task",
+"switch_model",
+"tell_task",
+"tree_note",
+"tree_read",
+"update_focus",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"wait_task",
+"wait_tasks",
+"workpad_read",
+"workpad_write",
+"write_file"
+],
 "1ebd517d8fdd": [
 {
 "details": {
@@ -275,57 +442,49 @@
 "enable_tools",
 "call_tool"
 ],
-"28e2ce5535e2": [
+"230c1c22cd25": [
+"apply_patch",
+"await_messages",
 "browse_page",
 "browser_action",
-"compact_context",
-"continue_in_background",
-"inspect_route",
-"finish_task",
-"start_task",
-"move_to_project",
-"tell_task",
-"schedule_subagent",
+"call_tool",
 "chat_history",
-"send_user_message",
-"switch_model",
-"get_task_result",
-"wait_task",
-"wait_tasks",
-"await_messages",
-"read_file",
-"list_files",
-"write_file",
-"edit_text",
-"search_code",
-"forward_to_worker",
-"delegate_wait",
-"delegate_message",
-"apply_patch",
+"compact_context",
 "edit_batch",
-"peek_task",
+"edit_text",
+"enable_tools",
+"finish_task",
+"forward_to_worker",
+"get_task_result",
+"github_read",
+"inspect_route",
+"journal_read",
 "knowledge_read",
 "knowledge_write",
+"list_available_tools",
+"list_files",
+"mcp_pinned__lookup",
 "memory_read",
-"read_archive",
-"update_focus",
-"journal_write",
-"journal_read",
-"workpad_read",
-"workpad_write",
+"peek_task",
 "query_code",
 "query_data",
+"read_archive",
+"read_file",
 "run_command",
 "run_script",
+"schedule_subagent",
+"search_code",
+"switch_model",
 "tree_note",
 "tree_read",
-"list_available_tools",
-"enable_tools",
-"call_tool",
 "vcs_read",
 "verify_and_record",
 "view_image",
-"mcp_pinned__lookup"
+"wait_task",
+"wait_tasks",
+"web_search",
+"workpad_read",
+"write_file"
 ],
 "2d9849195eda": [
 "browse_page",
@@ -389,6 +548,53 @@
 "ext_9_r_weather_forecast",
 "mcp_pinned__lookup",
 "mcp_lazy__search"
+],
+"2fa81d0735bb": [
+"apply_patch",
+"await_messages",
+"call_tool",
+"chat_history",
+"compact_context",
+"continue_in_background",
+"edit_batch",
+"edit_text",
+"enable_tools",
+"finish_task",
+"forward_to_worker",
+"get_task_result",
+"inspect_route",
+"journal_read",
+"journal_write",
+"knowledge_read",
+"knowledge_write",
+"list_available_tools",
+"list_files",
+"memory_read",
+"move_to_project",
+"peek_task",
+"query_code",
+"query_data",
+"read_archive",
+"read_file",
+"run_command",
+"run_script",
+"schedule_subagent",
+"search_code",
+"send_user_message",
+"start_task",
+"switch_model",
+"tell_task",
+"tree_note",
+"tree_read",
+"update_focus",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"wait_task",
+"wait_tasks",
+"workpad_read",
+"workpad_write",
+"write_file"
 ],
 "2fea58077a9b": [
 "browse_page",
@@ -602,55 +808,6 @@
 "name": "mcp_pinned__lookup",
 "raw_name": "lookup"
 }
-],
-"33b43f2e9138": [
-"apply_patch",
-"await_messages",
-"call_tool",
-"chat_history",
-"compact_context",
-"continue_in_background",
-"delegate_message",
-"delegate_wait",
-"edit_batch",
-"edit_text",
-"enable_tools",
-"finish_task",
-"forward_to_worker",
-"get_task_result",
-"inspect_route",
-"journal_read",
-"journal_write",
-"knowledge_read",
-"knowledge_write",
-"list_available_tools",
-"list_files",
-"memory_read",
-"move_to_project",
-"peek_task",
-"query_code",
-"query_data",
-"read_archive",
-"read_file",
-"run_command",
-"run_script",
-"schedule_subagent",
-"search_code",
-"send_user_message",
-"start_task",
-"switch_model",
-"tell_task",
-"tree_note",
-"tree_read",
-"update_focus",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"wait_task",
-"wait_tasks",
-"workpad_read",
-"workpad_write",
-"write_file"
 ],
 "33b966e364f2": [
 "access",
@@ -1186,68 +1343,17 @@
 "raw_name": "search"
 }
 ],
-"3e1f78e831e2": [
-"apply_patch",
-"await_messages",
-"browse_page",
-"browser_action",
-"call_tool",
-"chat_history",
+"3abc613e98df": [
 "compact_context",
 "continue_in_background",
-"delegate_message",
-"delegate_wait",
-"edit_batch",
-"edit_text",
-"enable_tools",
-"finish_task",
-"forward_to_worker",
-"get_task_result",
-"github_read",
 "inspect_route",
-"journal_read",
-"journal_write",
-"knowledge_read",
-"knowledge_write",
-"list_available_tools",
-"list_files",
-"mcp_pinned__lookup",
-"memory_read",
-"move_to_project",
-"peek_task",
-"query_code",
-"query_data",
-"read_archive",
-"read_file",
-"run_command",
-"run_script",
-"schedule_subagent",
-"search_code",
-"send_user_message",
+"finish_task",
 "start_task",
-"switch_model",
+"move_to_project",
 "tell_task",
-"tree_note",
-"tree_read",
-"update_focus",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"wait_task",
-"wait_tasks",
-"web_search",
-"workpad_read",
-"workpad_write",
-"write_file"
-],
-"427038ece128": [
-"browse_page",
-"browser_action",
-"compact_context",
-"inspect_route",
-"finish_task",
 "schedule_subagent",
 "chat_history",
+"send_user_message",
 "switch_model",
 "get_task_result",
 "wait_task",
@@ -1255,29 +1361,34 @@
 "await_messages",
 "read_file",
 "list_files",
+"write_file",
+"edit_text",
 "search_code",
 "forward_to_worker",
-"delegate_wait",
-"delegate_message",
-"github_read",
+"apply_patch",
+"edit_batch",
 "peek_task",
 "knowledge_read",
 "knowledge_write",
 "memory_read",
 "read_archive",
+"update_focus",
+"journal_write",
 "journal_read",
 "workpad_read",
+"workpad_write",
 "query_code",
 "query_data",
-"web_search",
+"run_command",
+"run_script",
 "tree_note",
 "tree_read",
 "list_available_tools",
 "enable_tools",
 "call_tool",
 "vcs_read",
-"view_image",
-"mcp_pinned__lookup"
+"verify_and_record",
+"view_image"
 ],
 "4347d1cc5056": [
 "browse_page",
@@ -1872,45 +1983,6 @@
 ]
 }
 ],
-"6d9029b82aa8": [
-"await_messages",
-"browse_page",
-"browser_action",
-"call_tool",
-"chat_history",
-"compact_context",
-"delegate_message",
-"delegate_wait",
-"enable_tools",
-"finish_task",
-"forward_to_worker",
-"get_task_result",
-"github_read",
-"inspect_route",
-"journal_read",
-"knowledge_read",
-"knowledge_write",
-"list_available_tools",
-"list_files",
-"mcp_pinned__lookup",
-"memory_read",
-"peek_task",
-"query_code",
-"query_data",
-"read_archive",
-"read_file",
-"schedule_subagent",
-"search_code",
-"switch_model",
-"tree_note",
-"tree_read",
-"vcs_read",
-"view_image",
-"wait_task",
-"wait_tasks",
-"web_search",
-"workpad_read"
-],
 "7068992a478c": [
 "browse_page",
 "browser_action",
@@ -2056,19 +2128,14 @@
 "mcp_pinned__lookup",
 "mcp_lazy__search"
 ],
-"73e42ac18ace": [
+"7585a8834b86": [
 "browse_page",
 "browser_action",
 "compact_context",
-"continue_in_background",
 "inspect_route",
 "finish_task",
-"start_task",
-"move_to_project",
-"tell_task",
 "schedule_subagent",
 "chat_history",
-"send_user_message",
 "switch_model",
 "get_task_result",
 "wait_task",
@@ -2080,8 +2147,6 @@
 "edit_text",
 "search_code",
 "forward_to_worker",
-"delegate_wait",
-"delegate_message",
 "apply_patch",
 "edit_batch",
 "github_read",
@@ -2090,11 +2155,8 @@
 "knowledge_write",
 "memory_read",
 "read_archive",
-"update_focus",
-"journal_write",
 "journal_read",
 "workpad_read",
-"workpad_write",
 "query_code",
 "query_data",
 "web_search",
@@ -2110,100 +2172,9 @@
 "view_image",
 "mcp_pinned__lookup"
 ],
-"7ab7c7d277a8": [
-"apply_patch",
-"await_messages",
+"7ee7e32fd737": [
 "browse_page",
 "browser_action",
-"call_tool",
-"chat_history",
-"compact_context",
-"continue_in_background",
-"delegate_message",
-"delegate_wait",
-"edit_batch",
-"edit_text",
-"enable_tools",
-"finish_task",
-"forward_to_worker",
-"get_task_result",
-"github_read",
-"inspect_route",
-"journal_read",
-"journal_write",
-"knowledge_read",
-"knowledge_write",
-"list_available_tools",
-"list_files",
-"mcp_pinned__lookup",
-"memory_read",
-"move_to_project",
-"peek_task",
-"query_code",
-"query_data",
-"read_archive",
-"read_file",
-"run_command",
-"run_script",
-"schedule_subagent",
-"search_code",
-"send_user_message",
-"start_task",
-"switch_model",
-"tell_task",
-"tree_note",
-"tree_read",
-"update_focus",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"wait_task",
-"wait_tasks",
-"workpad_read",
-"workpad_write",
-"write_file"
-],
-"7c010d9a5e4e": [
-"await_messages",
-"browse_page",
-"browser_action",
-"call_tool",
-"chat_history",
-"compact_context",
-"delegate_message",
-"delegate_wait",
-"enable_tools",
-"finish_task",
-"forward_to_worker",
-"get_task_result",
-"github_read",
-"inspect_route",
-"journal_read",
-"knowledge_read",
-"knowledge_write",
-"list_available_tools",
-"list_files",
-"mcp_pinned__lookup",
-"memory_read",
-"peek_task",
-"query_code",
-"query_data",
-"read_archive",
-"read_file",
-"schedule_subagent",
-"search_code",
-"switch_model",
-"tree_note",
-"tree_read",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"wait_task",
-"wait_tasks",
-"web_search",
-"workpad_read"
-],
-"7cd58fb03343": [
 "compact_context",
 "continue_in_background",
 "inspect_route",
@@ -2225,10 +2196,9 @@
 "edit_text",
 "search_code",
 "forward_to_worker",
-"delegate_wait",
-"delegate_message",
 "apply_patch",
 "edit_batch",
+"github_read",
 "peek_task",
 "knowledge_read",
 "knowledge_write",
@@ -2250,7 +2220,8 @@
 "call_tool",
 "vcs_read",
 "verify_and_record",
-"view_image"
+"view_image",
+"mcp_pinned__lookup"
 ],
 "80f057330f03": [
 "advisory_review",
@@ -2418,46 +2389,6 @@
 "memory_read",
 "read_file",
 "search_code"
-],
-"86af09390c82": [
-"browse_page",
-"browser_action",
-"compact_context",
-"inspect_route",
-"finish_task",
-"schedule_subagent",
-"chat_history",
-"switch_model",
-"get_task_result",
-"wait_task",
-"wait_tasks",
-"await_messages",
-"read_file",
-"list_files",
-"search_code",
-"forward_to_worker",
-"delegate_wait",
-"delegate_message",
-"github_read",
-"peek_task",
-"knowledge_read",
-"knowledge_write",
-"memory_read",
-"read_archive",
-"journal_read",
-"workpad_read",
-"query_code",
-"query_data",
-"web_search",
-"tree_note",
-"tree_read",
-"list_available_tools",
-"enable_tools",
-"call_tool",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"mcp_pinned__lookup"
 ],
 "9363a55852f2": [
 "advisory_review",
@@ -3341,6 +3272,56 @@
 "vcs_commit_reviewed",
 "web_search"
 ],
+"bc31ff344c5c": [
+"apply_patch",
+"await_messages",
+"browse_page",
+"browser_action",
+"call_tool",
+"chat_history",
+"compact_context",
+"continue_in_background",
+"edit_batch",
+"edit_text",
+"enable_tools",
+"finish_task",
+"forward_to_worker",
+"get_task_result",
+"inspect_route",
+"journal_read",
+"journal_write",
+"knowledge_read",
+"knowledge_write",
+"list_available_tools",
+"list_files",
+"mcp_pinned__lookup",
+"memory_read",
+"move_to_project",
+"peek_task",
+"query_code",
+"query_data",
+"read_archive",
+"read_file",
+"run_command",
+"run_script",
+"schedule_subagent",
+"search_code",
+"send_user_message",
+"start_task",
+"switch_model",
+"tell_task",
+"tree_note",
+"tree_read",
+"update_focus",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"wait_task",
+"wait_tasks",
+"workpad_read",
+"workpad_write",
+"write_file"
+],
 "bcf7890b640a": [
 "browse_page",
 "browser_action",
@@ -3571,6 +3552,58 @@
 "raw_name": "search"
 }
 ],
+"c5225ca30204": [
+"browse_page",
+"browser_action",
+"compact_context",
+"continue_in_background",
+"inspect_route",
+"finish_task",
+"start_task",
+"move_to_project",
+"tell_task",
+"schedule_subagent",
+"chat_history",
+"send_user_message",
+"switch_model",
+"get_task_result",
+"wait_task",
+"wait_tasks",
+"await_messages",
+"read_file",
+"list_files",
+"write_file",
+"edit_text",
+"search_code",
+"forward_to_worker",
+"apply_patch",
+"edit_batch",
+"github_read",
+"peek_task",
+"knowledge_read",
+"knowledge_write",
+"memory_read",
+"read_archive",
+"update_focus",
+"journal_write",
+"journal_read",
+"workpad_read",
+"workpad_write",
+"query_code",
+"query_data",
+"web_search",
+"run_command",
+"run_script",
+"tree_note",
+"tree_read",
+"list_available_tools",
+"enable_tools",
+"call_tool",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"mcp_pinned__lookup"
+],
 "c6493edf738b": [
 "browse_page",
 "browser_action",
@@ -3755,6 +3788,96 @@
 "web_search",
 "youtube_transcript"
 ],
+"caf18e9c2005": [
+"apply_patch",
+"await_messages",
+"browse_page",
+"browser_action",
+"call_tool",
+"chat_history",
+"compact_context",
+"continue_in_background",
+"edit_batch",
+"edit_text",
+"enable_tools",
+"finish_task",
+"forward_to_worker",
+"get_task_result",
+"github_read",
+"inspect_route",
+"journal_read",
+"journal_write",
+"knowledge_read",
+"knowledge_write",
+"list_available_tools",
+"list_files",
+"mcp_pinned__lookup",
+"memory_read",
+"move_to_project",
+"peek_task",
+"query_code",
+"query_data",
+"read_archive",
+"read_file",
+"run_command",
+"run_script",
+"schedule_subagent",
+"search_code",
+"send_user_message",
+"start_task",
+"switch_model",
+"tell_task",
+"tree_note",
+"tree_read",
+"update_focus",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"wait_task",
+"wait_tasks",
+"web_search",
+"workpad_read",
+"workpad_write",
+"write_file"
+],
+"cb53f81c00ef": [
+"await_messages",
+"browse_page",
+"browser_action",
+"call_tool",
+"chat_history",
+"compact_context",
+"enable_tools",
+"finish_task",
+"forward_to_worker",
+"get_task_result",
+"github_read",
+"inspect_route",
+"journal_read",
+"knowledge_read",
+"knowledge_write",
+"list_available_tools",
+"list_files",
+"mcp_pinned__lookup",
+"memory_read",
+"peek_task",
+"query_code",
+"query_data",
+"read_archive",
+"read_file",
+"schedule_subagent",
+"search_code",
+"switch_model",
+"tree_note",
+"tree_read",
+"vcs_read",
+"verify_and_record",
+"view_image",
+"wait_task",
+"wait_tasks",
+"web_search",
+"workpad_read"
+],
 "cd5a4f4a687d": [
 "advisory_review",
 "ask_sender",
@@ -3793,105 +3916,6 @@
 "treat_as_body",
 "wake_on",
 "workspace_root"
-],
-"deafd27ace07": [
-"browse_page",
-"browser_action",
-"compact_context",
-"continue_in_background",
-"inspect_route",
-"finish_task",
-"start_task",
-"move_to_project",
-"tell_task",
-"schedule_subagent",
-"chat_history",
-"send_user_message",
-"switch_model",
-"get_task_result",
-"wait_task",
-"wait_tasks",
-"await_messages",
-"read_file",
-"list_files",
-"write_file",
-"edit_text",
-"search_code",
-"forward_to_worker",
-"delegate_wait",
-"delegate_message",
-"apply_patch",
-"edit_batch",
-"github_read",
-"peek_task",
-"knowledge_read",
-"knowledge_write",
-"memory_read",
-"read_archive",
-"update_focus",
-"journal_write",
-"journal_read",
-"workpad_read",
-"workpad_write",
-"query_code",
-"query_data",
-"run_command",
-"run_script",
-"tree_note",
-"tree_read",
-"list_available_tools",
-"enable_tools",
-"call_tool",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"mcp_pinned__lookup"
-],
-"dfb44f91419c": [
-"browse_page",
-"browser_action",
-"compact_context",
-"inspect_route",
-"finish_task",
-"schedule_subagent",
-"chat_history",
-"switch_model",
-"get_task_result",
-"wait_task",
-"wait_tasks",
-"await_messages",
-"read_file",
-"list_files",
-"write_file",
-"edit_text",
-"search_code",
-"forward_to_worker",
-"delegate_wait",
-"delegate_message",
-"apply_patch",
-"edit_batch",
-"github_read",
-"peek_task",
-"knowledge_read",
-"knowledge_write",
-"memory_read",
-"read_archive",
-"journal_read",
-"workpad_read",
-"query_code",
-"query_data",
-"web_search",
-"run_command",
-"run_script",
-"tree_note",
-"tree_read",
-"list_available_tools",
-"enable_tools",
-"call_tool",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"mcp_pinned__lookup"
 ],
 "e025ae85d5c9": [
 {
@@ -4502,58 +4526,6 @@
 "vcs_commit_reviewed",
 "web_search"
 ],
-"f49b1ff2bb4b": [
-"apply_patch",
-"await_messages",
-"browse_page",
-"browser_action",
-"call_tool",
-"chat_history",
-"compact_context",
-"continue_in_background",
-"delegate_message",
-"delegate_wait",
-"edit_batch",
-"edit_text",
-"enable_tools",
-"finish_task",
-"forward_to_worker",
-"get_task_result",
-"inspect_route",
-"journal_read",
-"journal_write",
-"knowledge_read",
-"knowledge_write",
-"list_available_tools",
-"list_files",
-"mcp_pinned__lookup",
-"memory_read",
-"move_to_project",
-"peek_task",
-"query_code",
-"query_data",
-"read_archive",
-"read_file",
-"run_command",
-"run_script",
-"schedule_subagent",
-"search_code",
-"send_user_message",
-"start_task",
-"switch_model",
-"tell_task",
-"tree_note",
-"tree_read",
-"update_focus",
-"vcs_read",
-"verify_and_record",
-"view_image",
-"wait_task",
-"wait_tasks",
-"workpad_read",
-"workpad_write",
-"write_file"
-],
 "f68ccdd338ce": [
 "advisory_review",
 "apply_patch",
@@ -4811,8 +4783,8 @@
 "get_schema_by_name_absent": "@a1afae2c2a5c",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@dfb44f91419c",
-"max": "@dfb44f91419c",
+"low": "@7585a8834b86",
+"max": "@7585a8834b86",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {
@@ -4938,19 +4910,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@1bcb438f6b47"
+"names": "@230c1c22cd25"
 },
 "claudexor": {
 "left_out": [],
-"names": "@dfb44f91419c"
+"names": "@7585a8834b86"
 },
 "local": {
 "left_out": [],
-"names": "@dfb44f91419c"
+"names": "@7585a8834b86"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@1bcb438f6b47"
+"names": "@230c1c22cd25"
 }
 },
 "policy_hidden_reason": {
@@ -5045,8 +5017,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {
@@ -5068,19 +5040,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5103,8 +5075,8 @@
 "get_schema_by_name_absent": "@b170241fefdf",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {
@@ -5134,19 +5106,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5166,8 +5138,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5175,19 +5147,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5210,8 +5182,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5219,19 +5191,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5254,8 +5226,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5263,19 +5235,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5298,8 +5270,8 @@
 "get_schema_by_name_absent": "@f251d7c6e7ba",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@deafd27ace07",
-"max": "@deafd27ace07",
+"low": "@7ee7e32fd737",
+"max": "@7ee7e32fd737",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5307,19 +5279,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@7ab7c7d277a8"
+"names": "@1e20f6fae1aa"
 },
 "claudexor": {
 "left_out": [],
-"names": "@deafd27ace07"
+"names": "@7ee7e32fd737"
 },
 "local": {
 "left_out": [],
-"names": "@deafd27ace07"
+"names": "@7ee7e32fd737"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@7ab7c7d277a8"
+"names": "@1e20f6fae1aa"
 }
 },
 "policy_hidden_reason": {
@@ -5348,8 +5320,8 @@
 "get_schema_by_name_absent": "@9363a55852f2",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {
@@ -5361,19 +5333,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5396,8 +5368,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5405,19 +5377,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5440,8 +5412,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5449,19 +5421,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -5484,8 +5456,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5526,8 +5498,8 @@
 "get_schema_by_name_absent": "@602baead5c94",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@427038ece128",
-"max": "@427038ece128",
+"low": "@1de9326e2802",
+"max": "@1de9326e2802",
 "nano": "@034385075630"
 },
 "narrowed_against_main": {
@@ -5696,8 +5668,8 @@
 "get_schema_by_name_absent": "@cad765c0cefe",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@7cd58fb03343",
-"max": "@7cd58fb03343",
+"low": "@3abc613e98df",
+"max": "@3abc613e98df",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -5705,19 +5677,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@33b43f2e9138"
+"names": "@2fa81d0735bb"
 },
 "claudexor": {
 "left_out": [],
-"names": "@7cd58fb03343"
+"names": "@3abc613e98df"
 },
 "local": {
 "left_out": [],
-"names": "@7cd58fb03343"
+"names": "@3abc613e98df"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@33b43f2e9138"
+"names": "@2fa81d0735bb"
 }
 },
 "policy_hidden_reason": {
@@ -6018,8 +5990,8 @@
 "get_schema_by_name_absent": "@f68ccdd338ce",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@86af09390c82",
-"max": "@86af09390c82",
+"low": "@0cf5694e9ee8",
+"max": "@0cf5694e9ee8",
 "nano": "@034385075630"
 },
 "narrowed_against_main": {
@@ -6081,19 +6053,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@7c010d9a5e4e"
+"names": "@cb53f81c00ef"
 },
 "claudexor": {
 "left_out": [],
-"names": "@86af09390c82"
+"names": "@0cf5694e9ee8"
 },
 "local": {
 "left_out": [],
-"names": "@86af09390c82"
+"names": "@0cf5694e9ee8"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@7c010d9a5e4e"
+"names": "@cb53f81c00ef"
 }
 },
 "policy_hidden_reason": {
@@ -6200,8 +6172,8 @@
 "get_schema_by_name_absent": "@602baead5c94",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@427038ece128",
-"max": "@427038ece128",
+"low": "@1de9326e2802",
+"max": "@1de9326e2802",
 "nano": "@034385075630"
 },
 "narrowed_against_main": {
@@ -6250,19 +6222,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@6d9029b82aa8"
+"names": "@18b65fe5f9a1"
 },
 "claudexor": {
 "left_out": [],
-"names": "@427038ece128"
+"names": "@1de9326e2802"
 },
 "local": {
 "left_out": [],
-"names": "@427038ece128"
+"names": "@1de9326e2802"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@6d9029b82aa8"
+"names": "@18b65fe5f9a1"
 }
 },
 "policy_hidden_reason": {
@@ -6372,8 +6344,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -6381,19 +6353,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {
@@ -6416,8 +6388,8 @@
 "get_schema_by_name_absent": "@b2a8d2219bbf",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@28e2ce5535e2",
-"max": "@28e2ce5535e2",
+"low": "@130a9889fe93",
+"max": "@130a9889fe93",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -6425,19 +6397,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@f49b1ff2bb4b"
+"names": "@bc31ff344c5c"
 },
 "claudexor": {
 "left_out": [],
-"names": "@28e2ce5535e2"
+"names": "@130a9889fe93"
 },
 "local": {
 "left_out": [],
-"names": "@28e2ce5535e2"
+"names": "@130a9889fe93"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@f49b1ff2bb4b"
+"names": "@bc31ff344c5c"
 }
 },
 "policy_hidden_reason": {
@@ -6465,8 +6437,8 @@
 "get_schema_by_name_absent": "@cd5a4f4a687d",
 "get_schema_by_name_differs": [],
 "initial": {
-"low": "@73e42ac18ace",
-"max": "@73e42ac18ace",
+"low": "@c5225ca30204",
+"max": "@c5225ca30204",
 "nano": "@20a5f54d43fd"
 },
 "narrowed_against_main": {},
@@ -6474,19 +6446,19 @@
 "passed": {
 "anthropic": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 },
 "claudexor": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "local": {
 "left_out": [],
-"names": "@73e42ac18ace"
+"names": "@c5225ca30204"
 },
 "openai_direct": {
 "left_out": [],
-"names": "@3e1f78e831e2"
+"names": "@caf18e9c2005"
 }
 },
 "policy_hidden_reason": {

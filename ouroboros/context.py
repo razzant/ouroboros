@@ -1120,12 +1120,6 @@ def _capture_context_core(
                                                 lambda text: snapshot_labelled(text, captured_at))]),
         build_runtime_section(env, task, ctx=ctx, captured_at=captured_at, supplementary_messages_out=supplementary_messages,
                               canonical_readers=shown_readers, owner_rows=owner_rows),
-        (
-            "## Task Contract Discipline\n\n"
-            "For non-trivial work, state your success criteria early in your plan or reasoning, "
-            "then keep tool use, artifact production, and the final claim aligned with the "
-            "visible task_contract."
-        ),
     ])
 
     if str(task.get("type") or "") == "evolution":

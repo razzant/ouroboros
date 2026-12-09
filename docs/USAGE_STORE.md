@@ -239,11 +239,14 @@ From money to the round and its cause: a task result's `[SUBTASK_OUTCOME]`
 carries its `swarm_receipt`, whose `cost.attempts[]` names every physical
 attempt of the tree by `attempt_id` (one released before dispatch has no
 `accounted_upper_bound_usd`) and whose `supervisor_context_pressure[]` gives
-the task's own attempts their `physical_context.round_id`. The `attempts` row
-(`query_data(op="sql", db="money")`) is the authority: its state, and in
-`extra` the release `reason`, `physical_context.round_id`, the sent request's
-`candidate_manifest_ref` and `physical_failure.evidence_ref`, the complete
-failure source in the observability CAS (`query_data(op="blob", sha256=...)`).
+the task's own attempts their `physical_context.round_id`. The `attempts` row (`query_data(op="sql", db="money")`) is the authority: its state, and in
+`extra` the release `reason`, explicit API `connection` (`"default"` or named),
+`physical_context.round_id`, the sent request's `candidate_manifest_ref`, and
+`physical_failure` (`evidence_ref` pointing to the complete failure source in the
+observability CAS via `query_data(op="blob", sha256=...)`, plus bounded redacted
+`words` and OpenRouter `upstream` attempt pairs). OpenRouter HTTP 404 router-side
+guardrail/no-endpoint rejections with zero upstream attempts settle cleanly at
+`$0.00` final (`settle_reason="pre_routing_rejection"`).
 The worker's `llm_api_error` row names the same attempts
 (`physical_attempt_id`, `ledger_attempt_ids`) with the classification the loop
 acted on; a task with its own drive writes it there and in the installation's

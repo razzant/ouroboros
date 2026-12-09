@@ -167,12 +167,19 @@ def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) 
 
 
 def _route_words(binding, *, pin_note: bool = False) -> str:
-    from ouroboros.provider_models import provider_for_model
+    from ouroboros.provider_models import parse_model_route, provider_for_model
+    from ouroboros.route_health import connection_display_for_route
 
     name, local, account = binding
     note = ""
-    if provider_for_model(name, use_local=local) == "claudexor" and account is not None:
-        note = f" (account: {account or 'Auto'}{'; pinned account: siblings were not tried' if pin_note and account else ''})"
+    if not local:
+        provider = provider_for_model(name, use_local=False)
+        if provider == "claudexor" and account is not None:
+            note = f" (account: {account or 'Auto'}{'; pinned account: siblings were not tried' if pin_note and account else ''})"
+        elif parse_model_route(name, use_local=False).connection:
+            conn_disp = connection_display_for_route(name, use_local=False)
+            if conn_disp:
+                note = f" ({conn_disp})"
     return f"{local_lane_label(name, local)}{note}"
 
 
@@ -238,12 +245,20 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     target = _prepared_binding(tool_ctx, primary["model"], bool(primary["use_local"]), primary["role"], waiter)
 
     def label(binding, route_role: str) -> str:
+        from ouroboros.provider_models import parse_model_route
+        from ouroboros.route_health import connection_display_for_route
+
         name, local, account = binding
         if local:
             return f"{local_lane_label(name, local)} (role {route_role})"
         provider = provider_for_model(name, use_local=False)  # the configured transport, never a payment basis
         account_text = f"; account {account or 'Auto'}" if provider == "claudexor" and account is not None else ""
-        return f"{name} (role {route_role}{account_text}) via {provider}"
+        conn_text = ""
+        if not account_text and parse_model_route(name, use_local=False).connection:
+            conn_disp = connection_display_for_route(name, use_local=False)
+            if conn_disp:
+                conn_text = f"; connection {conn_disp}"
+        return f"{name} (role {route_role}{account_text}{conn_text}) via {provider}"
 
     usage = usage or {}
     call = accepted_call(usage, round_idx) if answered else {}

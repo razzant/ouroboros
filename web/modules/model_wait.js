@@ -9,6 +9,17 @@ import { adoptConnectionLabels, connectionLabel, routeConnectionId } from './con
 import { desiredLiveCardPhase, setLiveCardPhase } from './task_phase_chip.js';
 import { taskDoneIsTerminal } from './log_events.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
+import { keyPath } from './settings_connections.js';
+
+/** Settings deep-link path for an API ``connection_id`` (``openrouter`` or ``openrouter@name``); empty for non-API rows. */
+export function connectionSettingsPath(connectionId = '') {
+    const raw = String(connectionId || '').trim();
+    if (!raw || raw.startsWith('claudexor')) return '';
+    const at = raw.indexOf('@');
+    const kind = at > 0 ? raw.slice(0, at) : raw;
+    const name = at > 0 ? raw.slice(at + 1) : '';
+    return kind ? keyPath(kind, name) : '';
+}
 
 /** Only the provider credential fields and the connection list; no other setting reaches the picker draft. */
 function providerCredentials(settings = {}) {
@@ -167,7 +178,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
     }
 
     function taskEntry(taskId) {
-        if (!tasks.has(taskId)) tasks.set(taskId, { waits: {}, views: new Map(), finished: false, host: null, attempt: 0 });
+        if (!tasks.has(taskId)) tasks.set(taskId, { waits: {}, views: new Map(), finished: false, host: null, attempt: 0, terminalRefusal: null });
         return tasks.get(taskId);
     }
 
@@ -176,6 +187,61 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         task.views.clear();
         task.host?.remove();
         task.host = null;
+    }
+
+    function paintTerminalRefusal(taskId, task, record) {
+        const ref = task.terminalRefusal;
+        const card = record || getRecord(taskId, false);
+        if (!ref || !ref.connection_id || !card?.root) { clearViews(task); return Boolean(record); }
+        for (const view of task.views.values()) { view.editor?.destroy(); view.node.remove(); }
+        task.views.clear();
+        if (task.host?.parentElement !== card.root || task.host.dataset.terminalConnectionRefusal !== '1') {
+            task.host?.remove();
+            task.host = getDoc().createElement('section');
+            task.host.className = 'model-waits';
+            task.host.dataset.terminalConnectionRefusal = '1';
+            task.host.setAttribute('aria-label', 'Connection refusal');
+            card.timelineEl.before(task.host);
+        }
+        const status = Number.isInteger(ref.status_code) ? `Refusing · HTTP ${ref.status_code}` : 'Refusing';
+        const row = getDoc().createElement('div');
+        row.className = 'model-wait-row';
+        const head = getDoc().createElement('div');
+        head.className = 'model-wait-heading';
+        const title = getDoc().createElement('strong');
+        title.textContent = String(ref.connection_display || ref.connection_id);
+        const badge = getDoc().createElement('span');
+        badge.className = 'ui-status';
+        badge.dataset.tone = 'warn';
+        badge.textContent = status;
+        head.append(title, badge);
+        row.append(head);
+        if (ref.words) {
+            const words = getDoc().createElement('div');
+            words.className = 'model-wait-meta settings-key-refusal';
+            words.textContent = String(ref.words);
+            row.append(words);
+        }
+        if (ref.org_fixed === true) {
+            const note = getDoc().createElement('div');
+            note.className = 'model-wait-meta';
+            note.textContent = 'Managed by your organization — contact your administrator.';
+            row.append(note);
+        } else {
+            const path = connectionSettingsPath(ref.connection_id) || 'accounts';
+            const actions = getDoc().createElement('div');
+            actions.className = 'model-wait-actions';
+            const btn = getDoc().createElement('button');
+            btn.className = 'btn btn-default ui-hit-area';
+            btn.type = 'button';
+            btn.dataset.terminalRefusalSettings = path;
+            btn.textContent = 'Open Accounts and keys';
+            btn.addEventListener('click', () => { void openSettings(path); });
+            actions.append(btn);
+            row.append(actions);
+        }
+        task.host.replaceChildren(row);
+        return true;
     }
 
     function isPending(row) {
@@ -282,7 +348,13 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             .filter(row => includeWait(taskId, row));
         const activeIds = new Set(active.map((row) => row.wait_id));
         for (const [id, view] of task.views) if (!activeIds.has(id)) tellUnsaved(view, task.waits[id]);
-        if (!active.length) { clearViews(task); syncPhase(taskId, { waiting: false }); return true; }
+        if (!active.length) {
+            syncPhase(taskId, { waiting: false });
+            if (task.terminalRefusal) return paintTerminalRefusal(taskId, task, record);
+            clearViews(task);
+            return true;
+        }
+        if (task.host?.dataset.terminalConnectionRefusal === '1') { task.host.remove(); task.host = null; }
         const card = record || getRecord(taskId);
         if (!card?.root) { clearViews(task); return false; }
         if (task.host?.parentElement !== card.root) {
@@ -326,7 +398,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         const nextAttempt = Math.max(task.attempt, currentAttempt,
             ...Object.values(next).map((row) => row.task_attempt));
         const attemptChanged = nextAttempt > task.attempt;
-        if (attemptChanged) { task.attempt = nextAttempt; task.finished = false; }
+        if (attemptChanged) { task.attempt = nextAttempt; task.finished = false; task.terminalRefusal = null; }
         if (!attemptChanged && task.host?.isConnected && Object.keys(next).every((id) => next[id] === task.waits[id])) return false;
         task.waits = next;
         return onDomWrite(() => paint(taskId));
@@ -435,7 +507,9 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         node.querySelector('[data-wait-retry]').addEventListener('click', () => { void submit(taskId, view, 'retry'); });
         node.querySelector('[data-wait-persist]').addEventListener('change', () => { onDomWrite(() => paint(taskId)); });
         node.querySelector('[data-wait-repeat]').addEventListener('click', () => { void submit(taskId, view, '', {}, true); });
-        node.querySelector('[data-wait-settings]').addEventListener('click', () => { void openSettings('accounts'); });
+        node.querySelector('[data-wait-settings]').addEventListener('click', () => {
+            void openSettings(connectionSettingsPath(view.row.connection) || 'accounts');
+        });
         node.querySelector('[data-wait-login]').addEventListener('click', async () => {
             // The sign-in card lives on the provider's own page, so that page is the one opened.
             const harness = view.row.credential_harness && view.row.credential_profile_id ? view.row.credential_harness : '';
@@ -467,7 +541,10 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             if (taskId && taskDoneIsTerminal(value)) {
                 const changed = adopt(taskId, value?.model_waits || (isModelWaitReference(value) && value.wait_id
                     ? { [value.wait_id]: value } : {}), attempt);
-                this.finish(taskId); return changed;
+                const refusal = value?.completion_notice?.connection_refusal;
+                const hasRefusal = Boolean(refusal && typeof refusal === 'object' && refusal.connection_id);
+                if (hasRefusal) taskEntry(taskId).terminalRefusal = refusal;
+                this.finish(taskId); return Boolean(changed || hasRefusal);
             }
             if (value?.model_waits) return adopt(taskId, value.model_waits, attempt);
             if (isModelWaitReference(value) && value.wait_id) return adopt(taskId, { [value.wait_id]: value }, attempt);

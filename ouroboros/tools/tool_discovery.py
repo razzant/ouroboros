@@ -1,7 +1,7 @@
 """Tool discovery meta-tools: the ONE implementation of catalog listing, schema reading, and ``call_tool``.
 
-Tasks start with their standing schema set (Nano: 13 standing built-ins; Low/Max: 51 standing
-built-ins plus install-pinned MCP servers and ``OUROBOROS_STANDING_TOOLS``, and ``delegate_start``
+Tasks start with their standing schema set (Nano: 13 standing built-ins; Low/Max: 49 standing
+built-ins plus install-pinned MCP servers and ``OUROBOROS_STANDING_TOOLS``, and ``SESSION_STANDING_TOOLS``
 where the work can start an external coding session). All other permitted
 built-ins, live extension skills, and unpinned MCP servers are mapped in Block B
 (``tool_connections``) and callable from round one through ``call_tool(name, arguments)``.
