@@ -148,7 +148,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── registry.md ← optional hand-written source registry (`memory_map`); absent means nothing was recorded
 │   │   └── owner_mailbox/
 │   ├── projects/<id>/knowledge/
-│   ├── observability/ ← private CAS: `blobs/`, `calls/<task_id>/`, `packs/<task>.xz`
+│   ├── observability/ ← private CAS: `blobs/` (taskless), `call_containers/<task>.sqlite`, `calls/<task_id>/`, `packs/<task>.xz`
 │   ├── services/<task_id>/ ← `<service>.log`, `kept_outputs/` (§9)
 │   ├── logs/
 │   │   ├── chat.jsonl ← frozen at cutover
