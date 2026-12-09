@@ -160,12 +160,12 @@ def test_child_ref_promotion_rests_on_its_second_run(tmp_path, opened, monkeypat
 
 
 def test_child_ref_promotion_killed_after_k_members_resumes_at_k(tmp_path, monkeypatch):
-    from ouroboros import observability
+    from ouroboros import child_promotion_retry
 
     parent = tmp_path / "canonical"
     for task in ("t1", "t2", "t3"):
         _promotion_member(parent, task)
-    walk, walked = observability._retry_pending_child_ref_promotion, []
+    walk, walked = child_promotion_retry._retry_pending_child_ref_promotion, []
 
     def killed_on_the_third(parent_root, child, task_id, result, **kwargs):
         if len(walked) == 2:
@@ -173,11 +173,11 @@ def test_child_ref_promotion_killed_after_k_members_resumes_at_k(tmp_path, monke
         walked.append(task_id)
         return walk(parent_root, child, task_id, result, **kwargs)
 
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion", killed_on_the_third)
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion", killed_on_the_third)
     with pytest.raises(_Killed):
         maintenance.run_job(parent, "child_ref_promotion")
     assert sorted(maintenance_jobs.job(parent, "child_ref_promotion")["observed"]) == walked
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion",
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion",
                         lambda parent_root, child, task_id, result, **kw: walked.append(task_id) or walk(
                             parent_root, child, task_id, result, **kw))
     assert maintenance.run_job(parent, "child_ref_promotion")["state"] == "done"

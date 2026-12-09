@@ -1020,110 +1020,6 @@ def promote_child_task_ref_patch(
     return patch
 
 
-def _has_pending_ref_promotion(promotion: Any) -> bool:
-    if not isinstance(promotion, dict):
-        return False
-    try:
-        version = int(promotion.get("schema_version") or 0)
-    except (TypeError, ValueError):
-        return False
-    return bool(
-        version == 1
-        and str(promotion.get("status") or "") != "complete"
-        and isinstance(promotion.get("pending_refs"), list)
-        and promotion.get("pending_refs")
-    )
-
-
-def _retry_pending_child_ref_promotion(parent: pathlib.Path, child: pathlib.Path, task_id: str,
-                                       loaded_result: Dict[str, Any], *, stop: Any = None) -> Dict[str, Any]:
-    """Retry CURRENT refs through the publication owner, then the off-loop mailbox cleanup
-    (it may carry inputs); a closed generation declined the publication and cleans nothing."""
-    from ouroboros.headless import retry_child_task_refs
-    settled = retry_child_task_refs(parent, child, task_id, stop=stop)
-    if stop is not None and stop():
-        return settled
-    from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
-
-    cleanup_settled_owner_mailbox(parent, task_id, {"drive_root": str(child)}, carry_inputs=True, stop=stop)
-    return settled
-
-
-def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop: Any = None) -> Dict[str, Any]:
-    """Retry only newly ledgered pending refs, never the stale child result. A member whose
-    deterministic refusal was observed with unchanged inputs is left without reading its result
-    (``child_promotion_retry.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
-    restart neither forgets nor rewalks it, so a run cut short resumes where it stopped). ``stop()``
-    closes the run, asked before every item and again at each publication's commit: a closed run
-    leaves the rest ``deferred``."""
-    from ouroboros.obligations import members
-    from ouroboros.task_custody import own_child_drives
-    from ouroboros.task_status import SETTLED_STATUSES
-    from ouroboros.task_results import load_task_result, validate_task_id
-    from ouroboros.child_promotion_retry import (
-        forget_retention_retry, log_retention_change, remember_unavailable_retry, retention_logged,
-        retention_memo, unchanged_unavailable_retry,
-    )
-
-    parent = pathlib.Path(parent_drive_root)
-    report: Dict[str, Any] = {"scanned": 0, "retried": [], "completed": [], "pending": [], "errors": [], "deferred": [], "unchanged": []}
-    candidates = members(parent, "promotions")
-    memo = retention_memo(parent, candidates)
-    for task_id, facts in candidates.items():
-        child_root = next((pathlib.Path(facts[key]) for key in ("headless_child_drive_root", "child_drive_root")
-                           if facts.get(key)), None)
-        if child_root is None:
-            child_root = next((path for path in own_child_drives(parent, task_id) if path.is_dir()), None)
-        if child_root is None:
-            report["errors"].append({"task_id": task_id, "error": "child_drive_missing"})
-            continue
-        report["scanned"] += 1
-        try:
-            validate_task_id(task_id)
-            if stop is not None and stop():
-                report["deferred"].append(task_id)
-                continue
-            if unchanged_unavailable_retry(memo, child_root, task_id):
-                report["unchanged"].append(task_id)
-                report["pending"].append(task_id)
-                if not retention_logged(memo, task_id):  # a failed diagnostic append is attempted again
-                    log_retention_change(parent, task_id, load_task_result(parent, task_id) or {}, memo=memo, stop=stop)
-                continue
-            result = load_task_result(parent, task_id) or {}
-            if str(result.get("status") or "").lower() not in SETTLED_STATUSES:
-                forget_retention_retry(memo, task_id)
-                continue
-            if not _has_pending_ref_promotion(result.get("child_ref_promotion")):
-                forget_retention_retry(memo, task_id)
-                continue
-            settled = _retry_pending_child_ref_promotion(
-                parent, child_root, task_id, result, stop=stop,
-            )
-            report["retried"].append(task_id)
-            promotion = settled.get("child_ref_promotion") or {}
-            destination = (
-                "completed"
-                if str(promotion.get("status") or "") == "complete"
-                else "pending"
-            )
-            report[destination].append(task_id)
-            if stop is not None and stop():
-                continue  # An attempted publication is not permission to log/cache after close.
-            remember_unavailable_retry(memo, child_root, task_id, settled)
-            log_retention_change(parent, task_id, settled, memo=memo, stop=stop)
-        except Exception as exc:
-            from ouroboros.task_custody import PublicationClosed
-
-            if isinstance(exc, PublicationClosed):
-                report["deferred"].append(task_id)
-                break
-            report["errors"].append({
-                "task_id": task_id,
-                "error": f"{type(exc).__name__}: {exc}",
-            })
-    return report
-
-
 def call_manifest_path(drive_root: pathlib.Path, task_id: str, call_id: str) -> pathlib.Path:
     """The shared address of a known call; resolving it creates nothing."""
     root = pathlib.Path(drive_root)
@@ -1546,3 +1442,10 @@ class SecretRedactingLogFilter(logging.Filter):
         except Exception:
             pass
         return True
+
+
+# The child-ref promotion retry lives in its owner, child_promotion_retry; its callers import it from here. Imported
+# last: that module reaches source_retention and the stores, which may import this module back.
+from ouroboros.child_promotion_retry import (  # noqa: E402,F401
+    _has_pending_ref_promotion, retry_pending_child_ref_promotions,
+)

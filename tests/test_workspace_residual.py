@@ -153,7 +153,7 @@ def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_p
         seen_order.append(tid)
         return result
 
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion", fake_retry)
+    monkeypatch.setattr("ouroboros.child_promotion_retry._retry_pending_child_ref_promotion", fake_retry)
 
     # A cursor an earlier body left is read by nothing: one run attempts every member, in the set's order.
     cursor_file = parent / "state" / "child_ref_promotion_cursor.json"
