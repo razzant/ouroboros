@@ -151,8 +151,6 @@ def is_gated_js_module(path: str) -> bool:
 
 def _is_gated_module_path(path: str) -> bool:
     posix = pathlib.PurePosixPath(path)
-    if path.startswith("devtools/") and "vendor" in posix.parts[1:-1]:
-        return False  # Unchanged upstream devtool sources keep their original boundaries.
     if any(part in _MODULE_SKIP_DIR_NAMES for part in posix.parts[:-1]):
         return False
     return path.endswith(".py") or is_gated_js_module(path)

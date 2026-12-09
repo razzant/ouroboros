@@ -756,6 +756,7 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
     import asyncio
     import json
     import threading
+    import urllib.request
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from types import SimpleNamespace
 
@@ -799,7 +800,10 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
             proxy_url = f"http://127.0.0.1:{proxy.server_port}"
             _clear_proxy_env(monkeypatch)
             monkeypatch.setenv("http_proxy", proxy_url)
+            monkeypatch.setenv("https_proxy", proxy_url)
             monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+            # ``env_proxies_configured`` reads the proxy this test configures, as httpx does (no system proxy).
+            monkeypatch.setattr("urllib.request.getproxies", urllib.request.getproxies_environment)
             monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
             target = _target() | {
                 "base_url": "http://model.invalid/v1", "provider": "openai-compatible",
@@ -821,10 +825,8 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
             llm = SimpleNamespace(
                 _resolve_remote_target=lambda _model: target, _no_proxy_timeout=LLMClient._no_proxy_timeout,
             )
-            evidence = upstream_transport_reachable(llm, "openai-compatible::fixture", timeout=2)
-            assert evidence["kind"] == "upstream_http"
-            assert evidence["status_code"] == 204
-            assert evidence["observed_at"]
+            # This proxy would return 204 without contacting the origin. No probe is sent over plaintext.
+            assert upstream_transport_reachable(llm, "openai-compatible::fixture", timeout=2) == {}
             assert is_ollama(
                 {**target, "base_url": "http://model.internal/v1",
                  "continue_unconfirmed": "http://model.internal/v1", "settings_test": True},
@@ -833,11 +835,104 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
             assert requests == [
                 ("POST", "http://model.invalid/v1/chat/completions"),
                 ("POST", "http://model.invalid/v1/chat/completions"),
-                ("HEAD", "http://model.invalid/v1"),
                 ("GET", "http://model.internal/api/version"),
                 ("GET", "http://model.internal/props"),
                 ("GET", "http://model.internal/api/v0/models"),
             ]
+
+            # A model engine of the person's own that this process still reaches directly keeps its ordinary
+            # client: recorded connections, so cut, and the queue reads the same fact.
+            from ouroboros import model_concurrency
+
+            own = target | {"base_url": f"http://127.0.0.1:{proxy.server_port}/v1",
+                            "ollama_record": {"protocol": "ollama", "local_model": True}, "ollama_probe_no_proxy": True}
+            _, direct_http = net_transport.make_no_proxy_client(own, timeout=2)
+            with direct_http:
+                assert isinstance(direct_http._transport._pool._network_backend, net_transport._RecordingBackend)
+
+            async def check_direct_async():
+                _, client = net_transport.make_no_proxy_async_client(own, timeout=2)
+                async with client:
+                    assert isinstance(client._transport._pool._network_backend, net_transport._RecordingAsyncBackend)
+
+            asyncio.run(check_direct_async())
+            assert net_transport.reaches_directly(own) and model_concurrency._local_engine(False, own)
+            assert not net_transport.reaches_directly(target)
+            with httpx.Client(trust_env=True) as client:
+                assert net_transport.proxy_may_answer(client, "http://model.invalid/v1")
+                assert not net_transport.proxy_may_answer(client, "https://model.invalid/v1")
+                assert not net_transport.proxy_may_answer(client, "http://localhost/v1")
         finally:
             proxy.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_without_the_required_proxy_flag_a_one_shot_client_reads_no_proxy_and_keeps_its_direct_transport(
+    monkeypatch, asynchronous
+):
+    """Flag unset: a one-shot client is built as before the flag existed, whatever the environment's proxies, for a
+    remote route and for the person's own model alike, and reads no proxy to decide it (a forked worker's send
+    discovers no system proxy: ``utils.transport_no_proxy``)."""
+    import asyncio
+
+    build = net_transport.make_no_proxy_async_client if asynchronous else net_transport.make_no_proxy_client
+    recording = {net_transport._RecordingAsyncBackend, net_transport._RecordingBackend}
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")  # what httpx would mount; none is mounted
+    monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
+    monkeypatch.setattr(net_transport, "env_proxies_configured",
+                        lambda: pytest.fail("a proxy read without the flag"))
+
+    for route, own in (({}, False), ({"provider": "openai-compatible", "base_url": "https://192.168.1.50:11434"}, True)):
+        _sdk, http = build(_target() | route, timeout=2)
+        try:
+            backend = http._transport._pool._network_backend
+            assert http._mounts == {}
+            assert type(backend) in recording if own else type(backend) not in recording
+        finally:
+            asyncio.run(http.aclose()) if asynchronous else http.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_required_proxy_outranks_the_sends_own_no_proxy_read(monkeypatch, asynchronous):
+    """``OUROBOROS_MODEL_PROXY_REQUIRED=1`` beside the send's own no-proxy read (a forked worker's,
+    ``utils.transport_no_proxy``): the Ollama client of a non-loopback server takes no explicit transport, so httpx
+    mounts the environment proxy, and the queue reads the same fact (``net_transport.reaches_directly``). A loopback
+    address stays direct; without the flag both read as before."""
+    import asyncio
+
+    from ouroboros import llm_ollama, model_concurrency
+
+    _clear_proxy_env(monkeypatch)
+    proxy = "http://proxy.invalid:3128"
+    monkeypatch.setenv("HTTPS_PROXY", proxy)  # what httpx mounts from the environment
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"https": proxy})  # what ``env_proxies_configured`` reads
+    lan = {"provider": "openai-compatible", "base_url": "https://192.168.1.50:11434", "api_key": "k",
+           "ollama_record": {"protocol": "ollama", "local_model": True}, "ollama_probe_no_proxy": True}
+    loopback = {**lan, "base_url": "https://127.0.0.1:11434"}
+    recording = net_transport._RecordingAsyncBackend if asynchronous else net_transport._RecordingBackend
+
+    def sends_through(target):  # ``target``'s client options and the transport their client sends it through
+        options = llm_ollama._client_options(target, True, 5.0, async_client=asynchronous)
+        client = (httpx.AsyncClient if asynchronous else httpx.Client)(**options)
+        try:
+            return options, client._transport_for_url(httpx.URL(target["base_url"] + "/api/version"))
+        finally:
+            asyncio.run(client.aclose()) if asynchronous else client.close()
+
+    monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
+    for target in (lan, loopback):  # without the flag the send's own read reaches both directly: cut and queued
+        options, transport = sends_through(target)
+        assert options["trust_env"] is False and type(transport._pool._network_backend) is recording
+        assert net_transport.reaches_directly(target, True) and model_concurrency._local_engine(False, target)
+
+    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
+    options, transport = sends_through(lan)
+    assert options["trust_env"] is True and "transport" not in options
+    assert type(transport._pool).__name__ == ("AsyncHTTPProxy" if asynchronous else "HTTPProxy")
+    assert not net_transport.reaches_directly(lan, True) and not model_concurrency._local_engine(False, lan)
+    options, transport = sends_through(loopback)
+    assert type(transport._pool._network_backend) is recording
+    assert net_transport.reaches_directly(loopback, True) and model_concurrency._local_engine(False, loopback)

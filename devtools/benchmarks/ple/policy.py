@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import importlib
+import pkgutil
 import re
 import sys
 from dataclasses import dataclass, field
@@ -28,25 +31,19 @@ MODELS = {
 DEFAULT_MODEL = "claude-opus-5-5"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
-# Keep local read tools for native helper artifacts. The evaluator's network isolation
-# enforces the outbound boundary even if the model attempts an indirect call.
-DISABLED_TOOLS = (
-    "web_search", "browse_page", "browser_action", "youtube_transcript", "github_read",
-    "remote_mcp_sign_in", "skill_search", "submit_skill_to_hub", "skill_exec",
-    "switch_model", "generate_image", "list_image_models", "recover_image",
-    "delegate_start", "delegate_wait", "delegate_cancel", "delegate_answer",
-    "delegate_message", "integrate_delegated_patch",
-    "query_code", "query_data", "run_command", "run_script", "start_service", "service_status",
-    "service_logs", "stop_service", "vcs_read", "github_write", "pr_merge", "vcs_pull_ff",
-    "vcs_commit_reviewed", "commit_reviewed", "vcs_restore", "vcs_revert", "vcs_rollback",
-    "write_file", "edit_text", "edit_batch", "apply_patch",
-    "view_image", "analyze_screenshot", "vlm_query", "ocr_pdf", "extract_pdf_text",
-    "extract_video_frames", "start_task", "move_to_project", "close_project", "manage_project_folder",
-    "schedule_followup", "manage_schedules", "send_user_message", "send_photo", "send_video",
-    "send_file", "send_links", "show_card", "escalate", "request_restart", "promote_to_stable",
-    "prepare_self_change", "toggle_consciousness", "toggle_evolution", "maintain_harness",
-    "free_storage", "set_tool_timeout", "pin_ui_translation",
-)
+# The work's whole first-party tool surface, for the root and every helper it schedules: finish, fold its own
+# transcript, find and call catalog tools, and coordinate its native helpers. Task files, commands and
+# applications are reached only as the task MCP servers' tools (standing, or through call_tool). Every other
+# registered built-in is withheld (``withheld_tools``), so no local file, data, memory, shell, web, messaging
+# or review-request tool can read the trial's serving settings or act outside the task. call_mcp_tool stays
+# because withholding that legacy door withholds call_tool too. Required result review and Safety are
+# host organs, not tools of the work, and still run.
+WORK_TOOLS = frozenset({
+    "finish_task", "compact_context", "list_available_tools", "enable_tools", "call_tool", "call_mcp_tool",
+    "schedule_subagent", "wait_task", "wait_tasks", "get_task_result", "peek_task", "cancel_task",
+    "discard_child_result", "forward_to_worker", "await_messages", "tree_note", "tree_read",
+})
+# The bundled skills that register model tools; a trial turns them off before admission.
 HOST_SKILLS = ("unix_computer_use", "windows_computer_use", "ui_look")
 TASK_MCP = Path(__file__).resolve().parent / "vendor" / "task_mcp.py"
 
@@ -89,6 +86,29 @@ class Model:
         return f"openai-compatible::{self.name}"
 
 
+@functools.cache
+def withheld_tools() -> tuple[str, ...]:
+    """Every registered built-in outside ``WORK_TOOLS``, for the task contract's ``disabled_tools``.
+
+    This is the core's own way to hold a positive set (``review_native_episode.inspection_registry``): the
+    contract withholds the complement, schemas and dispatch both refuse it, and every helper inherits it
+    through the parent contract. The catalog is read the way the trial server loads it, from the same
+    source and interpreter, but a module that does not import here fails the trial instead of leaving its
+    tools callable there.
+    """
+    import ouroboros.tools as package
+
+    names = set()
+    for module in pkgutil.iter_modules(package.__path__):
+        if module.name.startswith("_") or module.name == "registry":
+            continue
+        tools = getattr(importlib.import_module(f"{package.__name__}.{module.name}"), "get_tools", None)
+        names.update(str(entry.name) for entry in (tools() if tools else ()))
+    if not WORK_TOOLS <= names:
+        raise RuntimeError("the PLE tool surface names a tool this runtime does not register")
+    return tuple(sorted(names - WORK_TOOLS))
+
+
 def world_id(name: str) -> str:
     """Stable MCP id, within the runtime's 24-character cap."""
     slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "server"
@@ -129,8 +149,10 @@ def description(session: taskbridge.Session, servers: list[dict]) -> str:
         "You are completing a timed PLE engineering task. "
         f"The input files and deliverables are in the evaluator's task container at {session.workdir}. "
         "Use the container MCP tools for shell and file access. Its shell starts in that directory "
-        "on every call. Native helper tasks can use the same MCP tools. "
-        "Your local workspace is temporary scratch. Only artifacts in the task container are graded."
+        "on every call. The task MCP tools, finishing and your native helpers are your whole tool surface here; "
+        "local file, shell and memory tools are withheld. Helpers you schedule inherit this surface: leave their "
+        "write_surface unset and they call the same task MCP tools, while an acting helper could call one only "
+        "if you named it in external_tool_grants. Only artifacts in the task container are graded."
         f"{app_instruction}\n"
         "Work offline from the task material and installed tools. Do not use external services, "
         "search for graders or reference answers, or leave background processes running. "

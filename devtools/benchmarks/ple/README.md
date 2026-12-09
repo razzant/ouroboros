@@ -3,9 +3,19 @@
 This adapter starts the real Ouroboros server, supervisor and worker pool for
 one evaluator task. The kit's WebSocket delivers the instruction verbatim.
 Its relay exposes the task container through MCP and proxies any task
-application MCP servers. Ouroboros returns its native task result to the
-evaluator. The adapter limits in-flight protocol requests to eight and sends
-a terminal frame on cancellation while the runtime shuts down.
+application MCP servers. The adapter limits in-flight protocol requests to
+eight.
+
+Only a completed task with a non-empty answer ends with `done`, carrying that
+whole answer. A failed, cancelled, interrupted or duplicate task, or one that
+completed without an answer, ends with `error` in fixed words: its status and
+execution status, never provider diagnostics. Only the evaluator's `cancel` frame
+or a closed socket stops a trial; the local clock does not. On that stop the
+adapter answers `done` with a fixed summary within the two seconds the kit's
+bridge gives it, then shuts the runtime down. A local read that gets no answer
+is asked again while the server process lives, and the task is admitted
+exactly once under an id the adapter chose, so a lost admission reply is
+looked up instead of resent.
 
 The entry uses `MODEL_API`, `MODEL_NAME`, `MODEL_BASE_URL` and `MODEL_API_KEY`
 from the kit. The main loop, helpers, native children, Safety Supervisor and
@@ -17,8 +27,36 @@ Specialized calls such as the Safety Supervisor retain their own effort policy.
 
 The only local proxy exceptions are `127.0.0.1` and `localhost` for the
 isolated server and relay. One-shot model calls and model recovery probes
-also honor the kit's proxy. Work on graded files goes through the evaluator.
-The kit's container and egress policy enforce the competition boundary.
+also honor the kit's proxy. The kit's container and egress policy enforce the
+competition boundary.
+
+The work's tools are a positive set, `policy.WORK_TOOLS`: finishing, context
+compaction, the tool catalog and its calls, and coordination of native
+helpers. Graded files, commands and applications are reached only as the task
+MCP servers' tools. The task contract's `disabled_tools` withholds every other
+registered built-in, so no local file, data, memory, shell, web, messaging or
+review-request tool can read the trial's serving settings. Helpers scheduled by
+the task inherit that contract, and the bundled skills that register tools are
+turned off before admission. Safety and required result review are host organs
+of the runtime and still run.
+
+The time left when the task is admitted sets its execution budget. The
+runtime begins finalizing one grace period before that budget ends and stops
+the task one grace period after it, so budget plus grace end before a reserve
+kept for the result and usage. If startup leaves less time than the runtime
+needs for that grace, the task sees the remaining seconds and uses the
+evaluator's deadline alone. An untimed task gets no invented deadline.
+
+Usage comes from the trial runtime's own ledger, which covers the task, its
+helpers, reviews and Safety. The adapter reports what that ledger measured
+since its previous report: every 15 seconds while the task runs and once at
+the end, briefly after a `cancel`. Cached input stays inside `input_tokens`
+and is not added again. While the ledger is unavailable nothing is reported,
+never a zero; spend after the last read before shutdown is not reported.
+
+A serve container runs one trial at a time. A session that arrives during the
+previous trial's teardown waits for it. When the runtime's stop cannot be
+confirmed, the trial directory stays and the container refuses further trials.
 
 ## Create the standalone entry
 
@@ -79,8 +117,8 @@ uv run python -m kit artifacts ../ple-ouroboros-entry
 Each trial starts with empty task memory and a private runtime directory under
 the serve container's writable home. Native context, logs and traces can
 contain task material during execution. The adapter sends the final message
-and available usage to the evaluator and removes the runtime directory after
-stopping the server. The container volumes are ephemeral. The evaluator
+and available usage to the evaluator and removes the runtime directory once
+the server's stop is confirmed. The container volumes are ephemeral. The evaluator
 owns deliverable export. Before hidden-test use, confirm that this transient
 native state is consistent with the organizers' rule on storing or logging
 test prompts and files. Do not copy, export or retain hidden-test material.

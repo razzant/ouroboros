@@ -11,45 +11,138 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 
 from . import policy
-from .runtime import INITIAL_FREE_BYTES, LOCAL_NO_PROXY, TrialServer, git_environment, settings_for, source_provenance
+from .runtime import (
+    INITIAL_FREE_BYTES,
+    LOCAL_NO_PROXY,
+    TrialServer,
+    git_environment,
+    settings_for,
+    source_provenance,
+    task_budget,
+)
 from .vendor import taskbridge
 
-TERMINAL = {"completed", "failed", "cancelled", "rejected_duplicate"}
+TERMINAL = frozenset({"completed", "failed", "cancelled", "rejected_duplicate"})  # task_status.FINAL_STATUSES
+UNSUCCESSFUL = frozenset({"failed", "infra_failed", "cancelled", "interrupted"})  # outcome_axes.execution
 MAX_IN_FLIGHT = 8
-FINAL_RESERVE_SEC = 30
-DEFAULT_BUDGET_SEC = 21600
+POLL_SEC = 3
+USAGE_EVERY_SEC = 15
+SILENCE_LIMIT_SEC = 300  # a live server that answers no read for this long has failed the trial
+STOPPED_USAGE_SEC = 1.5  # taskbridge gives the handler 2 s after the evaluator's cancel
+FINAL_USAGE_SEC = 10
+NOT_STARTED = "Ouroboros did not start work: the evaluator ended the trial first."
+STOPPED = "Ouroboros was stopped when the evaluator ended the trial. The task container holds the work written so far."
+_ABANDONED = object()
+
+
+def _drop(job: asyncio.Future) -> None:
+    if not job.cancelled():
+        job.exception()  # an abandoned read's outcome is not needed
+
+
+async def stopped(session: taskbridge.Session, job: asyncio.Future) -> bool:
+    """Wait for ``job`` unless the evaluator stops the trial first (its cancel frame or a closed socket)."""
+    stop = asyncio.ensure_future(session.cancelled.wait())
+    try:
+        done, _ = await asyncio.wait({job, stop}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stop.cancel()
+    return job not in done
+
+
+async def ask(session: taskbridge.Session, call, *args, wait: float | None = None):
+    """Run one blocking local call in a thread and return its value. It is abandoned when the evaluator stops
+    the trial, or after ``wait`` seconds when given; an abandoned thread finishes on its own."""
+    job = asyncio.ensure_future(asyncio.to_thread(call, *args))
+    job.add_done_callback(_drop)
+    if wait is None:
+        done = set() if await stopped(session, job) else {job}
+    else:
+        done, _ = await asyncio.wait({job}, timeout=wait)
+    return job.result() if job in done else _ABANDONED
+
+
+def finished(result: dict) -> bool:
+    bundle = result.get("artifact_bundle") or {}
+    pending = (bundle.get("status") or result.get("artifact_status")) in {"pending", "finalizing"}
+    return result.get("status") in TERMINAL and not pending
+
+
+def failure(result: dict) -> str:
+    """Why a final native result is not a successful completion, in fixed words; "" when it is one."""
+    status = str(result.get("status") or "")
+    execution = str(((result.get("outcome_axes") or {}).get("execution") or {}).get("status") or "")
+    if status == "completed" and execution not in UNSUCCESSFUL:
+        return "" if str(result.get("result") or "").strip() else "Ouroboros completed without an answer"
+    # Only documented status labels go to the evaluator; a free-form reason can contain private diagnostics.
+    labels = [label for label in (status, execution) if label in TERMINAL or label in UNSUCCESSFUL]
+    return "Ouroboros task did not complete: " + ", ".join(dict.fromkeys(labels))
+
+
+class UsageMeter:
+    """The evaluator sums usage frames, so each frame carries what the trial's ledger measured since the
+    previous one. The ledger's totals only grow; a stale read sends nothing and unknown is never zero."""
+
+    def __init__(self):
+        self.sent = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+
+    def step(self, totals: dict) -> dict | None:
+        step = {key: max(0, int(totals[key]) - sent) for key, sent in self.sent.items()}
+        if not any(step.values()):
+            return None
+        self.sent = {key: sent + step[key] for key, sent in self.sent.items()}
+        return step
 
 
 class Harness:
     def __init__(self, repo: Path, node: Path, home: Path, model: policy.Model):
         self.repo, self.node, self.home, self.model = repo, node, home, model
-        self.active = False
+        self.active = False  # a trial or its teardown holds the container
+        self.running = False  # a session is between its claim and the start of its teardown
         self.cleanup: asyncio.Task | None = None
+
+    async def claim(self, session: taskbridge.Session) -> bool:
+        """Take the container for one trial. A session that arrives while the previous trial is still being torn
+        down waits for that teardown, until the evaluator stops it (False). A live trial, or a teardown that
+        could not confirm the old processes stopped, keeps the container closed."""
+        while self.active:
+            if self.running:
+                raise taskbridge.TaskError("one Ouroboros trial per serve container at a time")
+            if self.cleanup.done():
+                raise taskbridge.TaskError("the previous Ouroboros trial did not confirm its stop")
+            if await stopped(session, self.cleanup):
+                return False
+        self.active = self.running = True
+        return True
 
     async def solve(self, session: taskbridge.Session) -> str:
         if session.task.get("protocol") != 1:
             raise taskbridge.TaskError("PLE protocol 1 is required")
-        if self.active:
-            raise taskbridge.TaskError("one Ouroboros trial per serve container at a time")
-        if shutil.disk_usage(self.home).free < INITIAL_FREE_BYTES:
-            raise taskbridge.TaskError("insufficient space to start the isolated Ouroboros trial")
-
-        root = Path(tempfile.mkdtemp(prefix="ple-", dir=self.home))
-        self.active = True
-        stop = threading.Event()
-        server = startup = submission = None
-        stage = "configure"
-        request = session.request
-        slots = asyncio.Semaphore(MAX_IN_FLIGHT)
+        if not await self.claim(session):
+            return NOT_STARTED
+        try:
+            if shutil.disk_usage(self.home).free < INITIAL_FREE_BYTES:
+                raise taskbridge.TaskError("insufficient space to start the isolated Ouroboros trial")
+            root = Path(tempfile.mkdtemp(prefix="ple-", dir=self.home))
+        except BaseException:
+            self.active = self.running = False
+            raise
+        stop, jobs, server, stage = threading.Event(), [], None, "configure"
+        request, slots = session.request, asyncio.Semaphore(MAX_IN_FLIGHT)
 
         async def bounded_request(kind, **fields):
             async with slots:
                 return await request(kind, **fields)
+
+        def thread(call, *args):
+            jobs.append(asyncio.ensure_future(asyncio.to_thread(call, *args)))
+            return jobs[-1]
 
         session.request = bounded_request
         try:
@@ -58,33 +151,23 @@ class Harness:
                 settings = settings_for(self.model, servers, time_left=session.time_left())
                 server = TrialServer(self.repo, root, self.node, settings)
                 stage = "start Ouroboros and discover task tools"
-                startup = asyncio.create_task(asyncio.to_thread(server.prepare, servers, stop))
-                await asyncio.shield(startup)
+                if await stopped(session, thread(server.prepare, servers, stop)) or session.cancelled.is_set():
+                    return NOT_STARTED
+                jobs[-1].result()
                 stage = "admit task"
-                left = session.time_left()
-                allowance = taskbridge.time_share(left, FINAL_RESERVE_SEC)
-                timeout = int(allowance if allowance is not None else DEFAULT_BUDGET_SEC - FINAL_RESERVE_SEC)
-                if timeout < 1 or session.cancelled.is_set():
-                    return "The evaluator stopped before Ouroboros could start work."
-
-                submission = asyncio.create_task(asyncio.to_thread(
-                    server.submit_trial, policy.description(session, servers), self.model.effort, timeout,
-                ))
-                task_id = await asyncio.shield(submission)
-                session.final_message = "Ouroboros was stopped. The task container contains the work written so far."
+                budget = task_budget(settings, session.time_left())
+                if budget == 0:
+                    raise taskbridge.TaskError("too little of the evaluator's time was left to start the task")
+                description = policy.description(session, servers)
+                if budget is None and (left := session.time_left()) is not None:
+                    description = f"About {max(0, int(left))} seconds remain before the evaluator stops this trial.\n" + description
+                if await stopped(session, thread(server.submit, description, self.model.effort, budget, stop)):
+                    return STOPPED
+                task_id = jobs[-1].result()
+                session.final_message = STOPPED
                 stage = "collect task result"
-                result = await self.wait_result(session, server, task_id)
-                if result is None:
-                    return session.final_message
-                prompt, completion = (int(result.get(key) or 0) for key in ("prompt_tokens", "completion_tokens"))
-                if prompt or completion:
-                    await session.usage(self.model.name, input_tokens=prompt, output_tokens=completion)
-                if result.get("status") in {"failed", "rejected_duplicate"}:
-                    raise taskbridge.TaskError("Ouroboros task failed")
-                answer = str(result.get("final_answer") or result.get("result") or "").strip()
-                if not answer:
-                    return session.final_message
-                return answer.replace(self.model.key, "[credential]").replace(relay.token, "[relay token]")
+                answer = await self.follow(session, server, task_id, (self.model.key, relay.token))
+                return answer or STOPPED
         except taskbridge.Cancelled:
             raise
         except taskbridge.TaskError:
@@ -96,36 +179,69 @@ class Harness:
             raise taskbridge.TaskError(f"could not {stage} ({type(exc).__name__})") from None
         finally:
             stop.set()
-            self.cleanup = asyncio.create_task(self.finish(root, server, startup, submission))
+            self.running = False
+            self.cleanup = asyncio.create_task(self.finish(root, server, *jobs))
 
-    @staticmethod
-    async def wait_result(session, server, task_id):
+    async def follow(self, session, server, task_id, hidden: tuple[str, str]) -> str:
+        """The task's full answer, or "" once the evaluator stops the trial; a final result that is not a
+        successful completion raises. Measured usage is reported on the way and once more at the end, briefly
+        when the evaluator has stopped the trial. The answer is the session's final message before that last
+        read, so a cancel arriving during it still delivers the answer."""
+        meter = UsageMeter()
+        try:
+            result = await self.wait_result(session, server, task_id, meter)
+            if result is None:
+                return ""
+            if problem := failure(result):
+                raise taskbridge.TaskError(problem)
+            answer = str(result["result"]).strip()
+            for secret, mark in zip(hidden, ("[credential]", "[relay token]")):
+                answer = answer.replace(secret, mark)
+            session.final_message = answer
+            return answer
+        finally:
+            wait = STOPPED_USAGE_SEC if session.cancelled.is_set() else FINAL_USAGE_SEC
+            await self.report_usage(session, server, meter, wait=wait)
+
+    async def wait_result(self, session, server, task_id, meter) -> dict | None:
+        """Poll the task until its result is final. Only the evaluator's cancel or a closed socket stops the
+        wait: the local clock does not, and a read that does not answer is asked again."""
+        heard = usage_due = time.monotonic()
         while not session.cancelled.is_set():
-            left = session.time_left()
-            if left is not None and left <= 2:
+            if time.monotonic() >= usage_due:
+                await self.report_usage(session, server, meter)
+                usage_due = time.monotonic() + USAGE_EVERY_SEC
+            result = await ask(session, server.result, task_id)
+            if result is _ABANDONED:
                 break
-            result = await asyncio.to_thread(server.result, task_id)
-            if result.get("status") in TERMINAL:
-                bundle = result.get("artifact_bundle") or {}
-                if (bundle.get("status") or result.get("artifact_status")) not in {"pending", "finalizing"}:
+            if result is not None:
+                heard = time.monotonic()
+                if finished(result):
                     return result
+            elif not server.alive() or time.monotonic() - heard > SILENCE_LIMIT_SEC:
+                raise RuntimeError("Ouroboros stopped answering")
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(session.cancelled.wait(), timeout=3)
+                await asyncio.wait_for(session.cancelled.wait(), timeout=POLL_SEC)
         return None
 
+    async def report_usage(self, session, server, meter, wait: float | None = None) -> None:
+        totals = await ask(session, server.usage, wait=wait)
+        if isinstance(totals, dict) and (step := meter.step(totals)):
+            await session.usage(self.model.name, **step)
+
     async def finish(self, root, server, *jobs):
-        """Wait for uncancellable thread work, then stop processes before removing state."""
+        """Wait for unfinished thread work, stop every trial process, and only then remove the trial's state.
+        A stop that cannot be confirmed keeps the state and the container closed to new trials."""
         try:
             for job in jobs:
-                if job is not None:
-                    with contextlib.suppress(Exception):
-                        await job
+                with contextlib.suppress(Exception):
+                    await job
             if server is not None and await asyncio.to_thread(server.stop):
                 raise RuntimeError("Ouroboros stop unconfirmed")
             await asyncio.to_thread(shutil.rmtree, root)
         except Exception as exc:
             print(f"PLE trial cleanup failed ({type(exc).__name__})", file=sys.stderr, flush=True)
-            return  # Keep ingress closed if the old generation or its data may remain.
+            return
         self.active = False
 
 
@@ -152,5 +268,6 @@ def main(declared_model: str) -> None:
     node = Path((repo.parent / "pinned-node-path").read_text(encoding="utf-8").strip())
     if not node.is_file():
         raise RuntimeError("PLE build is missing the prepared Node runtime")
+    policy.withheld_tools()  # a tool catalog this process cannot read stops the entry before it listens
     print(f"PLE source {submitted} runtime Git {runtime} model {model.name}", flush=True)
     asyncio.run(run(Harness(repo, node, Path.home(), model), int(os.environ.get("PORT", "8765"))))

@@ -548,12 +548,23 @@ def local_http_client(async_client: bool = False, *, follow_redirects: bool = Tr
 
 def reaches_directly(target: Mapping[str, Any], no_proxy: bool = False) -> bool:
     """Whether this process reaches ``target``'s server itself, through no proxy: by the send's own no-proxy setting
-    (``utils.transport_no_proxy``, or its caller's), at a loopback address, or with no proxy configured that a client
-    would honor (its mounts need the default transport). Only such a client of the person's own server records its
-    connections, so only there can a send be cut, and only there does a blank limit queue it (``model_concurrency``)."""
+    (``utils.transport_no_proxy``, or its caller's) unless the launcher requires the proxy (``model_proxy_required``),
+    at a loopback address, or with no proxy configured that a client would honor (its mounts need the default
+    transport). Only such a client of the person's own server records its connections, so only there can a send be
+    cut, and only there does a blank limit queue it (``model_concurrency``)."""
     from ouroboros.transport_custody import is_loopback_base_url
 
-    return bool(no_proxy) or is_loopback_base_url(target.get("base_url")) or not env_proxies_configured()
+    return ((bool(no_proxy) and not model_proxy_required()) or is_loopback_base_url(target.get("base_url"))
+            or not env_proxies_configured())
+
+
+def proxy_may_answer(client: Any, url: str) -> bool:
+    """A forward proxy can originate a plaintext reply. Let httpx select its mount, including NO_PROXY;
+    an HTTPS tunnel still has to complete the client's verified TLS handshake with the origin."""
+    import httpx
+
+    target = httpx.URL(url)
+    return target.scheme != "https" and client._transport_for_url(target) is not client._transport
 
 
 def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, follow_redirects: bool = True):
@@ -792,15 +803,17 @@ MODEL_PROXY_REQUIRED_ENV = "OUROBOROS_MODEL_PROXY_REQUIRED"
 
 
 def model_proxy_required() -> bool:
-    """Whether the launcher requires model clients to honor the environment proxy."""
+    """Honor the launcher's proxy in compatible model clients and HTTP recovery probes."""
     return os.environ.get(MODEL_PROXY_REQUIRED_ENV) == "1"
 
 
 def _one_shot_model_transport(target: Mapping[str, Any], *, async_client: bool = False) -> dict[str, Any]:
-    if model_proxy_required():
+    """Keep direct local sends cancellable; leave proxy mounts to httpx for a proxied send."""
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    if model_proxy_required() and not reaches_directly(target):
         # Explicit transports disable httpx's environment proxy mounts.
         return {"trust_env": True, **verify_kwargs()}
-    from ouroboros.llm_openai_compatible import local_server_route
 
     return {
         "trust_env": False,

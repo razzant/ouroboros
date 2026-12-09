@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import re
+import secrets
 import subprocess
 import time
 import urllib.parse
@@ -21,6 +23,10 @@ from .vendor.taskbridge import time_share
 
 LOCAL_NO_PROXY = "127.0.0.1,localhost"
 INITIAL_FREE_BYTES = 64 * 1024 * 1024
+FINAL_RESERVE_SEC = 30  # kept after the task's last possible second to collect its result and usage
+SETTLE_SEC = 60  # host-only skills off and task MCP discovery complete
+ADMISSION_CHECK_SEC = 30  # how long an admission whose reply was lost is looked up by its id
+GRACE_KEY = "OUROBOROS_FINALIZATION_GRACE_SEC"
 
 
 def git_environment(repo: Path) -> dict[str, str]:
@@ -60,7 +66,7 @@ def settings_for(model: policy.Model, servers: list[dict], *, time_left: float |
         # On short tasks the native 120-second grace would trigger finalization
         # at the first round, before the agent can use the task's tools.
         left = max(0.0, time_left)
-        overrides["OUROBOROS_FINALIZATION_GRACE_SEC"] = int(left - time_share(left, FINALIZATION_GRACE_DEFAULT_SEC))
+        overrides[GRACE_KEY] = int(left - time_share(left, FINALIZATION_GRACE_DEFAULT_SEC))
     model_slots.fixed_model_actor_snapshot(
         model.route, review_slots=1, review_effort=model.effort, target=overrides,
     )
@@ -73,6 +79,24 @@ def settings_for(model: policy.Model, servers: list[dict], *, time_left: float |
     if actor["mismatches"] or set(grants["granted"]) - compatible:
         raise RuntimeError("PLE model pin or credential boundary failed")
     return settings
+
+
+def task_budget(settings: dict, left: float | None) -> int | None:
+    """Execution seconds for the task, from the evaluator time left at dispatch.
+
+    The runtime starts finalizing ``grace`` seconds before this budget ends and stops the task ``grace``
+    seconds after it, so the budget plus that grace must end before the adapter's reserve. ``0``: no time
+    is left for work. ``None`` leaves the evaluator in charge: either its trial is untimed or startup
+    consumed enough time that a second, native deadline would force a tool-less first turn.
+    """
+    if left is None:
+        return None
+    grace = int(settings.get(GRACE_KEY, FINALIZATION_GRACE_DEFAULT_SEC))
+    room = int(time_share(left, FINAL_RESERVE_SEC))
+    if room < 1:
+        return 0
+    budget = room - grace
+    return budget if budget > grace else None
 
 
 class TrialServer(server_runner.IsolatedServer):
@@ -124,55 +148,103 @@ class TrialServer(server_runner.IsolatedServer):
         })
         return env
 
-    def prepare(self, servers: list[dict], cancelled) -> None:
-        """Start the real server and allow discovery to settle before submitting."""
-        self.start(ready_timeout=100)
-        for name in policy.HOST_SKILLS:
-            if cancelled.is_set():
-                return
-            reply = server_runner._api_status(
-                self.base_url, "POST", f"/api/skills/{name}/toggle", {"enabled": False}, timeout=10,
-            )
-            if reply["status"] == 404:
-                continue
-            if reply["status"] != 200 or reply["body"].get("enabled") is not False:
-                raise RuntimeError("could not disable a host-only skill")
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
 
-        expected = {row["id"] for row in servers}
-        deadline = time.monotonic() + 60
+    def _call(self, method: str, path: str, payload: dict | None = None, *, timeout: float = 5) -> dict:
+        """One local request: ``{"status", "body"}``, with status 0 when nothing answered (a torn reply too)."""
+        try:
+            return server_runner._api_status(self.base_url, method, path, payload, timeout=timeout)
+        except (OSError, http.client.HTTPException):  # includes a torn reply (IncompleteRead)
+            return {"status": 0, "body": {}}
+
+    def read(self, path: str) -> dict | None:
+        """One idempotent local GET: its body, or None when it did not answer this time (nothing answered,
+        a timeout, or a 5xx such as the task store still importing). A 4xx will not change by asking
+        again and raises."""
+        reply = self._call("GET", path)
+        if reply["status"] == 0 or reply["status"] >= 500:
+            return None
+        if reply["status"] >= 400:
+            raise RuntimeError(f"Ouroboros answered {reply['status']}")
+        return reply["body"]
+
+    def prepare(self, servers: list[dict], cancelled) -> None:
+        """Start the real server, turn off the host-only skills and let task MCP discovery settle before
+        submitting. A request that does not answer is asked again until the settle deadline."""
+        self.start(ready_timeout=100)
+        skills, expected = list(policy.HOST_SKILLS), {row["id"] for row in servers}
+        deadline = time.monotonic() + SETTLE_SEC
         while not cancelled.is_set():
-            status = server_runner._api(self.base_url, "GET", "/api/mcp/status", timeout=5)
+            skills = [name for name in skills if not self._skill_off(name)]
+            status = self.read("/api/mcp/status") or {}
             ready = {row["id"] for row in status.get("servers", []) if row.get("complete")}
-            if expected <= ready:
+            if not skills and expected <= ready:
                 return
             if time.monotonic() >= deadline:
-                raise RuntimeError("PLE task MCP discovery did not complete")
+                raise RuntimeError("PLE task tools did not settle")
             time.sleep(0.5)
 
-    def submit_trial(self, description: str, effort: str, timeout: int) -> str:
+    def _skill_off(self, name: str) -> bool:
+        """True once the skill is off or absent; False when the request did not answer."""
+        reply = self._call("POST", f"/api/skills/{name}/toggle", {"enabled": False}, timeout=10)
+        if reply["status"] == 404 or (reply["status"] == 200 and reply["body"].get("enabled") is False):
+            return True
+        if reply["status"] == 0 or reply["status"] >= 500:
+            return False
+        raise RuntimeError("could not disable a host-only skill")
+
+    def submit(self, description: str, effort: str, budget: int | None, cancelled) -> str:
+        """Admit the trial's task exactly once. Its id is chosen here, so an admission whose reply was lost is
+        looked up instead of being sent again. ``budget`` None sets no deadline."""
         scratch = self.trial_root / "scratch"
         scratch.mkdir()
+        task_id = secrets.token_hex(8)
         body = {
+            "task_id": task_id,
             "description": description,
             "workspace_root": str(scratch),
             "workspace_mode": "external",
             "memory_mode": "empty",
             "reasoning_effort": effort,
-            "execution_timeout_sec": timeout,
-            "timeout_sec": timeout,
             "actor_id": "ple",
             "source": "ple",
-            "disabled_tools": list(policy.DISABLED_TOOLS),
+            "disabled_tools": list(policy.withheld_tools()),
         }
-        result = server_runner._api(self.base_url, "POST", "/api/tasks", body, timeout=15)
-        if not result.get("task_id"):
-            raise RuntimeError("Ouroboros did not admit the PLE task")
-        return str(result["task_id"])
+        if budget is not None:
+            body.update(execution_timeout_sec=budget, timeout_sec=budget)
+        status = self._call("POST", "/api/tasks", body, timeout=15)["status"]
+        if 200 <= status < 300:
+            return task_id
+        if 400 <= status < 500:
+            raise RuntimeError(f"Ouroboros refused the PLE task ({status})")
+        deadline = time.monotonic() + ADMISSION_CHECK_SEC  # lost reply or unconfirmed admission
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            if self._call("GET", self.task_path(task_id))["status"] == 200:
+                return task_id
+            time.sleep(1)
+        raise RuntimeError("PLE task admission is unconfirmed")
 
-    def result(self, task_id: str) -> dict:
-        return server_runner._api(
-            self.base_url, "GET", "/api/tasks/" + urllib.parse.quote(task_id, safe=""), timeout=5,
-        )
+    @staticmethod
+    def task_path(task_id: str) -> str:
+        return "/api/tasks/" + urllib.parse.quote(task_id, safe="")
+
+    def result(self, task_id: str) -> dict | None:
+        return self.read(self.task_path(task_id))
+
+    def usage(self) -> dict | None:
+        """Tokens measured so far for the whole isolated trial: the physical-attempt ledger of this server, so
+        the task, its helpers, reviews and Safety, with cached input inside the prompt total. None while
+        accounting is unavailable: unknown spend is never reported as zero."""
+        reply = self._call("GET", "/api/cost-breakdown")
+        body = reply["body"]
+        if reply["status"] != 200 or not (body.get("accounting") or {}).get("available"):
+            return None
+        return {
+            "input_tokens": int(body.get("total_prompt_tokens") or 0),
+            "output_tokens": int(body.get("total_completion_tokens") or 0),
+            "cache_read_tokens": int(body.get("total_cached_tokens") or 0),
+        }
 
 
 def source_provenance(repo: Path) -> tuple[str, str]:

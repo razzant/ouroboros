@@ -1,21 +1,31 @@
-"""Contracts for the PLE entry, its isolated settings and evaluator cancellation."""
+"""Contracts for the PLE entry: isolated settings, the work's tool surface and the kit WebSocket session."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import http.client
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
+from devtools.benchmarks.common import server_runner
 from devtools.benchmarks.common.model_slots import runtime_actor_snapshot
-from devtools.benchmarks.ple import make_entry, policy
+from devtools.benchmarks.ple import make_entry, policy, runtime
 from devtools.benchmarks.ple import serve as adapter
-from devtools.benchmarks.ple.runtime import TrialServer, settings_for
+from devtools.benchmarks.ple.runtime import GRACE_KEY, TrialServer, settings_for, task_budget
 from devtools.benchmarks.ple.vendor import taskbridge
+from ouroboros.contracts.task_contract import build_task_contract
+from ouroboros.gateway.tasks import _fold_contract_policies
+from ouroboros.task_status import FINAL_STATUSES
+from ouroboros.tools.control_scheduling import _build_child_subagent_contract
+from ouroboros.tools.registry import ToolContext, ToolRegistry
+from ouroboros.tools.registry_guards import _disabled_tools
 
 ENV = {
     "MODEL_API": "google-cloud/claude-opus-5-5",
@@ -23,10 +33,31 @@ ENV = {
     "MODEL_BASE_URL": "http://host.docker.internal:4567/v1/",
     "MODEL_API_KEY": "fixture-only",
 }
+# Local file, shell, data, memory, delegated-session and review-request tools of the core.
+LOCAL_TOOLS = {
+    "read_file", "list_files", "search_code", "run_command", "write_file", "query_data",
+    "memory_read", "knowledge_read", "delegate_start", "review_change",
+}
+RUNNING = {"status": "running"}
 
 
 def model(env=None):
     return policy.Model.from_env(ENV if env is None else env, declared_model=policy.DEFAULT_MODEL)
+
+
+def done(answer="Wrote /app/out/design.json and /app/out/report.md.", **extra):
+    return {"status": "completed", "artifact_bundle": {"status": "ready"},
+            "outcome_axes": {"execution": {"status": "ok"}}, "result": answer, **extra}
+
+
+def tokens(prompt, completion, cached):
+    return {"input_tokens": prompt, "output_tokens": completion, "cache_read_tokens": cached}
+
+
+@pytest.fixture(autouse=True)
+def quick_polls(monkeypatch):
+    monkeypatch.setattr(adapter, "POLL_SEC", 0.01)
+    monkeypatch.setattr(adapter, "USAGE_EVERY_SEC", 0)
 
 
 @pytest.mark.parametrize("changes", [
@@ -54,14 +85,25 @@ def test_fixed_actor_roster_and_exact_compatible_base():
     assert settings["OUROBOROS_STARTER_SKILLS"] == "[]"
     assert settings["OUROBOROS_MAX_WORKERS"] == 2
     assert selected.key not in repr(selected)
-    assert "schedule_subagent" not in policy.DISABLED_TOOLS
-    assert "delegate_start" in policy.DISABLED_TOOLS
+    assert adapter.TERMINAL == FINAL_STATUSES
 
 
 @pytest.mark.parametrize(("seconds", "grace"), [(100, 25), (21600, 120)])
 def test_short_task_leaves_an_execution_window(seconds, grace):
     settings = settings_for(model(), [], time_left=seconds)
-    assert settings["OUROBOROS_FINALIZATION_GRACE_SEC"] == grace
+    assert settings[GRACE_KEY] == grace
+
+
+@pytest.mark.parametrize(("at_start", "at_dispatch", "budget"), [
+    (100, 100, 50), (100, 40, None), (100, 30, None), (100, 0.5, 0), (21600, 21500, 21350),
+])
+def test_task_budget_ends_with_its_grace_before_the_evaluator(at_start, at_dispatch, budget):
+    settings = settings_for(model(), [], time_left=at_start)
+    assert task_budget(settings, at_dispatch) == budget
+    reserve = min(runtime.FINAL_RESERVE_SEC, at_dispatch / 4)
+    if budget:
+        assert settings[GRACE_KEY] < budget <= at_dispatch - reserve - settings[GRACE_KEY]
+    assert task_budget(settings_for(model(), []), None) is None
 
 
 def test_trial_environment_keeps_proxy_and_uses_disposable_roots(tmp_path, monkeypatch):
@@ -116,114 +158,328 @@ def test_mcp_configs_use_only_the_session_relay():
     assert policy.description(session, servers).endswith(session.instruction)
 
 
+def test_task_and_its_helpers_get_only_the_work_tool_surface(tmp_path):
+    """The admitted contract withholds every other built-in, and a scheduled helper inherits that policy."""
+    withheld = set(policy.withheld_tools())
+    assert LOCAL_TOOLS <= withheld and not withheld & policy.WORK_TOOLS
+    metadata = {}
+    assert _fold_contract_policies({"disabled_tools": sorted(withheld)}, {}, metadata)[-1] == ""
+    root = build_task_contract({"id": "root", "type": "task", "description": "fixture", "metadata": metadata})
+    child = _build_child_subagent_contract({
+        "tid": "child", "objective": "fixture", "parent_contract": root,
+        "parent_task_id": "root", "root_task_id": "root",
+    })
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    data.mkdir()
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+    for contract in (root, child):
+        blocked = _disabled_tools(SimpleNamespace(task_metadata={"task_contract": contract}))
+        assert withheld <= blocked and not blocked & policy.WORK_TOOLS
+        registry.set_context(ToolContext(repo_dir=repo, drive_root=data, task_metadata={"task_contract": contract}))
+        shown = set(registry.available_tools())
+        assert shown <= policy.WORK_TOOLS
+        assert {"finish_task", "call_tool", "list_available_tools", "schedule_subagent"} <= shown
+        assert all(registry.get_schema_by_name(name) is None for name in LOCAL_TOOLS)
+
+
+@pytest.fixture
+def trial_server(tmp_path):
+    """A fresh, never started trial server for each call."""
+    def make():
+        root = tmp_path / f"trial-{len(list(tmp_path.iterdir()))}"
+        root.mkdir()
+        return TrialServer(tmp_path / "repo", root, tmp_path / "node", settings_for(model(), []))
+
+    return make
+
+
+def replies(monkeypatch, *answers):
+    """Answer the trial server's local requests in order and record them."""
+    seen, queue = [], list(answers)
+
+    def call(_base, method, path, payload=None, timeout=60):
+        seen.append((method, path, payload))
+        answer = queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(server_runner, "_api_status", call)
+    monkeypatch.setattr(runtime.time, "sleep", lambda _seconds: None)
+    return seen
+
+
+@pytest.mark.parametrize("budget", [None, 75])
+def test_admission_sends_the_tool_policy_and_only_a_real_budget(trial_server, monkeypatch, budget):
+    seen = replies(monkeypatch, {"status": 200, "body": {"ok": True}})
+    task_id = trial_server().submit("fixture", "max", budget, threading.Event())
+    [(method, path, body)] = seen
+    assert (method, path, body["task_id"]) == ("POST", "/api/tasks", task_id)
+    assert body["disabled_tools"] == list(policy.withheld_tools())
+    assert body.get("execution_timeout_sec") == body.get("timeout_sec") == budget
+
+
+def test_lost_admission_reply_is_looked_up_never_resent(trial_server, monkeypatch):
+    seen = replies(monkeypatch, http.client.IncompleteRead(b""), {"status": 404, "body": {}},
+                   {"status": 503, "body": {}}, {"status": 200, "body": {"status": "running"}})
+    task_id = trial_server().submit("fixture", "max", None, threading.Event())
+    assert [method for method, *_ in seen] == ["POST", "GET", "GET", "GET"]
+    assert {path for _method, path, _body in seen[1:]} == {TrialServer.task_path(task_id)}
+
+    replies(monkeypatch, {"status": 409, "body": {}})
+    with pytest.raises(RuntimeError, match=r"refused the PLE task \(409\)"):
+        trial_server().submit("fixture", "max", None, threading.Event())
+
+    monkeypatch.setattr(runtime, "ADMISSION_CHECK_SEC", 0)
+    replies(monkeypatch, {"status": 503, "body": {"status": "unconfirmed"}})
+    with pytest.raises(RuntimeError, match="admission is unconfirmed"):
+        trial_server().submit("fixture", "max", None, threading.Event())
+
+
+def test_local_reads_keep_unknown_apart_from_zero(trial_server, monkeypatch):
+    ledger = {"total_prompt_tokens": 900, "total_completion_tokens": 80, "total_cached_tokens": 600,
+              "total_cache_write_tokens": 200, "accounting": {"available": True}}
+    replies(monkeypatch, {"status": 503, "body": {}}, OSError(), {"status": 200, "body": ledger},
+            {"status": 503, "body": {"accounting": {"available": False}}}, {"status": 404, "body": {}})
+    server = trial_server()
+    assert server.result("task") is None
+    assert server.usage() is None
+    assert server.usage() == tokens(900, 80, 600)  # cached input is already inside the prompt total
+    assert server.usage() is None
+    with pytest.raises(RuntimeError, match="404"):
+        server.result("task")
+
+
+def scripted(results=(RUNNING,), usage=(None,), *, prepare=None, stop=None, alive=True):
+    """A TrialServer stand-in. Each read takes the next scripted entry and the last one repeats; a callable
+    entry receives the trial's ordinal."""
+    log = []
+
+    class Server:
+        count = 0
+
+        def __init__(self, *_args):
+            Server.count += 1
+            self.n, self.results, self.usages = Server.count, list(results), list(usage)
+
+        def _next(self, entries):
+            entry = entries.pop(0) if len(entries) > 1 else entries[0]
+            if isinstance(entry, Exception):
+                raise entry
+            return entry(self.n) if callable(entry) else entry
+
+        def prepare(self, _servers, _stop):
+            log.append(("prepare", self.n))
+            if prepare:
+                prepare(self.n)
+
+        def submit(self, description, effort, budget, _stop):
+            log.append(("submit", self.n, budget))
+            assert description.endswith("fixture") and effort == "max"
+            return f"task-{self.n}"
+
+        def result(self, _task_id):
+            return self._next(self.results)
+
+        def usage(self):
+            return self._next(self.usages)
+
+        def alive(self):
+            return alive
+
+        def stop(self):
+            log.append(("stop", self.n))
+            return stop(self.n) if stop else []
+
+    return Server, log
+
+
+def task_frame(limit=None):
+    return json.dumps({"type": "task", "protocol": 1, "session": "fixture", "instruction": "fixture",
+                       "workdir": "/app", "limits": {"agent_timeout_sec": limit}, "mcp_servers": []})
+
+
+@contextlib.asynccontextmanager
+async def evaluator(harness):
+    async def handle(ws):
+        await taskbridge._session(ws, harness.solve)
+
+    async with serve(handle, "127.0.0.1", 0) as listener:
+        yield f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}"
+
+
+async def until_end(ws, timeout=8):
+    frames = []
+    while not frames or frames[-1]["type"] not in {"done", "error"}:
+        frames.append(json.loads(await asyncio.wait_for(ws.recv(), timeout)))
+    return frames
+
+
+def run_trial(tmp_path, monkeypatch, server, limit=None):
+    """One evaluator session against a fresh harness; its frames once the trial is torn down."""
+    async def exercise():
+        monkeypatch.setattr(adapter, "TrialServer", server)
+        harness = adapter.Harness(tmp_path, tmp_path / "node", tmp_path, model())
+        async with evaluator(harness) as url, connect(url, proxy=None) as ws:
+            await ws.send(task_frame(limit))
+            frames = await until_end(ws)
+        await asyncio.wait_for(harness.cleanup, 8)
+        assert not harness.active and not list(tmp_path.iterdir())
+        return frames
+
+    return asyncio.run(exercise())
+
+
+def test_completed_task_returns_its_whole_answer_and_measured_usage(tmp_path, monkeypatch):
+    answer = "Wrote /app/out/design.json.\n" + "x" * 30_000 + "\nkey fixture-only\n"
+    server, log = scripted(
+        results=[None, None, RUNNING, done(answer) | {"artifact_bundle": {"status": "finalizing"}}, done(answer)],
+        usage=[None, tokens(1000, 100, 600), tokens(1000, 100, 600), tokens(1500, 150, 800)],
+    )
+    frames = run_trial(tmp_path, monkeypatch, server)
+    usage = [frame for frame in frames if frame["type"] == "usage"]
+    assert [tokens(f["input_tokens"], f["output_tokens"], f["cache_read_tokens"]) for f in usage] == [
+        tokens(1000, 100, 600), tokens(500, 50, 200)]
+    assert {f["model"] for f in usage} == {"claude-opus-5-5"}
+    assert frames[-1] == {"type": "done", "final_message": answer.strip().replace("fixture-only", "[credential]")}
+    assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)]
+
+
+@pytest.mark.parametrize(("result", "message"), [
+    ({"status": "failed", "reason_code": "privateword"}, "did not complete: failed"),
+    (done(outcome_axes={"execution": {"status": "cancelled"}}), "did not complete: completed, cancelled"),
+    (done(outcome_axes={"execution": {"status": "interrupted"}}), "did not complete: completed, interrupted"),
+    (done(" \n"), "completed without an answer"),
+    ({"status": "rejected_duplicate"}, "did not complete: rejected_duplicate"),
+    ({"status": "cancelled", "reason_code": "Private fixture-only detail"}, "did not complete: cancelled"),
+    (RuntimeError("private-provider-diagnostic fixture-only"), "could not collect task result (RuntimeError)"),
+])
+def test_unsuccessful_task_ends_with_an_error_frame(tmp_path, monkeypatch, result, message):
+    server, log = scripted(results=[RUNNING, result], usage=[tokens(10, 2, 0)])
+    frames = run_trial(tmp_path, monkeypatch, server)
+    assert frames[-1]["type"] == "error" and message in frames[-1]["message"]
+    assert "private" not in json.dumps(frames).lower() and "fixture-only" not in json.dumps(frames)
+    assert [f["input_tokens"] for f in frames if f["type"] == "usage"] == [10]
+    assert log[-1] == ("stop", 1)
+
+
+def test_unanswered_reads_fail_only_once_the_server_is_gone(tmp_path, monkeypatch):
+    server, log = scripted(results=[None], alive=False)
+    frames = run_trial(tmp_path, monkeypatch, server)
+    assert frames == [{"type": "error", "message": "TaskError: could not collect task result (RuntimeError)"}]
+    assert log[-1] == ("stop", 1)
+
+
+@pytest.mark.parametrize(("limit", "delay", "end"), [(100, 1.0, "done"), (2, 1.7, "error")])
+def test_delayed_start_sets_the_budget_at_dispatch(tmp_path, monkeypatch, limit, delay, end):
+    seen = {}
+
+    def budget(settings, left):
+        seen.update(grace=settings[GRACE_KEY], left=left, budget=task_budget(settings, left))
+        return seen["budget"]
+
+    monkeypatch.setattr(adapter, "task_budget", budget)
+    server, log = scripted(results=[done()], prepare=lambda _n: time.sleep(delay))
+    frames = run_trial(tmp_path, monkeypatch, server, limit=limit)
+    assert frames[-1]["type"] == end and seen["left"] <= limit - delay
+    if end == "done":
+        assert 0 < seen["budget"] < task_budget({GRACE_KEY: seen["grace"]}, limit)
+        assert log == [("prepare", 1), ("submit", 1, seen["budget"]), ("stop", 1)]
+    else:
+        assert "too little of the evaluator's time" in frames[-1]["message"]
+        assert log == [("prepare", 1), ("stop", 1)]
+
+
 def test_cancel_during_start_returns_done_before_process_cleanup(tmp_path, monkeypatch):
     async def exercise():
         starting, release = asyncio.Event(), threading.Event()
-        stopped = []
         loop = asyncio.get_running_loop()
 
-        class StartingServer:
-            def __init__(self, *_args):
-                pass
+        def hold(_n):
+            loop.call_soon_threadsafe(starting.set)
+            assert release.wait(8)
 
-            def prepare(self, _servers, _stop):
-                loop.call_soon_threadsafe(starting.set)
-                assert release.wait(8)
-
-            def stop(self):
-                stopped.append(True)
-                return []
-
-        monkeypatch.setattr(adapter, "TrialServer", StartingServer)
+        server, log = scripted(prepare=hold)
+        monkeypatch.setattr(adapter, "TrialServer", server)
         harness = adapter.Harness(tmp_path, tmp_path / "node", tmp_path, model())
-
-        async def handle(ws):
-            await taskbridge._session(ws, harness.solve)
-
-        async with serve(handle, "127.0.0.1", 0) as listener:
-            port = listener.sockets[0].getsockname()[1]
-            async with connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
-                await ws.send('{"type":"task","protocol":1,"instruction":"fixture"}')
-                await asyncio.wait_for(starting.wait(), 3)
-                await ws.send('{"type":"cancel","reason":"timeout"}')
-                try:
-                    frame = json.loads(await asyncio.wait_for(ws.recv(), 9))
-                    assert frame["type"] == "done"
-                    assert harness.active and not stopped
-                finally:
-                    release.set()
-                await asyncio.wait_for(harness.cleanup, 5)
-                assert stopped == [True]
-                assert not harness.active
-                assert not list(tmp_path.iterdir())
+        async with evaluator(harness) as url, connect(url, proxy=None) as ws:
+            await ws.send(task_frame(600))
+            await asyncio.wait_for(starting.wait(), 3)
+            await ws.send('{"type":"cancel","reason":"timeout"}')
+            try:
+                frames = await until_end(ws, timeout=3)
+                assert frames == [{"type": "done", "final_message": adapter.NOT_STARTED}]
+                assert harness.active and log == [("prepare", 1)]
+            finally:
+                release.set()
+        await asyncio.wait_for(harness.cleanup, 5)
+        assert log == [("prepare", 1), ("stop", 1)]
+        assert not harness.active and not list(tmp_path.iterdir())
 
     asyncio.run(exercise())
 
 
-def test_terminal_result_waits_for_artifact_finalization():
-    results = iter([
-        {"status": "completed", "artifact_bundle": {"status": "pending"}},
-        {"status": "completed", "artifact_bundle": {"status": "ready"}, "final_answer": "done"},
-    ])
-
-    async def run():
-        session = SimpleNamespace(time_left=lambda: None, cancelled=asyncio.Event())
-        server = SimpleNamespace(result=lambda _task_id: next(results))
-        result = await adapter.Harness.wait_result(session, server, "task")
-        assert result["final_answer"] == "done"
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(("status", "expected"), [
-    ("failed", "error"), ("rejected_duplicate", "error"),
-    ("collection_error", "error"), ("completed", "done"),
-])
-def test_result_status_controls_terminal_frame(tmp_path, monkeypatch, status, expected):
-    class ResultServer:
-        def __init__(self, *_args):
-            pass
-
-        def prepare(self, *_args):
-            pass
-
-        def submit_trial(self, *_args):
-            return "fixture-task"
-
-        def result(self, _task_id):
-            if status == "collection_error":
-                raise RuntimeError("private-provider-diagnostic fixture-only")
-            return {"status": status, "artifact_bundle": {"status": "ready"},
-                    "result": "completed fixture-only" if status == "completed"
-                    else "private-provider-diagnostic fixture-only"}
-
-        def stop(self):
-            return []
+def test_cancel_reports_partial_usage_and_the_next_trial_waits_for_teardown(tmp_path, monkeypatch):
+    """Only the first read and the read after the evaluator's cancel measure usage here."""
+    monkeypatch.setattr(adapter, "USAGE_EVERY_SEC", 3600)
+    released = threading.Event()
+    server, log = scripted(
+        results=[lambda n: RUNNING if n == 1 else done("second answer")],
+        usage=[lambda n: tokens(100, 10, 40) if n == 1 else None, lambda n: tokens(250, 30, 90) if n == 1 else None],
+        stop=lambda n: [] if n > 1 or released.wait(8) else ["unconfirmed"],
+    )
 
     async def exercise():
-        monkeypatch.setattr(adapter, "TrialServer", ResultServer)
+        monkeypatch.setattr(adapter, "TrialServer", server)
         harness = adapter.Harness(tmp_path, tmp_path / "node", tmp_path, model())
+        async with evaluator(harness) as url:
+            async with connect(url, proxy=None) as first:
+                await first.send(task_frame(600))
+                assert json.loads(await asyncio.wait_for(first.recv(), 8))["input_tokens"] == 100
+                async with connect(url, proxy=None) as busy:
+                    await busy.send(task_frame(600))
+                    assert await until_end(busy) == [
+                        {"type": "error", "message": "TaskError: one Ouroboros trial per serve container at a time"}]
+                started = time.monotonic()
+                await first.send('{"type":"cancel","reason":"timeout"}')
+                frames = await until_end(first)
+                assert time.monotonic() - started < 2
+                assert frames == [
+                    {"type": "usage", "model": "claude-opus-5-5", **tokens(150, 20, 50)},
+                    {"type": "done", "final_message": adapter.STOPPED},
+                ]
+            async with connect(url, proxy=None) as second:
+                await second.send(task_frame(600))
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(second.recv(), 0.3)
+                assert log[-1] == ("stop", 1) and harness.active
+                released.set()
+                assert (await until_end(second))[-1] == {"type": "done", "final_message": "second answer"}
+        await asyncio.wait_for(harness.cleanup, 8)
+        assert [entry[:2] for entry in log] == [
+            ("prepare", 1), ("submit", 1), ("stop", 1), ("prepare", 2), ("submit", 2), ("stop", 2)]
+        assert not harness.active and not list(tmp_path.iterdir())
 
-        async def handle(ws):
-            await taskbridge._session(ws, harness.solve)
+    asyncio.run(exercise())
 
-        async with serve(handle, "127.0.0.1", 0) as listener:
-            port = listener.sockets[0].getsockname()[1]
-            async with connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
-                await ws.send('{"type":"task","protocol":1,"instruction":"fixture"}')
-                frames = []
-                while True:
-                    frame = json.loads(await asyncio.wait_for(ws.recv(), 5))
-                    frames.append(frame)
-                    if frame["type"] in {"done", "error"}:
-                        break
-                assert frame["type"] == expected
-                assert "private-provider-diagnostic" not in json.dumps(frames)
-                assert "fixture-only" not in json.dumps(frames)
-                if status == "completed":
-                    assert frame["final_message"] == "completed [credential]"
-                await asyncio.wait_for(harness.cleanup, 5)
-                assert not harness.active
-                assert not list(tmp_path.iterdir())
+
+def test_unconfirmed_teardown_keeps_the_trial_and_the_container_closed(tmp_path, monkeypatch):
+    server, log = scripted(results=[done()], stop=lambda _n: ["pid 1"])
+
+    async def exercise():
+        monkeypatch.setattr(adapter, "TrialServer", server)
+        harness = adapter.Harness(tmp_path, tmp_path / "node", tmp_path, model())
+        async with evaluator(harness) as url:
+            async with connect(url, proxy=None) as first:
+                await first.send(task_frame())
+                assert (await until_end(first))[-1]["type"] == "done"
+            await asyncio.wait_for(harness.cleanup, 8)
+            assert harness.active and [path.name[:4] for path in tmp_path.iterdir()] == ["ple-"]
+            async with connect(url, proxy=None) as second:
+                await second.send(task_frame())
+                assert await until_end(second) == [
+                    {"type": "error", "message": "TaskError: the previous Ouroboros trial did not confirm its stop"}]
+        assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)]
 
     asyncio.run(exercise())
