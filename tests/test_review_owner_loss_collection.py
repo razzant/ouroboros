@@ -217,6 +217,30 @@ def test_a_wave_its_author_left_and_its_owner_death_closed_owes_one_duty_and_one
     assert len(_late_marks(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("tool", ["review_change", "review_result", "review_skill"])
+def test_a_held_wave_whose_record_file_is_absent_gets_one_mark_and_closes_as_infrastructure(tmp_path, tool):
+    """A change, result or skill row that names a panel record whose file is absent, still ``reviewing`` and held
+    because nobody reconciled its dead owner: while its task runs nothing is marked and the row stays held; once the
+    task ended the derived pass places its ONE mark, named by that record (attempt 0), and the row closes as
+    infrastructure with its payment kept; a further pass adds nothing."""
+    from ouroboros import late_review_marks
+    from ouroboros.review_state import _attempt_has_active_review_custody
+    from ouroboros.task_results import write_task_result
+
+    record_id = _dead_owners_paid_wave(tmp_path, tool=tool)
+    review_ledger.record_path(tmp_path, record_id).unlink()
+    write_task_result(tmp_path, "dead-author", "running", chat_id=1)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    assert _late_marks(tmp_path) == [] and _attempt_has_active_review_custody(load_state(tmp_path).attempts[-1])
+    write_task_result(tmp_path, "dead-author", "completed", chat_id=1)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    [mark] = _late_marks(tmp_path)
+    assert (mark["review"]["subject"]["attempt"], mark["review"]["subject"]["record_id"]) == (0, record_id)
+    row = load_state(tmp_path).attempts[-1]
+    assert (row.status, row.phase, row.paid) == ("failed", "infra", True) and not _attempt_has_active_review_custody(row)
+
+
 @pytest.mark.parametrize("answer", ["raw_text", "text", ""])
 def test_owner_death_owes_a_duty_for_an_answer_kept_as_the_projection_reads_it(tmp_path, answer):
     """A seat answer kept only in ``text`` is an answer, as the seat projection reads it: the death owes its duty; a
