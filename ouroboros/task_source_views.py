@@ -491,7 +491,10 @@ def search_container_sources(
     skip_existing: bool = False, seen_handles: Optional[set] = None,
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Streamingly search admitted ``sources.sqlite`` containers without disk extraction: one read connection per
-    container, one short transaction per row (a writer of that container waits at most one row)."""
+    container, one short transaction per row. The scan holds the container's in-process lock throughout (and its file
+    lock on a volume without SQLite locks or for a container still in WAL mode, ``tss._ro_conn``): a writer in this
+    process, or any writer there, waits for the scan of that container; a writer in another process otherwise waits at
+    most one row's read."""
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, RgMatch, matches_include
 
     try:
