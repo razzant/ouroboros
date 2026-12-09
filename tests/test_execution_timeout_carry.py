@@ -136,6 +136,7 @@ def _packed_working_checkpoint(tmp_path, monkeypatch, *, pending_call=False):
     assert wc.save_round(limit, "pre_effect" if pending_call else "post_batch")
     checkpoint = wc.checkpoint_path(tmp_path, task_id, 1)
     expected = wc.read_working(tmp_path, task_id, 1)[1]["messages"]
+    legacy.as_an_earlier_body_wrote_it(tmp_path)  # only another task's pack can then hold the part
     part = _manifest(tmp_path, task_id)["shared_parts"][0]
     ref = {key: part[key] for key in ("sha256", "kind", "size")}
     raw = packs.blob_bytes(tmp_path, {**ref, "encoding": "gzip"})

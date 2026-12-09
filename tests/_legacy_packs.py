@@ -38,7 +38,8 @@ def as_an_earlier_body_wrote_it(drive):
     report = {}
     observability.export_call_bodies_for_older_body(drive, tse.STEP_1, report)
     assert not report.get("skipped_containers"), report
-    shutil.rmtree(drive / "observability" / "call_containers")
+    if (drive / "observability" / "call_containers").exists():  # a drive with no task body has none
+        shutil.rmtree(drive / "observability" / "call_containers")
 
 
 def _ordered(members: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:

@@ -8,6 +8,7 @@ from ouroboros.task_results import STATUS_COMPLETED, write_task_result
 from ouroboros.tools.control_task_results import _get_task_result
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import _published_tool_result
+from tests._legacy_packs import as_an_earlier_body_wrote_it
 
 
 def _ctx(root, task_id="parent", **metadata):
@@ -41,6 +42,7 @@ def test_digest_addressed_source_uses_redacted_projection_after_promotion_pack_a
         payload={"tool": "demo", "token": "RAW-SECRET-MUST-NOT-LEAK", "result": "published"},
         keep_raw=True,
     )
+    legacy.as_an_earlier_body_wrote_it(child)  # the loose bodies the retired writer packed
     write_task_result(child, task_id, STATUS_COMPLETED, result="published", terminal_origin="model_final",
                       trace_refs={"tool_call_refs": [{"manifest_ref": trace["manifest_ref"],
                                                        "redacted_projection_ref": trace["redacted_projection_ref"]}]})
@@ -213,6 +215,7 @@ def test_source_range_errors_are_typed_and_raw_only_legacy_manifest_is_unavailab
         tmp_path, task_id=task_id, call_id="raw_only",
         manifest={"call_type": "tool_call", "full_payload_ref": raw_ref, "full_payload_redacted": False},
     )
+    as_an_earlier_body_wrote_it(tmp_path)  # loose bodies, so one can be damaged where it lies
     write_task_result(tmp_path, task_id, STATUS_COMPLETED, result="done", trace_refs={
         "tool_call_refs": [
             {"manifest_ref": visible["manifest_ref"]},
@@ -410,6 +413,7 @@ def test_a_source_whose_place_cannot_be_learned_now_is_a_typed_fact_never_unread
     task_id = "unknown-place"
     calls = {name: persist_call(tmp_path, task_id=task_id, call_id=name, call_type="tool_call",
                                 payload={"result": f"exact {name} bytes"}) for name in ("retained", "gone", "damaged")}
+    as_an_earlier_body_wrote_it(tmp_path)  # loose bodies, so one can be lost and one damaged where it lies
     write_task_result(tmp_path, task_id, STATUS_COMPLETED, result="done", trace_refs={
         "tool_call_refs": [{"manifest_ref": call["manifest_ref"]} for call in calls.values()]})
     Path(calls["gone"]["redacted_projection_ref"]["path"]).unlink()
