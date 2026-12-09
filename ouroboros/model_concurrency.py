@@ -553,11 +553,13 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
 @contextlib.asynccontextmanager
 async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts: float | None = None,
                                 *, route: dict | None = None, check: Callable | None = None, cut=None,
-                                waited: bool = False):
-    """Same queue with cancellable async waits, with no orphan acquiring thread. A cancellation in line comes before its
-    send began, so the dispatched attempt ends unsent (``_usage_wait.presend_gate``). In the sync sender
-    (``limit_physical_send``) only a repeat's wait watches its caller (``cancel_event``) and ends unsent
-    (``ModelSlotCancelled``) once that caller left; a first send's sync wait does not watch its caller."""
+                                waited: bool = False, unsent: bool = False):
+    """Same queue with cancellable async waits, with no orphan acquiring thread. ``unsent``: the caller is the accounted
+    sender of the attempt its context dispatched, whose send has not begun (``limit_physical_send``), so a cancellation
+    in line ends that attempt unsent (``_usage_wait.presend_gate``). Any other caller's stays the plain cancellation:
+    the attempt its context last dispatched can be one whose bytes already left. In the sync sender only a repeat's wait
+    watches its caller (``cancel_event``) and ends unsent (``ModelSlotCancelled``) once that caller left; a first send's
+    sync wait does not watch its caller."""
     from ouroboros._usage_wait import presend_gate
 
     engine = not _managed(route) and _local_engine(use_local, route)
@@ -568,7 +570,7 @@ async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts
     watch = None
     try:
         try:
-            with presend_gate():
+            with presend_gate() if unsent else contextlib.nullcontext():
                 while not waiter.step():
                     waited = True
                     waiter.note()
@@ -685,7 +687,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     async def dispatch_async():
         cut = None if single_physical_send_active() else SendCut()
         async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window,
-                                         cut=cut, waited=bool(gave_way)) as check_queued_send:
+                                         cut=cut, waited=bool(gave_way), unsent=True) as check_queued_send:
             if check_queued_send and (after_wait or queue_wait_admission()):
                 from ouroboros._usage_wait import presend_read_off_loop
                 await presend_read_off_loop(lambda admission=queue_wait_admission(): _after_queue(after_wait, admission))

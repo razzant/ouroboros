@@ -443,6 +443,50 @@ def test_async_cancellation_has_no_orphan_ticket(monkeypatch, isolated_queue):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("unsent", [True, False], ids=["accounted sender", "other caller"])
+def test_only_the_accounted_sender_turns_a_cancellation_in_line_into_unsent(monkeypatch, isolated_queue, unsent):
+    """A cancellation while the async queue waits proves only that the send after the wait never began. The attempt
+    its context last dispatched is that send's own for the accounted sender alone (``unsent``: ``limit_physical_send``,
+    whose attempt is dispatched just before its send), which rises as ``_usage_wait.PresendReadCancelled`` naming it,
+    for accounting to release. Any other caller keeps the plain cancellation: inside a sender whose bytes already left,
+    the dispatched attempt is that sent one (Astra, hf-fu1b), and it must not be recorded as unsent."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros._usage_wait import PresendReadCancelled
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    seen = []
+
+    async def run():
+        async def wait():
+            ua.adopt_physical_attempt_capture(
+                ua.PhysicalAttemptCapture("dispatched-attempt", "model", "test", "dispatched", "opaque"))
+            try:
+                async with mc.model_call_slot_async("model", route=ROUTE, unsent=unsent):
+                    pytest.fail("a cancelled waiter entered its slot")
+            except asyncio.CancelledError as error:
+                seen.append(error)
+                raise
+
+        with mc.model_call_slot("model", route=ROUTE):  # another call holds the model's one slot
+            task = asyncio.create_task(wait())
+            for _ in range(500):
+                if _records(isolated_queue, "ticket"):
+                    break
+                await asyncio.sleep(0.01)
+            assert _records(isolated_queue, "ticket")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not _records(isolated_queue, "ticket")
+
+    asyncio.run(run())
+    [error] = seen
+    if unsent:
+        assert isinstance(error, PresendReadCancelled) and error.attempt_id == "dispatched-attempt"
+    else:
+        assert type(error) is asyncio.CancelledError
+
+
 def test_scope_and_backoff_hold_no_slot_and_each_physical_attempt_does(monkeypatch, isolated_queue):
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     from ouroboros import llm_attempt
