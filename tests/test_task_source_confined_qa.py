@@ -1,7 +1,7 @@
 """#1297: compare the confined HTTP source reader with the existing placement reader.
 
-These fixtures use real pack/sidecar producers and synthetic task stores. The
-benchmark counts work, not just time; timings are observations, never a threshold.
+These fixtures write packs and sidecars as the retired writer did (tests/_legacy_packs.py) over
+synthetic task stores. The benchmark counts work, not just time; timings are observations, never a threshold.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import pytest
 
 from ouroboros import artifacts, confined_files, evidence_packs as packs
 from ouroboros.task_results import write_task_result
+from tests import _legacy_packs as legacy
 
 
 def _packed(root, task="wanted"):
@@ -24,8 +25,7 @@ def _packed(root, task="wanted"):
     ref = artifacts.store_actor_source_bytes(root, task, category="context_checkpoints", source_id="record",
                                              data=raw, extension="json")
     loose = artifacts.task_artifact_dir_path(root, task) / ref["path"]
-    pack, sidecar = packs.write_pack(root, task, 1, [{"sha256": ref["sha256"], "size": len(raw),
-        "kind": packs.CHECKPOINT, "path": ref["path"], "source": tss.container_path_for_task(root, task), "container": True}])
+    pack, sidecar = legacy.write_pack(root, task, 1, [legacy.member(raw, path=ref["path"])])
     tss.delete_source(root, task, ref["path"])
     return ref, raw, loose, pack, sidecar
 

@@ -87,13 +87,12 @@ def _blob(root, raw):
 
 def _pack(root, task_id, raw):
     """``raw`` as a blob of ``task_id``'s evidence pack on ``root``, without its loose copy."""
-    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     _task(root, task_id, blobs=1, payloads=[raw], handle=raw)
-    pack_path, sidecar = packs.write_pack(root, task_id, 1, packs.loose_members(root, task_id))
-    packs.ensure_index(root)  # the pass's one rebuild, before its writer (``index_upsert``)
-    packs.index_upsert(root, pack_path, sidecar)
+    pack_path, sidecar = legacy.write_pack(root, task_id, 1, legacy.task_members(root, task_id))
+    legacy.index(root, pack_path, sidecar)
     digest = hashlib.sha256(raw).hexdigest()
     (root / "observability/blobs" / f"{digest}.json.gz").unlink()
     return digest, pack_path
@@ -266,16 +265,17 @@ def test_a_failed_pack_copy_beside_an_unread_sidecar_waits_at_each_consumer(plan
     from ouroboros import evidence_packs as packs
     from ouroboros.shared_values import SharedValueMissing
     from ouroboros.working_checkpoint import expand_working
+    from tests import _legacy_packs as legacy
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     helper, local = _registry(_contexts(planes)["helper"]), planes["helper"]
     raw = b'{"bytes": "packed twice"}'
     digest, loose = _blob(local, raw)
     part = {"state": {"messages": [{"$shared": digest}]}}  # a working checkpoint naming it as a shared part
-    member, sidecar = [{"sha256": digest, "kind": "json", "size": len(raw)}], packs.packs_dir(local) / "b.members.json"
-    first, _ = packs.write_pack(local, "a", 1, member)
+    member, sidecar = [legacy.member(raw)], packs.packs_dir(local) / "b.members.json"
+    first, _ = legacy.write_pack(local, "a", 1, member)
     if unread:
-        packs.write_pack(local, "b", 1, member)
+        legacy.write_pack(local, "b", 1, member)
         good = sidecar.read_bytes()
         sidecar.write_bytes(b"{not json")
     loose.unlink()

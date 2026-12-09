@@ -206,9 +206,10 @@ def test_local_request_reader_logical_bound_is_not_shared_skeleton_bound(data_ro
 def test_local_request_reader_reads_a_packed_request_from_its_task_pack(data_root, capsys, damage):
     """Once its task is packed, an attempt's request is read from the task's own pack: a missing or damaged shared
     evidence index neither stops the export nor is rebuilt or marked by it (the packing pass owns that index)."""
-    from ouroboros import evidence_packer, evidence_packs, store
+    from ouroboros import evidence_packs, store
     from ouroboros.context_attempt_reader import main
     from ouroboros.utils import utc_now_iso
+    from tests import _legacy_packs as legacy
 
     attempt = _dispatch(data_root, 'packed-reader-test')
     with store.open_store(data_root, write=True) as txn:  # a finished task, which the packing pass packs
@@ -216,7 +217,7 @@ def test_local_request_reader_reads_a_packed_request_from_its_task_pack(data_roo
                         'updated_at': utc_now_iso()})
     evidence_packs._READERS.clear()
     try:
-        evidence_packer.run_pass(data_root)
+        assert legacy.pack_settled(data_root)['packed'] >= 1
         ref = _manifest(attempt)['redacted_projection_ref']
         assert not pathlib.Path(ref['path']).exists()
         assert not evidence_packs.shared_placement_path(data_root, ref['sha256']).exists()

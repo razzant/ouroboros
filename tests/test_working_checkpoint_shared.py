@@ -17,6 +17,7 @@ from ouroboros.request_wire_contract import physical_candidate_bytes
 from ouroboros.shared_values import SharedValueMissing, token_digests
 from ouroboros.task_results import write_task_result
 from tests._budget_pause_exact_helpers import _loop_ctx
+from tests import _legacy_packs as legacy
 from tests._cases import chosen_rows
 
 SECRET = "ghp_" + "abcdefghijklmnopqrstuvwxyz123456"
@@ -253,7 +254,7 @@ def test_the_manifest_union_survives_a_resume_in_a_new_process_and_a_dropped_ele
     for digest in dropped:  # still reachable: listed by the attempt's manifest, retired with the task by the packer
         assert (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").is_file()
     assert set(token_digests(_file(tmp_path).read_bytes())) <= listed
-    assert {sha for _kind, sha, _size in packs.manifest_blob_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
+    assert {sha for _kind, sha, _size in legacy._manifest_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
 
 @pytest.mark.parametrize("failure", ["part", "manifest"])
@@ -286,7 +287,7 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
     named = set(token_digests(_file(tmp_path).read_bytes()))
     listed = {p["sha256"] for p in _manifest(tmp_path)["shared_parts"]}
     assert calls == (["working-a1"] * (2 if failure == "manifest" else 1)) and named and named <= listed
-    assert {sha for _kind, sha, _size in packs.manifest_blob_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
+    assert {sha for _kind, sha, _size in legacy._manifest_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
 
 def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed(tmp_path):
@@ -461,7 +462,6 @@ def test_a_pause_completion_issues_its_stops_before_reading_the_archive(tmp_path
 
 
 def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer as packer
     from ouroboros import store
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -476,9 +476,9 @@ def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(t
         txn.store_task({"task_id": "live", "status": "running", "_schema_version": 1, "updated_at": utc_now_iso()})
     settled_parts = {p["sha256"] for p in _manifest(tmp_path, "settled")["shared_parts"]}
     live_parts = {p["sha256"] for p in _manifest(tmp_path, "live")["shared_parts"]}
-    report = packer.run_pass(tmp_path)
-    assert report["packed"] == 1 and report["kept"] == len(settled_parts & live_parts)
-    members = {m["sha256"] for m in packs.published_generations(tmp_path, "settled")[0]["members"]}
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
+    (_path, sidecar), = packs.list_sidecars(tmp_path, names=set(packs._task_sidecar_names(tmp_path, "settled")))
+    members = {m["sha256"] for m in sidecar["members"]}
     assert settled_parts <= members
     for digest in settled_parts - live_parts:
         assert not (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").exists()
@@ -519,7 +519,7 @@ def _fold_workload(root, monkeypatch, *, large=False):
 
 
 def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer, store
+    from ouroboros import store
     from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
     from ouroboros.context_compaction import _capsule_metadata, context_units
     from ouroboros.loop_round_limits import _run_round_compaction
@@ -551,7 +551,7 @@ def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path,
     with store.open_store(tmp_path, write=True) as txn:
         txn.store_task({"task_id": ctx.task_id, "status": "completed", "_schema_version": 1,
                         "updated_at": utc_now_iso()})
-    assert evidence_packer.run_pass(tmp_path)["packed"] == 1
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
     packed = task_artifact_dir_path(tmp_path, ctx.task_id, create=False)
     inherited = next(ref for ref in lineage if ref == refs[0])
 

@@ -1580,3 +1580,35 @@ def test_task_exception_publishes_the_loop_s_accumulated_evidence(monkeypatch, t
     assert "owner wait refused a terminal continuation" in task_error["error"]
     assert "die_after_real_work" in task_error["traceback"]
     assert any(event.get("type") == "task_done" for event in events)
+
+
+def test_a_call_manifest_takes_no_install_wide_lock_and_waits_for_no_holder(tmp_path, monkeypatch):
+    """A model call's records, a request view and a plain record alike, publish their manifests without taking
+    any lock under ``state/``: the meter that counts every lock file's acquisition sees none of theirs, while it
+    sees the one this test takes itself. A holder of the lock older bodies took around each manifest
+    (``state/packs_publication.lock``) holds no manifest back."""
+    from ouroboros import observability, store
+    from tests._cost_meter import CostMeter, tagged
+
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    assert "llm_request" in observability.SHARED_ELEMENT_CALL_TYPES  # a request view: its parts are blobs of their own
+
+    def records():
+        for call_type in ("llm_request", "tool_call"):
+            observability.persist_call(root, task_id="t1", call_id=f"{call_type}_1", call_type=call_type,
+                                       payload={"messages": [{"role": "user", "content": f"{call_type} turn " * 40}]})
+
+    def probe():
+        with store.name_lock(root, "probe.lock", timeout_sec=5):
+            pass
+
+    with CostMeter(root) as meter:
+        tagged("records", records)
+        tagged("probe", probe)
+    assert meter.snapshot("records")["counts"].get("lock_acquired", 0) == 0, meter.snapshot("records")["callers"]
+    assert meter.snapshot("probe")["counts"].get("lock_acquired") == 1  # the meter sees a lock taken under state/
+    with store.name_lock(root, "packs_publication.lock", timeout_sec=5):
+        ref = observability.write_call_manifest(root, task_id="t1", call_id="held", manifest={"call_type": "tool_call"})
+    assert pathlib.Path(ref["path"]).exists()

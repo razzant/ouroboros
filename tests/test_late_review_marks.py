@@ -278,15 +278,16 @@ def test_a_released_mark_stays_released_across_replay_restart_and_index_loss(tmp
 
 
 def test_the_marks_source_reader_survives_retention_packing_its_bytes(tmp_path):
-    from ouroboros import evidence_packer
     from ouroboros.artifacts import task_artifact_dir_path
+    from tests import _legacy_packs as legacy
 
     shared.world(tmp_path)
     seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
     record = _record(tmp_path, "main1", 1, "PACKED-CRITIQUE")
     assert publish_late_review(tmp_path, record).status == "saved"
     loose = task_artifact_dir_path(tmp_path, "main1") / record["source_ref"]["path"]
-    report = evidence_packer.run_pass(tmp_path)
+    report = legacy.pack_settled(tmp_path)
+    assert report["packed"] == 1, report
     assert not loose.exists(), report  # retention moved the exact bytes into the task's evidence pack
     shown = re.search(r"memory_read\(source_ref=(\{.*?\})\)", room_text(tmp_path)).group(1)
     source = _memory_read(_ctx(tmp_path, "root0001"), source_ref=json.loads(shown))
@@ -297,14 +298,14 @@ def test_a_foreign_focus_reads_the_marks_source_by_the_named_reader_never_the_au
     """The producer's ``read_file(root='artifact_store')`` recipe resolves in the author's drive only (the
     26.10 consciousness wake tried it and the digest as a CAS blob); the full mark names the reader every
     focus has, for marks already stored with that recipe too, and the packed bytes read through it."""
-    from ouroboros import evidence_packer
+    from tests import _legacy_packs as legacy
 
     shared.world(tmp_path)
     seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
     record = _record(tmp_path, "main1", 1, "FOREIGN-CRITIQUE")
     assert '"tool": "read_file"' in json.dumps(record["source_ref"])  # the author-relative recipe stays stored
     mark_id = publish_late_review(tmp_path, record).mark_id
-    evidence_packer.run_pass(tmp_path)  # no loose file is left at the author-relative path either
+    legacy.pack_settled(tmp_path)  # no loose file is left at the author-relative path either
     node = _memory_read(_ctx(tmp_path, "wake1", meta=WAKE), node_id=mark_id)
     assert '"tool": "read_file"' not in node, "the author's recipe never reaches another focus"
     shown = json.loads(re.search(r"\nsource: memory_read\(source_ref=(\{.*?\})\)", node).group(1))

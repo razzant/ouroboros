@@ -737,13 +737,14 @@ def test_pack_index_sql_answers_the_cache_the_packing_pass_rebuilds(ctx, cache):
     ``evidence_unavailable`` refusal the pass owes a rebuild (from the sidecars, which nothing touches); damage
     only a whole-file check sees is answered as the cache stands."""
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     raw = b'{"same": true}'
     _task(ctx.drive_root, "packed", blobs=1, payloads=[raw], handle=raw)
-    pack_path, sidecar = packs.write_pack(ctx.drive_root, "packed", 1, packs.loose_members(ctx.drive_root, "packed"))
-    packs.ensure_index(ctx.drive_root)  # the pass's one rebuild, before its writer (``index_upsert``)
-    packs.index_upsert(ctx.drive_root, pack_path, sidecar)
+    pack_path, sidecar = legacy.write_pack(ctx.drive_root, "packed", 1, legacy.task_members(ctx.drive_root, "packed"))
+    packs.ensure_index(ctx.drive_root)  # the pass's one rebuild, before its writer recorded the pack's rows
+    legacy.index(ctx.drive_root, pack_path, sidecar)
     path = packs.packs_dir(ctx.drive_root) / packs.INDEX_NAME
     authority = {p: p.read_bytes() for p in (pack_path, path.parent / "packed.members.json")}
     if cache == "missing":
@@ -792,11 +793,12 @@ def test_a_blob_whose_place_is_unknown_now_answers_typed_apart_from_absence_and_
     ``evidence_unavailable`` answer with its reason (the address stays good; nothing is retried or read
     from the owner plane). A sha no pack holds stays ``not_found``, a damaged pack stays an error, and once
     the index is free the same call returns the bytes."""
-    from ouroboros import evidence_packer, evidence_packs as packs
+    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     refs, _ = _task(ctx.drive_root, "packed", blobs=1)
-    assert evidence_packer.run_pass(ctx.drive_root)["faults"] == 0
+    assert legacy.pack_settled(ctx.drive_root)["packed"] == 1
     sha = refs[0]["sha256"]
     with store.name_lock(ctx.drive_root, packs.INDEX_LOCK_NAME, timeout_sec=0), store.acquisition_budget(0.1):
         held = call(ctx, op="blob", sha256=sha, blob_kind="json")
@@ -1167,13 +1169,14 @@ def test_a_packed_blob_behind_an_index_of_another_lock_tier_answers_typed_until_
     typed ``evidence_unavailable`` with reason ``tier_mismatch``, neither damage nor absence, and marks nothing; the
     boot, the index's canonical writer, owes the rebuild, and the packing job's next run makes the same call return
     the exact bytes."""
-    from ouroboros import evidence_packer, evidence_packs as packs, maintenance, store_journal
+    from ouroboros import evidence_packs as packs, maintenance, store_journal
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     monkeypatch.setattr(packs, "index_tier", lambda _root: store.TIER_ENFORCED)
     raw = json.dumps({"message": {"content": "kept across the move"}}).encode()
     refs, _ = _task(ctx.drive_root, "packed", blobs=1, payloads=[raw])
-    assert evidence_packer.run_pass(ctx.drive_root)["faults"] == 0
+    assert legacy.pack_settled(ctx.drive_root)["packed"] == 1
     sha = refs[0]["sha256"]
     assert not (ctx.drive_root / "observability" / "blobs").exists() or not any((ctx.drive_root / "observability" / "blobs").iterdir())
     monkeypatch.setattr(packs, "index_tier", lambda _root: store.TIER_NAME)  # the new filesystem's

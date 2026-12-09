@@ -564,6 +564,7 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
     nothing, so the next retry reads it again and promotes the exact bytes once they can be located. A source truly
     missing keeps its own remembered gap (``test_unchanged_missing_inventory_waits_for_real_repair...``)."""
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests._packed_read_probe import release_pack_readers
 
     parent, task = tmp_path / "canonical", "unknown-place"
@@ -575,7 +576,7 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
     exact = packs.read_loose_gzip(loose)
     canonical = Path(observability.write_blob_bytes(parent, exact, kind=payload["kind"])["path"])
     packs.ensure_index(child)  # usable, but built before this generation was published
-    packs.write_pack(child, task, 1, [payload])
+    legacy.write_pack(child, task, 1, [{**{k: payload[k] for k in ("sha256", "kind", "size")}, "data": exact}])
     loose.unlink()  # the child now holds only the packed copy
     sidecar = packs.packs_dir(child) / packs.sidecar_name(task, 1)
     read_loose, read_text = packs.read_loose_gzip, Path.read_text
@@ -630,8 +631,9 @@ def test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers(tmp_pat
     catalog answers, the next retry promotes the exact bytes."""
     import threading
 
-    from ouroboros import evidence_packer, store
+    from ouroboros import store
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
 
     parent, task = tmp_path / "canonical", "owed-place"
     child = headless.prepare_task_drive(parent, task, "empty")
@@ -640,7 +642,7 @@ def test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers(tmp_pat
     payload = json.loads(Path(neighbour["manifest_ref"]["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
     exact = packs.read_loose_gzip(Path(payload["path"]))
     write_task_result(child, "neighbour", "completed", result="answer", artifact_status="ready")
-    assert evidence_packer.run_pass(child)["packed"] == 1 and not Path(payload["path"]).exists()
+    assert legacy.pack_settled(child)["packed"] == 1 and not Path(payload["path"]).exists()
     observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call",
                                payload={"response_ref": payload})
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")

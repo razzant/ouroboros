@@ -26,6 +26,7 @@ from ouroboros.task_store import patch_document
 from ouroboros.tools.control_runtime import _finish_task, _send_user_message
 from supervisor import events_chat_delivery, terminal_delivery
 from supervisor.terminal_delivery import pending_deliveries
+from tests import _legacy_packs as legacy
 from tests._delegate_start_shared import _ctx as tool_ctx
 from tests.test_mermaid_delivery import _FIXED, _REJECTED, _rows, _World
 from tests.test_owner_relay import _replies, context
@@ -406,7 +407,7 @@ def test_a_repairs_words_are_a_private_source_no_projection_names(tmp_path, monk
         assert unsent not in held and "source_handles" not in held and source.stem[-64:] not in held
     assert _words(tmp_path, op_id, {"answer": _REJECTED}) == {"answer": unsent}
     write_task_result(tmp_path, "t1", "completed", root_task_id="t1")
-    evidence_packs.pack_task(tmp_path, "t1")
+    legacy.pack_task(tmp_path, "t1")
     assert not source.exists() and evidence_packs.packed_handle_names(tmp_path, "t1") == [source.name]
     assert _words(tmp_path, op_id, {"answer": _REJECTED}) == {"answer": unsent}
 

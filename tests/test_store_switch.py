@@ -337,8 +337,9 @@ def test_the_seam_exports_consumes_the_intent_retires_the_store_and_only_then_sw
 
 
 def test_switch_materializes_framed_checkpoint_before_entering_old_tree(switch_root, target_repo, monkeypatch):
-    from ouroboros import evidence_packer, evidence_packs
+    from ouroboros import evidence_packs
     from ouroboros.artifacts import store_actor_source_bytes
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _handle_path, _loose, _task
 
     root, (repo, old, new) = switch_root, target_repo
@@ -347,7 +348,7 @@ def test_switch_materializes_framed_checkpoint_before_entering_old_tree(switch_r
     second = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="z-checkpoint",
                                       data=tail, extension="md")
     monkeypatch.setattr(evidence_packs, "XZ_FRAME_BYTES", 512)
-    assert evidence_packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     sidecar_path = evidence_packs.packs_dir(root) / f"{task}.members.json"
     sidecar = evidence_packs.read_sidecar(sidecar_path)
     assert sidecar["xz_frames"][1][0] == len(prefix)

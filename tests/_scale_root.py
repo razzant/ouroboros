@@ -40,7 +40,7 @@ companion starts it) and ``PENDING_INVOCATIONS`` start requests whose bodies liv
 blobs; history per unit
 of ``k``: ``CLOSED_RUNS_PER_K`` closed runs that once held such evidence, ``ABSENT_OWNERS_PER_K``
 usage owners whose task row is gone (``result_absent``), ``PACKED_PER_K`` settled tasks whose
-evidence the real packer packed (sidecars, pack index), ``PLAN_ASKS_PER_K`` ended tasks with a
+evidence lies packed as the retired packer left it (sidecars, pack index), ``PLAN_ASKS_PER_K`` ended tasks with a
 plan ask still pending a seat, one more day of consciousness money (``CONSCIOUSNESS_PER_K`` own
 wakes and the step of a started root still at work today, through the retired usage journal the
 store imports once) while the allowance's own last-24-hours window stays CURRENT and constant;
@@ -619,8 +619,7 @@ def _consciousness_journal(root: pathlib.Path, k: int) -> int:
 
 
 def _packed(root: pathlib.Path, k: int) -> Dict[str, Any]:
-    """Per unit: settled tasks with call evidence and a checkpoint handle, packed by the real packer."""
-    from ouroboros import evidence_packer
+    """Per unit: settled tasks with call evidence and a checkpoint handle, packed as the retired packer left them."""
     from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.observability import write_blob
 
@@ -636,8 +635,9 @@ def _packed(root: pathlib.Path, k: int) -> Dict[str, Any]:
             store_actor_source_bytes(root, task_id, category="context_checkpoints", source_id=f"focus_{task_id}",
                                      data=b"# focus\n" + b"y" * 3000, extension="md")
             _settled_task(root, task_id, ts=_iso(OLD))  # history: older than current work
-    report = evidence_packer.run_pass(root)
-    return {"packed": report["packed"], "faults": report["faults"]}
+    from tests import _legacy_packs as legacy
+
+    return {"packed": legacy.pack_settled(root)["packed"]}
 
 
 def _plan_asks(root: pathlib.Path, k: int) -> int:

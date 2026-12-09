@@ -595,12 +595,13 @@ def test_name_tier_money_and_index_reads_share_writer_locks(tmp_path, monkeypatc
 @pytest.mark.parametrize("tier", [store.TIER_ENFORCED, store.TIER_NAME])
 def test_pack_sql_holds_the_index_owner_lock(ctx, monkeypatch, tier):
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     own = packs.index_tier(ctx.drive_root)  # the tier the query's own process sees
     monkeypatch.setattr(packs, "index_tier", lambda _root: tier)
     _task(ctx.drive_root, "packed", blobs=1)
-    packs.write_pack(ctx.drive_root, "packed", 1, packs.loose_members(ctx.drive_root, "packed"))
+    legacy.write_pack(ctx.drive_root, "packed", 1, legacy.task_members(ctx.drive_root, "packed"))
     packs.ensure_index(ctx.drive_root)
     with packs.open_index(ctx.drive_root, write=True):
         result = run(ctx, "SELECT count(*) FROM members", db="packs", timeout_sec=0.05)
@@ -628,6 +629,7 @@ def test_the_minds_sql_meeting_index_damage_marks_it_and_a_failed_statement_does
     import contextlib
 
     from ouroboros import evidence_packs as packs, maintenance
+    from tests import _legacy_packs as legacy
     from tests._store_journal_shared import use_journal
     from tests.test_evidence_packs import _task
 
@@ -635,8 +637,7 @@ def test_the_minds_sql_meeting_index_damage_marks_it_and_a_failed_statement_does
     use_journal(monkeypatch, "PERSIST")  # the damaged page lies in the file itself, not in a WAL
     for task in ("a", "b", "c"):
         _task(ctx.drive_root, task, blobs=1)
-    for _ in range(2):  # packs, then the one more look that records the moved stamps
-        maintenance.run_job(ctx.drive_root, "evidence_packing")
+    assert legacy.pack_settled(ctx.drive_root)["packed"] == 3
     index, mark = packs.packs_dir(ctx.drive_root) / packs.INDEX_NAME, packs.packs_dir(ctx.drive_root) / packs.DAMAGED_MARK
     query = "SELECT count(*) FROM members WHERE sha256 >= ''"  # through the members' key
     mistyped = run(ctx, "SELECT nope FROM members", db="packs", timeout_sec=60.0)
@@ -660,6 +661,7 @@ def test_damage_met_inside_the_sql_of_a_retained_child_enrolls_its_rebuild(tmp_p
     failed statement records nothing."""
     from ouroboros import evidence_packer, evidence_packs as packs, obligations, store_import
     from ouroboros.install_identity import acting_as
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     child, real_enroll, free = tmp_path / "state/headless_tasks/child/data", evidence_packer.enroll_observed_child, []
@@ -674,7 +676,7 @@ def test_damage_met_inside_the_sql_of_a_retained_child_enrolls_its_rebuild(tmp_p
         for drive in (tmp_path, child):
             store_import.ensure_current_store(drive, with_children=False)
         _task(child, "packed", blobs=1)
-        packs.write_pack(child, "packed", 1, packs.loose_members(child, "packed"))
+        legacy.write_pack(child, "packed", 1, legacy.task_members(child, "packed"))
         packs.ensure_index(child)
         for cause, owed in ((sqlite3.OperationalError("no such column: nope"), False),
                             (sqlite3.DatabaseError("database disk image is malformed"), True)):

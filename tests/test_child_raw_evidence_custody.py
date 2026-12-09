@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import (artifacts, evidence_packer, headless, history_retention, maintenance, maintenance_jobs,
+from ouroboros import (artifacts, headless, history_retention, maintenance, maintenance_jobs,
                        observability, source_retention, store, subagent_worktrees, task_custody, test_evidence)
 from ouroboros.artifacts import store_actor_source_bytes
 from ouroboros.history_retention import retention_summary
@@ -30,6 +30,7 @@ from ouroboros.task_status import load_effective_task_result
 from ouroboros.tools.control_task_results import _compact_child_projection
 from ouroboros.tools.join_ledger import _child_result_sha256
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests import _legacy_packs as legacy
 
 REPO = Path(__file__).resolve().parents[1]
 PARENT, CHILD = "parentroot1", "childqa1"
@@ -901,7 +902,7 @@ def test_other_reserved_families_keep_their_own_owners_and_a_typed_packed_source
     raw_evidence = world.canonical / run.relative_to(world.store) / "result.json"
     assert raw_evidence.is_file()
 
-    evidence_packer.run_pass(world.data)
+    assert legacy.pack_settled(world.data)["packed"] >= 1
     assert not typed.exists() and not retained_source_exists(world.data, CHILD, ref), "the typed source now lives in a pack"
     assert evidence_packs.has_packed_handle(world.data, CHILD, ref["path"])
     assert json.loads(_execute(reader, "get_task_result", **selector).text)["review_source"] == before
