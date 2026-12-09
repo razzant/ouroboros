@@ -916,7 +916,10 @@ def test_status_names_a_newer_engine_before_the_lower_pin_is_installed(tmp_path,
     monkeypatch.setattr(manager, "_install", offline)
     with pytest.raises(runtime.ClaudexorRuntimeError):
         manager.ensure()
-    assert serving("3.5.0")["state"] == "error"  # a failed install still asks for repair
+    # The live newer engine outranks a failed install of the lower pin (no attach retries that install); once it is not
+    # serving, the failed install asks for repair.
+    assert serving("3.5.0")["state"] == "newer_serving"
+    assert serving("3.5.0", running=False)["state"] == "error"
     override = tmp_path / "claudexord-override"
     override.write_text("fixture\n", encoding="utf-8")
     monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(override))

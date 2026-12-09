@@ -31,10 +31,27 @@ test('a backward pin says the server sentence Restore says, and replacement uses
     // An older core's backward preflight carries no sentence: its versions still name the cold-start remedy.
     const older = updateEffectsText(preflight({ action: 'keep', direction: 'backward', target: { version: '4.4.0' } }));
     assert.match(older, /cold start needs a body pinning 4\.5\.0 or newer/);
-    // An unchanged pin keeps its own short words; no lower-pin lines are borrowed.
-    const kept = updateEffectsText(preflight({ action: 'keep', direction: 'unchanged', lines: said }));
+    // An unchanged pin without the server's sentence keeps its own short words.
+    const kept = updateEffectsText(preflight({ action: 'keep', direction: 'unchanged' }));
     assert.match(kept, /This pin keeps the serving engine running\.[\s\S]*restoring code does not downgrade it/);
-    assert.ok(!kept.includes(said[0]));
+});
+
+test('the server sentence is said whenever it is sent, also for an engine that is stopped or recovering', () => {
+    // With no live backward direction (the engine stopped, or answering in recovery only) the
+    // server stands in with the record of what served this data; its lines are said, never gated on the live pin rule.
+    const recorded = ["Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). The selected "
+        + 'version pins the older 6.6.3.', 'Once it stops, 6.6.3 cannot start with the data 6.6.4 used.'];
+    const stopped = updateEffectsText(preflight({ action: 'unknown', direction: 'unknown', serving: null,
+        target: { version: '6.6.3' }, lines: recorded }));
+    assert.ok(stopped.includes(`Claudexor: unknown → 6.6.3.\n\nThe engine transition could not be confirmed; active runs `
+        + `may end.\n\n${recorded.join(' ')}`), stopped);
+    assert.doesNotMatch(stopped, /cold start needs a body|restoring code does not downgrade/);
+    const recovering = updateEffectsText(preflight({ action: 'keep', direction: 'unchanged', lines: recorded }));
+    assert.ok(recovering.includes(recorded.join(' ')) && !/keeps the serving engine running/.test(recovering), recovering);
+    const replaced = updateEffectsText(preflight({ action: 'replace', direction: 'forward', lines: recorded }));
+    assert.ok(replaced.includes(`end all its active runs, including other work.\n\n${recorded.join(' ')}`), replaced);
+    const silent = updateEffectsText(preflight({ action: 'unknown', direction: 'unknown', serving: null, lines: [] }));
+    assert.match(silent, /could not be confirmed[\s\S]*restoring code does not downgrade it/);
 });
 
 test('unreadable or differently bound observations never become zero work', () => {
