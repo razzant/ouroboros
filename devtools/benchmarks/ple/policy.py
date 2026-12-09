@@ -45,7 +45,8 @@ WORK_TOOLS = frozenset({
 })
 # The bundled skills that register model tools; a trial turns them off before admission.
 HOST_SKILLS = ("unix_computer_use", "windows_computer_use", "ui_look")
-TASK_MCP = Path(__file__).resolve().parent / "vendor" / "task_mcp.py"
+# The kit's task server behind one file lock per trial (container_mcp.py); vendor bytes stay unchanged.
+TASK_MCP = Path(__file__).resolve().parent / "container_mcp.py"
 
 
 @dataclass(frozen=True)
@@ -118,14 +119,16 @@ def world_id(name: str) -> str:
     return f"w_{slug[:13].rstrip('_')}_{digest}"
 
 
-def mcp_servers(relay: taskbridge.Relay) -> list[dict]:
+def mcp_servers(relay: taskbridge.Relay, trial: Path) -> list[dict]:
+    """``trial`` is the trial's private directory: it holds the container server's file lock, which its own
+    processes share and no other trial does."""
     rows = [{
         "id": "container",
         "name": "PLE task container",
         "enabled": True,
         "transport": "stdio",
         "command": sys.executable,
-        "args": ["-I", "-B", str(TASK_MCP)],
+        "args": ["-I", "-B", str(TASK_MCP), str(trial / "container-files.lock")],
         "env": {"TASK_RELAY_URL": relay.url, "TASK_WORKDIR": relay.session.workdir},
         "schemas_at_start": True,
     }]

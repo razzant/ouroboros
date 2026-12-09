@@ -147,7 +147,7 @@ class Harness:
         session.request = bounded_request
         try:
             async with taskbridge.Relay(session) as relay:
-                servers = policy.mcp_servers(relay)
+                servers = policy.mcp_servers(relay, root)
                 settings = settings_for(self.model, servers, time_left=session.time_left())
                 server = TrialServer(self.repo, root, self.node, settings)
                 stage = "start Ouroboros and discover task tools"

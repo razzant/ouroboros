@@ -6,19 +6,17 @@ Its relay exposes the task container through MCP and proxies any task
 application MCP servers. The adapter limits in-flight protocol requests to
 eight.
 
-Only a completed task with a non-empty answer ends with `done`, carrying that
-whole answer. A failed, cancelled, interrupted or duplicate task, or one that
-completed without an answer, ends with `error` in fixed words: its status and
-execution status, never provider diagnostics. Only the evaluator's `cancel` frame
-or a closed socket stops a trial; the local clock does not. On that stop the
-adapter answers `done` with a fixed summary within the two seconds the kit's
-bridge gives it, then shuts the runtime down. A local read that gets no answer
-is asked again while the server process lives, but a task read that stays
-unanswered for 300 seconds in a row (nothing answered, a timeout, or a retryable
-5xx from a live gateway) fails the trial with `error` and tears the runtime down;
-a server process that is gone fails it at once. The task is admitted
-exactly once under an id the adapter chose, so a lost admission reply is
-looked up instead of resent.
+On normal completion, `done` carries the full native answer. An unsuccessful
+native result or an empty answer produces a sanitized `error`. If the evaluator
+cancels over an open socket, the bridge allows two seconds for `done`: it carries
+the answer if already collected, otherwise a short stop summary. A disconnect
+also starts teardown, but no final frame can reach a closed socket.
+
+Admission is sent once under a caller-chosen ID; a lost reply is looked up, not
+resent. The adapter retries unanswered task reads (including timeouts and 5xx)
+while the server lives. After 300 consecutive seconds without a task response it
+reports `error` and tears down, even if cost reads still succeed. A dead server
+with no task result fails immediately.
 
 The entry uses `MODEL_API`, `MODEL_NAME`, `MODEL_BASE_URL` and `MODEL_API_KEY`
 from the kit. The main loop, helpers, native children, Safety Supervisor and
@@ -58,7 +56,10 @@ resource, the native marker points at a service copy on the serve host that the
 task cannot open. Use the application's own export into the task container, or a
 text or table selection it offers, when one is available; do not repeat a
 command that already had its effect just to obtain the answer. No host file tool
-is part of the work's surface.
+is part of the work's surface. The adapter serializes the kit's `edit_file` and
+`write_file` calls across all workers of one trial. Two edits to different parts
+of the same file therefore both survive. Reads stay concurrent; shell and
+application writes do not participate in this lock.
 
 The time left when the task is admitted sets its execution budget. The
 runtime begins finalizing one grace period before that budget ends and stops
@@ -80,12 +81,12 @@ reports what the ledger measured by then. Cached input stays inside `input_token
 and is not added again. While the ledger is unavailable nothing is reported,
 never a zero; spend after the last read before shutdown is not reported.
 
-A serve container runs one trial at a time. A session that arrives during the
-previous trial's teardown waits for it. When the runtime's stop cannot be
-confirmed, the trial directory stays and the container refuses further trials.
-This includes an unexpected server exit before the stop request and an original
-server process group not confirmed empty after the stop. The adapter leaves
-that trial to the disposable container rather than reusing its state.
+A serve container runs one trial at a time. The next session waits for the
+previous teardown. After the shared runner stops the server, the adapter briefly
+waits for live members of its original process group to exit; zombies do not
+count. This check sends no signals. An unexpected exit before the stop request,
+a surviving member, or an unconfirmed stop keeps the directory for inspection
+inside the disposable container and prevents reuse.
 
 ## Create the standalone entry
 

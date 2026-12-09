@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import http.client
 import json
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -20,8 +22,10 @@ from devtools.benchmarks.ple import make_entry, policy, runtime
 from devtools.benchmarks.ple import serve as adapter
 from devtools.benchmarks.ple.runtime import GRACE_KEY, TrialServer, settings_for, task_budget
 from devtools.benchmarks.ple.vendor import taskbridge
+from ouroboros import platform_layer
 from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.gateway.tasks import _fold_contract_policies
+from ouroboros.platform_layer import subprocess_new_group_kwargs
 from ouroboros.task_status import FINAL_STATUSES
 from ouroboros.tools.control_scheduling import _build_child_subagent_contract
 from ouroboros.tools.registry import ToolContext, ToolRegistry
@@ -140,7 +144,7 @@ def test_entry_manifest_binds_install_and_serve(tmp_path):
     assert sorted(p.name for p in target.iterdir()) == ["install.sh", "serve.py", "submission.yaml"]
 
 
-def test_mcp_configs_use_only_the_session_relay():
+def test_mcp_configs_use_only_the_session_relay(tmp_path):
     """App URLs remain on the evaluator side, even when the app name needs a slug."""
     task = {"instruction": "verbatim", "workdir": "/app", "mcp_servers": [
         {"name": "My app", "url": "http://task-container:1234/mcp/"},
@@ -149,7 +153,7 @@ def test_mcp_configs_use_only_the_session_relay():
     session = taskbridge.Session(None, task)
     relay = taskbridge.Relay(session)
     relay.url = "http://127.0.0.1:12345/relay"
-    servers = policy.mcp_servers(relay)
+    servers = policy.mcp_servers(relay, tmp_path)
     assert len({row["id"] for row in servers}) == 3
     assert servers[0]["env"]["TASK_WORKDIR"] == "/app"
     assert servers[1]["url"] == relay.url + "/mcp/My%20app/"
@@ -388,6 +392,19 @@ def test_unanswered_reads_fail_once_the_server_is_gone(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
+def test_silence_deadline_fails_a_live_server_whose_task_reads_never_answer(tmp_path, monkeypatch):
+    """Cost reads keep succeeding while the task's own read never answers: the silence deadline still ends the
+    trial with an error frame, never a stopped summary, and the teardown is confirmed clean."""
+    monkeypatch.setattr(adapter, "SILENCE_LIMIT_SEC", 0.2)
+    server, log = scripted(results=[None], usage=[tokens(10, 2, 0), tokens(20, 4, 0)])
+    frames = run_trial(tmp_path, monkeypatch, server)
+    assert frames[-1] == {"type": "error", "message": "TaskError: could not collect task result (RuntimeError)"}
+    assert not [frame for frame in frames if frame["type"] == "done"]  # not reported as a trial the evaluator stopped
+    assert [tokens(f["input_tokens"], f["output_tokens"], f["cache_read_tokens"])
+            for f in frames if f["type"] == "usage"] == [tokens(10, 2, 0), tokens(10, 2, 0)]
+    assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)]  # run_trial also proves the state was removed
+
+
 @pytest.mark.parametrize(("limit", "delay", "end"), [(100, 1.0, "done"), (2, 1.7, "error")])
 def test_delayed_start_sets_the_budget_at_dispatch(tmp_path, monkeypatch, limit, delay, end):
     seen = {}
@@ -573,7 +590,8 @@ def test_a_server_that_exited_before_its_stop_is_not_released(trial_server, monk
     """The shared runner skips the original group once the server has exited, so nothing proves it is gone."""
     dead, live = SimpleNamespace(pid=123, poll=lambda: 0), SimpleNamespace(pid=123, poll=lambda: None)
     monkeypatch.setattr(server_runner.IsolatedServer, "stop", lambda self: [])
-    monkeypatch.setattr(runtime, "process_group_is_alive", lambda pgid: False)
+    monkeypatch.setattr(runtime, "GROUP_SETTLE_SEC", 0)
+    monkeypatch.setattr(runtime, "process_group_has_live_members", lambda pgid: False)
 
     never_started = trial_server()
     assert never_started.proc is None and never_started.stop() == [] and never_started.released
@@ -589,7 +607,7 @@ def test_a_server_that_exited_before_its_stop_is_not_released(trial_server, monk
     stopped.proc = dead  # the confirmed stop of the live tree stays proved
     assert stopped.stop() == [] and stopped.released
 
-    monkeypatch.setattr(runtime, "process_group_is_alive", lambda pgid: pgid == live.pid)
+    monkeypatch.setattr(runtime, "process_group_has_live_members", lambda pgid: pgid == live.pid)
     survivor = trial_server()
     survivor.proc = live
     assert survivor.stop() == ["the original server process group is not confirmed empty"]
@@ -599,6 +617,55 @@ def test_a_server_that_exited_before_its_stop_is_not_released(trial_server, monk
     unconfirmed = trial_server()
     unconfirmed.proc = live
     assert unconfirmed.stop() == ["pid 1"] and not unconfirmed.released
+
+
+def test_the_original_group_is_reread_until_its_own_children_wind_down(trial_server, monkeypatch):
+    """Signal-zero also answers "present" for a zombie-only group and for a member that is still exiting, so
+    the one known original group is re-read inside a bounded read-only grace; nothing else is read or signalled."""
+    live = SimpleNamespace(pid=123, poll=lambda: None)
+    reads, signalled = [], []
+    monkeypatch.setattr(server_runner.IsolatedServer, "stop", lambda self: [])
+    monkeypatch.setattr(runtime, "GROUP_SETTLE_SEC", 1.0)
+    for name in ("deliver_signal", "terminate_process_group_id", "kill_process_group_id",
+                 "kill_pid_tree", "terminate_process_tree"):
+        monkeypatch.setattr(platform_layer, name, lambda *args, _name=name, **kwargs: signalled.append(_name))
+
+    def census(pgid):
+        reads.append(pgid)
+        return len(reads) < 3  # the group's own children can still execute for two reads
+
+    monkeypatch.setattr(runtime, "process_group_has_live_members", census)
+    wound_down = trial_server()
+    wound_down.proc = live
+    assert wound_down.stop() == [] and wound_down.released
+    assert reads == [123, 123, 123]  # only that one known group, until it holds no live member
+
+    monkeypatch.setattr(runtime, "process_group_has_live_members", lambda pgid: True)
+    started = time.monotonic()
+    stuck = trial_server()
+    stuck.proc = live
+    assert stuck.stop() == ["the original server process group is not confirmed empty"]
+    assert not stuck.released and time.monotonic() - started < 5  # the grace is bounded; the stop stays unconfirmed
+    assert signalled == []  # a group that cannot be proven empty is reported, never signalled again
+
+
+@pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="the PLE trial server runs in a POSIX container")
+def test_the_real_census_confirms_a_group_the_runner_has_stopped(trial_server, tmp_path):
+    """Stop a finite fixture after its spawn-context queue has started the real resource tracker."""
+    server = trial_server()
+    ready = tmp_path / "queue-ready"
+    program = ("import multiprocessing as mp, pathlib, sys, time; "
+               "q = mp.get_context('spawn').Queue(); pathlib.Path(sys.argv[1]).touch(); time.sleep(30)")
+    server.proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", program, str(ready)], **subprocess_new_group_kwargs())
+    try:
+        deadline = time.monotonic() + 8
+        while not ready.exists() and server.alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists() and server.alive()
+        assert server.stop() == [] and server.released
+    finally:
+        if server.alive():
+            server.stop()
 
 
 def test_cancel_during_admission_reports_what_the_ledger_measured(tmp_path, monkeypatch):

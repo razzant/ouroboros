@@ -16,7 +16,7 @@ from devtools.benchmarks.common import model_slots, server_runner
 from ouroboros.deployment_policy import POLICY_ENV
 from ouroboros.net_transport import MODEL_PROXY_REQUIRED_ENV
 from ouroboros.node_runtime import CARRIED_NODE_ENV
-from ouroboros.platform_layer import process_group_is_alive
+from ouroboros.process_containment import process_group_has_live_members
 from ouroboros.settings_defaults import FINALIZATION_GRACE_DEFAULT_SEC
 
 from . import policy
@@ -27,6 +27,8 @@ INITIAL_FREE_BYTES = 64 * 1024 * 1024
 FINAL_RESERVE_SEC = 30  # kept after the task's last possible second to collect its result and usage
 SETTLE_SEC = 60  # host-only skills off and task MCP discovery complete
 ADMISSION_CHECK_SEC = 30  # how long an admission whose reply was lost is looked up by its id
+GROUP_SETTLE_SEC = 5.0  # read-only: how long the stopped server's own original group is re-read while it winds down
+GROUP_POLL_SEC = 0.05  # read-only: pause between those reads
 MIN_WORK_SEC = 20  # a native deadline leaving less tool time than this only forces a tool-less first turn
 GRACE_KEY = "OUROBOROS_FINALIZATION_GRACE_SEC"
 
@@ -174,19 +176,33 @@ class TrialServer(server_runner.IsolatedServer):
 
         The shared runner stops a live leader and its restart successors. In the kit's Linux container the
         leader starts a fresh process group. Even when the runner reaps it, another group member can remain.
-        Check that original group without sending a terminating signal. An unexpected loss of the leader
-        before stop is unconfirmed even with an empty group: the runner skipped its tree.
+        Allow those children a brief read-only exit grace. A zombie cannot execute; an unreadable group
+        is still unconfirmed. A leader already gone before stop remains unconfirmed because the runner
+        skipped its tree. No extra signal is sent to a group whose leader is gone.
         """
         was_alive = self.alive()
         unconfirmed = super().stop()
         if not unconfirmed and not self.released and self.proc is not None:
             if not was_alive:
                 unconfirmed.append("the server had already exited before its stop was requested")
-            elif process_group_is_alive(self.proc.pid):
+            elif not self._original_group_gone():
                 unconfirmed.append("the original server process group is not confirmed empty")
         self.stop_unconfirmed = unconfirmed
         self.released = not unconfirmed
         return unconfirmed
+
+    def _original_group_gone(self) -> bool:
+        """Whether the original server process group has no member that can still execute.
+
+        A read-only, bounded wait on the group's own children; an unreadable census answers live, so an
+        unknown group stays unconfirmed rather than becoming an empty one.
+        """
+        pgid, deadline = self.proc.pid, time.monotonic() + GROUP_SETTLE_SEC
+        while process_group_has_live_members(pgid):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(GROUP_POLL_SEC)
+        return True
 
     def _call(self, method: str, path: str, payload: dict | None = None, *, timeout: float = 5) -> dict:
         """One local request: ``{"status", "body"}``, with status 0 when nothing answered (a torn reply too)."""
