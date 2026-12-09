@@ -483,6 +483,8 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             cacheTier: state.cacheTier, remoteEngines: state.remote }); },
         /** The connected computers as last read for the sheet (`readRemoteEngines`), [] before any. */
         remoteEngines: () => state.remote,
+        /** The configured API connections as last adopted from Settings, null before any. */
+        connections: () => state.connections,
         tierPriced: tierPricedFor,
         recents: () => state.recents,
         pins: () => state.pins,
