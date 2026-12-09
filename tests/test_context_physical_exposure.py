@@ -1545,3 +1545,38 @@ def test_a_strict_string_copy_keeps_each_note_a_turn_of_its_own_on_either_edge(t
     assert named(last, stamped, tmp_path / "before-clock") == "applied"
     _, plain = strict([ask, {"role": "user", "content": "A host notice."}])
     assert [row["content"] for row in plain["messages"]] == ["Study the sample." + TURN_SEPARATOR + "A host notice."]
+
+
+def test_a_refused_ordinary_local_copy_retries_with_its_note_apart_in_the_form_the_forced_final_admits(tmp_path):
+    """A local route without a record is sent its ordinary copy, a note the last turn before the clock line; a strict
+    template refuses it before generation. The one retry ``local_role_order.role_order_retry`` makes from it keeps the
+    note a turn of its own behind the bridge, apart from the line too, so it is proven shown and the next fold can name
+    it; the line's inverse (``split_clock_note`` on the fact the retry left on the target) gives back that exact
+    clock-free retry copy, which is the alternating form of the ordinary copy the forced final admits beside it
+    (``send_clock.alternating_form``, ``AttemptRequest.alternate_clock_free_sha256``)."""
+    from ouroboros import send_clock
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import TURN_BRIDGE
+    from ouroboros.local_role_order import role_order_retry
+
+    class Refused(Exception):  # the server's own 400 before generation
+        status_code = 400
+
+    note = _folded_view(tmp_path, "")[0]
+    view, text = [{"role": "user", "content": "Study the sample."}, note], note["content"][0]["text"]
+    target, ordinary = LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(view), None, 512, "auto",
+                                                                          alternating=False)
+    with send_clock.MainSendClock(send_clock.SendClockPolicy()).bound() as clock:
+        sent = send_clock.stamp_clock_note(ordinary, alternating=send_clock.alternating_layout(target), fresh_source=True)
+        assert sent["messages"][-2:] == [{"role": "user", "content": text}, {"role": "user", "content": clock.notes[-1]}]
+        retry = role_order_retry(target, sent, sent, Refused())  # the refused body is the ladder's candidate
+        line = clock.notes[-1]
+        assert retry["messages"] == [view[0], TURN_BRIDGE, {"role": "user", "content": text}, TURN_BRIDGE,
+                                     {"role": "user", "content": line}]
+        assert send_clock.split_clock_note(retry, alternating=send_clock.alternating_layout(target)) == (
+            line, {**retry, "messages": retry["messages"][:-2]})
+        assert send_clock.alternating_form(ordinary, target) == {**retry, "messages": retry["messages"][:-2]}
+    unit = next(u for u in cc.context_units(view, scope="dialogue") if cc.unit_kind(view, u) == "capsule")
+    candidate, receipt, head = _apply_choice(_observe_prepared(tmp_path / "retry", view, retry),
+                                             replace_note_ids=[unit.unit_id])
+    assert receipt.status == "applied" and head["note"]
