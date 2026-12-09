@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import DATA_DIR
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
+from ouroboros.installation_stop import confirm_absent, unconfirmed_controls
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso, write_bytes_atomic  # noqa: F401 -- assert_test_data_path re-exported: the guard moved to the utils leaf so append_jsonl shares it; state.assert_test_data_path callers keep working
 
@@ -82,8 +83,6 @@ def _read_json_file(path: pathlib.Path) -> Tuple[str, Optional[Dict[str, Any]], 
     ENOTDIR — a file where ``state/`` belongs is not absence, on Windows too),
     ``invalid`` for bytes that are not a non-empty JSON object. No ``exists()``
     pre-check: it can fail the same way."""
-    from ouroboros.installation_stop import confirm_absent
-
     try:
         try:
             raw = pathlib.Path(path).read_bytes()
@@ -230,8 +229,7 @@ def control_value(st: Dict[str, Any], key: str) -> Tuple[bool, Any]:
     if isinstance(meta, dict) and (meta.get("quality") not in CURRENT_QUALITIES | {"recovered_transient"}
                                    or key in (meta.get("unconfirmed") or ())):
         return False, None
-    recovery = st.get(RECOVERY_KEY) if isinstance(st, dict) else None
-    if isinstance(recovery, dict) and key in (recovery.get("unconfirmed") or ()):
+    if isinstance(st, dict) and key in _recovery_unconfirmed(st):
         return False, None
     return (True, st.get(key)) if isinstance(st, dict) and (key in st or key in OPTIONAL_CONTROL_KEYS) else (False, None)
 
@@ -250,9 +248,9 @@ def control_in_copy(path: pathlib.Path, key: str) -> Tuple[bool, Any]:
 def mark_unconfirmed(live: Dict[str, Any], key: str) -> None:
     """Inside an ``update_state`` mutator: restore a control to unknown (a failed
     decision puts back what it could not prove)."""
-    recovery = live.setdefault(RECOVERY_KEY, {"source": "restored_unknown"})
-    if key not in (recovery.setdefault("unconfirmed", [])):
-        recovery["unconfirmed"].append(key)
+    names, recovery = _recovery_unconfirmed(live), live.get(RECOVERY_KEY)
+    live[RECOVERY_KEY] = {**(recovery if isinstance(recovery, dict) else {"source": "restored_unknown"}),
+                          "unconfirmed": [*names, *(() if key in names else (key,))]}
 
 
 def control_is(st: Dict[str, Any], key: str, expected: Any) -> bool:
@@ -278,8 +276,10 @@ def _backup_unconfirmed(backup: Dict[str, Any], drive_root=None) -> Tuple[str, .
 
 
 def _recovery_unconfirmed(st: Dict[str, Any]) -> Tuple[str, ...]:
-    recovery = st.get(RECOVERY_KEY)
-    return tuple(recovery.get("unconfirmed") or ()) if isinstance(recovery, dict) else ()
+    """The controls a recovery mark leaves unknown: every one for a mark that proves nothing (``unconfirmed_controls``),
+    so no writer that carries the mark on makes a control known out of it (#5015)."""
+    names = unconfirmed_controls(st)
+    return CONTROL_KEYS if names is None else names
 
 
 def _state_paths(drive_root: Optional[pathlib.Path] = None) -> Tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
@@ -457,7 +457,7 @@ def save_state(st: Dict[str, Any], *, drive_root: Optional[pathlib.Path] = None)
         if p_status == "ok":
             for key in (set(CONTROL_KEYS) - primary.keys() - OPTIONAL_CONTROL_KEYS) | (set(CONTROL_KEYS) - st.keys() - OPTIONAL_CONTROL_KEYS):
                 mark_unconfirmed(primary, key)
-            if isinstance(primary.get(RECOVERY_KEY), dict):
+            if RECOVERY_KEY in primary:
                 st[RECOVERY_KEY] = primary[RECOVERY_KEY]
             try:
                 st["initialization_id"] = witness.prepare_adoption(root, primary)
@@ -531,9 +531,10 @@ def _recover_stopped_controls(st: Dict[str, Any]) -> None:
     facts = {"evolution_mode_enabled": False, "evolution_owner_stopped": True,
              "evolution_stop_source": None, "post_task_autostop": False}
     st.update(facts)
-    recovery = st.get(RECOVERY_KEY)
-    if isinstance(recovery, dict):
-        recovery["unconfirmed"] = [key for key in recovery.get("unconfirmed", []) if key not in facts]
+    if RECOVERY_KEY in st:
+        recovery, unconfirmed = st[RECOVERY_KEY], _recovery_unconfirmed(st)
+        st[RECOVERY_KEY] = {**(recovery if isinstance(recovery, dict) else {}),
+                            "unconfirmed": [key for key in unconfirmed if key not in facts]}
 
 
 def init_state(*, origin: str = "first_boot") -> StateRead:

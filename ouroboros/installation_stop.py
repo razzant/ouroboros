@@ -120,16 +120,22 @@ def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
     return bool(identity and isinstance(state, dict) and state.get(PANIC_RECEIPT) == identity)
 
 
-def _receipt_unknown(state) -> bool:
-    """Whether a recovered state leaves its receipt unknown: named in ``_recovery.unconfirmed`` as
-    ``supervisor.state.control_value`` reads it, or a present mark that is not an object with a list of names there
-    (null, no list, another item: shapes its writers never make), which proves nothing. No mark: an older state."""
-    if not isinstance(state, dict) or "_recovery" not in state:
-        return False
+def unconfirmed_controls(state: dict):
+    """The controls a state's recovery mark leaves awaiting confirmation: the names it lists, ``()`` with no mark (an
+    older state), ``None`` (every one) for a present mark that is not an object with a list of names there (null, no
+    list, another item: shapes its writers never make), which proves nothing. The one rule of the receipt's readers
+    here and of ``supervisor.state``, readers and writers alike (#5015)."""
+    if "_recovery" not in state:
+        return ()
     recovery = state["_recovery"]
-    unconfirmed = recovery.get("unconfirmed") if isinstance(recovery, dict) else None
-    return (not isinstance(unconfirmed, list) or PANIC_RECEIPT in unconfirmed
-            or not all(isinstance(key, str) for key in unconfirmed))
+    names = recovery.get("unconfirmed") if isinstance(recovery, dict) else None
+    return tuple(names) if isinstance(names, list) and all(isinstance(name, str) for name in names) else None
+
+
+def _receipt_unknown(state) -> bool:
+    """Whether a recovered state leaves its receipt unknown (``unconfirmed_controls``)."""
+    names = unconfirmed_controls(state) if isinstance(state, dict) else ()
+    return names is None or PANIC_RECEIPT in names
 
 
 def receipt_names(root, identity: dict) -> bool:

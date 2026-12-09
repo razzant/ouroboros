@@ -908,8 +908,8 @@ def _write_panic_flag(data_dir: pathlib.Path) -> None:
 def _persist_panic_controls(data_dir: pathlib.Path) -> None:
     """Panic is an owner stop: disable evolution and consciousness as KNOWN controls
     (short lock, never unlocked) in ``data_dir``, the folder its input is saved in, record the
-    evolution stop intent, close the campaign (both beside this process's queue) without git
-    cleanup and drop a queued promotion. Each step is independent."""
+    evolution stop intent, close the campaign (both in that pinned folder too, never the link
+    walked again, #5015) without git cleanup and drop a queued promotion. Each step is independent."""
     from ouroboros.post_task_evolution import drop_pending_request
     from supervisor import state
     from supervisor.evolution_lifecycle import complete_evolution_campaign, record_evolution_stop_intent
@@ -917,9 +917,10 @@ def _persist_panic_controls(data_dir: pathlib.Path) -> None:
     failures = []
     for step in (
         lambda: state.update_state_for(data_dir, _panic_controls, confirm=PANIC_CONTROL_KEYS, lock_timeout_sec=0.5),
-        lambda: record_evolution_stop_intent("panic", "panic stop"),
+        lambda: record_evolution_stop_intent("panic", "panic stop", drive_root=data_dir),
         # cleanup_worktree=False: Panic never runs git stash/reset; the flag + boot reconcile own it.
-        lambda: complete_evolution_campaign("panic stop", status="stopped", cleanup_worktree=False),
+        lambda: complete_evolution_campaign("panic stop", status="stopped", cleanup_worktree=False,
+                                            drive_root=data_dir),
         lambda: drop_pending_request(data_dir),
     ):
         try:

@@ -58,6 +58,7 @@ CONSENT_TITLE = "Keep Ouroboros running?"
 CONSENT_MESSAGE = ("Ouroboros will keep working in the background: tasks, schedules, Telegram. "
                    "Keep it running in the background, or quit?")
 INDICATOR_WAIT_SEC = 3.0
+CAPTURED_STOP_WAIT_SEC = 3.5  # Panic's coordinator waits this long for the captured walk (``ps``: 3 s)
 # Every first-party ``webview.start`` passes ``private_mode=False`` (launcher.py, launcher_onboarding.py):
 # pywebview's private mode erases the WebView's website data each time a window opens (ARCHITECTURE §3).
 PERSISTENT_WEBVIEW_STORAGE = True
@@ -711,14 +712,15 @@ class Background:
         self.exit_launcher()
 
     def request_panic(self, ingress="launcher_tray") -> None:
-        """Latch this launcher closed, start saving the stop for the next start, request captured stops, then
-        persist and exit.
+        """Latch this launcher closed, start the stop's coordinator, start saving the stop for the next start, request
+        captured stops, then record and log; the coordinator persists and exits.
 
         No callback registration, server port, HTTP request or reconnect is needed.
         The upstream emergency coordinator owns installation custody and hard exit.
         Accepted under the terminal lock, the one every exit decides under (``leave``, ``end_process``), and refused
         once a POSIX handoff's exec was decided (``_SourceHandoff.commit``): an accepted Panic is never cut or replaced.
-        The saved input starts right at the latch, ahead of any process walk, log or other slow step (#5015).
+        Between the latch and the coordinator (or its inline run) nothing logs or waits on disk or a lock; it waits
+        for the captured walk, bounded; the log lines come last, bounded: a stalled log holds no stop (#5015).
         """
         from ouroboros.launcher_bootstrap import source_handoff
 
@@ -728,59 +730,59 @@ class Background:
             self.panic.set()
         self.shutdown.set()
         self.quit.set()
-        try:  # on its own thread; nothing here waits for it, a second press waits for this one (#5015)
-            from ouroboros.config import DATA_DIR
-            from ouroboros.server_control import publish_panic_input
+        walked, notes = threading.Event(), []  # notes: (line, exception), logged last
+        from ouroboros.config import DATA_DIR
 
+        def stop() -> None:  # after the captured walk: the census could end the server before its tree is captured
+            walked.wait(CAPTURED_STOP_WAIT_SEC)
+            from ouroboros.server_control import execute_panic_stop
+
+            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
+
+        try:  # A main() returning at the shutdown latch must not lose the stop marker.
+            threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()
+            inline = None
+        except RuntimeError:  # run below, after the stop requests: with no thread its own requests start nothing
+            inline = stop
+        from ouroboros.server_control import _bounded, publish_panic_input
+
+        try:  # on its own thread; nothing here waits for it, a second press waits for this one (#5015)
             publish_panic_input(DATA_DIR)
-        except Exception:
-            log.exception("Panic input publication unavailable; installation Panic continues.")
-        request_tray_cleanup()
+        except Exception as exc:
+            notes.append(("Panic input publication unavailable; installation Panic continues.", exc))
         try:
             proc, job = self.panic_child()
             if proc is not None and proc.poll() is None:
                 from ouroboros.platform_layer import IS_WINDOWS, kill_process_tree, request_process_tree_kill
 
                 if IS_WINDOWS:
-                    log.error("Panic captured server stop: %s", request_process_tree_kill(proc, job_handle=job))
+                    stopped = request_process_tree_kill(proc, job_handle=job)
+                    notes.append((f"Panic captured server stop: {stopped}", None))
                 else:
                     # Capture descendants before server exit orphans workers' separate-session children.
                     kill_process_tree(proc)
-        except Exception:
-            log.exception("Captured server stop request failed; installation Panic continues.")
+        except Exception as exc:
+            notes.append(("Captured server stop request failed; installation Panic continues.", exc))
+        finally:
+            walked.set()
         try:
             from ouroboros.launcher_bootstrap import stop_bootstrap_commands
 
-            log.error("Bootstrap stop requests: %s", stop_bootstrap_commands())
-        except Exception:
-            log.exception("Bootstrap stop request failed; installation Panic continues.")
+            notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
+        except Exception as exc:
+            notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
+        if inline is not None:
+            inline()  # never returns: thread admission failure cannot turn the owner gesture into a no-op
+        request_tray_cleanup()
+        try:  # its own sidecar records it, a thread start that never waits (#5015)
+            from ouroboros.panic_source import record_source
 
-        def stop() -> None:
-            from ouroboros.config import DATA_DIR
-            from ouroboros.server_control import execute_panic_stop
-
-            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
-
-        def evidence() -> None:  # its own sidecar records it, a thread start that never waits (#5015)
-            try:
-                from ouroboros.config import DATA_DIR
-                from ouroboros.panic_source import record_source
-
-                record_source(DATA_DIR, ingress=ingress, owner_surface="owner", receiver_is_server=False,
-                              peer={"pid": os.getpid(), "ppid": os.getppid(),
-                                    "executable": sys.executable[:2048], "command": str(sys.argv)[:2048]})
-            except Exception:
-                log.exception("Launcher Panic source evidence unavailable")
-
-        # A main() returning at the shutdown latch must not lose the stop marker.
-        try:
-            threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()
-        except RuntimeError:
-            evidence()  # once, before a stop that never returns
-            stop()  # thread admission failure cannot turn the owner gesture into a no-op
-        else:
-            evidence()
-
+            record_source(DATA_DIR, ingress=ingress, owner_surface="owner", receiver_is_server=False,
+                          peer={"pid": os.getpid(), "ppid": os.getppid(),
+                                "executable": sys.executable[:2048], "command": str(sys.argv)[:2048]})
+        except Exception as exc:
+            notes.append(("Launcher Panic source evidence unavailable", exc))
+        _bounded(lambda: [log.error(line, exc_info=exc) for line, exc in notes], 0.5)
 
     def show_window(self) -> None:
         """Open the window: the icon or its Open, a banner, the Dock, a second launch.

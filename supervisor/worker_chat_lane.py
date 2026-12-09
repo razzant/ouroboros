@@ -1341,7 +1341,7 @@ def auto_resume_after_restart() -> None:
         from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
-        import_legacy_restart(root)
+        unread = import_legacy_restart(root)
         restart = pending_owner_restart(root)
         if restart:
             if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
@@ -1400,7 +1400,9 @@ def auto_resume_after_restart() -> None:
             if not extinguish_input(root, identity):
                 _unemptied_input(root, identity, receiving=True)  # named once; a newer input holds the next start
             return
-        if restart:
+        if unread:  # it may hold an owner's restart without resuming (#5015)
+            log.error("An old %s input was unreadable at this start; nothing resumes.", unread)
+        if restart or unread:
             return
 
         from supervisor.state import control_value

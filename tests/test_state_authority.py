@@ -1972,6 +1972,37 @@ def test_recovery_uses_existing_owner_stop_evidence_without_reset(root):
     assert state.control_value(restored, "owner_chat_id") == (True, _prior()["owner_chat_id"])
 
 
+@pytest.mark.parametrize("mark", [{"source": "backup"}, {"source": "backup", "unconfirmed": "owner_id"},
+                                  {"unconfirmed": ["owner_id", 7]}, "backup", None], ids=json.dumps)
+@pytest.mark.parametrize("writer", ["none", "routine", "mark", "confirm", "missing", "save", "boot"])
+def test_no_writer_proves_a_control_out_of_a_recovery_mark_that_lists_none(root, writer, mark):
+    """#5015 F2: a present recovery mark that is not an object with a list of names proves no control to a reader, and
+    every writer that carries it on keeps them all unknown but the ones it decides itself."""
+    from supervisor import evolution_lifecycle as lifecycle
+
+    state.save_state(_prior())
+    saved = json.loads(state.STATE_PATH.read_bytes())
+    if writer == "missing":
+        saved.pop("owner_id")
+    _write(state.STATE_PATH, {**saved, "panic_ingress_receipt": {"inode": 1}, state.RECOVERY_KEY: mark})
+    decided = set()
+    if writer == "mark":
+        state.update_state(lambda live: state.mark_unconfirmed(live, "owner_chat_id"))
+    elif writer == "confirm":
+        decided = {"evolution_owner_stopped"}
+        state.update_state(lambda live: live.update(evolution_owner_stopped=True), confirm=tuple(decided))
+    elif writer == "save":
+        state.save_state(_prior(panic_ingress_receipt={"inode": 1}))
+    elif writer == "boot":
+        assert lifecycle.record_evolution_stop_intent("owner", "fixture stop")
+        decided = {"evolution_mode_enabled", "evolution_owner_stopped", "evolution_stop_source", "post_task_autostop"}
+        state.init_state()
+    elif writer != "none":
+        state.update_state(lambda live: live.update(last_owner_message_at="now"))
+    for shown in (state.load_state(), json.loads(state.STATE_PATH.read_bytes())):
+        assert {key for key in state.CONTROL_KEYS if state.control_value(shown, key)[0]} == decided
+
+
 def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root, monkeypatch):
     import ouroboros.server_owner_routing as routing
     from supervisor import evolution_lifecycle, queue

@@ -86,9 +86,11 @@ def test_panic_latches_before_starting_any_post_thread(stopped_world, monkeypatc
     monkeypatch.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: threads.append(kw)))
     bg.request_panic()
     assert bg.shutdown.is_set() and bg.quit.is_set(), "click must stop admission before the persistence thread runs"
-    # The saved input starts beside the stop (#5015), the source evidence after it; the stop's owner stays non-daemon.
-    assert [kw["name"] for kw in threads] == ["panic-input", "ouroboros-indicator-panic", "panic-source"]
-    assert threads[1]["daemon"] is False
+    # The stop's owner starts at the latch, ahead of every log or disk step, and stays non-daemon; the saved input
+    # starts right after it, the source evidence and the press's bounded log lines last (#5015).
+    assert [kw["name"] for kw in threads] == ["ouroboros-indicator-panic", "panic-input", "panic-source",
+                                             "panic-bounded-write"]
+    assert threads[0]["daemon"] is False
 
 
 def test_early_panic_never_posts_to_the_stale_or_default_port(stopped_world, monkeypatch):
@@ -184,9 +186,71 @@ def test_local_early_panic_requests_the_captured_child_stop_before_persistence(
     monkeypatch.setattr(server_control, "_persist_panic_controls", persist)
     bg.request_panic()
     assert exited.wait(5)
-    # The saved input starts at the latch, before the captured walk (#5015); the walk still precedes the
-    # coordinator, whose census could otherwise end the server before its descendants are captured.
+    # The saved input starts at the latch, before the captured walk (#5015); the coordinator, started at the latch,
+    # waits for the walk: its census could otherwise end the server before its descendants are captured.
     assert events[:2] == ["input", expected]
+
+
+@pytest.mark.parametrize("coordinator", ["thread", "inline"])
+def test_a_stalled_log_holds_neither_the_accepted_stop_nor_the_press(stopped_world, monkeypatch, coordinator):
+    """#5015 R5-2: nothing logs between the latch and the coordinator (or its inline run); the press's own lines come
+    last and wait at most their bound, so a stalled ``launcher.log`` parks neither the exit 99 nor the press."""
+    import logging
+
+    bg, _events, exited = stopped_world
+    stalled, release = threading.Event(), threading.Event()
+
+    class Stalled(logging.Handler):
+        def emit(self, record):
+            stalled.set()
+            release.wait(10)
+
+    def refused(**_kw):
+        raise RuntimeError("fixture: no thread for the stop's owner")
+
+    if coordinator == "inline":
+        thread = background.threading.Thread
+        monkeypatch.setattr(background.threading, "Thread",
+                            lambda **kw: refused() if kw.get("name") == "ouroboros-indicator-panic" else thread(**kw))
+    handler, logger = Stalled(), logging.getLogger("launcher.background")
+    logger.addHandler(handler)
+    press = threading.Thread(target=bg.request_panic, name="fixture-press", daemon=True)
+    try:
+        press.start()
+        assert exited.wait(5), "a stalled launcher.log parked the accepted Panic before its coordinator"
+        press.join(3)
+        assert not press.is_alive() and stalled.is_set(), "the press's lines were written last, bounded"
+    finally:
+        release.set()
+        logger.removeHandler(handler)
+        press.join(5)
+
+
+def test_a_hung_captured_walk_holds_the_coordinator_only_for_its_bound(stopped_world, monkeypatch):
+    """#5015 R5-2: the coordinator starts at the latch and waits for the captured walk at most its bound."""
+    from ouroboros import platform_layer
+
+    bg, events, exited = stopped_world
+    walking, release = threading.Event(), threading.Event()
+
+    def walk(proc, **_kw):
+        walking.set()
+        release.wait(10)
+
+    bg.panic_child = lambda: (SimpleNamespace(pid=41, poll=lambda: None), None)
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(platform_layer, "kill_process_tree", walk)
+    monkeypatch.setattr(background, "CAPTURED_STOP_WAIT_SEC", 0.2, raising=False)
+    press = threading.Thread(target=bg.request_panic, name="fixture-press", daemon=True)
+    try:
+        press.start()
+        assert walking.wait(5)
+        assert exited.wait(5), "a hung process walk parked the accepted Panic before its coordinator"
+        assert not release.is_set() and "census" in events
+    finally:
+        release.set()
+        press.join(5)
+    assert not press.is_alive()
 
 
 def test_windows_job_error_still_requests_the_captured_process(stopped_world, monkeypatch):

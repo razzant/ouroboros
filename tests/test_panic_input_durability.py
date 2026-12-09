@@ -25,6 +25,8 @@ def _flag(root):
 
 # Windows renames nothing onto a file a handle holds open: during its folder flush the confirmation holds the name.
 _POSIX_RACE = pytest.mark.skipif(os.name == "nt", reason="Windows refuses a rename onto a name a handle holds open")
+# A saved input's confirmation returns once it is flushed; on a loaded machine that flush can take seconds (r5b).
+_FLUSHED_SEC = 30
 
 
 def _join_publications():
@@ -409,7 +411,7 @@ def test_every_spelling_of_one_data_folder_names_one_publication_and_one_hold(tm
         server_control.pin_panic_root(spelling)
     try:
         server_control.publish_panic_input(link)
-        assert server_control.panic_input_written(5, dotted) is True  # confirmed through another spelling
+        assert server_control.panic_input_written(_FLUSHED_SEC, dotted) is True  # confirmed through another spelling
     finally:
         _join_publications()
     assert _flag(real).read_bytes() == b"panic" and len(server_control._PANIC_INPUTS) == 1
@@ -429,7 +431,7 @@ def test_the_door_publishes_where_the_server_was_started_never_a_later_resolutio
     resolved[0] = later
     try:
         assert door.request("/panic") is True
-        assert server_control.panic_input_written(5, started) is True
+        assert server_control.panic_input_written(_FLUSHED_SEC, started) is True
     finally:
         _join_publications()
         for thread in threading.enumerate():
@@ -498,11 +500,11 @@ def test_the_bridge_door_writes_confirms_and_stops_in_the_presss_own_folder(tmp_
         monkeypatch.setattr(threading.Thread, "start", start)
     try:
         assert server_control.request_panic(SimpleNamespace(panic=door), "/panic", data_dir=door_folder) is True
-        assert server_control.panic_input_written(2, door_folder) is True
+        assert server_control.panic_input_written(_FLUSHED_SEC, door_folder) is True
         _join_ingress()
         assert stops == [(door_folder,)] and not _flag(server_folder).exists()
         assert door.request("/panic") is True and door.request("/panic", data_dir=server_folder) is True
-        assert server_control.panic_input_written(2, server_folder) is True
+        assert server_control.panic_input_written(_FLUSHED_SEC, server_folder) is True
         _join_ingress()
     finally:
         _join_publications()
@@ -555,7 +557,7 @@ def test_the_servers_doors_and_their_stop_keep_one_data_folder(tmp_path, monkeyp
         else:
             accepted = server_control.request_panic(None, "/panic", data_dir=custom,
                                                     startup_owner_command=server._startup_owner_command)
-        assert accepted is True and server_control.panic_input_written(2, custom) is True
+        assert accepted is True and server_control.panic_input_written(_FLUSHED_SEC, custom) is True
         _join_ingress()  # the stop ran on its own thread
     finally:
         _join_publications()
@@ -567,12 +569,14 @@ def test_the_servers_doors_and_their_stop_keep_one_data_folder(tmp_path, monkeyp
     assert consciousness == {"started": True, "built": True, "custom": False}
 
 
+@pytest.mark.parametrize("queue_at", ["third", "link"])
 @pytest.mark.parametrize("door", ["bridge", "startup"])
-def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(tmp_path, monkeypatch, door):
+def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(tmp_path, monkeypatch, door, queue_at):
     """A-R5-4 (Astra, round 5): the server pins its data folder's real path at admission. A link spelling of it,
     repointed afterwards, moves nothing of the stop. The server's door, its own folder unnamed (the default branch),
-    gives the real coordinator that spelling; the coordinator's custody calls, its controls write, its disclosure, its
-    source evidence and its input all land in the pinned folder, and the folder the link names now is never touched.
+    gives the real coordinator that spelling; the coordinator's custody calls, its controls write, its campaign close,
+    its disclosure, its source evidence and its input all land in the pinned folder, and the folder the link names
+    now is never touched, whether the process's queue is a third folder or the link itself (round 5b, R5-4 (a)).
     Every owner is a recorder and the hard exit returns: no stop runs and no process is signalled."""
     import pathlib
 
@@ -582,15 +586,20 @@ def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(
     from tests.test_state_authority import _prior
 
     pinned, other, link, folders, exits = tmp_path / "pinned", tmp_path / "other", tmp_path / "data", [], []
-    _queue, state, _workers = _install_queue(tmp_path / "process", monkeypatch)  # the process's queue: a third folder
-    state.save_state(_prior())
     for folder in (pinned, other):
         (folder / "state").mkdir(parents=True)
         (folder / "state/state.json").write_text(json.dumps(_prior()), encoding="utf-8")
+        (folder / "state/evolution_campaign.json").write_text(json.dumps({"id": folder.name, "status": "active"}),
+                                                               encoding="utf-8")
     try:
         link.symlink_to(pinned, target_is_directory=True)
     except OSError:
         pytest.skip("this account cannot create a symbolic link")
+    if queue_at == "third":
+        _queue, state, _workers = _install_queue(tmp_path / "process", monkeypatch)  # the queue: a third folder
+        state.save_state(_prior())
+    else:
+        _install_queue(link, monkeypatch)
     server_control.pin_panic_root(link)  # the server's admission (``server_entrypoint.admit_data_root``)
     link.unlink()
     link.symlink_to(other, target_is_directory=True)  # repointed after admission, before the press
@@ -651,8 +660,40 @@ def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(
                                                    "peer-ssh", "remote"}, folders
     assert {folder for _name, folder in folders} == {real}, folders
     assert json.loads((pinned / "state/state.json").read_text(encoding="utf-8"))["bg_consciousness_enabled"] is False
+    assert json.loads((pinned / "state/evolution_campaign.json").read_text(encoding="utf-8"))["status"] == "stopped"
     assert "process_stop_unconfirmed" in (pinned / "logs/supervisor.jsonl").read_text(encoding="utf-8")
     assert _flag(pinned).read_bytes() == b"panic"
+    assert {path: path.read_bytes() for path in other.rglob("*") if path.is_file()} == untouched
+
+
+def test_a_repointed_link_moves_no_evolution_campaign_write_off_the_pinned_folder(tmp_path, monkeypatch):
+    """R5-4 (a) (Astra, round 5b): the server's queue is its data folder as spelled, a link. Repointed after
+    admission, Panic's controls (the coordinator's own call, with the folder it pinned) record the evolution stop
+    intent and close the campaign in the pinned folder; the campaign the link names now is never written."""
+    import pathlib
+
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests.test_state_authority import _prior
+
+    pinned, other, link = tmp_path / "pinned", tmp_path / "other", tmp_path / "data"
+    for folder in (pinned, other):
+        (folder / "state").mkdir(parents=True)
+        (folder / "state/state.json").write_text(json.dumps(_prior()), encoding="utf-8")
+        (folder / "state/evolution_campaign.json").write_text(json.dumps({"id": folder.name, "status": "active"}),
+                                                               encoding="utf-8")
+    try:
+        link.symlink_to(pinned, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot create a symbolic link")
+    _install_queue(link, monkeypatch)  # queue.DRIVE_ROOT and state's folder: the link, as the server spells it
+    folder = server_control.pin_panic_root(link)  # the server's admission (``server_entrypoint.admit_data_root``)
+    link.unlink()
+    link.symlink_to(other, target_is_directory=True)  # repointed after admission, before the press
+    untouched = {path: path.read_bytes() for path in other.rglob("*") if path.is_file()}
+    server_control._persist_panic_controls(pathlib.Path(folder))
+    campaign = json.loads((pinned / "state/evolution_campaign.json").read_text(encoding="utf-8"))
+    assert campaign["status"] == "stopped", "Panic closed a campaign off the folder pinned at admission"
+    assert campaign["stop_intent"]["source"] == "panic" and campaign["completion_reason"] == "panic stop"
     assert {path: path.read_bytes() for path in other.rglob("*") if path.is_file()} == untouched
 
 
@@ -674,8 +715,8 @@ def test_a_link_dotdot_spelling_writes_and_confirms_the_folder_the_kernel_resolv
         pin(spelling)
     try:
         server_control.publish_panic_input(spelled)
-        assert server_control.panic_input_written(2, spelled) is True
-        assert server_control.panic_input_written(2, kernel) is True
+        assert server_control.panic_input_written(_FLUSHED_SEC, spelled) is True
+        assert server_control.panic_input_written(_FLUSHED_SEC, kernel) is True
         assert server_control.panic_input_written(0.2, lexical) is False
     finally:
         _join_publications()

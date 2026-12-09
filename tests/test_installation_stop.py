@@ -505,6 +505,49 @@ def test_a_start_after_a_state_recovery_takes_the_input_its_copied_receipt_names
     assert flag.read_bytes() == b"panic" and installation_panic(tmp_path)
 
 
+@pytest.mark.parametrize("mark", [{"source": "backup"}, {"source": "backup", "unconfirmed": PANIC_RECEIPT}, "backup",
+                                  None, {"source": "backup", "unconfirmed": []}], ids=json.dumps)
+def test_a_start_proves_no_receipt_out_of_a_recovery_mark_that_lists_none(tmp_path, monkeypatch, mark):
+    """#5015 F2 (Astra's re-read of round 5), through the real start: the saved controls carry a receipt naming the
+    flag and a recovery mark, beside an owner's evolution stop. ``init_state`` writes that stop's controls over them.
+    It used to write a mark listing nothing out of one that had no list, so the copied receipt read as known: the queue
+    restore held nothing and boot emptied the flag and resumed. Only a real list that leaves the receipt out proves it
+    (the last case): there the start goes on, as after any received Panic."""
+    from supervisor import evolution_lifecycle, worker_chat_lane
+    from tests.test_model_sleep import _cold_park
+    from tests.test_state_authority import _prior
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
+    monkeypatch.setitem(evolution_lifecycle._STOP_LATCH, "stopped", False)
+    assert evolution_lifecycle.record_evolution_stop_intent("owner", "fixture stop")
+    _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
+    assert q.persist_queue_snapshot(reason="before_panic")
+    flag = tmp_path / "state/panic_stop.flag"
+    flag.write_bytes(b"panic")
+    identity = panic_input(tmp_path)
+    saved = json.loads(state.STATE_PATH.read_text(encoding="utf-8"))
+    state.STATE_PATH.write_text(json.dumps({**saved, PANIC_RECEIPT: identity, "_recovery": mark}), encoding="utf-8")
+    known = mark == {"source": "backup", "unconfirmed": []}
+
+    state.init_state()
+
+    recovered_state = state.load_state()
+    assert state.control_value(recovered_state, "evolution_owner_stopped") == (True, True), "the stop it does prove"
+    assert state.control_value(recovered_state, PANIC_RECEIPT) == ((True, identity) if known else (False, None))
+    assert installation_panic(tmp_path) is not known
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    workers.PENDING.clear()
+    assert q.restore_pending_from_snapshot() == 1
+    assert (current_stop(workers.PENDING[0]).get("release") == "owner") is not known
+    worker_chat_lane.auto_resume_after_restart()
+    assert (admitted, recovered) == (([7], [7]) if known else ([], []))
+    assert flag.read_bytes() == b"", "received by this start, or by the one its receipt proves"
+
+
 def test_the_name_holds_panic_before_its_flush(tmp_path, monkeypatch):
     """What the next start reads is in place before the slow flush an acknowledgement waits for (#5015)."""
     import os
@@ -667,6 +710,86 @@ def test_an_unreadable_input_at_boot_is_panic_and_its_restore_holds_the_work(tmp
     finally:
         if shape == "mode000":
             flag.chmod(0o600)
+
+
+def _old_restart(root, monkeypatch, kind):
+    """An old body's "restart without resuming", in its own flag (``flag``; ``link``: a link nothing can follow) or as
+    the bytes of Panic's file (``byte``). The next look at a flag or at those bytes fails once (EIO), whatever call
+    makes it; every later one is real, and so is every look at a ``readable`` flag."""
+    import errno
+
+    from ouroboros import installation_stop
+
+    path = root / "state" / ("panic_stop.flag" if kind == "byte" else "owner_restart_no_resume.flag")
+    if kind == "link":
+        path.symlink_to(path)
+        return path
+    path.write_bytes(b"owner_restart_no_resume")
+    failed = ["none"] if kind == "readable" else []
+
+    def once(real):
+        def look(target, *args, **kwargs):
+            if not failed and Path(os.fspath(target)) == path:
+                failed.append(real)
+                raise OSError(errno.EIO, "fixture: one failed look", str(path))
+            return real(target, *args, **kwargs)
+        return look
+
+    if kind == "byte":
+        monkeypatch.setattr(installation_stop, "read_input", once(installation_stop.read_input))
+    else:
+        monkeypatch.setattr(os, "lstat", once(os.lstat))
+        monkeypatch.setattr(Path, "stat", once(Path.stat))
+    return path
+
+
+@pytest.mark.parametrize("kind", ["byte", "flag", "readable", pytest.param(
+    "link", marks=pytest.mark.skipif(os.name == "nt", reason="a POSIX link"))])
+def test_an_old_restart_input_that_one_look_cannot_read_still_holds_the_restored_work(tmp_path, monkeypatch, kind):
+    """#5015 X3 (Astra's re-read of round 5): unreadable is not absent, for either file. The door's first look at an old
+    restart fails and its next one reads ordinary bytes: the restore used to go on with no door at all, or to fail and
+    leave the saved work unrestored. Panic's own file holds as Panic, the old flag as a readable one does, by the
+    owner's restart; the start's second look translates the input, and nothing resumes."""
+    from supervisor import worker_chat_lane
+    from tests.test_model_sleep import _cold_park
+    from tests.test_state_authority import _prior
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
+    assert q.persist_queue_snapshot(reason="before_restart")
+    path = _old_restart(tmp_path, monkeypatch, kind)
+    workers.PENDING.clear()
+    assert q.restore_pending_from_snapshot() == 1
+    stop = current_stop(workers.PENDING[0])
+    assert (stop.get("release"), stop.get("door")) == (("owner", None) if kind == "byte" else ("resume", "owner_restart"))
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    worker_chat_lane.auto_resume_after_restart()
+    assert (admitted, recovered) == ([], [])
+    assert dr.active_restart_transaction(tmp_path)["door_applied_at"], "translated and received by this start"
+    assert path.read_bytes() == b"" if kind == "byte" else not os.path.lexists(path)
+
+
+@pytest.mark.parametrize("kind", ["byte", "flag"])
+def test_a_start_resumes_nothing_over_an_old_restart_input_it_could_not_read(tmp_path, monkeypatch, kind):
+    """#5015 X3: the same one failed look, in the start's resume step (its restore met no such input). It resumes
+    nothing, and the input stays for the next start's look, which translates it."""
+    from supervisor import worker_chat_lane
+    from tests.test_state_authority import _prior
+
+    _q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    path = _old_restart(tmp_path, monkeypatch, kind)
+    for start in range(2):
+        worker_chat_lane.auto_resume_after_restart()
+        assert (admitted, recovered) == ([], []), start
+        if start == 0:
+            assert path.read_bytes() == b"owner_restart_no_resume" and not dr.active_restart_transaction(tmp_path)
+    assert dr.active_restart_transaction(tmp_path)["door_applied_at"]
 
 
 def test_failed_skeleton_publication_restores_the_previous_pointer(tmp_path, monkeypatch):
@@ -837,8 +960,8 @@ def test_an_input_that_is_no_regular_file_is_refused_before_it_is_read(tmp_path,
     """#5015 F6 (Astra): the type is checked before a byte is read, and nothing waits: a FIFO (no writer ever comes) or
     a device at the name, or behind a link there, is an input nobody can read. The gates keep it as Panic, as the shell
     beside them does; the readers that name the input raise, except the boot's legacy-restart import, which finds no
-    old restart in it and leaves it to the door (r5 C-R5-1). Each read runs on its own thread, so one that waits fails
-    this test instead of hanging it."""
+    old restart in it and answers that the Panic door stays shut (r5 C-R5-1, X3). Each read runs on its own thread, so
+    one that waits fails this test instead of hanging it."""
     import threading
 
     from ouroboros import installation_stop
@@ -869,7 +992,7 @@ def test_an_input_that_is_no_regular_file_is_refused_before_it_is_read(tmp_path,
         os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
         looking.join(5)
     assert not waited and not looking.is_alive()
-    expected = {"installation_panic": True, "door_input": None, "import_legacy_restart": None}.get(reader, OSError)
+    expected = {"installation_panic": True, "door_input": None, "import_legacy_restart": "panic"}.get(reader, OSError)
     assert answers == [expected]
 
 

@@ -326,6 +326,13 @@ def test_unknown_custody_refuses_a_new_spawn(startup, monkeypatch, damage):
                 raise PermissionError("fixture ledger read refused")
             return original(path, *args, **kwargs)
         monkeypatch.setattr(pathlib.Path, operation, read)
+        opened = os.open  # the reader opens the ledger with no stat first, never waiting on it (#5015)
+
+        def refuse_ledger(path, *args, **kwargs):
+            if os.fsdecode(path) == str(ledger):
+                raise PermissionError("fixture ledger look refused")
+            return opened(path, *args, **kwargs)
+        monkeypatch.setattr(os, "open", refuse_ledger)
     with pytest.raises(ClaudexorUnavailable) as refused:
         owned.OwnedClaudexorDaemon().ensure_running(startup_wait_sec=0)
     assert refused.value.code == "daemon_startup_unknown"

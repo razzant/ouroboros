@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,7 +48,7 @@ def launcher_root(monkeypatch, tmp_path):
     (data / "state").mkdir(parents=True)
     monkeypatch.setattr(launcher, "DATA_DIR", data)
     monkeypatch.setattr(launcher, "PORT_FILE", data / "state" / "server_port")
-    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda: set())
+    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda bounded=False: set())
     return launcher, data
 
 
@@ -697,6 +698,66 @@ def test_the_limited_close_reads_the_ledger_without_waiting_and_within_its_cap(l
         in named[0], caplog.text
 
 
+def test_the_limited_close_stops_the_recorded_server_over_a_ledger_it_cannot_wait_on(monkeypatch, tmp_path, caplog,
+                                                                                    sentinel):
+    """#5015 r5b R5-3: the limited close first cleans the recorded server, whose stop looks up the shared daemon in the
+    custody ledger to spare it. A FIFO at the ledger's name with no writer is refused at once, not waited on, with no
+    companion recorded at all: the daemon lookup is unconfirmed, so only the recorded server (this test's own process,
+    its identity proven) is stopped, and the close finishes. The real cleanup and lookup run, neither stubbed."""
+    import logging
+    import multiprocessing
+
+    import launcher
+    from ouroboros import process_custody
+
+    data = tmp_path / "data"
+    (data / "state").mkdir(parents=True)
+    monkeypatch.setattr(launcher, "DATA_DIR", data)
+    monkeypatch.setattr(launcher, "PORT_FILE", data / "state" / "server_port")
+    monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
+    record = _record(launcher, data, sentinel)
+    (data / "state/extension_companions.json").write_text("{}", encoding="utf-8")
+    ledger = process_custody.ledger_path(data)
+    os.mkfifo(ledger)
+    done = threading.Event()
+
+    def close():
+        try:
+            launcher._kill_orphaned_children(reason="panic_input_unreadable", ports=False)
+        finally:
+            done.set()
+
+    with caplog.at_level(logging.WARNING):
+        threading.Thread(target=close, name="limited-close", daemon=True).start()
+        finished = done.wait(15)
+        if not finished:  # a reader waiting for a writer: give it one, so this test leaves no thread behind
+            try:
+                os.close(os.open(ledger, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            done.wait(15)
+    assert finished, "the recorded server's cleanup waited on the ledger"
+    assert sentinel.wait(timeout=10) is not None and not record.exists()
+    assert "Shared daemon custody unavailable; stopping only the recorded server" in caplog.text
+
+
+def test_the_recorded_servers_cleanup_reads_the_ledger_within_the_limited_cap(monkeypatch, tmp_path):
+    """#5015 r5b R5-3: that lookup reads at most ``LIMITED_LEDGER_CAP``; a larger ledger is unreadable (unconfirmed),
+    while the other callers keep reading the whole of it."""
+    import launcher
+    from ouroboros import process_custody
+
+    data = tmp_path / "data"
+    (data / "state").mkdir(parents=True)
+    monkeypatch.setattr(launcher, "DATA_DIR", data)
+    process_custody.ledger_path(data).write_text(json.dumps({"pid": 1, "purpose": "other"}) + "\n" * 64,
+                                                 encoding="utf-8")
+    monkeypatch.setattr(process_custody, "LIMITED_LEDGER_CAP", 64)
+    with pytest.raises(OSError, match="unreadable"):
+        launcher._retained_shared_daemon_pids(bounded=True)
+    assert launcher._retained_shared_daemon_pids() == set()
+
+
 class _Parked(BaseException):
     pass
 
@@ -816,55 +877,179 @@ def test_a_panic_its_own_start_stop_met_takes_the_whole_panic_exit(launcher_root
     assert events == ["cleanup", "start", "stop agent", ("retire", True), *_PANIC_EXIT]
 
 
-@pytest.mark.parametrize("lifecycle", ["finished", "running"])
-def test_a_stop_that_reaps_an_exit_99_with_no_lifecycle_thread_left_takes_the_panic_exit(launcher_root, monkeypatch,
-                                                                                         lifecycle):
-    """#5015 r5 Opus N1: a stop's retirement of a generation that exited 99 latches ``_panic_exiting``, which hands the
-    exit to the lifecycle thread's ``_panic_exit`` and parks every other end. With that thread already gone (its loop
-    ended at a Quit's latch before this server's Panic), no one would take it and the launcher would hang. The stop's
-    caller then takes the whole Panic exit itself; with the thread still running it leaves the exit to that thread."""
-    launcher, _data = launcher_root
-    events, release = [], threading.Event()
+class _Reaped99:
+    """The published server a door's Panic ended first: the stop that waits for it reaps 99."""
+    pid, stdin, returncode = 4242, None, None
 
-    class Generation:
-        pid, stdin, returncode = 4242, None, None
+    def __init__(self, events):
+        self.events = events
 
-        def terminate(self):
-            events.append("terminate")
+    def terminate(self):
+        self.events.append("terminate")
 
-        def wait(self, timeout=None):
-            self.returncode = launcher.PANIC_EXIT_CODE  # a door's Panic ended it first
-            return self.returncode
+    def wait(self, timeout=None):
+        self.returncode = 99
+        return self.returncode
 
-        def poll(self):
-            return self.returncode
+    def poll(self):
+        return self.returncode
 
-    loop = threading.Thread(target=release.wait, name="lifecycle stand-in", daemon=True)
-    loop.start()
-    if lifecycle == "finished":
-        release.set()
-        loop.join(5)
-    for name, value in (("_agent_proc", Generation()), ("_agent_job", None), ("_agent_start", None),
+
+def _stops(launcher, monkeypatch, child, events):
+    """The real ``stop_agent`` and ``_panic_exit`` over the published ``child``; each step of that exit is recorded."""
+    for name, value in (("_agent_proc", child), ("_agent_job", None), ("_agent_start", None),
                         ("_agent_stopping", None), ("_shutdown_event", threading.Event()),
                         ("_cleanup_recorded_server_group_for_pid", lambda *a: True),
                         ("request_tray_cleanup", lambda: events.append("tray")),
                         ("_kill_orphaned_children", lambda **kw: events.append(("orphans", kw["reason"]))),
                         ("stop_tray_before_exit", lambda release, **kw: events.append("lock"))):
         monkeypatch.setattr(launcher, name, value)
-    monkeypatch.setattr(launcher._quit, "lifecycle", loop)
     monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
     monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+
+
+def _lifecycle_thread(launcher, monkeypatch, data):
+    """The lifecycle thread exactly as ``main()`` builds it, not started; every other step of that run is inert."""
+    built = []
+    with monkeypatch.context() as patch:
+        _main_until_bootstrap(launcher, patch, data, lambda: True)
+        for name, value in (("remember_loaded_checkout", lambda *a, **kw: ""), ("bootstrap_repo", lambda: True),
+                            ("launcher_sources_changed", lambda *a, **kw: False), ("_reset_legacy_input", True),
+                            ("_prepare_first_run_settings", lambda: ({}, False)), ("_requested_server_port", lambda: 0),
+                            ("install_shutdown_signal_handlers", lambda handler: None),
+                            ("_await_server_ready", lambda *a: (_ for _ in ()).throw(_Booted()))):
+            patch.setattr(launcher, name, value)
+        patch.setattr(launcher.threading, "Thread",
+                      lambda **kw: built.append(kw) or SimpleNamespace(start=lambda: None))
+        with pytest.raises(_Booted):
+            launcher.main(["--no-ui"])
+    launcher._quit.lifecycle = threading.Thread(**built[0], name="lifecycle")
+    return launcher._quit.lifecycle
+
+
+@pytest.mark.parametrize("lifecycle", ["finished", "leaving"])
+def test_a_stop_that_reaps_an_exit_99_takes_the_panic_exit_no_lifecycle_thread_will(launcher_root, monkeypatch,
+                                                                                    lifecycle):
+    """#5015 r5 Opus N1, r5b X1: a stop's retirement of a generation that exited 99 latches ``_panic_exiting``, which
+    hands the exit to the lifecycle thread's ``_panic_exit`` and parks every other end. With that thread already gone
+    (its loop ended at a Quit's latch before this server's Panic), no one would take it and the launcher would hang:
+    the stop's caller takes the whole Panic exit itself. With the thread alive the stop leaves it the exit, and the
+    thread takes it, at the latest as its own last step: alive is no promise that its loop will look again."""
+    launcher, data = launcher_root
+    events, release = [], threading.Event()
+    monkeypatch.setattr(launcher, "agent_lifecycle_loop", lambda port, handed: release.wait(10))
+    loop = _lifecycle_thread(launcher, monkeypatch, data)
+    loop.start()
+    if lifecycle == "finished":
+        release.set()
+        loop.join(5)
+    _stops(launcher, monkeypatch, _Reaped99(events), events)
     try:
         if lifecycle == "finished":
             with pytest.raises(SystemExit) as exited:
                 launcher.stop_agent()
-            assert exited.value.code == 0 and events == ["terminate", *_PANIC_EXIT]
+            assert exited.value.code == 0
         else:
-            assert launcher.stop_agent() is True and events == ["terminate"], "the running loop takes that exit"
+            assert launcher.stop_agent() is True and events == ["terminate"], "left to the living thread"
     finally:
         release.set()
         loop.join(5)
-    assert launcher._panic_exiting.is_set()
+    assert events == ["terminate", *_PANIC_EXIT] and launcher._panic_exiting.is_set()
+
+
+def test_two_stops_that_reap_one_exit_99_run_one_panic_exit(launcher_root, monkeypatch):
+    """#5015 r5b X1: the window closer and the startup teardown captured the same server, the lifecycle thread is gone
+    and that server exited 99. Both retire it, one of them finding its publication already cleared. One claims the
+    Panic exit; the other only waits for its exit. The two cleanups never run beside each other."""
+    launcher, data = launcher_root
+    events, both, waited = [], threading.Barrier(2, timeout=10), threading.Event()
+    monkeypatch.setattr(launcher, "agent_lifecycle_loop", lambda port, handed: None)
+    loop = _lifecycle_thread(launcher, monkeypatch, data)
+    loop.start()
+    loop.join(5)
+
+    class Child(_Reaped99):
+        def wait(self, timeout=None):
+            both.wait()  # each stop captured this child before either reaps it
+            return super().wait(timeout)
+
+    real_sleep = time.sleep
+
+    def sleep(seconds):
+        if seconds != WAIT:
+            return real_sleep(seconds)
+        waited.set()  # the one that did not claim the exit: it would wait here for the owner's
+        events.append("wait")
+        raise SystemExit
+
+    def orphans(**kw):
+        events.append(("orphans", kw["reason"]))
+        waited.wait(5)  # the owner is still in its cleanup when the other stop gets there
+
+    _stops(launcher, monkeypatch, Child(events), events)
+    monkeypatch.setattr(launcher, "_kill_orphaned_children", orphans)
+    monkeypatch.setattr(launcher.time, "sleep", sleep)
+    stops = [threading.Thread(target=launcher.stop_agent, name=name) for name in ("closer", "startup teardown")]
+    for thread in stops:
+        thread.start()
+    for thread in stops:
+        thread.join(30)
+    assert [event for event in events if event != "wait"] == ["terminate", *_PANIC_EXIT], "one cleanup, one exit"
+    assert events.count("wait") == 1
+
+
+def test_an_exit_99_reaped_while_the_loop_leaves_is_taken_by_the_leaving_thread(launcher_root, monkeypatch):
+    """#5015 r5b X1, the other order, through the real loop and two real stops: a Quit latched during the start, the
+    loop's own stop gave up on that server and the loop read no exit code, so it leaves. The closer's stop reaps 99
+    just then, while the lifecycle thread is still alive. The stop leaves it the exit and the thread takes it as its
+    last step: the cleanup runs once. (Before, the stop saw a living thread, that thread saw nothing: no one ran it.)"""
+    launcher, data = launcher_root
+    events, owners, leaving, reaped = [], [], threading.Event(), threading.Event()
+    loop = _lifecycle_thread(launcher, monkeypatch, data)
+
+    class Child(_Reaped99):
+        code = None
+
+        def wait(self, timeout=None):
+            if threading.current_thread() is loop:
+                raise subprocess.TimeoutExpired("server", timeout)  # still running for the loop's own stop
+            self.code = launcher.PANIC_EXIT_CODE
+            return self.code
+
+        def poll(self):
+            return self.code
+
+        @property
+        def returncode(self):
+            if threading.current_thread() is loop and self.code is None:
+                leaving.set()  # the loop's last look at this server: it read None and leaves
+                reaped.wait(10)
+                return None
+            return self.code
+
+    child = Child(events)
+
+    def start(port):
+        launcher._agent_proc = child
+        launcher._shutdown_event.set()  # a Quit accepted during the start
+        return child
+
+    _stops(launcher, monkeypatch, None, events)
+    for name, value in (("IS_WINDOWS", False), ("_launch_intent", "owner"), ("_pre_generation_cleanup", lambda: []),
+                        ("_clear_port_file", lambda: True), ("update_external_host", lambda *a: None),
+                        ("start_agent", start), ("kill_process_tree", lambda *a, **kw: None),
+                        ("_kill_orphaned_children", lambda **kw: owners.append(threading.current_thread()) or
+                         events.append(("orphans", kw["reason"])))):
+        monkeypatch.setattr(launcher, name, value)
+    loop.start()
+    try:
+        assert leaving.wait(10), "the loop never reached its leaving look"
+        assert launcher.stop_agent() is True, "the closer's stop reaped the server"
+        assert loop.is_alive() and events == ["terminate"]
+    finally:
+        reaped.set()
+        loop.join(10)
+    assert events == ["terminate", *_PANIC_EXIT] and owners == [loop]
 
 
 def _desktop_panic(launcher, monkeypatch, events, coordinator):
@@ -1226,7 +1411,8 @@ def test_main_takes_the_handed_mark_off_the_environment_before_any_child(launche
     with pytest.raises(_Booted):
         launcher.main(["--no-ui", "--launch-intent", "owner"])
     assert seen == ["<none>"] and PANIC_CARRIED_ENV not in os.environ
-    assert "target=agent_lifecycle_loop, args=(port, handed)" in inspect.getsource(launcher.main)
+    assert "target=_panic_exiting.around(agent_lifecycle_loop, _panic_exit), args=(port, handed)" in inspect.getsource(
+        launcher.main)
 
 
 @pytest.mark.parametrize("unreadable", [False, True])
@@ -1252,6 +1438,62 @@ def test_a_handed_successor_over_a_standing_panic_exits_before_bootstrap(launche
     with pytest.raises(SystemExit) as exited:
         launcher.main(["--no-ui", "--launch-intent", "owner"])
     assert exited.value.code == 0 and exits == [not unreadable]
+
+
+def test_the_panic_exit_stops_nothing_a_repointed_data_folder_link_now_names(launcher_root, monkeypatch, tmp_path):
+    """R5-4 (b) (Astra, round 5b): main() pins its data folder at admission, after its lock and before any Panic exit.
+    The link it was started with, repointed afterwards (here between the handed gate's read and the exit), moves none
+    of the exit's cleanup: its sweep, its server record and its companions are read in the pinned folder. The server
+    record and the companion record of the folder the link names now are never read, retired or acted on, and the
+    processes they name (this test's own children) are never signalled."""
+    from ouroboros.installation_stop import write_panic_input
+    from ouroboros.launcher_bootstrap import PANIC_CARRIED_ENV
+
+    launcher, _data = launcher_root
+    pinned, other, link, sweeps = tmp_path / "pinned", tmp_path / "other", tmp_path / "link", []
+    for folder in (pinned, other):
+        (folder / "state").mkdir(parents=True)
+    try:
+        link.symlink_to(pinned, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot create a symbolic link")
+    write_panic_input(pinned)
+    server, companion = (subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                                          start_new_session=True) for _ in range(2))
+    try:
+        _record(launcher, other, server)
+        (other / "state/extension_companions.json").write_text(json.dumps({"bridge": {"pid": companion.pid}}),
+                                                                encoding="utf-8")
+        untouched = {path: path.read_bytes() for path in other.rglob("*") if path.is_file()}
+        gate = launcher.standing_panic
+
+        def gate_then_repointed(*args, **kwargs):
+            standing = gate(*args, **kwargs)
+            link.unlink()
+            link.symlink_to(other, target_is_directory=True)
+            return standing
+
+        monkeypatch.setattr(launcher, "standing_panic", gate_then_repointed)
+        monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep",
+                            lambda folder, **kw: sweeps.append(pathlib.Path(folder)))
+        monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: None)
+        monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: None)
+        monkeypatch.setattr("multiprocessing.active_children", lambda: [])
+        monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+        monkeypatch.setattr(launcher.time, "sleep", lambda seconds: None)
+        monkeypatch.setenv(PANIC_CARRIED_ENV, json.dumps({}))
+        monkeypatch.setattr(launcher, "_reset_legacy_input", True)
+        _main_until_bootstrap(launcher, monkeypatch, link, lambda: pytest.fail("bootstrap after a standing Panic"))
+        with pytest.raises(SystemExit) as exited:
+            launcher.main(["--no-ui", "--launch-intent", "owner"])
+        assert exited.value.code == 0
+        assert server.poll() is None and companion.poll() is None, "the Panic exit signalled another folder's process"
+        assert {path: path.read_bytes() for path in other.rglob("*") if path.is_file()} == untouched
+        assert sweeps == [pathlib.Path(os.path.realpath(pinned))]
+    finally:
+        for proc in (server, companion):
+            proc.kill()
+            proc.wait(timeout=10)
 
 
 def test_an_inherited_mark_without_its_handoff_neither_stops_an_owners_start_nor_passes_on(launcher_root,

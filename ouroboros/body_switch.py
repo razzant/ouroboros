@@ -521,13 +521,15 @@ def _wait_as_parent(argv, env=None):
 def _handover():
     """Give the switched tree to a FRESH process through the owning lifecycle. What the entry keeps for that process
     alone (``sys._ouroboros_successor_env``: a source launcher's handoff marker and Panic mark) joins its environment
-    only, never a Git or dependency child of the switch (#5015)."""
+    only, never a Git or dependency child of the switch; its own command line (``sys._ouroboros_successor_argv``)
+    replaces the one an older helper would hand on, which starts it automatic (#5015)."""
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError, OSError, ValueError):
             stream.flush()
     if os.environ.get("OUROBOROS_MANAGED_BY_LAUNCHER") == "1":
         os._exit(RESTART_EXIT_CODE)  # the launcher's own cycle: dependencies, native host, relaunch
-    argv, env = [sys.executable, *sys.orig_argv[1:]], dict(os.environ, **getattr(sys, "_ouroboros_successor_env", {}))
+    argv = [sys.executable, *getattr(sys, "_ouroboros_successor_argv", sys.orig_argv)[1:]]
+    env = dict(os.environ, **getattr(sys, "_ouroboros_successor_env", {}))
     if sys.platform == "win32":
         os._exit(_wait_as_parent(argv, env))
     os.execve(sys.executable, argv, env)

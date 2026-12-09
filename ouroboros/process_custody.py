@@ -453,23 +453,28 @@ def custody_record_id(entry: Dict[str, Any]) -> str:
     return f"{kind}-{value}"
 
 
+def _ledger_bytes(drive_root: pathlib.Path, cap: int = -1) -> bytes:
+    """The ledger's bytes without waiting: a regular file (no FIFO) of ``cap`` bytes at most, else OSError (#5015)."""
+    with open(ledger_path(drive_root), "rb", opener=lambda n, f: os.open(n, f | getattr(os, "O_NONBLOCK", 0))) as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise OSError("the process ledger is not a regular file")
+        if len(snapshot := file.read(cap + 1 if cap >= 0 else -1)) > cap >= 0:  # read first, whatever the cap
+            raise OSError(f"the process ledger exceeds {cap} bytes")
+    return snapshot
+
+
 def _read_ledger_records(
-    drive_root: pathlib.Path, *, strict: bool
+    drive_root: pathlib.Path, *, strict: bool, cap: int = -1
 ) -> tuple[bool, List[Dict[str, Any]], bytes]:
-    """Return the latest row per custody key (``custody_key``) and the exact bytes that produced it."""
-    path = ledger_path(drive_root)
+    """The latest row per custody key (``custody_key``) and the exact bytes that produced it (``_ledger_bytes``)."""
     try:
-        path.stat()
+        snapshot = _ledger_bytes(drive_root, cap)
     except FileNotFoundError:
-        if strict and path.is_symlink():
-            return False, [], b""
-        return True, [], b""
+        return not (strict and ledger_path(drive_root).is_symlink()), [], b""
     except OSError:
         return False, [], b""
     entries: List[Dict[str, Any]] = []
-    snapshot = b""
     try:
-        snapshot = path.read_bytes()
         # Match the compactor's physical JSONL boundaries. Unicode separators
         # inside JSON strings are payload bytes, not new ledger records.
         for raw_line in snapshot.splitlines():
@@ -487,7 +492,7 @@ def _read_ledger_records(
                     return False, [], snapshot
                 continue
             entries.append(obj)
-    except (OSError, UnicodeError):
+    except UnicodeError:
         return False, [], snapshot
     # Last record per key wins: a launch's later row (what its stop still owes) replaces its own
     # older one; an unmarked PID re-registered by a newer spawn replaces the older spawn's.
@@ -553,12 +558,7 @@ def stop_proven_companions(drive_root: pathlib.Path, companions: dict, log) -> l
 def _limited_ledger_rows(drive_root: pathlib.Path) -> dict:
     """``(pid, purpose)``: the latest row; read without waiting, one regular file of ``LIMITED_LEDGER_CAP`` at most."""
     try:
-        with open(ledger_path(drive_root), "rb", opener=lambda name, flags: os.open(
-                name, flags | getattr(os, "O_NONBLOCK", 0))) as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                raise OSError("the process ledger is not a regular file")
-            if len(snapshot := file.read(LIMITED_LEDGER_CAP + 1)) > LIMITED_LEDGER_CAP:
-                raise OSError(f"the process ledger exceeds {LIMITED_LEDGER_CAP} bytes")
+        snapshot = _ledger_bytes(drive_root, LIMITED_LEDGER_CAP)
     except FileNotFoundError:
         return {}
     latest = {key: row for row, key in map(_ledger_line, snapshot.splitlines()) if key}
@@ -831,7 +831,7 @@ def _ledger_kept_pids(drive_root: pathlib.Path) -> "set[int]":
 
 def live_daemon_root_pids(
     drive_root: pathlib.Path, *, retained_purposes: Optional[set[str]] = None,
-    purposes: Optional[set[str]] = None, strict: bool = False,
+    purposes: Optional[set[str]] = None, strict: bool = False, cap: int = -1,
 ) -> "set[int]":
     """PIDs of still-alive installation-owned (``daemon``-scope) ledger roots.
 
@@ -843,13 +843,13 @@ def live_daemon_root_pids(
     an excluded pid together with its own descendants, so the delegated harness
     runs under the daemon survive too. Sparing is the safe direction — a row the
     reaper would keep is a row a worker teardown must not kill. Lifecycle admission
-    may restrict ``purposes`` and require a readable ledger with ``strict=True``;
+    may restrict ``purposes`` and require a readable ledger with ``strict=True`` (of ``cap`` bytes at most);
     absence is empty, corruption is unknown. Neither form grants signal authority.
     """
     pids: set[int] = set()
     try:
         if strict:
-            readable, entries = _read_ledger_strict(pathlib.Path(drive_root))
+            readable, entries = _read_ledger_records(pathlib.Path(drive_root), strict=True, cap=cap)[:2]
             if not readable:
                 raise OSError("process custody ledger is unreadable or corrupt")
         else:

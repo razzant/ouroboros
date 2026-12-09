@@ -161,26 +161,42 @@ def prepare_owner_restart(root: Any, *, legacy: bool = False) -> dict:
     return row
 
 
-def import_legacy_restart(root: Any) -> None:
-    """Translate old flags once at boot, never from a work decision."""
+def _legacy_look(path: pathlib.Path, look: Any) -> Any:
+    """``look(path)``: ``None`` for a file confirmed absent, ``False`` for one it cannot look at, which is unknown,
+    never absent (#5015)."""
+    from ouroboros.installation_stop import confirm_absent
+
+    try:
+        try:
+            return look(path)
+        except FileNotFoundError:
+            return confirm_absent(path)
+    except OSError:
+        return False
+
+
+def import_legacy_restart(root: Any) -> str:
+    """Translate old flags once at boot, never from a work decision. Returns the door that an input this look could not
+    read keeps shut, whatever a later look reads there: ``panic`` for Panic's file (it may hold an old restart's bytes
+    too), ``owner_restart`` for the old flag; ``""`` when it looked at both (#5015)."""
     from ouroboros.installation_stop import extinguish_input, panic_input_path, read_input
 
     row = active_restart_transaction(root)
     old_flag = pathlib.Path(root) / "state" / _LEGACY_RESTART_FLAG
-    try:
-        content, identity = read_input(panic_input_path(root))  # bytes, never waiting: as every reader of that file
-        old_byte = identity if content == _LEGACY_RESTART_BYTE.encode() else {}
-    except OSError:  # absent, or unreadable (no file, a folder, a FIFO): no legacy restart; the door reads it (#5015)
-        old_byte = {}
-    if old_flag.exists() or old_byte:
+    old = _legacy_look(old_flag, os.lstat)
+    held = _legacy_look(panic_input_path(root), read_input)  # bytes, never waiting: as every reader of that file
+    old_byte = held[1] if held and held[0] == _LEGACY_RESTART_BYTE.encode() else {}
+    if old or old_byte:
         if row.get("door") != "owner_restart" or row.get("door_applied_at"):
             # Preserve an unconsumed transaction and its ACK. A legacy flag has
             # no transaction identity and cannot rename an active update's door.
             if not row or row.get("returns_restored_at") or row.get("door_applied_at"):
                 row = prepare_owner_restart(root, legacy=True)
-        old_flag.unlink(missing_ok=True)
+        if old:
+            old_flag.unlink(missing_ok=True)
         if old_byte:  # that very file: a Panic written since is another file at the name (#5015)
             extinguish_input(root, old_byte)
+    return "panic" if held is False else "owner_restart" if old is False else ""
 
 
 def boot_door(root, seen: Optional[list] = None) -> str:
@@ -188,14 +204,13 @@ def boot_door(root, seen: Optional[list] = None) -> str:
     one look decided on (``installation_stop.door_input``)."""
     from ouroboros.installation_stop import door_input
 
-    import_legacy_restart(root)
-
+    unread = import_legacy_restart(root)
     held = door_input(root)
     if seen is not None:
         seen.append(held)
-    if held != {}:
+    if held != {} or unread == "panic":
         return "panic"
-    return "owner_restart" if pending_owner_restart(root) else ""
+    return "owner_restart" if unread or pending_owner_restart(root) else ""
 
 
 def remote_engines_named(root: Any = None) -> bool:

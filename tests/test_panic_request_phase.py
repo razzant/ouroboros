@@ -195,7 +195,7 @@ def test_darwin_exit_watch_refusal_stays_invalid_after_repeated_requests(tmp_pat
 def test_failed_panic_control_write_is_reported_after_independent_steps(monkeypatch, tmp_path):
     called = []
     monkeypatch.setattr("supervisor.state.update_state", lambda *a, **k: False)
-    monkeypatch.setattr("supervisor.evolution_lifecycle.record_evolution_stop_intent", lambda *a: called.append("intent"))
+    monkeypatch.setattr("supervisor.evolution_lifecycle.record_evolution_stop_intent", lambda *a, **k: called.append("intent"))
     monkeypatch.setattr("supervisor.evolution_lifecycle.complete_evolution_campaign", lambda *a, **k: called.append("campaign"))
     monkeypatch.setattr("ouroboros.post_task_evolution.drop_pending_request", lambda *a: called.append("pending"))
     with pytest.raises(OSError, match="unconfirmed"):

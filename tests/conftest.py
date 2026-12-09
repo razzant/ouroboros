@@ -921,7 +921,7 @@ def _isolate_restart_generation(monkeypatch):
     if (launcher := sys.modules.get("launcher")) is not None:
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
         # A real _panic_exit latches its one-owner mark; with os._exit stubbed it would park a later test (#5015).
-        monkeypatch.setattr(launcher, "_panic_exiting", threading.Event())
+        monkeypatch.setattr(launcher, "_panic_exiting", launcher_server_reaper.PanicExit())
         monkeypatch.setattr(launcher, "_background", None)  # so is the Background a main() run published
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])

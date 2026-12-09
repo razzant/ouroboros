@@ -2,7 +2,8 @@
 
 ``kill_runtime_orphans`` is the close/Panic finalizer for recorded server and
 companions; ``QuitEngineStop`` then ends the owned engine on an explicit Quit only;
-``yield_to_panic_exit`` keeps every other end of the launcher from running beside a Panic exit;
+``PanicExit`` names the one thread that runs a Panic exit; ``yield_to_panic_exit`` keeps every other end of the
+launcher from running beside it;
 ``end_process`` is the terminal exit, decided with the launcher's own Panic acceptance.
 The discovery sweep described below runs only at startup.
 
@@ -92,6 +93,45 @@ def yield_to_panic_exit(exiting: threading.Event, local=None) -> None:
     if exiting.is_set():
         time.sleep(PANIC_EXIT_WAIT_SEC)
         end_process(0, local)
+
+
+class PanicExit(threading.Event):
+    """Which one thread runs the launcher's Panic exit (``launcher._panic_exit``); set, every other end yields to it
+    (``yield_to_panic_exit``). ``claim`` is the only way in: the first caller owns it, any other waits for its exit.
+    A stop that reaps an exit 99 leaves that exit to the lifecycle thread, which may still be alive and already out of
+    its loop. So the stop (``owe``) and that thread's last step (``around``) both decide under this one lock, and
+    whichever comes second takes the exit: never both, never neither. Of two stops with that thread gone, ``claim``
+    picks one (#5015)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._turn = threading.Lock()
+        self._owner: Optional[int] = None
+        self._owed = self._left = False
+
+    def claim(self) -> bool:
+        self.set()
+        with self._turn:
+            self._owner = self._owner or threading.get_ident()
+            return self._owner == threading.get_ident()
+
+    def owe(self) -> bool:
+        """A stop reaped an exit 99: True once the lifecycle thread has left, so the stop's caller takes the exit."""
+        with self._turn:
+            self._owed = True
+            return self._left
+
+    def around(self, loop, take):
+        """The lifecycle thread's target: ``loop``, then its last step, ``take(True)`` for an exit a stop left it."""
+        def run(*args) -> None:
+            try:
+                loop(*args)
+            finally:
+                with self._turn:
+                    self._left, owed = True, self._owed and self._owner is None
+                if owed:
+                    take(True)
+        return run
 
 
 def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, ports: bool = True,

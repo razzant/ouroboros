@@ -1161,6 +1161,68 @@ def test_a_startup_failure_shows_no_window_beside_a_panic_that_took_the_exit(clo
         assert [step if isinstance(step, str) else step[0] for step in events] == ["stop agent", "wait"]
 
 
+class _Stuck(BaseException):
+    """A Settings read on a stuck volume: it never returns."""
+
+
+def _stuck_settings(events):
+    def of(*_args, **_kwargs):
+        events.append("settings read")
+        raise _Stuck
+
+    return of
+
+
+def test_a_startup_failure_yields_to_the_panic_exit_before_it_reads_settings(close_body, monkeypatch):
+    """#5015 r5b X4: the server never became ready and, while main stopped it, the lifecycle's Panic exit took the
+    exit. main waits for that exit (bounded) before the Startup Failed page reads Settings: a read stuck on its volume
+    would keep main from that bound."""
+    import launcher
+
+    _first, events = close_body
+
+    def stop_agent():
+        events.append("stop agent")
+        launcher._panic_exiting.set()
+        return True
+
+    def wait(seconds):
+        events.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(launcher.threading, "Thread", lambda **kw: SimpleNamespace(
+        start=lambda: None, join=lambda **kw: None, is_alive=lambda: False))
+    monkeypatch.setattr(launcher, "_await_server_ready", lambda *a: (False, 1))
+    monkeypatch.setattr(launcher, "stop_agent", stop_agent)
+    monkeypatch.setattr(launcher.StartupFailure, "of", _stuck_settings(events))
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    with pytest.raises(_Parked):
+        launcher.main([])
+    assert events == ["stop agent", ("wait", reaper.PANIC_EXIT_WAIT_SEC)]
+
+
+def test_a_headless_startup_failure_yields_to_the_panic_exit_before_it_reads_settings(headless_main, monkeypatch):
+    """#5015 r5b X4, headless: the same order with no window; nothing reads Settings ahead of the bounded wait."""
+    launcher, steps = headless_main.launcher, []
+
+    def stop_agent():
+        steps.append("stop agent")
+        launcher._panic_exiting.set()
+        return True
+
+    def wait(seconds):
+        steps.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(launcher, "_await_server_ready", lambda port, abort_event, lifecycle_thread: (False, port))
+    monkeypatch.setattr(launcher, "stop_agent", stop_agent)
+    monkeypatch.setattr(launcher.StartupFailure, "of", _stuck_settings(steps))
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    with pytest.raises(_Parked):
+        launcher.main(["--no-ui"])
+    assert steps == ["stop agent", ("wait", reaper.PANIC_EXIT_WAIT_SEC)]
+
+
 def test_a_lost_window_or_indicator_exits_without_an_engine_quit(close_body):
     """``exit_launcher(owner=False)``: the indicator went away or the window could not be shown again."""
     background, events = close_body
