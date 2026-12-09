@@ -16,6 +16,7 @@ from ouroboros import observability as obs
 from ouroboros.observability import _json_bytes
 from ouroboros.shared_values import SharedValueMissing, token_digests
 from tests import _legacy_packs as legacy
+from tests._source_store_helpers import delete_source
 
 TOOLS = [{"type": "function", "function": {"name": f"tool_{i}", "description": "Ω " * 40 + str(i),
                                              "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
@@ -63,7 +64,7 @@ def _row(root, ref, *, shared):
 def _replace_row(root, task_id, name, data):
     from ouroboros import task_source_store as tss
 
-    tss.delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
+    delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
     if data is not None:
         obs._store_bodies(root, task_id, {name: data})
 
@@ -238,6 +239,7 @@ def test_the_packer_keeps_the_whole_and_every_part_and_retires_the_placement(roo
     first, second = _view(_transcript(4)), _view(_transcript(6))
     _r1, manifest1, _ = _persist(root, "llm_1_request", first, task_id="settled")
     _r2, manifest2, _ = _persist(root, "llm_2_request", second, task_id="settled")
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     _task_row(root, "settled")
     wholes = {manifest1["full_payload_ref"]["sha256"], manifest2["full_payload_ref"]["sha256"]}
     parts = {p["sha256"] for m in (manifest1, manifest2) for p in m.get("shared_parts", [])}
@@ -267,6 +269,7 @@ def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(ro
     _r1, manifest_settled, _ = _persist(root, "llm_1_request", _view(shared_messages), task_id="settled")
     _r2, manifest_live, _ = _persist(root, "llm_1_request", _view(shared_messages + [{"role": "user", "content": "more"}]),
                                      task_id="live")
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     _task_row(root, "settled")
     _task_row(root, "live", status="running")
     shared_parts = {p["sha256"] for p in manifest_settled["shared_parts"]}
@@ -364,6 +367,7 @@ def test_a_child_view_beside_a_packed_task_proves_each_shared_part_once_then_che
 
     settled = _transcript(2)
     _persist(root, "llm_1_request", _view(settled), task_id="settled")
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     _task_row(root, "settled")
     assert legacy.pack_settled(root)["packed"] == 1  # the shared parts are pack members only now
     task = "promoted"

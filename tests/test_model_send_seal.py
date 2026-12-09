@@ -26,6 +26,7 @@ from ouroboros.llm import LLMClient, _canonical_candidate_bytes
 from tests._context_reports import (
     _dispatch, _payload, _rejected_then_answered, _Response, _rows, _scope, _settle_abandoned, _target,
 )
+from tests._source_store_helpers import delete_source
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ def _replace_view_skeleton(data_root, task_id, sha256, change):
     name = observability.call_body_name(sha256, "json", shared=True)
     container = tss.call_container_path(data_root, task_id)
     skeleton = tss.get_source_bytes(data_root, task_id, name, container_path=container)
-    assert skeleton is not None and tss.delete_source(data_root, task_id, name, container_path=container)
+    assert skeleton is not None and delete_source(data_root, task_id, name, container_path=container)
     observability._store_bodies(data_root, task_id, {name: change(skeleton)})
     return skeleton
 
@@ -213,14 +214,16 @@ def test_local_request_reader_logical_bound_is_not_shared_skeleton_bound(data_ro
 @pytest.mark.parametrize('damage', ['missing', 'damaged'])
 def test_local_request_reader_reads_a_packed_request_from_its_task_pack(data_root, capsys, damage):
     """Once its task is packed, an attempt's request is read from the task's own pack: a missing or damaged shared
-    evidence index neither stops the export nor is rebuilt or marked by it (the packing pass owns that index)."""
+    evidence index neither stops the export nor is rebuilt or marked by it (the ``evidence_index`` job owns that
+    index)."""
     from ouroboros import evidence_packs, store
     from ouroboros.context_attempt_reader import main
     from ouroboros.utils import utc_now_iso
     from tests import _legacy_packs as legacy
 
     attempt = _dispatch(data_root, 'packed-reader-test')
-    with store.open_store(data_root, write=True) as txn:  # a finished task, which the packing pass packs
+    legacy.as_an_earlier_body_wrote_it(data_root)  # the bodies an earlier body packed
+    with store.open_store(data_root, write=True) as txn:  # a finished task, which an earlier body's packer packed
         txn.store_task({'task_id': 'packed-reader-test', 'status': 'completed', '_schema_version': 1,
                         'updated_at': utc_now_iso()})
     evidence_packs._READERS.clear()

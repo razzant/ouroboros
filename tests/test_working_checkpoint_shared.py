@@ -19,6 +19,7 @@ from ouroboros.task_results import write_task_result
 from tests._budget_pause_exact_helpers import _loop_ctx
 from tests import _legacy_packs as legacy
 from tests._cases import chosen_rows
+from tests._source_store_helpers import delete_source
 
 SECRET = "ghp_" + "abcdefghijklmnopqrstuvwxyz123456"
 
@@ -66,7 +67,7 @@ def _lose_part(root, digest, task_id="pause-task"):
 
     name = obs.call_body_name(digest, "json")
     (root / "observability" / "blobs" / f"{name}.gz").unlink(missing_ok=True)
-    tss.delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
+    delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
 
 
 @pytest.fixture(autouse=True)
@@ -514,6 +515,7 @@ def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(t
     assert wc.save_round(limit2, "post_batch") is True
     from ouroboros.utils import utc_now_iso
 
+    legacy.as_an_earlier_body_wrote_it(tmp_path)  # the bodies an earlier body packed
     with store.open_store(tmp_path, write=True) as txn:
         txn.store_task({"task_id": "settled", "status": "completed", "_schema_version": 1, "updated_at": utc_now_iso()})
         txn.store_task({"task_id": "live", "status": "running", "_schema_version": 1, "updated_at": utc_now_iso()})

@@ -132,7 +132,7 @@ def test_reconcile_and_room_reads_open_no_archive_after_dialogue_import(data, op
 def _promotion_member(parent, task):
     """A settled child whose call inventory misses one blob: a deterministic refusal to remember."""
     from ouroboros import headless, observability
-    from tests.test_retention_repair_triggers import as_an_earlier_body_wrote_it
+    from tests._legacy_packs import as_an_earlier_body_wrote_it
     from ouroboros.task_results import write_task_result
 
     child = headless.prepare_task_drive(parent, task, "empty")

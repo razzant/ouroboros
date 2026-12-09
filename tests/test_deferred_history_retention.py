@@ -220,7 +220,7 @@ def _shared_drive(parent, layout):
     drive) and wrote its own result, mailbox and one call whose blob is missing, so the
     successor's canonical row carries real pending refs inside the owner's drive."""
     from ouroboros import owner_mailbox
-    from tests.test_retention_repair_triggers import as_an_earlier_body_wrote_it
+    from tests._legacy_packs import as_an_earlier_body_wrote_it
 
     owner, successor = "shared-owner", "shared-successor"
     if layout == "headless":

@@ -432,6 +432,7 @@ def test_a_call_container_body_reads_through_the_reader_chain_with_and_without_a
 def test_a_view_whose_parts_lie_loose_in_the_container_and_in_a_legacy_pack_reads_byte_exact(tmp_path, skeleton_in):
     from ouroboros import evidence_packs as packs
     from ouroboros.shared_values import tokenize
+    from tests import _legacy_packs as legacy
 
     view = {"messages": [{"role": "system", "content": "loose " * 300}, {"role": "user", "content": "packed " * 300},
                          {"role": "assistant", "content": "in the container " * 300}]}
@@ -442,8 +443,7 @@ def test_a_view_whose_parts_lie_loose_in_the_container_and_in_a_legacy_pack_read
     name = observability.call_body_name
     observability._store_bodies(tmp_path, "", {name(loose_part, "json"): tokenized.parts[loose_part],
                                                name(packed_part, "json"): tokenized.parts[packed_part]})
-    packs.write_pack(tmp_path, "older-task", 1, [{"sha256": packed_part, "kind": "json",
-                                                   "size": len(tokenized.parts[packed_part])}])
+    legacy.write_pack(tmp_path, "older-task", 1, [legacy.member(tokenized.parts[packed_part])])
     packs.ensure_index(tmp_path)
     (tmp_path / "observability" / "blobs" / f"{name(packed_part, 'json')}.gz").unlink()
     held = {name(held_part, "json"): tokenized.parts[held_part]}
@@ -1789,31 +1789,37 @@ def test_task_exception_publishes_the_loop_s_accumulated_evidence(monkeypatch, t
 
 def test_a_call_manifest_takes_no_install_wide_lock_and_waits_for_no_holder(tmp_path, monkeypatch):
     """A model call's records, a request view and a plain record alike, publish their manifests without taking
-    any lock under ``state/``: the meter that counts every lock file's acquisition sees none of theirs, while it
-    sees the one this test takes itself. A holder of the lock older bodies took around each manifest
-    (``state/packs_publication.lock``) holds no manifest back."""
+    any lock under ``state/``: the only lock files their writes create are their own task's call container's,
+    while a lock this test takes under ``state/`` is seen. A holder of the lock older bodies took around each
+    manifest (``state/packs_publication.lock``) holds no manifest back."""
+    import os
+
     from ouroboros import observability, store
-    from tests._cost_meter import CostMeter, tagged
 
     root = tmp_path / "data"
     root.mkdir()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     assert "llm_request" in observability.SHARED_ELEMENT_CALL_TYPES  # a request view: its parts are blobs of their own
+    created, real_open = [], os.open
+
+    def opening(path, flags, *args, **kwargs):
+        if flags & os.O_EXCL and str(path).endswith(".lock"):
+            created.append(pathlib.Path(path).resolve())
+        return real_open(path, flags, *args, **kwargs)
 
     def records():
         for call_type in ("llm_request", "tool_call"):
             observability.persist_call(root, task_id="t1", call_id=f"{call_type}_1", call_type=call_type,
                                        payload={"messages": [{"role": "user", "content": f"{call_type} turn " * 40}]})
 
-    def probe():
-        with store.name_lock(root, "probe.lock", timeout_sec=5):
-            pass
-
-    with CostMeter(root) as meter:
-        tagged("records", records)
-        tagged("probe", probe)
-    assert meter.snapshot("records")["counts"].get("lock_acquired", 0) == 0, meter.snapshot("records")["callers"]
-    assert meter.snapshot("probe")["counts"].get("lock_acquired") == 1  # the meter sees a lock taken under state/
+    monkeypatch.setattr(os, "open", opening)
+    records()
+    container = (root / "observability" / "call_containers").resolve()
+    assert all(path.parent == container and path.name.startswith("t1.sqlite") for path in created), created
+    with store.name_lock(root, "probe.lock", timeout_sec=5):
+        pass
+    assert created[-1] == (root / "state" / "probe.lock").resolve()  # a lock taken under state/ is seen
+    monkeypatch.setattr(os, "open", real_open)
     with store.name_lock(root, "packs_publication.lock", timeout_sec=5):
         ref = observability.write_call_manifest(root, task_id="t1", call_id="held", manifest={"call_type": "tool_call"})
     assert pathlib.Path(ref["path"]).exists()

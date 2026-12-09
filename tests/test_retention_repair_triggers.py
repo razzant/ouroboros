@@ -9,7 +9,9 @@ from ouroboros import (
     artifacts, child_promotion_retry, headless, maintenance_jobs, observability, source_retention, task_custody,
 )
 from ouroboros.task_results import load_task_result, write_task_result
+from tests._legacy_packs import as_an_earlier_body_wrote_it
 from tests._store_shared import result_signature
+from tests._source_store_helpers import delete_source
 
 
 @pytest.mark.parametrize("count", [1, 26])
@@ -46,19 +48,6 @@ def test_persisted_input_contract_retains_exact_sources_after_gc(tmp_path, count
     for row in rows:
         artifacts.stream_artifact_file(Path(row["abs_path"]), expected=row)
         assert Path(row["abs_path"]).read_text(encoding="utf-8").startswith("exact input ")
-
-
-def as_an_earlier_body_wrote_it(drive):
-    """The drive's call bodies as a body before private call containers left them: loose files only (the export a
-    switch to such a body writes), no call container. Its legacy loose and packed promotion paths stay supported."""
-    import shutil
-
-    from ouroboros import task_source_export as tse
-
-    report = {}
-    observability.export_call_bodies_for_older_body(drive, tse.STEP_1, report)
-    assert not report.get("skipped_containers"), report
-    shutil.rmtree(drive / "observability" / "call_containers")
 
 
 def _inventory(tmp_path, fault="missing"):
@@ -227,7 +216,7 @@ def test_a_call_container_row_the_child_lost_is_remembered_until_the_container_c
     name, container = observability.call_body_name(body["sha256"], "json"), tss.call_container_path(child, task)
     exact = observability.container_blob_bytes(child, body)
     observability.write_blob(child, {"keeps": "the container alive"}, task_id=task)
-    assert tss.delete_source(child, task, name, container_path=container)
+    assert delete_source(child, task, name, container_path=container)
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
     headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
     assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
