@@ -15,6 +15,7 @@ import pytest
 from ouroboros import (
     artifacts,
     body_candidate,
+    drive_pruning,
     evidence_packer,
     evidence_packs,
     headless,
@@ -76,7 +77,7 @@ def test_adopt_first_recovers_unadopted_child_drive_and_respects_budget(tmp_path
 
 
 def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
-    monkeypatch.setattr(headless, "_ADOPT_PER_PASS_LIMIT", 10, raising=False)
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 10)
     canonical = tmp_path / "data"
     canonical.mkdir()
     for i in range(11):

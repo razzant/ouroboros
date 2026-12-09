@@ -22,7 +22,7 @@ from ouroboros.outcome_receipt_store import is_verification_receipts_path
 from ouroboros.platform_file_rename import publish_exclusive
 from ouroboros.task_custody import PublicationClosed, fence_publication
 from ouroboros.task_results import validate_task_id
-from ouroboros.task_source_store import SOURCE_CONTAINER_FILES
+from ouroboros.task_source_store import is_reserved_container_rel_path
 from ouroboros.task_source_views import store_checkpoint_if_absent
 
 log = logging.getLogger(__name__)
@@ -708,7 +708,7 @@ def artifact_store_path_block_reason(
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}
            for part in parts):
         return "artifact_store task metadata paths are reserved"
-    if len(parts) >= 2 and parts[0].casefold() == _SOURCE_HANDLES_SUBDIR.casefold() and parts[1].casefold() in {f.casefold() for f in SOURCE_CONTAINER_FILES}:
+    if is_reserved_container_rel_path("/".join(parts[:2])):
         return "artifact_store source container paths are reserved"
     if parts == ("verification_receipts.jsonl",):
         return "artifact_store verification receipt authority path is reserved"
@@ -762,8 +762,7 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
     sibling, hashed here, and the file is published write-once under its digest name only when the measured
     bytes match ``expected`` (``size``/``sha256`` where given). ``admit_target`` can refuse the exact measured
     address before publication or reuse. A mismatch, denial or failed ``fill`` publishes nothing."""
-    base_dir = task_artifact_dir_path(drive_root, task_id, create=True)
-    folder = base_dir / _SOURCE_HANDLES_SUBDIR if category == "context_checkpoints" else base_dir / _SOURCE_HANDLES_SUBDIR / str(category)
+    folder = task_artifact_dir_path(drive_root, task_id, create=True) / _SOURCE_HANDLES_SUBDIR / str(category)
     folder.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(folder / f"{validate_task_id(task_id)}.stream")
     try:
@@ -784,10 +783,6 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
         target = task_artifact_dir_path(drive_root, task_id).joinpath(*parts)
         if admit_target is not None:
             admit_target(target)
-        if category == "context_checkpoints":
-            store_checkpoint_if_absent(drive_root, task_id, "/".join(parts), source_id=source_id,
-                                       fence=fence_publication, file_path=temporary)
-            return ref
         try:  # write-once by digest: an intact file of these bytes IS this handle; a damaged one is repaired
             present = target.is_file() and not target.is_symlink() and bool(stream_artifact_file(target, expected=measured))
         except OSError:
