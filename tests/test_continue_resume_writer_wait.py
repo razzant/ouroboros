@@ -315,6 +315,8 @@ def test_a_money_stop_after_the_release_is_said_not_the_old_wait(tmp_path, monke
 
     _queue, workers, successor = _waiting(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     sent = []
     _idle_worker(workers, sent)
     workers.assign_tasks()

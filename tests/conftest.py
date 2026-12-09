@@ -403,7 +403,7 @@ def _bind_pytest_runtime_roots() -> None:
 
     config.DATA_DIR = root
     config.SETTINGS_PATH = root / "settings.json"
-    state.init(root, state.TOTAL_BUDGET_LIMIT)
+    state.init(root)
     queue.init(root)
     # git_ops has no env fallback: keep every rescue/log writer on the disposable
     # data root without init(), which would also overwrite branch/remote authority.

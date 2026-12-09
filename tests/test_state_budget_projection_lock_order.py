@@ -32,7 +32,8 @@ def test_budget_projection_reads_ledger_before_state_lock(tmp_path, monkeypatch)
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=1.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     holding_state_lock = False
     operations = []
@@ -81,7 +82,8 @@ def test_older_budget_snapshot_cannot_regress_state(tmp_path, monkeypatch):
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=1.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     first_started = threading.Event()
     release_first = threading.Event()
@@ -119,7 +121,8 @@ def test_limited_projection_uses_breakdown_snapshot(tmp_path, monkeypatch):
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=5.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     snapshot = _breakdown(1.0, 1)
     snapshot["_usage_projection"] = {
@@ -145,7 +148,8 @@ def test_migration_continues_the_high_water_marker(tmp_path, monkeypatch):
     from ouroboros.usage_journal import IMPORT_REL
     from tests._usage_store_testing import write_journal
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     # An upgraded install: its pre-ledger telemetry import completed long ago.
     (tmp_path / IMPORT_REL).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / IMPORT_REL).write_text('{"completed": true}', encoding="utf-8")
@@ -178,7 +182,8 @@ def test_reordered_real_writers_never_regress_the_projection(tmp_path, monkeypat
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
 
     def settle(task):
@@ -227,7 +232,8 @@ def test_stale_snapshot_is_rejected_without_state_lock(tmp_path, monkeypatch, ca
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({"spent_usd": 2.0, "usage_ledger_high_water_seq": [0, 2]})
     monkeypatch.setattr(state, "acquire_file_lock", lambda *_a, **_k: None)
     monkeypatch.setattr(state, "release_file_lock", lambda *_a, **_k: None)
@@ -246,7 +252,8 @@ def test_equal_marker_writes_newer_projection_even_when_spend_decreases(tmp_path
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({"spent_usd": 9.0, "usage_ledger_high_water_seq": [2, 4]})
     monkeypatch.setattr(
         accounting,
@@ -264,7 +271,8 @@ def test_lower_epoch_is_rejected_and_preserves_money(tmp_path, monkeypatch, capl
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({"spent_usd": 9.0, "usage_ledger_high_water_seq": [3, 4]})
     monkeypatch.setattr(
         accounting,
@@ -283,7 +291,8 @@ def test_missing_marker_fails_safe_without_fabricating_zero(tmp_path, monkeypatc
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     monkeypatch.setattr(accounting, "usage_writer_snapshot", lambda *_a, **_k: {"accounted_usd": 9.0})
 
@@ -303,7 +312,8 @@ def test_malformed_current_marker_is_unknown(tmp_path, monkeypatch):
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({"spent_usd": 7.0, "usage_ledger_high_water_seq": [1, 3]})
     monkeypatch.setattr(
         accounting,
@@ -317,11 +327,12 @@ def test_malformed_current_marker_is_unknown(tmp_path, monkeypatch):
     assert state.load_state()["usage_ledger_high_water_seq"] == [1, 3]
 
 
-def test_corrupt_ledger_header_is_unknown_not_zero(tmp_path):
+def test_corrupt_ledger_header_is_unknown_not_zero(tmp_path, monkeypatch):
     from supervisor import state
     from ouroboros.usage_ledger import LEDGER_REL
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({"spent_usd": 7.0, "usage_ledger_high_water_seq": [1, 3]})
     ledger_path = tmp_path / LEDGER_REL
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -349,7 +360,8 @@ def test_state_projection_omits_by_root_and_its_size_does_not_scale_with_roots(t
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=1000.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
     _settle_root(tmp_path, "root-000")
@@ -372,7 +384,8 @@ def test_per_root_money_is_still_served_from_the_ledger_after_the_slim_write(tmp
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=1000.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
     roots = [f"root-{index:03d}" for index in range(200)]
@@ -393,7 +406,8 @@ def test_fallback_projection_branch_is_slim(tmp_path, monkeypatch):
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=5.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     _settle_root(tmp_path, "root-a")
     seen = []
@@ -444,7 +458,8 @@ def test_writer_snapshot_matches_the_full_breakdown_on_every_key_the_writer_read
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=100.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     _seed_mixed_ledger(tmp_path)
     full = accounting.usage_breakdown(tmp_path)
@@ -476,7 +491,8 @@ def test_state_json_is_byte_identical_whether_written_from_the_full_or_the_slim_
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=100.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
     _seed_mixed_ledger(tmp_path)
@@ -500,7 +516,8 @@ def test_openrouter_drift_check_fires_on_crossing_a_multiple_of_fifty(tmp_path, 
     from supervisor import state
     import ouroboros.usage_accounting as accounting
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     checks = []
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")

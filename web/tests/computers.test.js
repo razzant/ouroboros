@@ -80,7 +80,7 @@ test('a session\'s words are conditional: no later than, not confirmed yet, the 
     const rows = sessionRows(SESSION, { computers: computersOf(STATE), nowMs: at(18, 40) * 1000 });
     assert.deepEqual(rows.map(([label]) => label),
         ['Runs on', 'If MacBook Pro goes silent', 'Sent', 'Still to come', 'Started by', 'Files']);
-    assert.equal(rows[2][1], 'A copy of the project folder (2,318 files, 41 MB), the task&#39;s instructions with the memory '
+    assert.equal(rows[2][1], 'A working copy (2,318 files, 41 MB), the task&#39;s instructions with the memory '
         + 'they carry (12 KB) · 18:32');
     assert.equal(rows[3][1], 'Its changed files and outputs, when it ends; 1 file still on build-box (below)');
     assert.match(rows[4][1], /Ouroboros on MacBook Pro · 18:32/);
@@ -339,6 +339,21 @@ test('a folder its collector could not list in full is said as that folder, neve
         'Its changed files and outputs, when it ends; 1 file and 2 folders not listed in full still on build-box (below)');
     assert.equal(stillToComeWords({ ...SESSION, ended: 'completed' }, files.slice(0, 1), 'build-box'),
         '1 folder not listed in full still on build-box (below)');
+});
+
+test('a copy whose list of changed files never came back says how its return ended, never a count or a time', () => {
+    const released = { state: 'unlisted', outcome: 'released', changed_files: null, evidence_files: null, ignored: 0, at: null };
+    const ended = { ...SESSION, ended: 'completed', state: 'terminal', files_waiting: [] };
+    assert.equal(stillToComeWords({ ...ended, returned: released }, [], 'build-box'),
+        'Nothing; its list of changed files never came back, and you let its files go');
+    assert.equal(stillToComeWords({ ...ended, returned: { ...released, outcome: 'unavailable' } }, [], 'build-box'),
+        'Nothing; its list of changed files never came back, and build-box no longer held it, so its files could not be fetched');
+    assert.equal(stillToComeWords({ ...ended, returned: { ...released, outcome: 'ended' } }, [], 'build-box'),
+        'Nothing; its run ended without success and made no list of changed files', 'a failed or cancelled run: no wait');
+    const rows = sessionRows({ computer: 'vps', returned: released, deliveryOnly: true }, { computers: computersOf(STATE) });
+    assert.equal(rows[1][0], 'Returned');
+    assert.equal(rows[1][1], 'Its list of changed files never came back, and you let its files go');
+    assert.doesNotMatch(rows[1][1], /came back at|time unknown|0 changed|its changes/, 'no delivery is said');
 });
 
 test('two sessions on one card keep their own facts; each row names the computer its recorded run names; history stays', async (t) => {
@@ -871,6 +886,49 @@ test('a visible run on a computer removed during its stop is still asked by id u
         assert.doesNotMatch(record.root.textContent, /Stop asked, not confirmed/, 'the card no longer says a stop is pending');
         assert.match(record.root.textContent, /cancelled there/);
     } finally { Date.now = now; remote.destroy(); }
+});
+
+test('a copy whose list never came back settles once its files are let go: its last receipt is said and its run no longer asked', async (t) => {
+    const env = setup(t);
+    const ticks = [];
+    const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+    globalThis.setInterval = (fn, ms) => { if (ms === 30_000) ticks.push(fn); return ticks.length; };
+    globalThis.clearInterval = () => {};
+    t.after(() => { globalThis.setInterval = realSet; globalThis.clearInterval = realClear; });
+    const { page } = roomPage(env);
+    const record = cardWithRuns(page, ['run-9']);
+    const asked = [];
+    let letGo = false;
+    const ended = { ...SESSION, state: 'terminal', ended: 'completed',
+        files_waiting: [{ path: './', bytes: null, reason: 'its listing did not come home' }] };
+    const receipt = { state: 'unlisted', outcome: 'released', changed_files: null, evidence_files: null, ignored: 0, at: null };
+    // The host's bulk listing leaves out a terminal run with nothing waiting; only a read by id answers it.
+    const api = { engineConnections: async ({ runs = [] } = {}) => {
+        asked.push([...runs]);
+        const byId = runs.includes('run-9');
+        return { sessions: byId ? [letGo ? { ...ended, files_waiting: [] } : ended] : [],
+            places: byId ? [{ run_id: 'run-9', computer: 'vps', invocation_id: 'inv-1', returned: letGo ? receipt : null }] : [] };
+    } };
+    const remote = createRemoteSessions({ page, records: new Map([['card', record]]), latest: () => STATE, api, win: null });
+    try {
+        remote.update();
+        await settle();
+        const facts = () => record.root.querySelector('.remote-session-facts');
+        assert.match(facts().textContent, /1 folder not listed in full still on build-box/);
+        assert.ok(facts().querySelector('[data-remote-release]'), 'what waits there can be let go');
+        letGo = true;  // the owner let them go; the sweep wrote the copy's last receipt
+        for (const tick of ticks) tick();
+        await settle();
+        assert.ok(asked.at(-1).includes('run-9'), 'asked by id while something of it waited');
+        assert.match(facts().textContent, /Nothing; its list of changed files never came back, and you let its files go/);
+        assert.equal(facts().querySelector('[data-remote-release]'), null, 'nothing is left to let go');
+        const reads = asked.length;
+        for (const tick of ticks) tick();
+        await settle();
+        assert.equal(asked.length, reads + 1, 'the page keeps its one half-minute read');
+        assert.ok(!asked.at(-1).includes('run-9'), 'a run its last receipt settled is no longer asked by id');
+        assert.match(facts().textContent, /you let its files go/, 'and its card keeps that receipt');
+    } finally { remote.destroy(); }
 });
 
 test('a page that has read nothing reads at its first room, with no computer saved and no card waiting', async (t) => {

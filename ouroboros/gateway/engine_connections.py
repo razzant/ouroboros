@@ -199,7 +199,7 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     answer is lost stays pending, watched on its store; one accepted whose end is not read here stays an open run
     there, read, settled and, after Panic, stopped by that sweep; its permission ends only once its end is known. Its
     one-file copy goes, here and, once the session ended there, on the host the way every staged copy is retired
-    (``remote_workspace.retire_staged``); ``host_copy`` says which (``removed``, ``kept`` with where, or ``none``)."""
+    (``remote_retirement.retire_staged``); ``host_copy`` says which (``removed``, ``kept`` with where, or ``none``)."""
     import pathlib
     import shutil
     import subprocess
@@ -329,7 +329,8 @@ def _host_copy(client: Any, invocation: str, handle: Any, *, ended: bool) -> Dic
     run in it then), else kept where it is, named (its deadline still stops the session); ``none`` when no POST left."""
     from ouroboros import remote_deadline
     from ouroboros.remote_engines import remote_ref
-    from ouroboros.remote_workspace import retire_staged, run_folder
+    from ouroboros.remote_retirement import retire_staged
+    from ouroboros.remote_workspace import run_folder
 
     record = remote_deadline.read(invocation) or {}
     ref = remote_ref(client.tunnel)

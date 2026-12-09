@@ -875,7 +875,7 @@ def validate_subagent_snapshot(raw: Any, *, access: Optional[str] = None) -> dic
 def configured_actor_route(snapshot: Mapping[str, Any], cognitive: Mapping[str, Any]) -> tuple[str, bool]:
     """``(model, use_local)`` of the rounds a frozen row's own actor runs: an API row's target (`` (local)``
     names the local lane), a session row's nanny on the parent's cognitive route. Pure (no credential, engine
-    or settings read), so the queue's money gate reads what dispatch will (``needs_paid_admission``)."""
+    or settings read), so the doors' money question reads what dispatch will (``usage_admission.task_route``)."""
     route = snapshot.get("route") if isinstance(snapshot.get("route"), Mapping) else {}
     target = str(route.get("target_id") or "").strip()
     if str(route.get("kind") or "") == "api_model":

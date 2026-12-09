@@ -132,6 +132,7 @@ def test_the_owners_lift_is_once_rolls_back_with_its_grant_and_never_bypasses_mo
     _moved_paused(root, monkeypatch, built, broke)
     with monkeypatch.context() as patched:
         patched.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
+        patched.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
         assert _resume_over_http(broke).json()["error"] == "budget_still_exhausted"
     assert recorded_producer_ceiling(_row(broke)) == CEILING and "_budget_pause" in _row(broke)
     # A grant whose snapshot never landed is rolled back with its lift: the Resume did not happen.

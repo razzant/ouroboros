@@ -303,8 +303,13 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
         assert fresh.patch_disposed == custody.EVIDENCE_RETAINED and not current.collection_pending(fresh)
         assert entry.run_id not in current.runs(drive, "state=?", (current.HELD,))
         assert not engine.posts and not engine.applies and len(closes) == 3
-        assert len(engine.decisions) == 2 and engine.decisions[0] == engine.decisions[1]
-        assert engine.decisions[1][0] == {"action": "discard"}
+        assert len(engine.decisions) == 2 and engine.decisions[0][0] == engine.decisions[1][0] == {"action": "discard"}
+        # The engine answers a key again with its first outcome: the documented unaccepted answer is final for its
+        # key, recorded, so the confirmed discard went under the next attempt's (``delegate_directory._discard``).
+        base = engine.decisions[0][1]
+        assert engine.decisions[1][1] == f"{base}:1"
+        assert [row.get("discard_attempt") for row in custody.custody_rows(drive) if row.get("run_id") == entry.run_id
+                and row.get("type") == custody.PATCH_DISCARD_REFUSED] == [0]
         disposed = [row for row in custody.custody_rows(drive)
                     if row.get("type") == custody.PATCH_DISPOSED and row.get("run_id") == entry.run_id]
         assert len(disposed) == 1 and disposed[0]["engine_receipt"] == {"accepted": True, "status": "discarded"}

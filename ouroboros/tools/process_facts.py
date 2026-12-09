@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import json
 import logging
 import os
 import pathlib
@@ -152,6 +151,15 @@ def receipt_line_safe(text):
     return str(text or "").translate(_RAW_JSON_LINE_BREAKS)
 
 
+def _head_tail_view(text: str, cap: int) -> str:
+    """Keep both head and tail (cap // 2 each) when text exceeds cap so failure summaries stay visible."""
+    if len(text) <= cap:
+        return text
+    head = cap // 2
+    tail = cap - head
+    return f"{text[:head]}\n…[truncated {len(text) - cap} of {len(text)} chars]\n{text[len(text) - tail:]}"
+
+
 def check_output_views(ctx, raw, *, captured=False, view_cap=4000, summary_cap=20000):
     """``(summary, reply_view, disclosure)`` of a check's PROCESS output: its ``(stdout, stderr)`` pair (or one text), each stream
     masked on its own (``masked_process_text``) and shown as stdout, then ``"\\n" + stderr``.
@@ -202,8 +210,7 @@ def check_output_views(ctx, raw, *, captured=False, view_cap=4000, summary_cap=2
         return (none := "No captured output is available."), none, {}
     body = reader_text(masked)  # what read_file pages: the views, the stated size, lines and tail all come from this one text
     text = body.strip() if len(body) <= view_cap else body
-    summary, reply = (text if len(text) <= cap else text[:cap] + f"\n…[truncated {len(text) - cap} of {len(text)} chars]"
-                      for cap in (summary_cap, view_cap))
+    summary, reply = (_head_tail_view(text, cap) for cap in (summary_cap, view_cap))
     label = "Captured" if captured else "Full"
     if captured:
         summary, reply = (f"Captured masked output:\n{part}" for part in (summary, reply))
@@ -500,6 +507,29 @@ def note_settings_file_cleanup(outcome, kept, *, preparation_refused=False):
     return _replace_tool_result(outcome, text=outcome.text + suffix, meta_updates=facts)
 
 
+def _attach_runtime_selection_header(text: str, provenance) -> str:
+    """Place a real selected runtime as a concise plain-text header line before child output; omit empty stubs."""
+    if not isinstance(provenance, dict) or not provenance.get("selected_path"):
+        return text
+    details = ", ".join(p for p in (str(provenance.get("source") or ""), str(provenance.get("version") or "")) if p)
+    header = f"Runtime selection: {provenance['selected_path']}" + (f" ({details})" if details else "")
+    if text.startswith("exit_code="):
+        first, sep, rest = text.partition("\n")
+        return f"{first}\n{header}" + (f"\n{rest}" if sep else "")
+    if text.startswith("verify_and_record "):
+        first, sep, rest = text.partition("\n")
+        if ". Host-attested receipt recorded." in first:
+            first = first.replace(". Host-attested receipt recorded.", f" [{header}]. Host-attested receipt recorded.", 1)
+        elif ". Receipt recorded." in first:
+            first = first.replace(". Receipt recorded.", f" [{header}]. Receipt recorded.", 1)
+        else:
+            first = f"{first}\n{header}"
+        return first + (f"\n{rest}" if sep else "")
+    if "\nSTDOUT:" in text:
+        return text.replace("\nSTDOUT:", f"\n{header}\nSTDOUT:", 1)
+    return f"{text}\n\n{header}"
+
+
 def process_environment_tool(handler):
     """Also support direct helpers; mask before the registry persists results."""
     name = {"_run_shell": "run_command", "_run_script": "run_script", "_verify_and_record": "verify_and_record"}[handler.__name__]
@@ -529,8 +559,8 @@ def process_environment_tool(handler):
             published = _published_tool_result(ctx, None)
             text = redact_process_data(result)
             provenance = getattr(_process_facts_tls, "runtime_provenance", None)
-            if provenance and name != "run_script":
-                text += "\n\nRuntime selection: " + json.dumps(provenance, ensure_ascii=False, sort_keys=True)
+            if provenance:
+                text = _attach_runtime_selection_header(text, provenance)
             if isinstance(published, ToolResult) and published.text == result:
                 text = _publish_tool_result(ctx, _replace_tool_result(published, text=text,
                     meta_updates=redact_process_data(dict(published.meta))))

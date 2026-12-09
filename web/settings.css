@@ -24,6 +24,11 @@ html[data-layout="docked"] .settings-page { overflow-y: scroll; }
 html[data-layout="stack"] .settings-page { padding-inline: 12px; }
 .settings-levels > .settings-page { grid-area: 1 / 1; }
 .settings-page[hidden] { display: none; }
+/* A page both lists show (live_pages.js): the level is only its place. The page's one body stands in it as in its
+   Dashboard panel, the scroller with its own inset (style.css "The Dashboard tab body"). */
+.settings-levels > .settings-live-page { grid-area: 1 / 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.settings-live-page[hidden] { display: none; }
+.settings-live-page:focus, .settings-live-page > .dashboard-body:focus { outline: none; }
 .settings-column {
     display: flex;
     flex-direction: column;
@@ -37,17 +42,21 @@ html[data-layout="stack"] .settings-page { padding-inline: 12px; }
 
 /* The header's lead (settings.js, ui.css .section-lead): never the word `Settings` on a desk. Over the list, and
    over the home alone, stands its search field; over a page, `(‹) <page>` in the header's one title style. The band
-   holds no actions (style.css, a section place's band), so the field ends where the cards end. */
+   holds no actions of Settings' own pages (style.css, a section place's band), so the field ends where the cards end;
+   a page both lists show brings the control its band holds (Costs' Refresh, live_pages.js: `[data-controls]`), and
+   the band then stands in flow over the page, as the Dashboard's does. */
 .settings-lead .settings-search { flex: 1 1 auto; min-width: 0; }
 
 /* Two panes: the home is the rail beside the page, and a page is always open (settings.js: the last one opened, Models
    the first time; the list's Ouroboros row opens Ouroboros's card in the page's pane). */
 @container sectionplace (min-width: 40rem) {
-    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) { position: absolute; inset: 0 0 auto; z-index: 2; }
-    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell > .settings-home { margin-top: var(--page-header-row-h); }
+    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]):not([data-controls]) { position: absolute; inset: 0 0 auto; z-index: 2; }
+    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]):not([data-controls]) + .settings-shell > .settings-home { margin-top: var(--page-header-row-h); }
     /* A page's first card stands on the line of the list's first row (ui.css --section-top), under the band. */
-    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell .settings-page { padding-top: calc(var(--page-header-row-h) + var(--section-top)); }
+    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]):not([data-controls]) + .settings-shell :is(.settings-page, .settings-live-page > .dashboard-body) { padding-top: calc(var(--page-header-row-h) + var(--section-top)); }
     .settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
+    /* A touch window's two panes: a band that holds a page's control is the one row every section's is (ui.css). */
+    html[data-layout="stack"] #page-settings > .app-page-header[data-controls] { grid-template-areas: "leading lead lead"; }
     .settings-shell[data-section-view="page"] > .settings-home .settings-overview { margin-block-end: var(--space-3); }
     .settings-shell[data-section-view="page"] .settings-door-glyph.settings-overview-glyph { width: 20px; height: 20px; margin-inline-end: var(--space-2); }
 }
@@ -91,10 +100,10 @@ html[data-layout="stack"] #page-settings .settings-lead-col { gap: var(--space-2
    state until then); a page that leaves is gone at once. Reduced motion keeps the fade and drops the travel. */
 @keyframes settings-page-in { from { opacity: 0; transform: translateX(8px); } }
 @keyframes settings-page-fade { from { opacity: 0; } }
-.settings-page[data-settings-arrive="wait"] { opacity: 0; }
-.settings-page[data-settings-arrive="in"] { animation: settings-page-in var(--motion-fade) var(--ease-sheet); }
+:is(.settings-page, .settings-live-page)[data-settings-arrive="wait"] { opacity: 0; }
+:is(.settings-page, .settings-live-page)[data-settings-arrive="in"] { animation: settings-page-in var(--motion-fade) var(--ease-sheet); }
 @media (prefers-reduced-motion: reduce) {
-    .settings-page[data-settings-arrive="in"] { animation-name: settings-page-fade; }
+    :is(.settings-page, .settings-live-page)[data-settings-arrive="in"] { animation-name: settings-page-fade; }
 }
 
 /* A page's body: objects of rows, its name the header's. A first-level page starts with its first card; a deeper level

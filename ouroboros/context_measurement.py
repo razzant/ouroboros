@@ -35,7 +35,9 @@ def _compact_json(value: Any) -> str:
 
 def resolved_api_surface(route: Any) -> str:
     """The API of the already resolved dispatch target, not an inference from model or account names."""
-    return str((route.get("_resolved_target") or {}).get("api_surface") or "")
+    target = route.get("_resolved_target") or {}
+    from ouroboros.llm_ollama_policy import saved_native_ollama
+    return str(target.get("api_surface") or "") or ("ollama/chat" if saved_native_ollama(target) else "")
 
 
 def _custom_ladder(provider: str, reasoning_effort: str, api_surface: str = "") -> bool:
@@ -368,19 +370,18 @@ def _prompt_estimator_shapes(messages, tools, *, provider="", reasoning_effort="
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
     from ouroboros.llm_messages import DISPLAY_KEY, HOST_ONLY_MESSAGE_KEYS, STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.reasoning_artifacts import project_wire_reasoning
 
-    # These top-level host receipts remain canonical but are absent from sends (the leading system message's stable
-    # block count included: every send copy pops it, so the density witness never counted it).
-    # Do not strip same-named keys inside native payloads or user/tool arguments.
     hidden = {HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
               TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY}
 
     def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        rows = [{key: value for key, value in message.items() if key not in hidden} for message in rows]
+        cleaned = [project_wire_reasoning({k: v for k, v in m.items() if k not in hidden},
+                                          provider=provider, api_surface=api_surface) for m in rows]
         return [{**message, "content": [
             {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
             if isinstance(block, dict) else block for block in message["content"]]}
-            if isinstance(message.get("content"), list) else message for message in rows]
+            if isinstance(message.get("content"), list) else message for message in cleaned]
 
     canonical = visible(messages)
     shapes = _request_shapes(canonical, tools, provider, reasoning_effort, api_surface=api_surface,
@@ -708,6 +709,7 @@ class MainFitMeasurement:
     no_memory_tokens: Optional[int] = None
     window_boundary_tokens: Optional[int] = None
     requested_load_window: Optional[int] = None
+    target_input_tokens: Optional[int] = None
     window_record: InitVar[Optional[WindowRecord]] = None  # carried only to the actual admission predicate
 
     reprojection_anchor: InitVar[Optional[InputAnchor]] = None  # only if this round used it to price the input
@@ -806,10 +808,11 @@ def measure_main_fit(
     the reclaim goal (deficit + ``reclaim_low_water_margin``) and the reply allowance are facts for
     the round and recovery. A known window with no tool-result room starts the same refusal
     passes before sending (owner revision, 20 October 2026); an unknown window never does.
-    Both deficits count the mode's reply floor or the route's larger working reserve; the reply the
-    candidate will actually get is ``reply_allowance_tokens``. The recorded target facts compare the
-    whole candidate; the reclaim goal, the reply and tool delivery are sized without a directly required
-    handbook (``required_book_addition``), which only the capacity deficit charges, beside that reply.
+    Owner-selected Low's 250K target is input-only (``min(250K, usable)`` when the window is known,
+    else 250K) and purely economic (never sets an automatic reclaim goal). Nano's target and
+    physical capacity count the mode's reply floor or larger working reserve; the reply the
+    candidate actually gets is ``reply_allowance_tokens``. Recorded target facts compare the whole
+    candidate; reclaim goal, reply and tool delivery size without a directly required handbook.
     """
     from ouroboros.capability_evidence import canonical_evidence_root, is_known
     from ouroboros.context_budget import (
@@ -869,15 +872,15 @@ def measure_main_fit(
         nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
         raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current,
         cold_estimate=(basis == "cold_estimate"))
-    target_deficit = max(0, total - target) if target is not None else None
+    target_input = (min(OWNER_LOW_TARGET_TOKENS, current.usable) if current.usable is not None else OWNER_LOW_TARGET_TOKENS
+                    ) if profile == "owner_low" else None
+    target_deficit = (max(0, estimated_input - target_input) if target_input is not None
+                      else max(0, total - target) if target is not None else None)
     physical_input = current.input_room(reply if book else 0, under_way=True)
     capacity_deficit = max(0, estimated_input - physical_input) if physical_input is not None else None
-    economic_deficit = None if target_deficit is None else max(0, target_deficit - book)
+    economic_deficit = None if target_deficit is None or profile == "owner_low" else max(0, target_deficit - book)
     ordinary_capacity_deficit = None if capacity is None else max(0, total - book - capacity)
-    deficit = max(
-        [value for value in (economic_deficit, ordinary_capacity_deficit) if value is not None]
-        or [0]
-    )
+    deficit = max([v for v in (economic_deficit, ordinary_capacity_deficit) if v is not None] or [0])
     margin = reclaim_low_water_margin(target, current.boundary) if deficit > 0 else 0
     goal = deficit + margin
     from ouroboros.context_view_facts import window_projection
@@ -886,6 +889,7 @@ def measure_main_fit(
         window=window_projection(current, under_way=True),
         view_kind=plan.view_kind,
         requested_load_window=getattr(plan, "requested_load_window", None),
+        target_input_tokens=target_input,
         route_fp=str(plan.route_fp or ""),
         round_id=str(round_id or ""),
         profile=profile,
@@ -980,6 +984,7 @@ def _physical_context_for_fit(disposition: MainFitDisposition, plan: Any = None)
         window_witness_bound=getattr(measurement, "window_witness_bound", False),
         window_observation_fp=measurement.window_observation_fp,
         requested_load_window=getattr(measurement, "requested_load_window", None),
+        target_input_tokens=getattr(measurement, "target_input_tokens", None),
         required_book_tokens=measurement.required_book_tokens, preferred_mode=measurement.preferred_mode,
         mode_cause=measurement.mode_cause, no_memory_tokens=measurement.no_memory_tokens,
         window_boundary_tokens=measurement.window_boundary_tokens,
