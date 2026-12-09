@@ -1033,8 +1033,9 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
     """A checkout moved outside the doors to a tree without the bindings reader: this still-running body writes the
     file before the older one starts (unless the restart request's preflight already did, ``restart_preflight``). A
     failure here, the last line of defence, cannot hold that start (the exit is under way): it is recorded loudly,
-    the bindings stay whole in this store, and the next return merges what the older body wrote. The working tree
-    gets the same best-effort export for the body it holds (``export_sources_for_older_body``)."""
+    the bindings stay whole in this store, and the next return merges what the older body wrote. A working tree of an
+    older kind gets the same best-effort export for the body it holds (``export_sources_for_older_body``); a current
+    one gets nothing and waits for nothing."""
     out: Dict[str, Any] = {"status": "no_intent"}
     if head and lacks_bindings_reader(repo_dir, head):
         if done := store_bindings.completed_export(root):
@@ -1047,8 +1048,10 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
                 log.critical("Task bindings not exported for the checked-out older tree %s", head[:12], exc_info=True)
                 supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
                 out["bindings_failed"] = f"{type(exc).__name__}: {exc}"
-    wait_ready(root)
-    out["source_containers"] = export_sources_for_older_body(root, None, repo_dir, head=head, blockers=blockers)
+    kind = _working_tree_kind(repo_dir)
+    if kind != task_source_export.CURRENT:
+        wait_ready(root)
+        out["source_containers"] = export_sources_for_older_body(root, kind, repo_dir, head=head, blockers=blockers)
     return out
 
 
