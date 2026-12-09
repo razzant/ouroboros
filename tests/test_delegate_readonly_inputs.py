@@ -109,7 +109,9 @@ def test_input_copy_failure_is_typed_unrun_without_pending_engine_custody(tmp_pa
     its trace and its card name that one cause."""
     from types import SimpleNamespace
 
-    from ouroboros import artifacts, claudexor_daemon, delegate_custody, safety, subagent_bootstrap, subagent_runtime
+    from ouroboros import (
+        artifact_storage, artifacts, claudexor_daemon, delegate_custody, safety, subagent_bootstrap, subagent_runtime,
+    )
     from ouroboros.agent_dispatch import _blocked_executor_terminal
     from ouroboros.project_dialogue import _completion_verdict
     from ouroboros.subagent_dispatch_notes import _fill_executor_blocked_caps
@@ -126,6 +128,7 @@ def test_input_copy_failure_is_typed_unrun_without_pending_engine_custody(tmp_pa
         raise OSError("input verification failed")
 
     monkeypatch.setattr(artifacts, "stream_artifact_file", unavailable)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", unavailable)  # the copier reads through its own
     registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
     registry.set_context(ctx)
     refused = registry.execute_result("delegate_start", {
@@ -361,10 +364,10 @@ class _Meter:
     """What the copier physically did: each clone attempt's answer, and the bytes each stream wrote into a sink."""
 
     def __init__(self, monkeypatch):
-        from ouroboros import artifacts
+        from ouroboros import artifact_storage, artifacts
 
         self.clones, self.streamed = [], []
-        clone, stream = artifacts.clone_file, artifacts.stream_artifact_file
+        clone, stream = artifact_storage.clone_file, artifact_storage.stream_artifact_file
 
         def counted_clone(source, destination):
             done = clone(source, destination)
@@ -377,7 +380,8 @@ class _Meter:
                 self.streamed.append((str(path), measured["size"]))
             return measured
 
-        monkeypatch.setattr(artifacts, "clone_file", counted_clone)
+        monkeypatch.setattr(artifact_storage, "clone_file", counted_clone)
+        monkeypatch.setattr(artifact_storage, "stream_artifact_file", counted_stream)
         monkeypatch.setattr(artifacts, "stream_artifact_file", counted_stream)
 
 

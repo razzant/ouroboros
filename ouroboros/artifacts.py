@@ -6,20 +6,19 @@ import errno
 import json
 import logging
 import os
-import stat
 import pathlib
 import re
-import shutil
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
-from ouroboros.artifact_storage import clone_file, is_atomic_temp, temporary_sibling
-from ouroboros.utils import atomic_write_json, file_identity, read_json_dict, update_json_locked, write_bytes_atomic
+from ouroboros.artifact_storage import (
+    ArtifactIdentityError, copy_artifact_file, is_atomic_temp, stream_artifact_file, temporary_sibling,
+)
+from ouroboros.utils import atomic_write_json, read_json_dict, update_json_locked, write_bytes_atomic
 from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SCRATCH_MANIFEST_NAME, task_artifacts_dir
 from ouroboros.outcome_receipt_store import is_verification_receipts_path
-from ouroboros.platform_file_rename import publish_exclusive
 from ouroboros.task_custody import PublicationClosed, fence_publication
 from ouroboros.task_results import validate_task_id
 from ouroboros.task_source_store import is_reserved_container_rel_path
@@ -75,11 +74,22 @@ _SOURCE_HANDLES_SUBDIR = "source_handles"
 _SOURCE_HANDLE_CATEGORIES = frozenset({"tool_results", "context_checkpoints", "delegated_activity", "native_visible_results",
                                        "review_frames"})
 _LEGACY_TOOL_RESULT_TRUNCATION_RE = re.compile(
-    r"\n\.\.\. \(truncated from (?P<original>[1-9][0-9]*) chars, limit=(?P<limit>[1-9][0-9]*)\)"
-    r"(?:\nFULL_RESULT_SOURCE_UNAVAILABLE=true\nDo not treat this partial result as complete; exact source persistence failed\.)?\Z"
+    r"\n\.\.\. \(truncated from (?P<original>[1-9][0-9]*) chars, "
+    r"limit=(?P<limit>[1-9][0-9]*)\)"
+    r"(?:\nFULL_RESULT_SOURCE_UNAVAILABLE=true"
+    r"\nDo not treat this partial result as complete; exact source persistence failed\.)?\Z"
 )
-_CHAT_MEDIA_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "video/mp4": "mp4", "video/webm": "webm"}
-_CHAT_MEDIA_NAME_RE = re.compile(r"^chat-media-[0-9a-f]{64}\.(png|jpg|gif|webp|mp4|webm)$")
+_CHAT_MEDIA_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+}
+_CHAT_MEDIA_NAME_RE = re.compile(
+    r"^chat-media-[0-9a-f]{64}\.(png|jpg|gif|webp|mp4|webm)$"
+)
 _MAX_STAGED_ATTACHMENTS = 25
 
 
@@ -776,7 +786,8 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
             if (expected or {}).get(key) not in (None, "") and (expected or {})[key] != measured[key]:
                 raise ArtifactIdentityError(f"streamed source failed {key} verification: {source_id}",
                                             source_path=None, source_stamp=())
-        ref = actor_source_reference(category=category, source_id=source_id, data=b"", extension=extension, measured=measured)
+        ref = actor_source_reference(category=category, source_id=source_id, data=b"", extension=extension,
+                                     measured=measured)
         from ouroboros.payload_release_state import check_source_release
         parts = pathlib.PurePosixPath(ref["path"]).parts
         check_source_release(drive_root, task_id, parts)
@@ -814,9 +825,11 @@ def store_actor_source_bytes(
     from ouroboros.payload_release_state import check_source_release
     check_source_release(drive_root, task_id, relative.parts)
     if category == "context_checkpoints" and not loose:
-        store_checkpoint_if_absent(drive_root, task_id, relative.as_posix(), bytes(data), source_id=source_id, fence=fence_publication)
+        store_checkpoint_if_absent(drive_root, task_id, relative.as_posix(), bytes(data), source_id=source_id,
+                                   fence=fence_publication)
         return ref
-    target = task_artifact_dir_path(drive_root, task_id, create=True).joinpath(*relative.parts)
+    artifact_dir = task_artifact_dir_path(drive_root, task_id, create=True)
+    target = artifact_dir.joinpath(*relative.parts)
     # WRITE-ONCE. The name carries the digest, so an existing file (loose or a pack member) with
     # these bytes IS this handle: rewriting would republish identical content while racing another
     # writer for the path (a Windows os.replace over a file a reader holds open is a sharing violation).
@@ -1165,100 +1178,6 @@ def record_task_scratch(ctx: Any, fingerprints: Dict[str, str]) -> None:
             log.debug("record_task_scratch failed for root=%s", root, exc_info=True)
 
 
-class ArtifactIdentityError(OSError):
-    """Stable captured identity mismatch after a complete, unchanged file read."""
-    def __init__(self, message: str, *, source_path: Any, source_stamp: tuple):
-        super().__init__(message)
-        self.source_path, self.source_stamp = source_path, source_stamp
-
-
-def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -> Dict[str, Any]:
-    """Hash/copy regular bytes in bounded chunks; prove descriptor/path stability
-    through EOF and ``expected`` identity before publication. Missing/changing bytes
-    fail. Borrowed binary regular handles (completed spools included) read from zero,
-    stay open and prove only their descriptor; network/pipe streams are not inputs.
-    """
-    source_path = pathlib.Path(path) if isinstance(path, (str, os.PathLike)) else None
-    digest, size = sha256(), 0
-    from ouroboros.store import open_for_read  # a held store file keeps its locks (no new descriptor to close)
-
-    # Reject pipes/devices before opening: the descriptor check alone comes too
-    # late for a FIFO with no writer. Keep the post-open checks for path changes.
-    if source_path is not None and not stat.S_ISREG(source_path.stat().st_mode):
-        raise OSError(f"artifact source is not a regular file: {path}")
-    with open_for_read(source_path) if source_path is not None else nullcontext(path) as handle:
-        before = os.fstat(handle.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise OSError(f"artifact source is not a regular file: {path}")
-        if not isinstance(handle.read(0), bytes):
-            raise OSError("artifact source must be a binary file")
-        handle.seek(0)
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            if sink is not None:
-                sink.write(chunk)
-            digest.update(chunk)
-            size += len(chunk)
-            if size > before.st_size:
-                raise OSError(f"artifact source size changed during read: {path}")
-        if (file_identity(before) != file_identity(os.fstat(handle.fileno()))
-                or (source_path is not None and file_identity(before) != file_identity(source_path.stat()))):
-            raise OSError(f"artifact source changed during read: {path}")
-    result = {"size": size, "sha256": digest.hexdigest()}
-    if size != before.st_size:
-        raise OSError(f"artifact source size changed during read: {path}")
-    expected = expected if isinstance(expected, dict) else {}
-    if expected.get("immutable") and (not isinstance(expected.get("size"), int) or not expected.get("sha256")):
-        raise ArtifactIdentityError(f"immutable artifact is missing its capture identity: {path}",
-                                    source_path=source_path, source_stamp=file_identity(before))
-    for key in ("size", "sha256"):
-        if expected.get(key) not in (None, "") and expected[key] != result[key]:
-            raise ArtifactIdentityError(f"artifact source failed {key} verification: {path}",
-                                        source_path=source_path, source_stamp=file_identity(before))
-    return result
-
-
-def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any = None, clone: bool = True,
-                       mode: Optional[int] = None, exclusive: bool = False) -> Dict[str, Any]:
-    """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
-    ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
-    (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
-    in bounded chunks. ``clone=False`` always streams (a file a later compression must find unshared). An
-    int ``mode`` stands in for ``shutil.copystat``: these permission bits and the copy's own times, never the
-    source's; a clone keeps only harmless flags and extended attributes (compression included), as
-    ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
-    ``destination`` only while no entry has it (``FileExistsError`` otherwise: ``publish_exclusive``). A volume with
-    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one."""
-    source_path, destination = (pathlib.Path(source) if isinstance(source, (str, os.PathLike)) else None), pathlib.Path(destination)
-    if source_path is not None and not destination.is_symlink() and source_path.resolve(strict=False) == destination.resolve(strict=False):
-        return stream_artifact_file(source, expected=expected)
-    fence_publication()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
-    from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
-
-    try:
-        if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
-                and clone_file(source_path, temporary)):
-            try:
-                measured = stream_artifact_file(temporary, expected=expected)
-            except ArtifactIdentityError:
-                # Retention watches the source's stable failure, never a disposable clone's inode.
-                stream_artifact_file(source_path, expected=expected)
-                raise
-        else:
-            with temporary.open("xb") as sink:
-                measured = stream_artifact_file(source, sink, expected=expected)
-        if mode is not None:
-            os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
-        elif source_path is not None:
-            shutil.copystat(source_path, temporary)
-        if not exclusive or publish_exclusive(temporary, destination):
-            temporary.replace(destination)
-        return measured
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def artifact_record(path: pathlib.Path, *, kind: str = "task_artifact", source_path: str = "") -> Dict[str, Any]:
     return {"kind": kind, "name": pathlib.Path(path).name, "path": str(path),
             **stream_artifact_file(path), "status": ARTIFACT_STATUS_READY, "errors": [],
@@ -1454,8 +1373,11 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
         dest, reused_existing_source = pathlib.Path(captured["path"]), True
     if (
         is_verification_receipts_path(drive_root, task_id, dest)
-        or (dest.exists() and dest.resolve(strict=False) != source.resolve(strict=False)
-            and not reused_existing_source and not immutable)
+        or (
+            dest.exists()
+            and dest.resolve(strict=False) != source.resolve(strict=False)
+            and not reused_existing_source and not immutable
+        )
     ):
         digest = sha256(str(logical or source.resolve(strict=False)).encode("utf-8", errors="replace")).hexdigest()[:8]
         dest = artifact_dir / f"{source.stem}.{digest}{source.suffix}"
