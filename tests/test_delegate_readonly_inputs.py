@@ -528,6 +528,38 @@ def test_store_files_and_flagged_sources_stream_exactly_into_removable_copies(tm
             os.chflags(locked, 0)
 
 
+@pytest.mark.parametrize("mode", ["default", "cyber_pro"])
+def test_a_folderless_start_never_copies_the_tasks_source_container_in_any_mode(tmp_path, monkeypatch, mode):
+    """The lineage copy skips the task container's family (``sources.sqlite`` and its siblings under
+    ``source_handles/``) whatever the runtime mode, and never materialises a capture only that container holds
+    (it stays readable through ``read_file`` and an explicit selection). Run evidence, test evidence, a capture's
+    loose manifests, a user's SQLite file and an ordinary file named ``sources.sqlite`` elsewhere are copied."""
+    from ouroboros import config, task_source_store as tss
+
+    if mode == "cyber_pro":
+        monkeypatch.setattr(config, "get_runtime_mode", lambda: "cyber_pro")
+    data = tmp_path / "data"
+    materials = _root_materials(data)
+    store, drive = materials["report"].parent, materials["binary"].parent
+    tss.put_source(data, ROOT, "delegated_runs/run-0/after-0", b"a capture only the container holds\n",
+                   category="delegated_capture", source_id="run-0")
+    (store / "source_handles" / "sources.sqlite-journal").write_bytes(b"a container's journal")
+    copied = {"evidence": materials["evidence"], "test": materials["test"]}
+    for path in (store / "delegated_runs" / "run-0" / "engine-files-manifest.json",
+                 store / "delegated_runs" / "run-0" / "workspace_patch.json",
+                 drive / "state.sqlite", drive / "notes" / "sources.sqlite", store / "exports" / "sources.sqlite"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"SQLite format 3\x00 a user's own" if path.suffix == ".sqlite" else b"{}\n")
+        copied[path.name + str(len(copied))] = path
+    engine = _Reader()
+    assert _start_as(tmp_path, monkeypatch, engine, "c-one", ROOT)["status"] == "started"
+    [view] = engine.views
+    sources = {pathlib.Path(source) for source in view["bytes"]}
+    assert set(copied.values()) <= sources, set(copied.values()) - sources
+    assert not [path for path in sources if tss.is_reserved_container_rel_path(path.as_posix())], sources
+    assert not [path for path in sources if path.name == "after-0"], "a container-only capture is not materialised"
+
+
 @pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
                     reason="a POSIX mode a non-root reader cannot pass")
 def test_an_unreadable_lineage_file_refuses_the_start_unrun_with_nothing_sent(tmp_path, monkeypatch):
@@ -618,3 +650,37 @@ def test_a_selected_exported_file_reaches_the_helper_as_its_own_copy_and_delegat
     assert "## Project journal (mine)" in page and "synthetic helper row" in page, page
     pid, refusal, code = _project_scope(helper, "alpha", write=False)
     assert pid == "" and code == "ACCESS_BLOCKED" and "only its current project" in refusal
+
+
+def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivered_without_a_loose_copy(
+    tmp_path, monkeypatch,
+):
+    """A delegated run's captured file lives only in its task's container: an explicit ``input_files`` selection of
+    it is admitted as ``read_file`` reads it, and its verified bytes stream into the selection's own retained copy,
+    which the helper reads. No loose file appears under ``delegated_runs/``."""
+    from ouroboros import claudexor_daemon, safety, task_source_store as tss
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.tools.registry import ToolRegistry
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata = {"root_task_id": ctx.task_id, "resource_intent": {"kind": "explicit_none"}}
+    body = b"the prior run's result, kept once in the task's container\n" * 64
+    tss.put_source(ctx.drive_root, ctx.task_id, "delegated_runs/prior/after-0", body, category="delegated_capture",
+                   source_id="prior")
+    runs = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / "delegated_runs"
+    engine = _Reader()
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: engine)
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    result = json.loads(registry.execute("delegate_start", {
+        "subagent_id": "payload-session", "access": "readonly", "prompt": "Compare with the prior result.",
+        "input_files": [{"root": "artifact_store", "path": "delegated_runs/prior/after-0"}],
+    }))
+    assert result["status"] == "started", result
+    [receipt] = result["input_files"]
+    assert receipt["status"] == "prepared" and receipt["sha256"] == hashlib.sha256(body).hexdigest()
+    assert receipt["size"] == len(body) and pathlib.Path(receipt["retained"]).read_bytes() == body
+    [view] = engine.views
+    assert list(view["bytes"].values()) == [body]
+    assert [path.name for path in runs.rglob("*")] == [], "no loose copy of the capture"

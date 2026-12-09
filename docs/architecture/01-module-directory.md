@@ -288,7 +288,7 @@ ouroboros/ — agent core and shared runtime (§6)
   delegate_source_coverage.py — oversized work-order custody; incomplete source blocks PASS/apply
   delegate_evidence.py — read-side execution evidence (§11.1)
   delegate_output.py — retained terminal JSON with physical-task reads (§6 Terminal products)
-  delegate_directory.py, workspace_file_outputs.py, delegate_folder_results.py — directory apply/discard, folder results with before/after identities, an investigation's results as task files (§6 Terminal products)
+  delegate_directory.py, delegate_folder_delivery.py, workspace_file_outputs.py, delegate_folder_results.py — directory capture, apply/discard, folder results with before/after identities, an investigation's results as task files (§6 Terminal products)
   delegate_activity.py, delegate_feed.py — typed activity/cursor; body feed (§6 Delegated activity)
   delegate_containment.py — engine-derived isolation facts (§6 Access disclosure)
   delegate_progress.py — current run views, streamed activity (§6 Delegated subagents)
