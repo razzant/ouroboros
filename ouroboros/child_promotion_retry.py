@@ -141,7 +141,9 @@ def _unavailable_basis(parent, child, task_id, result):
                 watched.update((task_dir / str(locator), task_dir / "source_handles" / "sources.sqlite",
                                 task_dir / "source_handles" / "sources.sqlite-wal"))
         elif re.fullmatch(r"[0-9a-f]{64}", digest) and kind in {"json", "txt", "bin"}:
-            watched.update(root / "observability" / "blobs" / f"{digest}.{kind}.gz" for root in (parent, child))
+            for root in (parent, child):  # the loose file, else the owner's private call container
+                watched.update((root / "observability" / "blobs" / f"{digest}.{kind}.gz",
+                                root / "observability" / "call_containers" / f"{owner}.sqlite"))
         elif ref.get("call_id") and re.fullmatch(r"[A-Za-z0-9_.-]+", str(ref["call_id"])):
             watched.update(root / "observability" / "calls" / owner / f"{ref['call_id']}.json" for root in (parent, child))
             if re.fullmatch(r"[0-9a-f]{64}", digest):

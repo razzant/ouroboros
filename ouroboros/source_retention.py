@@ -335,17 +335,27 @@ class RetentionWalk:
         return ()
 
     @staticmethod
-    def _blob_place(root, ref):
+    def _blob_place(root, ref, task=""):
         """Where ``root`` answers for a blob: ``(path, True)`` for its loose copy (else the exact locator inside a
-        retained root) or a view's skeleton placement, ``(path, False)`` for the address only its packs can answer."""
-        from ouroboros import observability as obs
+        retained root), a view's skeleton placement or the private call container of ``task`` that holds it (whole
+        or as a skeleton), ``(path, False)`` for the address only its packs can answer."""
+        from ouroboros import observability as obs, task_source_store as tss
 
         try:  # this root's loose copy, else the exact locator inside a retained root
             return obs._blob_ref_path(root, ref), True
-        except FileNotFoundError:  # nothing loose: a view's skeleton placement, else a pack member
+        except FileNotFoundError:  # nothing loose: a view's skeleton placement, a call container, else a pack member
             placement = packs.shared_placement_path(root, ref["sha256"])
             if ref["kind"] == "json" and placement.is_file():
                 return placement, True  # promoted as the placement; its parts travel through the manifest
+            if obs._call_task(task):
+                container = tss.call_container_path(root, task)
+                names = [obs.call_body_name(ref["sha256"], ref["kind"], shared=shared)
+                         for shared in dict.fromkeys((False, ref["kind"] == "json"))]
+                try:
+                    if any(tss.get_source_info(root, task, name, container_path=container) for name in names):
+                        return container, True  # promoted as rows of the parent's call container (``_blob``)
+                except (OSError, sqlite3.Error, ValueError):
+                    pass  # the read below names what this container cannot answer
             return root / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz", False
 
     def _next_node(self):
@@ -415,7 +425,7 @@ class RetentionWalk:
                     return artifacts.read_actor_source_bytes(root, task, ref), root
                 if kind == "manifest":
                     return obs.read_call_manifest_ref(root, ref, task_id=task, with_raw=True), root
-                places.append((root, *self._blob_place(root, ref)))
+                places.append((root, *self._blob_place(root, ref, task)))
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
         for root, path, _loose in sorted(places, key=lambda place: not place[2]):
@@ -511,7 +521,9 @@ class RetentionWalk:
         ref, task, carrier = node["ref"], node["task_id"], node["carrier"]
         if ref["kind"] == "json" and carrier != "response_ref":
             self._discover(json.loads(raw.decode("utf-8")), task, carrier)
-        target = self.parent / "observability" / "blobs" / source_path.name
+        from_container = source_path.suffix == ".sqlite"  # a private call container held it (``_blob_place``)
+        target = self.parent / "observability" / "blobs" / (
+            f"{ref['sha256']}.{ref['kind']}.gz" if from_container else source_path.name)
         placement = target.name.endswith(packs.SHARED_PLACEMENT_SUFFIX)
         _check_open()
         def parent_whole():  # one reconstruction reads a part its skeleton names twice once
@@ -557,10 +569,20 @@ class RetentionWalk:
                 self.parent_proven.add((ref["sha256"], ref["kind"]))
             return verified
 
+        if from_container:  # rows of the parent's call container, never a loose copy unless that container refuses
+            from ouroboros import task_source_store as tss
+
+            if source_path.resolve() != tss.call_container_path(self.parent, task).resolve() and not held():
+                self._carry_rows(source_path, ref, raw, task)
+                if not held(fresh=True):
+                    raise OSError("retained blob destination failed verification")
+            self.state["promoted_ref_count"] += 1
+            return {**ref, "path": str(target), "task_id": task,
+                    "compressed_size": target.stat().st_size if target.is_file() else 0}
         if source_path.resolve() != target.resolve():
             target.parent.mkdir(parents=True, exist_ok=True)
             verified = held()
-            if placement and not verified and self._carry_parts(source_path, task):
+            if placement and not verified and self._carry_parts(packs.read_loose_gzip(source_path), task):
                 verified = held(fresh=True)
             if not verified:
                 temporary = target.with_name(f".{target.name}.tmp.{uuid.uuid4().hex}")
@@ -585,14 +607,16 @@ class RetentionWalk:
         canonical = target.with_name(f"{ref['sha256']}.{ref['kind']}.gz") if placement else target
         return {**ref, "path": str(canonical), "compressed_size": target.stat().st_size if target.is_file() else 0}
 
-    def _carry_parts(self, placement_path, task) -> int:
-        """A view's parts into the parent before its skeleton placement, counting the parts written. A call
-        manifest queues them first; a view referenced from anywhere else (a trace, a usage fact) brings them here."""
+    def _carry_parts(self, skeleton, task, *, rows=False) -> int:
+        """A view's parts into the parent before its skeleton, counting the parts written: loose files, or with
+        ``rows`` (a view promoted from a call container, whose refs name the task) rows of the task's call container.
+        A call manifest queues them first; a view referenced from anywhere else (a trace, a usage fact) brings them
+        here."""
         from ouroboros import observability as obs
         from ouroboros.shared_values import token_digests
 
         carried = 0
-        for digest in token_digests(packs.read_loose_gzip(placement_path)):
+        for digest in token_digests(skeleton):
             if (digest, "json") in self.parent_proven:
                 continue
             part = {"sha256": digest, "kind": "json", "encoding": "gzip"}
@@ -604,10 +628,28 @@ class RetentionWalk:
             except (OSError, ValueError, EOFError, zlib.error):
                 pass
             _check_open()
-            obs.write_blob_bytes(self.parent, packs.blob_bytes(self.child, part, expected_kind="json", task_id=task))
+            obs.write_blob_bytes(self.parent, packs.blob_bytes(self.child, part, expected_kind="json", task_id=task),
+                                 task_id=task if rows else "")
             self.state["promoted_ref_count"] += 1
             carried += 1  # written, not proven: the skeleton's check reads it back
         return carried
+
+    def _carry_rows(self, container, ref, raw, task):
+        """A body the child holds in its private call container into the parent's (``observability._store_bodies``:
+        loose files when that container refuses the write); a view held there as a skeleton stays one, after its
+        parts."""
+        from ouroboros import observability as obs, task_source_store as tss
+
+        name = obs.call_body_name(ref["sha256"], ref["kind"])
+        bodies = {name: raw}
+        if ref["kind"] == "json" and tss.get_source_info(self.child, task, name, container_path=container) is None:
+            shared = obs.call_body_name(ref["sha256"], "json", shared=True)
+            skeleton = tss.get_source_bytes(self.child, task, shared, container_path=container)
+            if skeleton is not None:
+                self._carry_parts(skeleton, task, rows=True)
+                bodies = {shared: skeleton}
+        _check_open()
+        obs._store_bodies(self.parent, task, bodies)
 
     def _manifest(self, node, data):
         from ouroboros import observability as obs

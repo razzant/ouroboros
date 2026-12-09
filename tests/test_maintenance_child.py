@@ -132,11 +132,13 @@ def test_reconcile_and_room_reads_open_no_archive_after_dialogue_import(data, op
 def _promotion_member(parent, task):
     """A settled child whose call inventory misses one blob: a deterministic refusal to remember."""
     from ouroboros import headless, observability
+    from tests.test_retention_repair_triggers import as_an_earlier_body_wrote_it
     from ouroboros.task_results import write_task_result
 
     child = headless.prepare_task_drive(parent, task, "empty")
     call = observability.persist_call(child, task_id=task, call_id="broken", call_type="tool_call",
                                       payload={"tool": "read_file", "result": f"original of {task}"})
+    as_an_earlier_body_wrote_it(child)
     manifest = json.loads(pathlib.Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))
     pathlib.Path(manifest["full_payload_ref"]["path"]).unlink()
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")

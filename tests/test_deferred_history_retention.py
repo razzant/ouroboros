@@ -220,6 +220,7 @@ def _shared_drive(parent, layout):
     drive) and wrote its own result, mailbox and one call whose blob is missing, so the
     successor's canonical row carries real pending refs inside the owner's drive."""
     from ouroboros import owner_mailbox
+    from tests.test_retention_repair_triggers import as_an_earlier_body_wrote_it
 
     owner, successor = "shared-owner", "shared-successor"
     if layout == "headless":
@@ -229,6 +230,7 @@ def _shared_drive(parent, layout):
         (child / "task_results").mkdir(parents=True)
     call = observability.persist_call(child, task_id=successor, call_id="response",
                                       call_type="llm_response", payload={"answer": "exact successor"})
+    as_an_earlier_body_wrote_it(child)  # its loose blob is the one an earlier body lost
     manifest = json.loads((child / "observability" / "calls" / successor / "response.json").read_text(encoding="utf-8"))
     blob = child / manifest["full_payload_ref"]["path"]
     exact = blob.read_bytes()

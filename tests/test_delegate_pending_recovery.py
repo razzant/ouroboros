@@ -270,6 +270,9 @@ def test_a_pending_body_that_cannot_be_located_now_defers_the_holder(monkeypatch
     )
     [ref] = [row["request_ref"] for row in custody._iter_rows(custody.event_log_path(tmp_path))
              if row["type"] == custody.START_REQUESTED]
+    from tests.test_retention_repair_triggers import as_an_earlier_body_wrote_it
+
+    as_an_earlier_body_wrote_it(tmp_path)  # only a pack can then hold the body
     evidence_packs.write_pack(tmp_path, "other", 1, [ref])
     evidence_packs.ensure_index(tmp_path)
     (tmp_path / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz").unlink()
