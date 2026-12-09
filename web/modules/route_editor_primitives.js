@@ -218,6 +218,7 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
             return { id, kind: String(entry.kind || connectionParts(id).kind), name,
                 builtin: entry.builtin === true || !name, enabled: entry.enabled !== false,
                 configured: entry.configured === true, source: String(entry.source || ''),
+                ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
                 label: String(entry.display || '') || apiProviderLabel(id, providerProfiles) };
         });
     }
