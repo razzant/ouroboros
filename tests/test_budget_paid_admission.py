@@ -11,6 +11,7 @@ with nothing saved keeps the honest terminal (holding is no permission to replay
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -521,6 +522,57 @@ def test_a_quick_read_that_cannot_answer_decides_the_money_before_any_tariff(dat
     assert answer == [refused] and len(tariffs.reads) == reads
 
 
+@contextlib.contextmanager
+def _inaccessible_ledger(data_root):
+    """While held, this process cannot enter the ledger's directory (no chmod): the store's file identity
+    (``store.file_identity``, an ``os.stat`` of ``state/usage.sqlite``) meets the native ``PermissionError``."""
+    import errno
+    import os
+
+    ledger, stat = os.fspath(data_root / "state" / "usage.sqlite"), os.stat
+
+    def refused(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == ledger:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), ledger)
+        return stat(path, *args, **kwargs)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "stat", refused)
+        yield
+
+
+@pytest.mark.parametrize("read, late", [("fetch", False), ("fetch", True), ("cache", False)],
+                         ids=["quick-read", "deciding-read", "display-read"])
+def test_a_ledger_this_process_cannot_enter_is_unreadable_typed_at_each_money_read(data_root, monkeypatch, tariffs,
+                                                                                   read, late):
+    """B (#5062, third review): the store's file identity raises a native ``OSError`` for anything but a missing file.
+    Met by any of the one question's money reads (the quick read; the deciding read, the directory turning
+    inaccessible once the quick read answered; a display's read), it is the typed unreadable ledger each door answers
+    as unavailable money authority: an ``UsageAccountingError`` that is neither lock contention to wait out nor a
+    spent budget. The same read on the readable store answers."""
+    from ouroboros import usage_admission
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", PAID_API)  # no catalog prices it: unknown, so it pays, and nothing is read
+    _reach_global_limit(data_root)
+    works = {"main": {"metadata": {}}}
+    assert usage_admission.global_limit_refusals(works, root=data_root, read=read) == {"main": True}
+    shut = contextlib.ExitStack()  # the directory turns inaccessible at once, or once the quick read has answered
+    if late:
+        deciding = usage_admission._deciding_read
+
+        def inaccessible_then_decide(root, decide):
+            shut.enter_context(_inaccessible_ledger(data_root))
+            return deciding(root, decide)
+        monkeypatch.setattr(usage_admission, "_deciding_read", inaccessible_then_decide)
+    else:
+        shut.enter_context(_inaccessible_ledger(data_root))
+    with shut, pytest.raises(ua.UsageAccountingError) as unreadable:
+        usage_admission.global_limit_refusals(works, root=data_root, read=read)
+    assert isinstance(unreadable.value.__cause__, PermissionError)
+    assert not isinstance(unreadable.value, (ua.UsageLockUnavailable, ua.BudgetExceeded))
+    assert tariffs.reads == []
+
+
 def test_a_door_that_may_read_joins_a_read_in_flight_and_a_loop_door_skips_it(data_root, monkeypatch, tariffs):
     """While a background read of a cold tariff is in flight, a loop door answers None (skip this tick, never a
     refusal) and a door that may read waits for that read and decides on its rows: no ``{}`` verdict, one read."""
@@ -975,11 +1027,12 @@ def test_the_update_door_refuses_a_seat_free_only_below_a_band_its_packet_may_re
 
 
 @pytest.mark.parametrize("case", ["free", "paid", "unreadable-before-a-tariff", "unreadable-after-a-fetched-zero",
-                                  "roster"])
+                                  "inaccessible-before-a-tariff", "inaccessible-after-a-fetched-zero", "roster"])
 def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_apart(data_root, monkeypatch,
                                                                                       tariffs, case):
     """B (#5062): at the reached limit the update door keeps three outcomes apart. A seat's ledger read that fails (a
-    real SQLite hold, before any tariff or after a fetched zero) is the existing 'budget authority is unavailable'
+    real SQLite hold, or a ledger directory this process can no longer enter, whose file identity raises a native
+    PermissionError; before any tariff or after a fetched zero) is the existing 'budget authority is unavailable'
     409; a paid seat is 'needs model budget'; both unwind the stash. A roster the review pool rejects is no money
     answer: it leaves the door as its own error, for the update's error path. A free seat goes on."""
     import contextlib
@@ -1009,14 +1062,15 @@ def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_
     with contextlib.ExitStack() as held:
         holding, decide, fetch = [], usage_admission._deciding_read, pricing._fetch_live_rows
 
-        def hold_once():
+        def hold_once():  # from here on the ledger cannot be read: a real SQLite hold, or its directory shut
             if not holding:
-                holding.append(held.enter_context(_held_exclusive(data_root)))
+                holding.append(held.enter_context(_held_exclusive(data_root) if case.startswith("unreadable")
+                                                  else _inaccessible_ledger(data_root)))
 
-        if case == "unreadable-before-a-tariff":  # held from just after Main's deciding read
+        if case.endswith("-before-a-tariff"):  # from just after Main's deciding read
             monkeypatch.setattr(usage_admission, "_deciding_read",
                                 lambda root, decision: (decide(root, decision), hold_once())[0])
-        elif case == "unreadable-after-a-fetched-zero":  # held from just after the seat's catalog read
+        elif case.endswith("-after-a-fetched-zero"):  # from just after the seat's catalog read
             monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: (fetch(*args), hold_once())[0])
         if case == "free":
             with pytest.raises(Admitted):  # past the money door: on to the rescue snapshot
@@ -1029,7 +1083,7 @@ def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_
             said = "needs model budget" if case == "paid" else "budget authority is unavailable"
             assert response.status_code == 409 and said in json.loads(response.body)["error"]
     assert unwound == ([] if case in ("free", "roster") else ["assisted_admission_failed"])
-    assert len(tariffs.reads) == (0 if case in ("roster", "unreadable-before-a-tariff") else 1)
+    assert len(tariffs.reads) == (0 if case == "roster" or case.endswith("-before-a-tariff") else 1)
 
 
 @pytest.mark.parametrize("budget, model, admitted, reads", [
