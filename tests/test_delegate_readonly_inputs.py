@@ -534,10 +534,12 @@ def test_store_files_and_flagged_sources_stream_exactly_into_removable_copies(tm
 
 @pytest.mark.parametrize("mode", ["default", "cyber_pro"])
 def test_a_folderless_start_never_copies_the_tasks_source_container_in_any_mode(tmp_path, monkeypatch, mode):
-    """The lineage copy skips the task container's family (``sources.sqlite`` and its siblings under
-    ``source_handles/``) whatever the runtime mode, and never materialises a capture only that container holds
-    (it stays readable through ``read_file`` and an explicit selection). Run evidence, test evidence, a capture's
-    loose manifests, a user's SQLite file and an ordinary file named ``sources.sqlite`` elsewhere are copied."""
+    """The lineage copy skips a task container's own files (``sources.sqlite``, its journal and lock directly under
+    the task's ``source_handles/``, in the task's artifact folder or in a task folder on a child's drive) whatever
+    the runtime mode, and never materialises a capture only that container holds (it stays readable through
+    ``read_file`` and an explicit selection). Run evidence, test evidence, a capture's loose manifests, a user's
+    SQLite file, a note named after the container, and an ordinary ``source_handles/sources.sqlite`` of a project
+    anywhere else are copied."""
     from ouroboros import config, task_source_store as tss
 
     if mode == "cyber_pro":
@@ -547,11 +549,18 @@ def test_a_folderless_start_never_copies_the_tasks_source_container_in_any_mode(
     store, drive = materials["report"].parent, materials["binary"].parent
     tss.put_source(data, ROOT, "delegated_runs/run-0/after-0", b"a capture only the container holds\n",
                    category="delegated_capture", source_id="run-0")
-    (store / "source_handles" / "sources.sqlite-journal").write_bytes(b"a container's journal")
+    nested = drive / "task_results" / "artifacts" / "nested-task" / "source_handles"
+    skipped = [store / "source_handles" / "sources.sqlite-journal", nested / "sources.sqlite", nested / "sources.sqlite.lock"]
+    for path in skipped:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"a container's own file")
     copied = {"evidence": materials["evidence"], "test": materials["test"]}
     for path in (store / "delegated_runs" / "run-0" / "engine-files-manifest.json",
                  store / "delegated_runs" / "run-0" / "workspace_patch.json",
-                 drive / "state.sqlite", drive / "notes" / "sources.sqlite", store / "exports" / "sources.sqlite"):
+                 drive / "state.sqlite", drive / "notes" / "sources.sqlite", store / "exports" / "sources.sqlite",
+                 drive / "project" / "source_handles" / "sources.sqlite",
+                 store / "example" / "source_handles" / "sources.sqlite",
+                 store / "source_handles" / "sources.sqlite_notes.txt"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"SQLite format 3\x00 a user's own" if path.suffix == ".sqlite" else b"{}\n")
         copied[path.name + str(len(copied))] = path
@@ -560,7 +569,8 @@ def test_a_folderless_start_never_copies_the_tasks_source_container_in_any_mode(
     [view] = engine.views
     sources = {pathlib.Path(source) for source in view["bytes"]}
     assert set(copied.values()) <= sources, set(copied.values()) - sources
-    assert not [path for path in sources if tss.is_reserved_container_rel_path(path.as_posix())], sources
+    assert not [path for path in sources if path.name.startswith("sources.sqlite") and path not in copied.values()]
+    assert not set(skipped) & sources, sources
     assert not [path for path in sources if path.name == "after-0"], "a container-only capture is not materialised"
 
 

@@ -1439,16 +1439,16 @@ def test_a_damaged_container_does_not_block_new_checkpoints_and_its_readable_row
 
 
 def test_the_container_family_is_reserved_under_source_handles_and_nowhere_else():
-    """One predicate, whatever the runtime mode: the container, its journal, lock and any sibling whose name starts
-    with the container's name, under a task's ``source_handles/`` (task- or drive-relative); never an ordinary file
-    of that name elsewhere."""
+    """One predicate, whatever the runtime mode: the container's own files (the container, its journal, legacy WAL
+    sidecars and lock) at a task-relative ``source_handles/`` address; nothing longer, no other name beginning with
+    the container's, and never an ordinary file of that name elsewhere."""
     reserved = ("source_handles/sources.sqlite", "source_handles/sources.sqlite-journal",
                 "source_handles/sources.sqlite.lock", "SOURCE_HANDLES/Sources.SQLite-wal",
-                "source_handles/sources.sqlite.damaged-20261209T000000Z",
-                "task_results/artifacts/t-1/source_handles/sources.sqlite-shm",
-                Path("source_handles") / "sources.sqlite")
+                "source_handles/sources.sqlite-shm", Path("source_handles") / "sources.sqlite")
     ordinary = ("sources.sqlite", "export/sources.sqlite", "source_handles/context_checkpoints/sources.sqlite.json",
-                "source_handles/context_checkpoints/a.json", "source_handles")
+                "source_handles/context_checkpoints/a.json", "source_handles", "source_handles/sources.sqlite_notes.txt",
+                "project/source_handles/sources.sqlite", "source_handles/sources.sqlite/nested.txt",
+                "task_results/artifacts/t-1/source_handles/sources.sqlite")
     assert [tss.is_reserved_container_rel_path(rel) for rel in reserved] == [True] * len(reserved)
     assert [tss.is_reserved_container_rel_path(rel) for rel in ordinary] == [False] * len(ordinary)
 
@@ -1514,9 +1514,6 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
         base_art = artifacts.task_artifacts_dir(canonical, tid, create=False)
         reason = artifacts.artifact_store_path_block_reason(base_art / "SOURCE_HANDLES" / "Sources.SQLite", base_path=base_art)
         assert "reserved" in reason
-        # The whole container family is reserved, a quarantined sibling of the container included.
-        quarantined = base_art / "source_handles" / "sources.sqlite.damaged-1"
-        assert "reserved" in artifacts.artifact_store_path_block_reason(quarantined, base_path=base_art)
 
 
 def test_store_export_and_confined_regressions(tmp_path, monkeypatch):

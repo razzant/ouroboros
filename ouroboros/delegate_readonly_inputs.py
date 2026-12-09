@@ -890,18 +890,18 @@ def _owned_container(base: pathlib.Path) -> pathlib.Path:
 
 
 def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
-    """Every permitted lineage file's exact bytes under ROOT, each its own inode (``artifacts.copy_artifact_file``):
-    a clone where the volume makes one, captured whole at one instant, else a bounded stream that refuses a source
-    changing while read. Bytes only: a copy gets ROOT's new-file mode, never the source's mode or times. A task's
-    source container and its siblings (``task_source_store.is_reserved_container_rel_path``) are never copied, in
-    any runtime mode, nor is a file only such a container holds (a delegated run's capture): ``read_file`` and an
-    explicit selection read those. A file a supported ``record_compression`` pass may compress (``in_scope``)
-    streams until already compressed, since an APFS clone keeps its source shared while it lives (before macOS 14, for good); an already compressed record keeps its
-    compression in the clone."""
+    """Every permitted lineage file's exact bytes under ROOT, each its own inode (``artifacts.copy_artifact_file``): a
+    clone where the volume makes one, captured whole at one instant, else a bounded stream that refuses a source
+    changing while read. Bytes only: a copy gets ROOT's new-file mode, never the source's mode or times. A task
+    container's own files (``task_source_store.is_reserved_container_rel_path``, at the task-relative address) are never
+    copied, in any runtime mode, nor is a file only such a container holds (a delegated run's capture): ``read_file``
+    and an explicit selection read those. A file a supported ``record_compression`` pass may compress (``in_scope``)
+    streams until already compressed, since an APFS clone keeps its source shared while it lives (before macOS 14, for
+    good); an already compressed record keeps its compression in the clone."""
     from ouroboros.artifact_storage import compression_supported, is_compressed
     from ouroboros.artifacts import copy_artifact_file
     from ouroboros.record_compression import in_scope
-    from ouroboros.task_source_store import is_reserved_container_rel_path
+    from ouroboros.task_source_store import drive_task_address, is_reserved_container_rel_path
     from ouroboros.tool_access import (
         active_tool_profile,
         build_resolved_resource_binding,
@@ -936,7 +936,8 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                 for source in _input_files(base):
                     relative = source.relative_to(base)
                     seen.add(relative.as_posix())
-                    if source.is_symlink() or is_reserved_container_rel_path(relative):  # a task container's family
+                    if source.is_symlink() or is_reserved_container_rel_path(  # a task container's own files
+                            relative if label == "artifact_store" else drive_task_address(relative)):
                         continue
                     binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source),
                                                               allow_virtual=False)
