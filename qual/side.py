@@ -42,6 +42,19 @@ Endpoints (JSON in, JSON out):
   POST /quit_graceful {timeout}  the product's own Quit: ``quit\n`` on the server's launcher stop pipe
   POST /wait_exit {timeout}    wait for the server to exit by itself (Panic), then reap what is left
   POST /quit                   stop everything and exit
+WP7 (Suite B and the same-computer pair; additive, Suite A never calls them; answered in every phase):
+  GET  /link_row?link_id=L     this side's registry row of link L, every key whose name is not secret-like
+  GET  /door_identity          the door certificate's SHA-256 as this installation's PEM on disk names it
+  POST /tls_probe {...}        one request through a channel end that speaks TLS (the v3 doors; ``own_end_of``: the end
+                               this side itself sends link L to): the certificate it presented, whether it is the
+                               ``pin``, and only then (or with ``send_unpinned``) one HTTP request, with this side's
+                               own link headers when ``link_id`` is given
+  POST /tcp_banner {host,port} the first line a TCP port sends (the guest reaching the Windows sshd at 10.0.2.2:22)
+  GET  /procs?needle=N         (POSIX) every process whose command line names N: pid, parent, start ticks, uid
+  POST /kill {pid,start,needle}  (POSIX) SIGKILL one process, only if pid, start ticks and needle still match
+  POST /ssh_keygen {name}      (POSIX) an ed25519 key of this account in ~/.ssh (made once), its public line
+  POST /ssh_alias {...}        (POSIX) one ``Host`` block in ~/.ssh/config and its own known_hosts file
+  POST /ssh_run {alias,command,timeout}  (POSIX) one BatchMode ssh command and its exit code and output
 
 Observability (run 1's side left no line at all and was gone when the job ended): the first line is printed
 before any import of the checkout; the control API answers ``/info`` from the start with ``phase``, ``error``
@@ -518,6 +531,271 @@ class Side:
                 "target": spec.get("unix") or spec.get("port")}
 
 
+# -- WP7 host tools: Suite B (the Linux guest opens to the Windows runner) and the same-computer pair ---------------
+_SECRET_KEY = re.compile(r"secret|hash|token|password|private", re.IGNORECASE)
+_TOKEN = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
+
+
+def _checkout(side) -> None:
+    if str(side.repo) not in sys.path:
+        sys.path.insert(0, str(side.repo))
+
+
+def link_row(side, link_id: str) -> dict:
+    """This side's registry row of ``link_id`` (keys whose names look like secrets left out), read from the file the
+    server keeps, so a stopped server's row is read too."""
+    _checkout(side)
+    from ouroboros import peer_link_store
+    from ouroboros.install_identity import acting_as
+
+    data = side.root / "data"
+    with acting_as(data):
+        document = peer_link_store.read_registry(data)
+    links = document.get("links") or {}
+    row = links.get(link_id)
+    if not isinstance(row, dict):
+        return {"link_id": link_id, "found": False, "links": sorted(links)[:20], "read_at": time.time()}
+    return {"link_id": link_id, "found": True, "read_at": time.time(),
+            "row": {key: value for key, value in row.items() if not _SECRET_KEY.search(str(key))}}
+
+
+def _link_headers(side, link_id: str) -> dict:
+    """The headers this installation sends on ``link_id`` (the product's own ``_channel_headers``); never returned."""
+    _checkout(side)
+    from ouroboros import peer_channel, peer_link_store
+    from ouroboros.install_identity import acting_as
+
+    data = side.root / "data"
+    with acting_as(data):
+        row = peer_link_store.read_registry(data)["links"][link_id]
+        return dict(peer_channel._channel_headers(data, link_id, row))
+
+
+def tls_probe(side, spec: dict) -> dict:
+    """One TLS 1.3 connection to a channel end (``unix``/``unix_glob`` path or ``port`` on 127.0.0.1): the presented
+    certificate's SHA-256 and whether it is ``pin``. A request is sent only through the pinned certificate (or with
+    ``send_unpinned``), carrying this side's own link headers when ``link_id`` is given; the answer's status line and
+    head are returned, the headers never."""
+    import glob
+    import hashlib
+    import ssl
+
+    end = str(spec.get("unix") or "")
+    out: dict = {"at": time.time()}
+    if spec.get("own_end_of"):  # the one end this installation itself sends link L's letters to (sender_target)
+        _checkout(side)
+        from ouroboros import peer_channel_tls
+        from ouroboros.install_identity import acting_as
+
+        with acting_as(side.root / "data"):
+            target = peer_channel_tls.sender_target(side.root / "data", str(spec["own_end_of"]))
+        if target is None:
+            return {**out, "connected": False, "error": "this side names no verified v3 end of that link"}
+        out["end_pin"] = target.pin
+        end = str(target.endpoint.path or "")
+        if not end:
+            spec = {**spec, "port": target.endpoint.port}
+    if spec.get("unix_glob"):
+        found = sorted(glob.glob(str(spec["unix_glob"])), key=os.path.getmtime)
+        if not found:
+            return {"connected": False, "error": f"no socket matches {spec['unix_glob']}"}
+        end = found[-1]
+    out["target"] = end or spec.get("port")
+    try:
+        if end:
+            raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            raw.settimeout(15)
+            raw.connect(end)
+        else:
+            raw = socket.create_connection(("127.0.0.1", int(spec["port"])), timeout=15)
+    except OSError as exc:
+        return {**out, "connected": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    out["connected"] = True
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE  # the pin below is the check
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    try:
+        conn = context.wrap_socket(raw, server_hostname="peer.localhost")
+    except (OSError, ssl.SSLError) as exc:
+        raw.close()
+        return {**out, "handshake": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    try:
+        der = conn.getpeercert(binary_form=True) or b""
+        pin = str(spec.get("pin") or "").lower()
+        out.update(handshake=True, version=conn.version(), peer_cert_sha256=hashlib.sha256(der).hexdigest())
+        out["pin_ok"] = bool(pin) and out["peer_cert_sha256"] == pin
+        if not out["pin_ok"] and not spec.get("send_unpinned"):
+            out["sent"] = False
+            return out
+        headers = {"Host": "peer.localhost", **(spec.get("headers") or {})}
+        if spec.get("link_id"):
+            headers.update(_link_headers(side, str(spec["link_id"])))
+            out["auth"] = "link"
+        lines = [f"{spec.get('method', 'GET')} {spec['path']} HTTP/1.1", *(f"{k}: {v}" for k, v in headers.items()),
+                 "Connection: close", "", ""]
+        conn.sendall("\r\n".join(lines).encode("latin-1"))
+        data = b""
+        try:
+            while len(data) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except (OSError, ssl.SSLError) as exc:
+            out["recv_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        out.update(sent=True, status_line=data.split(b"\r\n", 1)[0].decode("latin-1", "replace"),
+                   raw=data[:3000].decode("utf-8", "replace"))
+        return out
+    finally:
+        conn.close()
+
+
+def tcp_banner(spec: dict) -> dict:
+    """The first line ``host:port`` sends (an SSH server's version banner)."""
+    try:
+        sock = socket.create_connection((str(spec["host"]), int(spec["port"])), timeout=20)
+    except OSError as exc:
+        return {"connected": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    try:
+        sock.settimeout(20)
+        data = b""
+        while b"\n" not in data and len(data) < 512:
+            chunk = sock.recv(512)
+            if not chunk:
+                break
+            data += chunk
+        return {"connected": True, "banner": data.split(b"\n", 1)[0].decode("latin-1", "replace").strip()}
+    except OSError as exc:
+        return {"connected": True, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    finally:
+        sock.close()
+
+
+def posix_procs(needle: str = "") -> dict:
+    """Every process whose command line names ``needle``: ``ProcessId``, ``ParentProcessId``, ``CreationDate`` (its
+    start in clock ticks since boot: the same PID with another start is another process), ``CommandLine``, ``uid``.
+    Strict: a ``/proc`` that cannot be listed raises; a process that ended between the listing and its read is not
+    one."""
+    if os.name == "nt":
+        raise RuntimeError("procs: POSIX sides only")
+    rows = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                argv = [part.decode("utf-8", "replace") for part in fh.read().split(b"\0") if part]
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as fh:
+                rest = fh.read().rsplit(")", 1)[1].split()
+            uid = os.stat(f"/proc/{entry}").st_uid
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        command = " ".join(argv)
+        if needle and needle not in command:
+            continue
+        rows.append({"ProcessId": int(entry), "ParentProcessId": int(rest[1]), "CreationDate": int(rest[19]),
+                     "CommandLine": command, "exe": os.path.basename(argv[0]) if argv else "", "uid": uid})
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+        boot = fh.read().strip()
+    return {"rows": rows, "read_at": time.time(), "boot_id": boot}
+
+
+def posix_kill(spec: dict) -> dict:
+    """SIGKILL one process, only while its PID, start ticks and command line still match what the caller read."""
+    pid, start, needle = int(spec["pid"]), spec.get("start"), str(spec.get("needle") or "")
+    now = next((row for row in posix_procs("")["rows"] if row["ProcessId"] == pid), None)
+    if now is None:
+        return {"killed": False, "pid": pid, "why": "no such process"}
+    if start is not None and now["CreationDate"] != start:
+        return {"killed": False, "pid": pid, "why": f"pid {pid} is another process now ({now['CreationDate']})"}
+    if needle and needle not in now["CommandLine"]:
+        return {"killed": False, "pid": pid, "why": "its command line does not name the needle"}
+    os.kill(pid, signal.SIGKILL)
+    return {"killed": True, "pid": pid, "start": now["CreationDate"], "at": time.time()}
+
+
+def ssh_keygen(spec: dict) -> dict:
+    """An ed25519 key of this account (``~/.ssh/<name>``), made once; its public line."""
+    name = str(spec.get("name") or "")
+    if not _TOKEN.fullmatch(name):
+        raise ValueError("a key name is a plain token")
+    folder = pathlib.Path.home() / ".ssh"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    key = folder / name
+    if not key.exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"qual-{name}", "-f", str(key)],
+                       check=True, capture_output=True, timeout=60)
+    return {"pub": (folder / f"{name}.pub").read_text(encoding="ascii").strip(), "path": str(key)}
+
+
+def ssh_alias(spec: dict) -> dict:
+    """One ``Host <alias>`` block in ~/.ssh/config (a block of the same alias replaced) and its own known_hosts."""
+    alias, host, user, identity = (str(spec.get(k) or "") for k in ("alias", "hostname", "user", "identity"))
+    port, known = int(spec.get("port") or 22), str(spec.get("known_hosts_line") or "").strip()
+    if not all(_TOKEN.fullmatch(v) for v in (alias, host, user, identity)) or "\n" in known or not known:
+        raise ValueError("alias, hostname, user and identity are plain tokens; known_hosts_line is one line")
+    folder = pathlib.Path.home() / ".ssh"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    known_file = folder / f"known_hosts_{alias}"
+    known_file.write_text(known + "\n", encoding="ascii")
+    known_file.chmod(0o600)
+    block = (f"Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  IdentityFile {folder / identity}\n"
+             f"  IdentitiesOnly yes\n  UserKnownHostsFile {known_file}\n  StrictHostKeyChecking yes\n")
+    config = folder / "config"
+    kept, skipping = [], False
+    for line in (config.read_text(encoding="utf-8") if config.exists() else "").splitlines(keepends=True):
+        if line.strip().lower().startswith("host "):
+            skipping = line.split()[1:] == [alias]
+        if not skipping:
+            kept.append(line)
+    text = "".join(kept)
+    config.write_text(text + ("" if not text or text.endswith("\n") else "\n") + block, encoding="utf-8")
+    config.chmod(0o600)
+    return {"config": str(config), "block": block, "known_hosts": str(known_file)}
+
+
+def ssh_run(spec: dict) -> dict:
+    """One ``ssh -o BatchMode=yes <alias> <command>`` of this account: exit code and output."""
+    started = time.time()
+    try:
+        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", str(spec["alias"]),
+                               str(spec["command"])], capture_output=True, timeout=float(spec.get("timeout", 120)))
+    except subprocess.TimeoutExpired:
+        return {"rc": None, "error": "timeout", "seconds": round(time.time() - started, 1)}
+    return {"rc": done.returncode, "stdout": done.stdout.decode("utf-8", "replace")[-8000:],
+            "stderr": done.stderr.decode("utf-8", "replace")[-4000:], "seconds": round(time.time() - started, 1)}
+
+
+def door_identity(side) -> dict:
+    """The door certificate this installation holds on disk (``peer_tls.read_identity``), read without its server."""
+    _checkout(side)
+    from ouroboros import peer_tls
+    from ouroboros.install_identity import acting_as
+
+    data = side.root / "data"
+    with acting_as(data):
+        identity = peer_tls.read_identity(data)
+    return {"cert_sha256": getattr(identity, "cert_sha256", None), "path": getattr(identity, "path", None),
+            "read_at": time.time()}
+
+
+HOST_TOOLS_POST = ("/tls_probe", "/tcp_banner", "/kill", "/ssh_keygen", "/ssh_alias", "/ssh_run")
+
+
+def host_tool(side, path: str, body: dict) -> dict:
+    if path == "/tls_probe":
+        return tls_probe(side, body)
+    if path == "/tcp_banner":
+        return tcp_banner(body)
+    if path == "/kill":
+        return posix_kill(body)
+    if path == "/ssh_keygen":
+        return ssh_keygen(body)
+    if path == "/ssh_alias":
+        return ssh_alias(body)
+    return ssh_run(body)
+
+
 def tail(path: pathlib.Path, size: int) -> str:
     try:
         with open(path, "rb") as fh:
@@ -888,6 +1166,12 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
                     return self._reply(200, side.stop_receipt())
                 if url.path == "/turns":
                     return self._reply(200, side.turn_log.read(query.get("tag", [""])[0]))
+                if url.path == "/link_row":  # WP7
+                    return self._reply(200, link_row(side, query.get("link_id", [""])[0]))
+                if url.path == "/procs":  # WP7
+                    return self._reply(200, posix_procs(query.get("needle", [""])[0]))
+                if url.path == "/door_identity":  # WP7
+                    return self._reply(200, door_identity(side))
                 return self._reply(404, {"error": "unknown"})
             except Exception as exc:
                 return self._reply(500, {"error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()})
@@ -896,6 +1180,8 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
             path = urlparse(self.path).path
             try:
                 body = self._body()
+                if path in HOST_TOOLS_POST:  # WP7: probes and guest SSH set-up, answered in every phase
+                    return self._reply(200, host_tool(side, path, body))
                 # A stopped side (s7's Quit, n3, every s8 restart) still takes its next start, a stop of a server an
                 # asynchronous start is booting, scripts, gates and raw probes; the owner API waits for a server.
                 if side.phase != "up" and path not in ("/quit", "/start", "/start_async") and not (

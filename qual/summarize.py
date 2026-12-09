@@ -188,9 +188,13 @@ def main() -> int:
                             for k, v in env.items() if isinstance(v, dict))
         scenarios = report.get("scenarios", {})
         details = (_s2((scenarios.get("s2_work_both_ways") or {}).get("evidence") or {})
-                   + _s8((scenarios.get("s8_linux_restart_reconnect") or {}).get("evidence") or {}))
+                   + _s2((scenarios.get("b2_work_both_ways") or {}).get("evidence") or {})
+                   + _s8((scenarios.get("s8_linux_restart_reconnect") or {}).get("evidence") or {})
+                   + _s8((scenarios.get("b19_host_restart_work_in_flight") or {}).get("evidence") or {}))
         reason = report.get("verdict_reason")
-        text = ("## windows-peer-qual — verdict: " + str(report.get("verdict", "incomplete"))
+        suite_tag = (f" (Suite {report['suite']}" + (f", part {report['part']}" if report.get("part") else "") + ")"
+                     if report.get("suite") else "")
+        text = ("## windows-peer-qual" + suite_tag + " — verdict: " + str(report.get("verdict", "incomplete"))
                 + (f" ({reason})" if reason else "") + "\n\n"
                 "| scenario | status | s | reason |\n|---|---|---|---|\n" + "\n".join(rows) + "\n\n"
                 + ("\n".join(details) + "\n\n" if details else "")

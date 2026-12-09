@@ -397,3 +397,1001 @@ jobs:
         if: steps.scenarios.outcome != 'success' || steps.native.outcome != 'success'
         shell: pwsh
         run: exit 1
+
+  # WP7 Suite B (part a): the Linux QEMU guest opens a v3 link to the real Windows runner hosting behind its own
+  # Windows OpenSSH Server and TLS letters door. Setup uses the product's Settings -> Host computer API.
+  qual-host-a:
+    needs: guest-image
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+      QUAL_SHA: ${{ needs.guest-image.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 8
+        with:
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.guest-image.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 8
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 8
+        with:
+          version: '0.12.1'
+
+      - name: Windows side dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:QUAL_SHA) { throw "checkout is not $env:QUAL_SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+
+      - name: QEMU from the runner's MSYS2 (UCRT64 package)
+        id: qemu_msys2
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $bash = 'C:\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path $bash)) { throw "no MSYS2 at C:\msys64" }
+          & $bash -lc 'pacman -Sy --noconfirm --needed --noprogressbar mingw-w64-ucrt-x86_64-qemu'
+          if ($LASTEXITCODE) { throw "pacman exited $LASTEXITCODE" }
+          $bin = 'C:\msys64\ucrt64\bin'
+          foreach ($exe in 'qemu-system-x86_64', 'qemu-img') {
+            & "$bin\$exe.exe" --version
+            if ($LASTEXITCODE) { throw "$exe --version exited $LASTEXITCODE" }
+          }
+          "QEMU_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: QEMU fallback (Chocolatey, bounded; only when the MSYS2 step did not succeed)
+        if: steps.qemu_msys2.outcome != 'success'
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $bin = 'C:\msys64\ucrt64\bin'
+          $ok = $false
+          if ((Test-Path "$bin\qemu-system-x86_64.exe") -and (Test-Path "$bin\qemu-img.exe")) {
+            & "$bin\qemu-system-x86_64.exe" --version
+            $ok = $LASTEXITCODE -eq 0
+          }
+          if (-not $ok) {
+            $bin = 'C:\Program Files\qemu'
+            choco install qemu -y --no-progress --execution-timeout=720
+            if ($LASTEXITCODE) { throw "choco exited $LASTEXITCODE" }
+          }
+          foreach ($exe in 'qemu-system-x86_64', 'qemu-img') {
+            & "$bin\$exe.exe" --version
+            if ($LASTEXITCODE) { throw "$exe --version exited $LASTEXITCODE" }
+          }
+          "QEMU_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 10
+        with:
+          name: guest-image
+          path: ${{ runner.temp }}\guest
+
+      - name: Keys, alias and boot seed
+        shell: pwsh
+        timeout-minutes: 5
+        run: python harness/qual/prepare.py windows --seed "$env:RUNNER_TEMP\seed"
+
+      - name: Boot the Linux guest under TCG
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $qemu = $env:QEMU_BIN
+          if (-not $qemu -or -not (Test-Path "$qemu\qemu-system-x86_64.exe")) { throw "no QEMU in QEMU_BIN '$qemu'" }
+          $g = "$env:RUNNER_TEMP\guest"
+          $hash = (Get-FileHash "$g\guest.qcow2" -Algorithm SHA256).Hash.ToLower()
+          $want = (Get-Content "$g\guest.qcow2.sha256").Split(' ')[0]
+          if ($hash -ne $want) { throw "guest image hash $hash is not $want" }
+          & "$qemu\qemu-img.exe" create -q -f qcow2 -F qcow2 -b "$g\guest.qcow2" "$env:RUNNER_TEMP\run.qcow2"
+          if ($LASTEXITCODE) { throw "qemu-img create failed" }
+          $py = (Get-Command python).Source
+          & harness\qual\start_logged.ps1 -Name seed-http `
+            -Line "`"$py`" -m http.server 8099 --bind 127.0.0.1 --directory `"$env:RUNNER_TEMP\seed`""
+          $q = "`"$qemu\qemu-system-x86_64.exe`" -machine q35 -accel tcg,thread=multi -cpu max -smp 3 -m 6144" +
+               " -drive file=$env:RUNNER_TEMP\run.qcow2,if=virtio,format=qcow2" +
+               ' -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2224-:8799' +
+               " -device virtio-net-pci,netdev=n0,mac=$env:GUEST_MAC" +
+               ' -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:8099/"' +
+               " -display none -monitor none -serial file:$env:RUNNER_TEMP\guest-serial.log"
+          & harness\qual\start_logged.ps1 -Name qemu -Line $q
+
+      - name: Start the Windows host side
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          $side = (Resolve-Path harness\qual\side.py).Path
+          $line = "`"$repo\.venv\Scripts\python.exe`" -u `"$side`" --role windows --repo `"$repo`"" +
+                  " --root `"$env:RUNNER_TEMP\wroot`" --ctl-port 8798 --stack-every 300 --ready-timeout 900"
+          & harness\qual\start_logged.ps1 -Name side-win -Line $line -Cwd $repo
+
+      - name: Wait for both sides
+        shell: pwsh
+        timeout-minutes: 32
+        run: >-
+          python harness\qual\watch.py wait
+          --info windows=http://127.0.0.1:8798/info --info linux=http://127.0.0.1:2224/info
+          --pid side-win=$env:SIDE_WIN_WRAPPER_PID --pid qemu=$env:QEMU_WRAPPER_PID
+          --pid seed-http=$env:SEED_HTTP_WRAPPER_PID --port guest-ssh=127.0.0.1:2222
+          --tail guest-serial=$env:RUNNER_TEMP\guest-serial.log
+          --tail side-win.out=$env:RUNNER_TEMP\side-win.out --tail side-win.err=$env:RUNNER_TEMP\side-win.err
+          --tail qemu.err=$env:RUNNER_TEMP\qemu.err --tail seed-http.err=$env:RUNNER_TEMP\seed-http.err
+          --budget windows:unreachable=300 --budget windows:created=180 --budget windows:importing=450
+          --budget windows:starting-the-scripted=180 --budget windows:starting-the-server=600
+          --budget linux:unreachable=1500 --budget linux:created=300 --budget linux:importing=900
+          --budget linux:starting-the-scripted=450 --budget linux:starting-the-server=1680
+          --timeout 1800 --every 180 --poll 10
+
+      - name: Set up Windows hosting through the product API
+        id: host_setup
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          & "$repo\.venv\Scripts\python.exe" -u harness\qual\hostqual.py setup `
+            --win http://127.0.0.1:8798 --linux http://127.0.0.1:2224 `
+            --out qual-out-host-a --repo "$repo"
+
+      - name: Scripted sshd fallback (only when product setup left guest without SSH; b0 stays NOT PROVEN)
+        if: steps.host_setup.outputs.needs_fallback == 'true'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          Set-Service -Name sshd -StartupType Automatic
+          Start-Service -Name sshd
+          if (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue) {
+            Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Domain,Private | Out-Null
+          }
+          $py = (Resolve-Path ouroboros\.venv\Scripts\python.exe).Path
+          @'
+          import json, os, pathlib, urllib.request
+          out = pathlib.Path("qual-out-host-a/setup.json")
+          rec = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+          pub = ((rec.get("guest_key") or {}).get("pub") or "").strip()
+          if not pub:
+              req = urllib.request.Request(
+                  "http://127.0.0.1:2224/ssh_keygen",
+                  data=b'{"name":"qualwin_ed25519"}',
+                  headers={"Content-Type": "application/json"},
+              )
+              pub = json.loads(urllib.request.urlopen(req, timeout=60).read().decode("utf-8"))["pub"].strip()
+          ak = pathlib.Path(os.environ["ProgramData"]) / "ssh" / "administrators_authorized_keys"
+          ak.parent.mkdir(parents=True, exist_ok=True)
+          lines = [s.strip() for s in ak.read_text(encoding="utf-8", errors="ignore").splitlines() if s.strip()] if ak.exists() else []
+          if pub not in lines:
+              lines.append(pub)
+          ak.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
+          '@ | & $py -
+          if ($LASTEXITCODE) { throw "fallback key staging exited $LASTEXITCODE" }
+          $ak = "$env:ProgramData\ssh\administrators_authorized_keys"
+          & icacls $ak /setowner "*S-1-5-32-544" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /setowner exited $LASTEXITCODE" }
+          & icacls $ak /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /grant exited $LASTEXITCODE" }
+          $repo = (Resolve-Path ouroboros).Path
+          & $py -u harness\qual\hostqual.py reach `
+            --win http://127.0.0.1:8798 --linux http://127.0.0.1:2224 `
+            --out qual-out-host-a --repo "$repo"
+
+      - name: Suite B scenarios (part a)
+        id: scenarios
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 62
+        env:
+          QUAL_REPO: ${{ github.workspace }}\ouroboros
+          ONLY: ${{ inputs.only || '' }}
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          & "$repo\.venv\Scripts\python.exe" -u harness\qual\hostqual.py scenarios --part a `
+            --win http://127.0.0.1:8798 --linux http://127.0.0.1:2224 `
+            --out qual-out-host-a --repo "$repo" --only "$env:ONLY" --slow 4
+
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          New-Item -ItemType Directory -Force qual-out-host-a | Out-Null
+          $t = $env:RUNNER_TEMP
+          $files = @('guest-serial.log', 'qemu.out', 'qemu.err', 'seed-http.out', 'seed-http.err', 'side-win.out',
+                     'side-win.err') | ForEach-Object { '--file'; "$t\$_=qual-out-host-a\$_" }
+          python harness\qual\watch.py copy @files --file "$t\wroot\server-stdio.log=qual-out-host-a\win-server-stdio.log"
+          & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 `
+            -o ServerAliveCountMax=3 qualpeer ('journalctl -u qual-side --no-pager -n 3000; echo ==== cloud-init-output; ' +
+            'tail -n 300 /var/log/cloud-init-output.log; echo ==== server-stdio; tail -c 60000 ~/qroot/server-stdio.log') `
+            > qual-out-host-a\guest-logs.txt 2>&1
+          "ssh exit $LASTEXITCODE" | Add-Content qual-out-host-a\guest-logs.txt
+          & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 `
+            -o ServerAliveCountMax=3 qualpeer 'tail -c 50000000 ~/qroot/server-stdio.log' `
+            > qual-out-host-a\lin-server-stdio.log 2> qual-out-host-a\lin-server-stdio.err
+          "ssh exit $LASTEXITCODE" | Add-Content qual-out-host-a\lin-server-stdio.err
+          foreach ($w in @($env:QEMU_WRAPPER_PID, $env:SEED_HTTP_WRAPPER_PID, $env:SIDE_WIN_WRAPPER_PID)) {
+            if (-not $w) { continue }
+            foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$w")) {
+              Write-Host "stopping $($c.Name) $($c.ProcessId) (child of wrapper $w)"
+              Stop-Process -Id $c.ProcessId -Force -ErrorAction Continue
+            }
+            Stop-Process -Id $w -Force -ErrorAction SilentlyContinue
+          }
+          Start-Sleep 3
+          python harness\qual\watch.py copy --file "$t\guest-serial.log=qual-out-host-a\guest-serial.log" `
+            --file "$t\qemu.err=qual-out-host-a\qemu.err"
+
+      - name: Summary
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: python harness/qual/summarize.py qual-out-host-a/report.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 8
+        with:
+          name: windows-peer-qual-host-a
+          path: qual-out-host-a
+          retention-days: 14
+
+      - name: Verdict
+        if: steps.scenarios.outcome != 'success'
+        shell: pwsh
+        run: exit 1
+
+  # WP7 Suite B (part b): second half of the Windows-hosts scenarios (second local account, impostor + host restart,
+  # door move after Quit, GatewayPorts/AllowTcpForwarding refusals, guest restart, opener Quit/Panic/Revoke).
+  qual-host-b:
+    needs: guest-image
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+      QUAL_SHA: ${{ needs.guest-image.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 8
+        with:
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.guest-image.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 8
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 8
+        with:
+          version: '0.12.1'
+
+      - name: Windows side dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:QUAL_SHA) { throw "checkout is not $env:QUAL_SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+          $pyBase = Split-Path (Get-Command python).Source -Parent
+          & icacls $PWD.Path /grant "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
+          & icacls $pyBase /grant "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
+
+      - name: QEMU from the runner's MSYS2 (UCRT64 package)
+        id: qemu_msys2
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $bash = 'C:\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path $bash)) { throw "no MSYS2 at C:\msys64" }
+          & $bash -lc 'pacman -Sy --noconfirm --needed --noprogressbar mingw-w64-ucrt-x86_64-qemu'
+          if ($LASTEXITCODE) { throw "pacman exited $LASTEXITCODE" }
+          $bin = 'C:\msys64\ucrt64\bin'
+          foreach ($exe in 'qemu-system-x86_64', 'qemu-img') {
+            & "$bin\$exe.exe" --version
+            if ($LASTEXITCODE) { throw "$exe --version exited $LASTEXITCODE" }
+          }
+          "QEMU_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: QEMU fallback (Chocolatey, bounded; only when the MSYS2 step did not succeed)
+        if: steps.qemu_msys2.outcome != 'success'
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $bin = 'C:\msys64\ucrt64\bin'
+          $ok = $false
+          if ((Test-Path "$bin\qemu-system-x86_64.exe") -and (Test-Path "$bin\qemu-img.exe")) {
+            & "$bin\qemu-system-x86_64.exe" --version
+            $ok = $LASTEXITCODE -eq 0
+          }
+          if (-not $ok) {
+            $bin = 'C:\Program Files\qemu'
+            choco install qemu -y --no-progress --execution-timeout=720
+            if ($LASTEXITCODE) { throw "choco exited $LASTEXITCODE" }
+          }
+          foreach ($exe in 'qemu-system-x86_64', 'qemu-img') {
+            & "$bin\$exe.exe" --version
+            if ($LASTEXITCODE) { throw "$exe --version exited $LASTEXITCODE" }
+          }
+          "QEMU_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 10
+        with:
+          name: guest-image
+          path: ${{ runner.temp }}\guest
+
+      - name: Keys, alias and boot seed
+        shell: pwsh
+        timeout-minutes: 5
+        run: python harness/qual/prepare.py windows --seed "$env:RUNNER_TEMP\seed"
+
+      - name: Boot the Linux guest under TCG
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $qemu = $env:QEMU_BIN
+          if (-not $qemu -or -not (Test-Path "$qemu\qemu-system-x86_64.exe")) { throw "no QEMU in QEMU_BIN '$qemu'" }
+          $g = "$env:RUNNER_TEMP\guest"
+          $hash = (Get-FileHash "$g\guest.qcow2" -Algorithm SHA256).Hash.ToLower()
+          $want = (Get-Content "$g\guest.qcow2.sha256").Split(' ')[0]
+          if ($hash -ne $want) { throw "guest image hash $hash is not $want" }
+          & "$qemu\qemu-img.exe" create -q -f qcow2 -F qcow2 -b "$g\guest.qcow2" "$env:RUNNER_TEMP\run.qcow2"
+          if ($LASTEXITCODE) { throw "qemu-img create failed" }
+          $py = (Get-Command python).Source
+          & harness\qual\start_logged.ps1 -Name seed-http `
+            -Line "`"$py`" -m http.server 8099 --bind 127.0.0.1 --directory `"$env:RUNNER_TEMP\seed`""
+          $q = "`"$qemu\qemu-system-x86_64.exe`" -machine q35 -accel tcg,thread=multi -cpu max -smp 3 -m 6144" +
+               " -drive file=$env:RUNNER_TEMP\run.qcow2,if=virtio,format=qcow2" +
+               ' -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2224-:8799' +
+               " -device virtio-net-pci,netdev=n0,mac=$env:GUEST_MAC" +
+               ' -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:8099/"' +
+               " -display none -monitor none -serial file:$env:RUNNER_TEMP\guest-serial.log"
+          & harness\qual\start_logged.ps1 -Name qemu -Line $q
+
+      - name: Start the Windows host side
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          $side = (Resolve-Path harness\qual\side.py).Path
+          $line = "`"$repo\.venv\Scripts\python.exe`" -u `"$side`" --role windows --repo `"$repo`"" +
+                  " --root `"$env:RUNNER_TEMP\wroot`" --ctl-port 8798 --stack-every 300 --ready-timeout 900"
+          & harness\qual\start_logged.ps1 -Name side-win -Line $line -Cwd $repo
+
+      - name: Wait for both sides
+        shell: pwsh
+        timeout-minutes: 32
+        run: >-
+          python harness\qual\watch.py wait
+          --info windows=http://127.0.0.1:8798/info --info linux=http://127.0.0.1:2224/info
+          --pid side-win=$env:SIDE_WIN_WRAPPER_PID --pid qemu=$env:QEMU_WRAPPER_PID
+          --pid seed-http=$env:SEED_HTTP_WRAPPER_PID --port guest-ssh=127.0.0.1:2222
+          --tail guest-serial=$env:RUNNER_TEMP\guest-serial.log
+          --tail side-win.out=$env:RUNNER_TEMP\side-win.out --tail side-win.err=$env:RUNNER_TEMP\side-win.err
+          --tail qemu.err=$env:RUNNER_TEMP\qemu.err --tail seed-http.err=$env:RUNNER_TEMP\seed-http.err
+          --budget windows:unreachable=300 --budget windows:created=180 --budget windows:importing=450
+          --budget windows:starting-the-scripted=180 --budget windows:starting-the-server=600
+          --budget linux:unreachable=1500 --budget linux:created=300 --budget linux:importing=900
+          --budget linux:starting-the-scripted=450 --budget linux:starting-the-server=1680
+          --timeout 1800 --every 180 --poll 10
+
+      - name: Set up Windows hosting through the product API
+        id: host_setup
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          & "$repo\.venv\Scripts\python.exe" -u harness\qual\hostqual.py setup `
+            --win http://127.0.0.1:8798 --linux http://127.0.0.1:2224 `
+            --out qual-out-host-b --repo "$repo"
+
+      - name: Scripted sshd fallback (only when product setup left guest without SSH; b0 stays NOT PROVEN)
+        if: steps.host_setup.outputs.needs_fallback == 'true'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          Set-Service -Name sshd -StartupType Automatic
+          Start-Service -Name sshd
+          if (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue) {
+            Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Domain,Private | Out-Null
+          }
+          $py = (Resolve-Path ouroboros\.venv\Scripts\python.exe).Path
+          @'
+          import json, os, pathlib, urllib.request
+          out = pathlib.Path("qual-out-host-b/setup.json")
+          rec = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+          pub = ((rec.get("guest_key") or {}).get("pub") or "").strip()
+          if not pub:
+              req = urllib.request.Request(
+                  "http://127.0.0.1:2224/ssh_keygen",
+                  data=b'{"name":"qualwin_ed25519"}',
+                  headers={"Content-Type": "application/json"},
+              )
+              pub = json.loads(urllib.request.urlopen(req, timeout=60).read().decode("utf-8"))["pub"].strip()
+          ak = pathlib.Path(os.environ["ProgramData"]) / "ssh" / "administrators_authorized_keys"
+          ak.parent.mkdir(parents=True, exist_ok=True)
+          lines = [s.strip() for s in ak.read_text(encoding="utf-8", errors="ignore").splitlines() if s.strip()] if ak.exists() else []
+          if pub not in lines:
+              lines.append(pub)
+          ak.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
+          '@ | & $py -
+          if ($LASTEXITCODE) { throw "fallback key staging exited $LASTEXITCODE" }
+          $ak = "$env:ProgramData\ssh\administrators_authorized_keys"
+          & icacls $ak /setowner "*S-1-5-32-544" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /setowner exited $LASTEXITCODE" }
+          & icacls $ak /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /grant exited $LASTEXITCODE" }
+          $repo = (Resolve-Path ouroboros).Path
+          & $py -u harness\qual\hostqual.py reach `
+            --win http://127.0.0.1:8798 --linux http://127.0.0.1:2224 `
+            --out qual-out-host-b --repo "$repo"
+
+      - name: Suite B scenarios (part b)
+        id: scenarios
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 62
+        env:
+          QUAL_REPO: ${{ github.workspace }}\ouroboros
+          ONLY: ${{ inputs.only || '' }}
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          & "$repo\.venv\Scripts\python.exe" -u harness\qual\hostqual.py scenarios --part b `
+            --win http://127.0.0.1:8798 --linux http://127.0.0.1:2224 `
+            --out qual-out-host-b --repo "$repo" --only "$env:ONLY" --slow 4
+
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          New-Item -ItemType Directory -Force qual-out-host-b | Out-Null
+          $t = $env:RUNNER_TEMP
+          $files = @('guest-serial.log', 'qemu.out', 'qemu.err', 'seed-http.out', 'seed-http.err', 'side-win.out',
+                     'side-win.err') | ForEach-Object { '--file'; "$t\$_=qual-out-host-b\$_" }
+          python harness\qual\watch.py copy @files --file "$t\wroot\server-stdio.log=qual-out-host-b\win-server-stdio.log"
+          & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 `
+            -o ServerAliveCountMax=3 qualpeer ('journalctl -u qual-side --no-pager -n 3000; echo ==== cloud-init-output; ' +
+            'tail -n 300 /var/log/cloud-init-output.log; echo ==== server-stdio; tail -c 60000 ~/qroot/server-stdio.log') `
+            > qual-out-host-b\guest-logs.txt 2>&1
+          "ssh exit $LASTEXITCODE" | Add-Content qual-out-host-b\guest-logs.txt
+          & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 `
+            -o ServerAliveCountMax=3 qualpeer 'tail -c 50000000 ~/qroot/server-stdio.log' `
+            > qual-out-host-b\lin-server-stdio.log 2> qual-out-host-b\lin-server-stdio.err
+          "ssh exit $LASTEXITCODE" | Add-Content qual-out-host-b\lin-server-stdio.err
+          foreach ($w in @($env:QEMU_WRAPPER_PID, $env:SEED_HTTP_WRAPPER_PID, $env:SIDE_WIN_WRAPPER_PID)) {
+            if (-not $w) { continue }
+            foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$w")) {
+              Write-Host "stopping $($c.Name) $($c.ProcessId) (child of wrapper $w)"
+              Stop-Process -Id $c.ProcessId -Force -ErrorAction Continue
+            }
+            Stop-Process -Id $w -Force -ErrorAction SilentlyContinue
+          }
+          Start-Sleep 3
+          python harness\qual\watch.py copy --file "$t\guest-serial.log=qual-out-host-b\guest-serial.log" `
+            --file "$t\qemu.err=qual-out-host-b\qemu.err"
+
+      - name: Summary
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: python harness/qual/summarize.py qual-out-host-b/report.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 8
+        with:
+          name: windows-peer-qual-host-b
+          path: qual-out-host-b
+          retention-days: 14
+
+      - name: Verdict
+        if: steps.scenarios.outcome != 'success'
+        shell: pwsh
+        run: exit 1
+
+  # WP7 native Windows pytest (non-mutating WP2-WP6 + Inbound Fix 1 + WP5 real Windows sshd loopback pairing).
+  native-windows-pytest:
+    needs: guest-image
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      QUAL_SHA: ${{ needs.guest-image.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 8
+        with:
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.guest-image.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 8
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 8
+        with:
+          version: '0.12.1'
+
+      - name: Windows dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:QUAL_SHA) { throw "checkout is not $env:QUAL_SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+
+      - name: Prepare Windows OpenSSH Server and loopback alias qualself (WP5-REPORT §9)
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          foreach ($cmd in 'powershell.exe', 'pwsh.exe') {
+            if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { throw "missing required shell $cmd" }
+          }
+          if (-not (Test-Path 'C:\Program Files\Git\bin\bash.exe')) {
+            throw "missing Git Bash at C:\Program Files\Git\bin\bash.exe"
+          }
+          $preShim = Join-Path $env:LOCALAPPDATA 'Ouroboros\bin\ouroboros.cmd'
+          if (Test-Path $preShim) { throw "pre-existing shim at $preShim would block WP5 live pairing tests" }
+          Start-Service -Name sshd
+          $svc = Get-Service -Name sshd
+          if ($svc.Status -ne 'Running') { throw "sshd status is $($svc.Status), expected Running" }
+          $sshDir = Join-Path $env:USERPROFILE '.ssh'
+          New-Item -ItemType Directory -Force $sshDir | Out-Null
+          $keyPath = Join-Path $sshDir 'ouro_wp5'
+          Remove-Item -Force -ErrorAction SilentlyContinue $keyPath, "$keyPath.pub"
+          & C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N "" -C "qual-wp5-self" -f $keyPath
+          if ($LASTEXITCODE) { throw "ssh-keygen exited $LASTEXITCODE" }
+          @'
+          import os, pathlib
+          ssh_dir = pathlib.Path(os.environ["USERPROFILE"]) / ".ssh"
+          pub = (ssh_dir / "ouro_wp5.pub").read_text(encoding="ascii").strip()
+          host_pub = (pathlib.Path(os.environ["ProgramData"]) / "ssh" / "ssh_host_ed25519_key.pub").read_text(encoding="ascii").split()[:2]
+          ak = pathlib.Path(os.environ["ProgramData"]) / "ssh" / "administrators_authorized_keys"
+          lines = [s.strip() for s in ak.read_text(encoding="utf-8", errors="ignore").splitlines() if s.strip()] if ak.exists() else []
+          if pub not in lines:
+              lines.append(pub)
+          ak.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
+          kh = ssh_dir / "known_hosts"
+          kh.write_bytes(f"127.0.0.1 {host_pub[0]} {host_pub[1]}\n".encode("ascii"))
+          cfg = ssh_dir / "config"
+          user = os.environ["USERNAME"]
+          ident = (ssh_dir / "ouro_wp5").as_posix()
+          kh_posix = kh.as_posix()
+          block = (
+              f"Host qualself\n"
+              f"  HostName 127.0.0.1\n"
+              f"  Port 22\n"
+              f"  User {user}\n"
+              f"  IdentityFile {ident}\n"
+              f"  IdentitiesOnly yes\n"
+              f"  UserKnownHostsFile {kh_posix}\n"
+              f"  StrictHostKeyChecking yes\n"
+          )
+          cfg.write_bytes(block.encode("utf-8"))
+          '@ | python -
+          if ($LASTEXITCODE) { throw "qualself ssh config setup exited $LASTEXITCODE" }
+          $ak = "$env:ProgramData\ssh\administrators_authorized_keys"
+          & icacls $ak /setowner "*S-1-5-32-544" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /setowner exited $LASTEXITCODE" }
+          & icacls $ak /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /grant exited $LASTEXITCODE" }
+          $probe = & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 qualself "echo QUAL_SSHD_OK"
+          if ($LASTEXITCODE -or ($probe -join "`n") -notmatch 'QUAL_SSHD_OK') {
+            throw "qualself login check failed (rc=$LASTEXITCODE): $probe"
+          }
+
+      - name: Run WP2-WP6 and Inbound Fix 1 Windows pytest suite
+        id: pytest_run
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 30
+        env:
+          OUROBOROS_REQUIRE_REAL_SSHD: '1'
+          OUROBOROS_WINDOWS_SSH_ALIAS: 'qualself'
+        run: |
+          New-Item -ItemType Directory -Force ..\qual-out-native | Out-Null
+          & .venv\Scripts\python.exe -m pytest -o "addopts=" -p no:cacheprovider -q -rsP --tb=short --timeout=300 `
+            --junitxml=..\qual-out-native\native-wp2-wp6.xml `
+            tests\test_peer_tls.py `
+            tests\test_peer_tls_door.py `
+            tests\test_cli_peer_local.py `
+            tests\test_peer_channel_tls.py `
+            tests\test_platform_tcp_owner.py `
+            tests\test_peer_state_files.py `
+            tests\test_peer_door.py `
+            tests\test_cli_peer.py `
+            tests\test_peer_win_ssh.py `
+            tests\test_peer_ssh_real_sshd.py `
+            tests\test_peer_remote_cli.py `
+            tests\test_peer_win_opener_tls.py `
+            tests\test_win_hosting_keys.py `
+            tests\test_win_hosting_windows.py 2>&1 |
+            Tee-Object -FilePath ..\qual-out-native\native-wp2-wp6.txt
+          if ($LASTEXITCODE) { throw "native pytest exited $LASTEXITCODE" }
+
+      - name: Judge must-pass Windows test IDs
+        id: judge
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          python harness\qual\junit_judge.py --suite native
+          --title "Native Windows pytest (WP2-WP6 + Fix1)"
+          --json-out qual-out-native\junit-verdict.json
+          qual-out-native\native-wp2-wp6.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 8
+        with:
+          name: windows-peer-qual-native
+          path: qual-out-native
+          retention-days: 14
+
+      - name: Verdict
+        if: steps.pytest_run.outcome != 'success' || steps.judge.outcome != 'success'
+        shell: pwsh
+        run: exit 1
+
+  # WP6 mutating Windows hosting tests on a disposable windows-2025 runner as-found (serial, OURO_WIN_HOSTING_MUTATE=1).
+  wp6-hosting-mutate-2025:
+    needs: guest-image
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      QUAL_SHA: ${{ needs.guest-image.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 8
+        with:
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.guest-image.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 8
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 8
+        with:
+          version: '0.12.1'
+
+      - name: Windows dependencies and standard-account read access (WP6-REPORT §7)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:QUAL_SHA) { throw "checkout is not $env:QUAL_SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+          $pyBase = Split-Path (Get-Command python).Source -Parent
+          New-Item -ItemType Directory -Force 'C:\qual-wp6-tmp' | Out-Null
+          foreach ($dir in @($PWD.Path, $pyBase, 'C:\qual-wp6-tmp')) {
+            & icacls $dir /grant "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
+            if ($LASTEXITCODE) { throw "icacls /grant RX on $dir exited $LASTEXITCODE" }
+          }
+
+      - name: Run WP6 mutating hosting suite serially (OURO_WIN_HOSTING_MUTATE=1)
+        id: pytest_run
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 35
+        env:
+          OURO_WIN_HOSTING_MUTATE: '1'
+        run: |
+          New-Item -ItemType Directory -Force ..\qual-out-wp6-2025 | Out-Null
+          & .venv\Scripts\python.exe -m pytest -o "addopts=" -p no:cacheprovider -q -rsP --tb=short --timeout=600 `
+            --basetemp=C:\qual-wp6-tmp\pytest `
+            --junitxml=..\qual-out-wp6-2025\wp6-mutate-2025.xml `
+            tests\test_win_hosting_readiness.py `
+            tests\test_win_hosting_keys.py `
+            tests\test_win_hosting_script.py `
+            tests\test_win_hosting_api.py `
+            tests\test_win_hosting_windows.py 2>&1 |
+            Tee-Object -FilePath ..\qual-out-wp6-2025\wp6-mutate-2025.txt
+          if ($LASTEXITCODE) { throw "WP6 mutating pytest exited $LASTEXITCODE" }
+
+      - name: Judge WP6 must-pass Windows test IDs
+        id: judge
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          python harness\qual\junit_judge.py --suite wp6-mutate-2025
+          --title "WP6 mutating hosting pytest (windows-2025 as-found)"
+          --json-out qual-out-wp6-2025\junit-verdict.json
+          qual-out-wp6-2025\wp6-mutate-2025.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 8
+        with:
+          name: windows-peer-qual-wp6-2025
+          path: qual-out-wp6-2025
+          retention-days: 14
+
+      - name: Verdict
+        if: steps.pytest_run.outcome != 'success' || steps.judge.outcome != 'success'
+        shell: pwsh
+        run: exit 1
+
+  # WP6 mutating Windows hosting tests on a disposable windows-2022 runner (own-install leg, serial, OURO_WIN_HOSTING_MUTATE=1).
+  wp6-hosting-mutate-2022:
+    needs: guest-image
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      QUAL_SHA: ${{ needs.guest-image.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 8
+        with:
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.guest-image.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 8
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 8
+        with:
+          version: '0.12.1'
+
+      - name: Windows dependencies and standard-account read access (WP6-REPORT §7)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:QUAL_SHA) { throw "checkout is not $env:QUAL_SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+          $pyBase = Split-Path (Get-Command python).Source -Parent
+          New-Item -ItemType Directory -Force 'C:\qual-wp6-tmp' | Out-Null
+          foreach ($dir in @($PWD.Path, $pyBase, 'C:\qual-wp6-tmp')) {
+            & icacls $dir /grant "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
+            if ($LASTEXITCODE) { throw "icacls /grant RX on $dir exited $LASTEXITCODE" }
+          }
+
+      - name: Record pre-run OpenSSH Server capability facts (read-only)
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          New-Item -ItemType Directory -Force qual-out-wp6-2022 | Out-Null
+          $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+          $cap = $null
+          try {
+            $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
+            $cap = [ordered]@{ name = [string]$c.Name; state = [string]$c.State }
+          } catch {
+            $cap = [ordered]@{ error = [string]$_.Exception.Message }
+          }
+          $sshdPath = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'
+          $grp585 = Get-LocalGroup -SID 'S-1-5-32-585' -ErrorAction SilentlyContinue
+          $doc = [ordered]@{
+            os_version = [Environment]::OSVersion.VersionString
+            service = if ($svc) { [ordered]@{ status = [string]$svc.Status; start_type = [string]$svc.StartType } } else { $null }
+            sshd_exe_exists = [bool](Test-Path -LiteralPath $sshdPath)
+            sshd_file_version = if (Test-Path -LiteralPath $sshdPath) { [string](Get-Item -LiteralPath $sshdPath).VersionInfo.FileVersion } else { '' }
+            capability = $cap
+            openssh_users_585_exists = [bool]$grp585
+          }
+          $doc | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 qual-out-wp6-2022\image-openssh-before.json
+          Get-Content qual-out-wp6-2022\image-openssh-before.json
+
+      - name: Run WP6 mutating hosting suite serially (OURO_WIN_HOSTING_MUTATE=1)
+        id: pytest_run
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 35
+        env:
+          OURO_WIN_HOSTING_MUTATE: '1'
+        run: |
+          New-Item -ItemType Directory -Force ..\qual-out-wp6-2022 | Out-Null
+          & .venv\Scripts\python.exe -m pytest -o "addopts=" -p no:cacheprovider -q -rsP --tb=short --timeout=1800 `
+            --basetemp=C:\qual-wp6-tmp\pytest `
+            --junitxml=..\qual-out-wp6-2022\wp6-mutate-2022.xml `
+            tests\test_win_hosting_readiness.py `
+            tests\test_win_hosting_keys.py `
+            tests\test_win_hosting_script.py `
+            tests\test_win_hosting_api.py `
+            tests\test_win_hosting_windows.py 2>&1 |
+            Tee-Object -FilePath ..\qual-out-wp6-2022\wp6-mutate-2022.txt
+          if ($LASTEXITCODE) { throw "WP6 mutating pytest exited $LASTEXITCODE" }
+
+      - name: Record post-run OpenSSH Server capability facts (read-only)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          New-Item -ItemType Directory -Force qual-out-wp6-2022 | Out-Null
+          $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+          $cap = $null
+          try {
+            $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
+            $cap = [ordered]@{ name = [string]$c.Name; state = [string]$c.State }
+          } catch {
+            $cap = [ordered]@{ error = [string]$_.Exception.Message }
+          }
+          $sshdPath = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'
+          $sshPath = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
+          $sshBanner = ''
+          if (Test-Path -LiteralPath $sshPath) {
+            $sshBanner = [string]((& $sshPath -V 2>&1) -join ' ')
+          }
+          $grp585 = Get-LocalGroup -SID 'S-1-5-32-585' -ErrorAction SilentlyContinue
+          $doc = [ordered]@{
+            service = if ($svc) { [ordered]@{ status = [string]$svc.Status; start_type = [string]$svc.StartType } } else { $null }
+            sshd_exe_exists = [bool](Test-Path -LiteralPath $sshdPath)
+            sshd_file_version = if (Test-Path -LiteralPath $sshdPath) { [string](Get-Item -LiteralPath $sshdPath).VersionInfo.FileVersion } else { '' }
+            ssh_client_banner = $sshBanner
+            capability = $cap
+            openssh_users_585_exists = [bool]$grp585
+          }
+          $doc | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 qual-out-wp6-2022\image-openssh-after.json
+          Get-Content qual-out-wp6-2022\image-openssh-after.json
+
+      - name: Judge WP6 must-pass Windows test IDs (windows-2022 own-install leg)
+        id: judge
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          python harness\qual\junit_judge.py --suite wp6-mutate-2022
+          --title "WP6 mutating hosting pytest (windows-2022 own-install leg)"
+          --json-out qual-out-wp6-2022\junit-verdict.json
+          qual-out-wp6-2022\wp6-mutate-2022.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 8
+        with:
+          name: windows-peer-qual-wp6-2022
+          path: qual-out-wp6-2022
+          retention-days: 14
+
+      - name: Verdict
+        if: steps.pytest_run.outcome != 'success' || steps.judge.outcome != 'success'
+        shell: pwsh
+        run: exit 1
+
+  # WP6 union verdict across both mutating hosting legs (windows-2025 + windows-2022).
+  wp6-hosting-union:
+    needs: [wp6-hosting-mutate-2025, wp6-hosting-mutate-2022]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+          path: harness
+
+      - name: Download windows-2025 WP6 JUnit artifact
+        id: dl_2025
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: windows-peer-qual-wp6-2025
+          path: wp6-legs/2025
+
+      - name: Download windows-2022 WP6 JUnit artifact
+        id: dl_2022
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: windows-peer-qual-wp6-2022
+          path: wp6-legs/2022
+
+      - name: Judge WP6 union must-pass verdict (windows-2025 + windows-2022)
+        id: judge
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p qual-out-wp6-union
+          python3 harness/qual/junit_judge.py --suite wp6-mutate-full --require-files 2 \
+            --title "WP6 mutating hosting union (windows-2025 + windows-2022)" \
+            --json-out qual-out-wp6-union/junit-union-verdict.json \
+            wp6-legs/2025/wp6-mutate-2025.xml \
+            wp6-legs/2022/wp6-mutate-2022.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: windows-peer-qual-wp6-union
+          path: qual-out-wp6-union
+          retention-days: 14
+
+      - name: Verdict
+        if: >-
+          steps.dl_2025.outcome != 'success' ||
+          steps.dl_2022.outcome != 'success' ||
+          steps.judge.outcome != 'success' ||
+          needs.wp6-hosting-mutate-2025.result != 'success' ||
+          needs.wp6-hosting-mutate-2022.result != 'success'
+        run: exit 1
