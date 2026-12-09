@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import deque
+from contextlib import contextmanager
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 PAGE_HEAD = "[SYSTEM NOTICE continues: this room's record]\n\n"
@@ -29,6 +30,43 @@ OPEN_LABEL = "### Open conversation (continued)\n"
 # any memory is changed; its retry, an automatic pass, takes no pages (``pages_allowed``).
 ONE_NOTICE_STEP = "one_notice"
 _PAGED: deque = deque(maxlen=64)  # the raw digests of the last paged candidates this process prepared
+_ONE_NOTICE_TURNS: deque = deque(maxlen=64)  # the turns and routes a local one notice reached (``note_sent_form``)
+
+
+def _turn(context: Any) -> str:
+    """The turn and route a physical attempt belongs to: its round's id less the round (``exec_<id>:round:<n>``) and
+    its route (``route_fp``: provider, address, model), else "": each server a turn reaches keeps its own form."""
+    turn = str(getattr(context, "round_id", "") or "").rpartition(":round:")[0]
+    return f"{turn}|{getattr(context, 'route_fp', '') or ''}" if turn else ""
+
+
+def note_sent_form(request: Any) -> None:
+    """Remember the turn and route of a request to a local server that went as its one notice and reached it
+    (``reached_form``): the rest of that turn keeps the form on that route (``pages_allowed``), so a later round never
+    leaves the cache the one notice filled for pages its input fits again (after a size recovery's pass, a fold, a
+    recount). A turn changes form at most once on a route, from pages to the one notice; the next turn pages again.
+    The memory is this process's: a worker that takes the turn over mid-way, or 64 later such turns in the process,
+    lets the turn page once more, and its server reads what follows its first user message again."""
+    notice = (getattr(request, "sealed_layout", None) or {}).get("local_notice")
+    turn = _turn(getattr(request, "physical_context", None))
+    if isinstance(notice, Mapping) and "pieces" not in notice and turn and turn not in _ONE_NOTICE_TURNS:
+        _ONE_NOTICE_TURNS.append(turn)
+
+
+@contextmanager
+def reached_form(request: Any):
+    """Around one physical attempt (``llm_attempt._execute_candidate``): a send its server got, an answer or a failure
+    the ledger did not prove unsent, notes its form (``note_sent_form``); one refused before the transport (in the
+    model's queue, by the attempt limit, at its admission: ``released``) leaves the turn's form as it was."""
+    try:
+        yield
+    except BaseException as exc:
+        from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES, physical_attempt_capture_from_exception
+
+        if getattr(physical_attempt_capture_from_exception(exc), "state", "") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+            note_sent_form(request)
+        raise
+    note_sent_form(request)
 
 
 def note_paged(digest: str) -> None:
@@ -45,14 +83,23 @@ def paged_capture(capture: Any) -> bool:
 
 def pages_allowed(strict: bool) -> bool:
     """Whether a send may take the paged form at all: its route's template takes several user turns (a strict one
-    is known before the copy is made: ``local_role_order.alternating_route``) and it is no size recovery's retry (an
-    automatic pass: the one notice is the first smaller copy, before any memory is changed). A single send (a letter,
-    a resume, a timeout's repeat) takes the form its gates give the same view, as its original did: the one notice
-    of a Main copy already ends in several user rows (the clock's among them), so no template that refuses the pages
-    takes it either, and a letter's refusal has its own plain request (``loop_llm_call``)."""
-    from ouroboros.usage_accounting import current_physical_attempt_context
+    is known before the copy is made: ``local_role_order.alternating_route``), it is no size recovery's retry (an
+    automatic pass: the one notice is the first smaller copy, before any memory is changed) and no Max asked back
+    from a temporary Low (the call's predicate names its work's room, ``loop_routes._FirstContactHint.start_room``):
+    that send's seam keeps the work's room beside the whole reply (``max_unfit``) by the final copy's count, which
+    the paged choice cannot know before the copy is built, and its view changes from Low's, so the cache has little
+    to give it; it goes as its one notice, as it did before the pages, and the frames never keep it out. Nor does a
+    turn whose one notice already reached this route (``note_sent_form``). A single
+    send (a letter, a resume, a timeout's repeat) takes the form its gates give the same view, as its original did:
+    the one notice of a Main copy already ends in several user rows (the clock's among them), so no template that
+    refuses the pages takes it either, and a letter's refusal has its own plain request (``loop_llm_call``)."""
+    from ouroboros.usage_accounting import current_physical_attempt_context, current_physical_attempt_predicate
 
-    return not (strict or getattr(current_physical_attempt_context(), "automatic_pass_used", False))
+    context = current_physical_attempt_context()
+    asked = getattr(current_physical_attempt_predicate(), "start_room", None)
+    return not (strict or getattr(context, "automatic_pass_used", False) or (
+        callable(asked) and getattr(context, "rendered_mode", "") == "max" and asked() is not None)
+        or (turn := _turn(context)) and turn in _ONE_NOTICE_TURNS)
 
 
 def paged_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], tools: Any,

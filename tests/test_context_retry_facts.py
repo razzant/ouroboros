@@ -16,8 +16,8 @@ OWNER_WORDS = "OWNER-WORDS: read the proof file."
 class Numberless(ScriptedStubModel):
     """Accepts the first Main request, refuses the next without a number, then refuses what ``holds`` does not hold."""
 
-    def __init__(self, proof, accepted, holds):
-        super().__init__([{"tool": "read_file", "arguments": {"path": proof}}], final_answer=ANSWER)
+    def __init__(self, proof, accepted, holds, reads=1):
+        super().__init__([{"tool": "read_file", "arguments": {"path": proof}}] * reads, final_answer=ANSWER)
         self.window_tokens, self.accepted, self.holds, self.main = 0, accepted, holds, []
         original = self._server.RequestHandlerClass
 
@@ -66,14 +66,14 @@ def _lay_pages(drive, pages):
     assert published.ok, published
 
 
-def _live(tmp_path, monkeypatch, *, pages, accepted, holds):
+def _live(tmp_path, monkeypatch, *, pages, accepted, holds, reads=1):
     from types import SimpleNamespace
     from ouroboros import context
     from ouroboros.memory import Memory
     from ouroboros.tool_policy import initial_tool_schemas
 
     proof = tmp_path / "repo" / "proof.txt"
-    with Numberless(str(proof), accepted, holds) as server:
+    with Numberless(str(proof), accepted, holds, reads) as server:
         seed = _episode(tmp_path, monkeypatch, server)
         proof.write_text("PROOF " * 400, encoding="utf-8")
         if pages:
@@ -131,6 +131,20 @@ def test_a_refused_paged_copy_is_retried_as_its_one_notice_before_memory_folds(t
     assert main[2]["tellings"] == main[1]["tellings"] == ROOMS * PAGES and main[2]["pages"] == main[1]["pages"]
     assert 0 < main[3]["pages"] < ROOMS * PAGES and all(row["owner"] for row in main)
 
+
+
+def test_a_turn_that_sent_its_one_notice_keeps_it_in_its_later_rounds(tmp_path, monkeypatch):
+    """AGY Neon pc2-aud Z1: after a size recovery sent the one notice, the turn's next round used to page again and
+    read everything after the system message once more (S4-final on Ollama: 25 444 tokens). The admitted one notice
+    holds its turn's form: the round after the recovery reuses what that one notice filled."""
+    def holds(main, raw):
+        return raw <= main[0]["raw"] - main[0]["raw"] // 8 + 64
+
+    server, _usage = _live(tmp_path, monkeypatch, pages=PAGES, accepted=1, holds=holds, reads=2)
+    main = server.main
+    first = [row["paged"] for row in main].index(False)
+    assert main[0]["paged"] and main[1]["status"] == 400 and first == 2, main
+    assert len(main) > first + 2 and not any(row["paged"] for row in main[first:]), main
 
 def test_a_request_nothing_can_shorten_enough_is_never_sent_twice_unchanged(tmp_path, monkeypatch):
     """The neighbour: no memory to fold and a provider that holds nothing. Each send is smaller than the one it follows,
