@@ -245,6 +245,62 @@ def test_a_quoted_end_line_that_ends_a_helpers_notice_early_attests_no_owner_wor
     assert fact["end"] == "[END SYSTEM NOTICE 2]" and digest in helper_owner_rows_in_system(f.ctx, chosen, None, fact)
 
 
+def test_a_childs_owner_words_are_attested_in_a_paged_local_send(main_loop, tmp_path):
+    """A helper's local send in pages (``local_request_pages``: C's closed pages as user messages of their own, the
+    turn's rest last) attests the held owner words its C carries, as the one notice does, whether its rows are
+    strings, sealed text blocks or a folded system string; a page changed after projection, or the fact of the other
+    form, attests nothing (Opus pc2-r2's probe)."""
+    import dataclasses
+    import hashlib
+
+    from ouroboros import context, dialogue_store, owner_relay
+    from ouroboros.context_input_selection import helper_owner_rows_in_system
+    from ouroboros.llm_messages import STABLE_HEAD_KEY, project_local_system_prefix
+    from ouroboros.task_results import write_task_result
+    from tests.test_doc_context import _make_env_and_memory
+
+    f = main_loop
+    env, memory = _make_env_and_memory(tmp_path / "source")
+    f.ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "quarterly-report"}
+    task = {"id": "authored-main", "type": "task", "text": "Draft a summary of the quarter.",
+            "metadata": f.ctx.task_metadata, "drive_root": str(f.ctx.drive_root), "budget_drive_root": str(f.ctx.drive_root)}
+    evidence = SimpleNamespace(route_fp="route-a", status="confirmed", stale=False, window_tokens=900_000)
+    row = {"direction": "in", "chat_id": 1, "ts": "2026-10-04T06:00:00+00:00", "text": "Use the final figures.",
+           "client_message_id": "quarterly-figures"}
+    dialogue_store.append(f.ctx.drive_root, "chat", row)
+    held = {owner_relay.owner_row_address(row): {**row, "carried": {"went_to": "sibling"}}}
+    write_task_result(f.ctx.drive_root, task["id"], "running", delegation_role="subagent",
+                      parent_task_id="quarterly-report", root_task_id="quarterly-report", held_owner_messages=held)
+    context.build_llm_messages(env, memory, {**task, "held_owner_messages": held}, ctx=f.ctx, reasoning_effort="medium",
+        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
+    f.ctx.task_id, digest = task["id"], owner_relay.owner_row_identity(row)["row_sha256"]
+    plan = f.ctx.context_fit_plan
+    content = json.loads(plan.max_projection.system_content_json)  # pages declared on C's head, as the room renders them
+    head = content[-1][STABLE_HEAD_KEY]["chars"]
+    body = content[-1]["text"][head:].removeprefix("\n\n")
+    cuts = [i for i in range(1, len(body) - 1) if body[i] == "\n" and not body[i - 1].isspace()]
+    ends = [cuts[len(cuts) // 3], cuts[2 * len(cuts) // 3]]
+    content[-1][STABLE_HEAD_KEY] = {**content[-1][STABLE_HEAD_KEY], "pages": {
+        "room_chars": len(body), "room_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(), "ends": ends,
+        "lane_end": ends[-1]}}
+    f.ctx.context_fit_plan = dataclasses.replace(plan, max_projection=dataclasses.replace(
+        plan.max_projection, system_content_json=json.dumps(content, ensure_ascii=False, sort_keys=True)))
+    composed, opened = f.ctx.context_fit_plan.projection("max").system_message(), {"role": "user", "content": task["text"]}
+    one, _moved, one_fact = project_local_system_prefix([composed, opened])
+    paged, _moved, fact = project_local_system_prefix([composed, opened], layered=True)
+    assert "pieces" in fact and fact["message"] == 3 and len(paged) == 4
+    assert digest in helper_owner_rows_in_system(f.ctx, one, None, one_fact)
+    assert digest in helper_owner_rows_in_system(f.ctx, paged, None, fact)
+    sealed = [paged[0], *({**row, "content": [{"type": "text", "text": row["content"]}]} for row in paged[1:])]
+    folded = [{**paged[0], "content": "\n\n".join(block["text"] for block in paged[0]["content"])}, *paged[1:]]
+    assert digest in helper_owner_rows_in_system(f.ctx, sealed, None, fact)
+    assert digest in helper_owner_rows_in_system(f.ctx, folded, None, fact)
+    tampered = deepcopy(paged)
+    tampered[2]["content"] += " "
+    assert digest not in helper_owner_rows_in_system(f.ctx, tampered, None, fact)
+    assert digest not in helper_owner_rows_in_system(f.ctx, paged, None, one_fact)
+
+
 @pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
 def test_a_helpers_owner_words_are_attested_in_a_send_laid_out_for_its_cache(main_loop, tmp_path, monkeypatch, lane):
     """A helper whose story was narrowed is sent its changing block in two parts with the story between them

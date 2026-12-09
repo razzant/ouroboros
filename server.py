@@ -168,7 +168,6 @@ def _restart_current_process(host: str, port: int) -> None:
 
 from ouroboros.config import (
     SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC,
-    SETTINGS_DEFAULTS,
     SettingsIntegrityError,
     load_settings, save_settings, verify_settings_integrity, apply_settings_to_env as _apply_settings_to_env,
 )
@@ -574,12 +573,11 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
     return False, f"Local-dev import test failed (rc={import_result.get('returncode', -1)})"
 
 
-def _initialize_runtime_state(settings: dict, *, stop_requested=None) -> None:
+def _initialize_runtime_state(*, stop_requested=None) -> None:
     """Initialize before ingress; unavailable controls stay unknown while independent work continues."""
     from supervisor.state import init as state_init, init_state
 
-    state_init(DATA_DIR, float(settings.get("TOTAL_BUDGET", SETTINGS_DEFAULTS["TOTAL_BUDGET"])),
-               stop_requested=stop_requested)
+    state_init(DATA_DIR, stop_requested=stop_requested)
     boot_state = init_state()
     if boot_state.quality not in {"current", "recovered"}:
         log.critical("Runtime state is %s (%s): owner binding, evolution and consciousness "
@@ -615,7 +613,7 @@ def _open_dialogue(settings: dict, *, stop_requested=None):
     with _dialogue_lock:
         if _dialogue_bridge is not None and try_get_bridge() is _dialogue_bridge:
             return _dialogue_bridge
-        _initialize_runtime_state(settings, stop_requested=stop_requested)
+        _initialize_runtime_state(stop_requested=stop_requested)
         from supervisor.state import load_state
 
         bridge = LocalChatBridge(settings)
@@ -811,7 +809,7 @@ def _run_supervisor(settings: dict) -> None:
 
     offset = 0
     crash_count = 0
-    _last_custody_reap = [0.0]  # recovered checking copies become eligible off-loop after readiness
+    _last_custody_reap = [0.0]  # due on the first tick, off-loop: the generation's first delegated reconcile, recovered checking copies
     _last_review_job_reconcile = [time.time()]
     # The watchdog was started before startup recovery; never start another here.
     tick_publisher_started()  # queue marks publish on this loop's tick while it lives (queue_publication)

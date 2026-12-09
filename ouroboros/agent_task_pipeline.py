@@ -31,6 +31,7 @@ from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
 from ouroboros.settings_integrity import copy_task_settings_context
 from ouroboros.cost_projection import cost_projection, resolve_cost_pair
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -82,7 +83,7 @@ from ouroboros.task_finalization import (
     model_execution_projection,
     build_swarm_efficiency as _build_swarm_efficiency,  # moved (module ceiling); tests import it here
     deliver_final_message_live, prepare_terminal_send_event, register_final_answer_owed,
-    stamp_root_final_phase, schedule_report_run,
+    stamp_root_final_phase, schedule_report_run, ended_by_event,
     sealed_final_prompt_section, terminal_result_fields, terminal_notice_text,  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
 )
 from ouroboros.dialogue_provenance import is_presence_task, presence_provenance_fields  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
@@ -1028,6 +1029,7 @@ def emit_task_results(
             outcome_axes=outcome_axes, reason_code=reason_code,
             **({"delegated_runs_unreconciled": debt} if debt else {}),
             **({"cancel_origin": usage["cancel_origin"]} if usage.get("cancel_origin") else {}))
+        send_event.update(ended_by_event(send_event, reason_code, usage, loop_outcome.get("trace_refs")))  # adoption's
         stamp_root_final_phase(  # shares the pre-store observation, not a later racing write
             send_event, task, terminal_status=terminal_status,
             post_task_open=not task.get("_skip_post_task_synthesis") and not _root_post_task_already_completed(env, task),
@@ -1304,13 +1306,13 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         artifact_record = verification_refs.get("artifact")
         if artifact_record and artifact_record not in artifacts:
             artifacts.append(artifact_record)
-        collected_artifacts = collect_task_artifact_records(env.drive_root, str(task.get("id") or ""))
-        artifacts = merge_artifact_records(artifacts, collected_artifacts)
-        provisional = {
-            **existing,
-            "artifacts": artifacts,
-        }
-        artifact_bundle = artifact_bundle_from_result(provisional)
+        from ouroboros.delegate_folder_results import returned_files
+
+        artifacts = merge_artifact_records(
+            artifacts,
+            returned_files(task.get("budget_drive_root") or env.drive_root, str(task.get("id") or ""), env.drive_root),
+            collect_task_artifact_records(env.drive_root, str(task.get("id") or "")))
+        artifact_bundle = artifact_bundle_from_result({**existing, "artifacts": artifacts})
         outcome_axes = dict(outcome_axes)
         existing_artifact_axis = (
             (existing.get("outcome_axes") or {}).get("artifacts")
@@ -1341,9 +1343,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         # monetary authority; the supervisor replaces the root projection with the
         # exact subtree total at terminal handling. Do not independently walk task
         # results here: that was a second accounting engine and could double-count.
-        _own_cost = cost_fields.get("accounted_upper_bound_usd")
-        _cost_with_children = _own_cost
-        _cost_partial = True
+        _cost_with_children = cost_fields.get("accounted_upper_bound_usd")
         root_phase_checkpoint: Dict[str, Any] = {}
         if _is_root_post_task(task):
             incoming_checkpoint = llm_trace.get("root_phase_checkpoint")
@@ -1368,7 +1368,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             env.drive_root,
             str(task.get("id") or ""),
             status,
-            _terminal_observed=True,
+            _terminal_observed=True, _field_projector=functools.partial(admitted_opening, task),
             **({"_publication": publication} if publication else {}),
             reason_code=reason_code,
             outcome_axes=outcome_axes,
@@ -1427,7 +1427,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             trace_refs=loop_outcome.get("trace_refs") or {},
             **({"model_execution": model_execution} if model_execution is not None else {}),
             **{**cost_fields, "accounted_upper_bound_usd_with_children": _cost_with_children,
-               "cost_with_children_partial": _cost_partial},
+               "cost_with_children_partial": True},
             review_evidence=review_evidence or {},
             completion_observations=observations,
             **({"review_projection": review_projection} if review_projection.get("panels") or review_projection.get("gaps") or review_projection.get("review_records_omitted") else {}),

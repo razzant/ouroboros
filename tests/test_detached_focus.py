@@ -207,8 +207,9 @@ def test_reported_path_project_move_handoff_then_a_journal_source(direct, host, 
     assert answer.startswith(f"OK: focus[{TASK_ID}]"), answer
     focus = _focus(host.root)
     assert focus["source_ref"] == {"reader": "journal_read", "project_id": "alpha"}
-    retained = host.root / "task_results" / "artifacts" / TASK_ID / focus["source_handle"]["path"]
-    assert "Milestone after the handoff" in retained.read_text(encoding="utf-8")
+    from tests._source_store_helpers import read_retained_source_bytes
+
+    assert "Milestone after the handoff" in read_retained_source_bytes(host.root, TASK_ID, focus["source_handle"]).decode("utf-8")
     assert len(_focus_events(pooled.events)) == 1
 
 

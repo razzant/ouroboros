@@ -153,11 +153,12 @@ const STOP_CONFIRMS = Object.freeze({
         danger: true, body: 'What still runs of the earlier attempt stops at once; the Continue itself keeps going.' },
 });
 
-// A Stop over an accepted start whose outcome is unknown (#3428; the work projection's `unbound_start` on the
-// Activity trigger): the press records the request at once, but no engine run answers the start yet — the
-// confirmation says that truth instead of the bound run's immediate end.
-const UNBOUND_STOP_BODY = 'Stop is requested at once. A subagent whose start was never confirmed may keep '
-    + 'working until it is identified and its stop is confirmed.';
+// A Stop of a work that also holds an accepted start whose outcome is unknown (#3428; the work projection's
+// `unbound_start` on the Activity trigger): the Stop cannot reach a start no engine run answers. For a subagent found
+// running later the sweep asks the engine to cancel it when its starter was cancelled, else it holds again what
+// accepted it or is listed with Stop.
+const UNBOUND_STOP_BODY = 'Stop is requested at once. It cannot reach a subagent whose start was never confirmed: '
+    + 'if that subagent is found running later and still needs stopping, use Stop on its work in Activity.';
 
 function stopConfirm(action, anchor) {
     return action === ACTION_STOP_NOW && anchor?.dataset?.unboundStart === '1'
@@ -275,55 +276,75 @@ export async function pauseTaskAction(taskId, { pause = pauseTask, toast = showT
 // A held Continue's observed blockers in the owner's words (#1721), from the
 // server's census (supervisor/continuation_admission.py). Facts only: a start
 // with an unknown outcome is not called running or stoppable, and a kind with no
-// sentence yet stays raw (DESIGN §4). The machine record keeps the codes.
+// sentence yet stays raw (DESIGN §4). The machine record keeps the codes. Each
+// sentence is a template plus its values. Resume and Continue use its English inside
+// their existing sentences. A surface that owns the displayed wording can opt in to
+// translation; task, run, start and tool identifiers are put back locally either way.
+// Values the host emits from tool_custody._EFFECT_WORDS plus its host-unconfirmed marker.
+const HELD_EFFECT_WORDS = new Set(['started process', 'MCP request', 'task promotion', 'message to a task', 'project placement', 'host operation']);
 const HELD_FACTS = {
-    running_member: (b) => `task ${b.task_id} is still running`,
-    dispatchable_member: (b) => `task ${b.task_id} is queued to run`,
-    owned_process: (b) => `a process of task ${b.task_id} is still alive`,
+    running_member: (b) => ['task {id} is still running', { id: b.task_id }],
+    dispatchable_member: (b) => ['task {id} is queued to run', { id: b.task_id }],
+    owned_process: (b) => ['a process of task {id} is still alive', { id: b.task_id }],
     // Mirrors work_stop.model_handoff_words (local_custody_repair.receiver_reason).
-    model_handoff: (b) => ({
-        local_call_live: `a model answer for task ${b.task_id} is awaited by a live worker`,
-        local_completion_unknown: `it is unknown whether the model answer receiver of task ${b.task_id} ended: `
-            + 'its worker cannot be proven ended',
-    })[b.reason] || 'a model request has no recorded result',
+    model_handoff: (b) => (b.reason === 'local_call_live'
+        ? ['a model answer for task {id} is awaited by a live worker', { id: b.task_id }]
+        : b.reason === 'local_completion_unknown'
+            ? ['it is unknown whether the model answer receiver of task {id} ended: its worker cannot be proven ended', { id: b.task_id }]
+            : ['a model request has no recorded result', {}]),
     // Mirrors work_stop.tool_handoff_words: the server classifies (tool_custody.tool_handoff_reason).
-    tool_handoff: (b) => {
-        const tool = b.tool || 'tool';
-        const effects = (Array.isArray(b.effects) && b.effects.length ? b.effects.join(' and ') : 'outside effect');
-        return ({
-            local_call_live: `the ${tool} call of task ${b.task_id} is in a live worker: still running, `
-                + 'or its finished result is not recorded yet',
-            local_completion_unknown: `it is unknown whether the ${tool} call of task ${b.task_id} finished: `
-                + 'its worker cannot be proven ended',
-            owner_ended_effect_unknown: `the ${tool} call of task ${b.task_id} ended with its worker; `
-                + `the outcome of its ${effects} is unknown`,
-            returned_effect_unconfirmed: `the ${tool} call of task ${b.task_id} returned; its ${effects} `
-                + `${Array.isArray(b.effects) && b.effects.length > 1 ? 'are' : 'is'} not confirmed`,
-        })[b.reason] || `a ${tool} call of task ${b.task_id} is held`;
+    tool_handoff: (b, render) => {
+        const effects = Array.isArray(b.effects) ? b.effects : [];
+        const params = { tool: b.tool || render('tool', {}), id: b.task_id };
+        const effectParams = () => ({ ...params, effects: effects.length ? effects
+            .map(word => HELD_EFFECT_WORDS.has(word) ? render(word, {}) : String(word ?? ''))
+            .reduce((left, right) => render('{left} and {right}', { left, right })) : render('outside effect', {}) });
+        switch (b.reason) {
+        case 'local_call_live':
+            return ['the {tool} call of task {id} is in a live worker: still running, or its finished result is not recorded yet', params];
+        case 'local_completion_unknown':
+            return ['it is unknown whether the {tool} call of task {id} finished: its worker cannot be proven ended', params];
+        case 'owner_ended_effect_unknown':
+            return ['the {tool} call of task {id} ended with its worker; the outcome of its {effects} is unknown', effectParams()];
+        case 'returned_effect_unconfirmed':
+            return [effects.length > 1 ? 'the {tool} call of task {id} returned; its {effects} are not confirmed'
+                : 'the {tool} call of task {id} returned; its {effects} is not confirmed', effectParams()];
+        default:
+            return ['a {tool} call of task {id} is held', params];
+        }
     },
-    merge_operation: (b) => ({
-        merge_effect_unknown: `the outcome of a merge request of task ${b.task_id} is unknown`,
-        merge_queued: `a merge of task ${b.task_id} is queued on GitHub`,
-    })[b.reason] || `a merge of task ${b.task_id} is not settled`,
-    workspace_executor: (b) => `a workspace process of task ${b.task_id} is not settled`,
-    delegated_run: (b) => (b.state === 'running' ? `delegated run ${b.run_id} is running`
-        : b.state === 'terminal' ? `delegated run ${b.run_id} ended and awaits collection`
-        : b.choice_id ? `start ${b.invocation_id} of task ${b.task_id} has an unknown outcome`
+    merge_operation: (b) => (b.reason === 'merge_effect_unknown'
+        ? ['the outcome of a merge request of task {id} is unknown', { id: b.task_id }]
+        : b.reason === 'merge_queued' ? ['a merge of task {id} is queued on GitHub', { id: b.task_id }]
+            : ['a merge of task {id} is not settled', { id: b.task_id }]),
+    workspace_executor: (b) => ['a workspace process of task {id} is not settled', { id: b.task_id }],
+    delegated_run: (b) => (b.state === 'running' ? ['delegated run {id} is running', { id: b.run_id }]
+        : b.state === 'terminal' ? ['delegated run {id} ended and awaits collection', { id: b.run_id }]
+        : b.choice_id ? ['start {start} of task {id} has an unknown outcome', { start: b.invocation_id, id: b.task_id }]
         : b.stop_outcome === 'pending_invocation_unbound'
-            ? 'a delegated start has an unknown outcome (no run was recorded)'
-            : b.state === 'stop_requested' ? `delegated run ${b.run_id}: its stop is requested, not confirmed`
-                : `delegated run ${b.run_id || b.invocation_id}: its outcome is unknown`),
+            ? ['a delegated start has an unknown outcome (no run was recorded)', {}]
+            : b.state === 'stop_requested' ? ['delegated run {id}: its stop is requested, not confirmed', { id: b.run_id }]
+                : ['delegated run {id}: its outcome is unknown', { id: b.run_id || b.invocation_id }]),
 };
 
-/** @returns {string} the distinct observed facts, '' when the census named none */
-export function heldWorkFacts(blockers, limit = 3) {
+// Fill the source wording without reading or adding to the translation memory.
+const fillEnglish = (template, params) => String(template).replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g,
+    (match, name) => (name in params ? String(params[name]) : match));
+
+/** Distinct observed facts, in English unless the caller opts in to the install language; unknown kinds stay raw. */
+export function heldWorkFacts(blockers, limit = 3, { localized = false } = {}) {
+    const render = localized ? fmt : fillEnglish;
     const facts = [...new Set((Array.isArray(blockers) ? blockers : []).filter((b) => b && typeof b === 'object')
-        .map((b) => (HELD_FACTS[b.kind] ? HELD_FACTS[b.kind](b)
-            : /_unreadable$/.test(String(b.kind)) ? 'its custody record could not be read'
-                : String(b.kind || '').startsWith('late_phase_') ? `its work after the answer is ${b.kind.slice(11)}`
-                    : String(b.kind || 'unknown'))))];
+        .map((b) => {
+            if (Object.hasOwn(HELD_FACTS, b.kind)) return render(...HELD_FACTS[b.kind](b, render));
+            if (/_unreadable$/.test(String(b.kind))) return render('its custody record could not be read', {});
+            if (String(b.kind || '').startsWith('late_phase_'))
+                return render('its work after the answer is {phase}', { phase: b.kind.slice(11) });
+            return String(b.kind || 'unknown');
+        }))];
     return facts.length > limit
-        ? `${facts.slice(0, limit).join('; ')}; and ${facts.length - limit} more` : facts.join('; ');
+        ? render('{facts}; and {n} more', { facts: facts.slice(0, limit).join('; '), n: facts.length - limit })
+        : facts.join('; ');
 }
 
 // The damaged saved records an accepted Continue or Resume did not wait for (`membership_gaps`: the census

@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from ouroboros import (context, context_budget, context_fit, context_view_facts, held_notes, knowledge, knowledge_versions,
-                       memory_counterfactual, memory_floor, memory_view, memory_view_events)
+                       memory_floor, memory_view, memory_view_events)
 from ouroboros.agent import Env, _restore_saved_clocks
 from ouroboros.memory import Memory
 from ouroboros.memory_view_events import CARRIED_NAMES, CARRIED_PLACE_REVISION
@@ -157,7 +157,7 @@ def test_claimed_room_reaches_parent_under_low_and_nano_and_its_helpers_by_their
     parent = _plan(world, 300_000, mode="low", task=project_task)
     assert parent.initial_mode == "low"
     assert parent.low_projection.memory_facts["floor"]["target_missed"]
-    assert "Low's target (1,000 tokens) is not met" in _blocks(parent)[-1]["text"]
+    assert "Low's target (1,000 input tokens) is not met" in _blocks(parent)[-1]["text"]
     assert head in _held(parent) and not _cuts(parent)
     nano = _plan(world, 300_000, mode="nano", task=project_task)
     assert nano.initial_mode == "nano" and head in _held(nano) and not _cuts(nano)
@@ -463,7 +463,8 @@ def test_reviewers_councils_safety_and_writers_never_reach_the_held_heads():
              "append_held_changes(": {"ouroboros/held_note_relay.py", "ouroboros/live_context_view.py"},
              "held_note_relay.append_round_changes(": {"ouroboros/loop_round_limits.py"},
              "session_memory_references(": {"ouroboros/subagent_work_order.py"},
-             "session_host_references(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
+             "session_host_references(": {"ouroboros/subagent_work_order.py"},
+             "session_host(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
     for needle, owners in seams.items():
         assert {path for path, text in sources.items() if needle in text} == owners, needle
 
@@ -1795,13 +1796,9 @@ def test_a_saved_form_replays_only_at_the_same_density_and_request_cost(world, m
 
 
 @pytest.mark.parametrize("preferred,window", [("low", 48_000), ("max", 200_000)], ids=["summary", "lower_mode"])
-def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_return_keeps_its_frame(
-        world, monkeypatch, preferred, window):
-    """#3649: ``memory_read``'s pairwise start (``memory_counterfactual.counterfactual_starts``) of a cold return fits a fresh
-    start of the same material. The return replays what its saved frame sent: the head's summary, and Low in the
-    owner's Max. A fresh start at that window holds the head whole and keeps the owner's mode, and so does the arm
-    whose request prices like that frame (saved before any reply); an arm with a changed story is fresh either way.
-    The preview writes nothing and leaves the return's capture as it was."""
+def test_a_cold_return_keeps_the_frame_it_saved_in_the_owners_mode(world, monkeypatch, preferred, window):
+    """#3649: a cold return replays what its saved frame sent, the head's summary and Low in the owner's Max, and keeps
+    the capture it saved."""
     head = "The held head before the frame changed. " * 1_200
     _write(world, "saved", head, summary="An authored summary.")
     ctx = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"])
@@ -1814,23 +1811,7 @@ def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_retu
     returned = _plan(world, window, mode=preferred, core=replace(tight.core, held_note_resume=capture))
     cold = context_fit.restored_start(returned, list(tight.start))
     assert cold.initial_mode == "low" and _cuts(cold) == _cuts(carried) and _held(cold) == _held(carried)
-
-    now = memory_view.snapshot_from_json(tight.core.memory_view_json)
-    arms = {"now": now, "with this selection": replace(now, story=synthetic.pages(2, 3_000))}
-    assert memory_view.story_chars(arms["with this selection"]) > memory_view.story_chars(now)  # another price
-    files = sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file())
-    pairwise = memory_counterfactual.counterfactual_starts(cold, arms)
-    assert sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file()) == files
     assert cold.core.held_note_resume == capture
-    for name in ("with this selection", "now"):
-        fresh = _plan(world, window, mode=preferred,
-                      core=replace(tight.core, memory_view_json=memory_view.snapshot_json(arms[name])))
-        facts = fresh.projection(fresh.initial_mode).memory_facts
-        assert pairwise["arms"][name] == {
-            "mode": fresh.initial_mode, "max_room": facts.get("max_room"),
-            "steps": dict((facts.get("floor") or {}).get("steps") or {}),
-            "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())]}, name
-    assert pairwise["arms"]["now"]["mode"] == preferred and not pairwise["arms"]["now"]["host"]
 
 
 def test_cold_replay_prices_the_restored_tail_and_resident_schemas(world, monkeypatch):

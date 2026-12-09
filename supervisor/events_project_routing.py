@@ -563,7 +563,7 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
     """Spawn a first-class pooled owner task from a conversation-lane promote.
 
     Unlike ``schedule_subagent`` the child is NOT a subagent: it is a normal
-    owner task (live card, canonical drive, project lease participation). The
+    owner task (live card, canonical drive, folder lane participation). The
     conversation lane that emitted the event stays free. Every exit returns the
     typed outcome to ``_handle_promote_chat_to_task``, the one publication
     boundary that tells the owner about a host-initiated refusal.

@@ -68,7 +68,6 @@ from typing import Any, Callable, Mapping, Optional, Tuple
 from ouroboros import provider_models
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS,
-    PROCESSING_PREFERENCE_KEY,
 )
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS, settings_env_keys
 from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, runtime_setting
@@ -89,7 +88,7 @@ ROLE_LABELS = {"main": "Main", "light": "Light", "safety": "Supervisor", "vision
 ROUTE_CREDENTIAL_SETTING_KEYS: frozenset = frozenset(provider_models.ROUTE_CREDENTIAL_SETTING_KEYS)  # the kind table's
 ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
-    MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY,
+    MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
     # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
     "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
@@ -712,9 +711,13 @@ def _cognition(metadata: Mapping) -> Tuple[dict, str]:
 
 
 def opening_role(ctx: Any) -> str:
-    """The role a turn opened on when it carried no model of its own: a nanny of a following parent follows
+    """The role a turn opened on when it carried no model of its own: an explicit follow Main
+    carrier follows Main without overwriting ``model_role``; a nanny of a following parent follows
     that parent's role; a role-named task (a consciousness wake) its slot; everything else Main."""
     metadata = _metadata(ctx)
+    lead = lead_snapshot(metadata.get(LEAD_KEY))
+    if lead and lead.get("source") == "main":
+        return "main"
     cognitive, kind = _cognition(metadata)
     if kind == "agent_session" and cognitive.get("follows_role"):
         return str(cognitive["follows_role"])
@@ -768,6 +771,9 @@ def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admissi
     delegated = str(task_metadata.get("delegation_role") or "").lower() == "subagent"
     cognitive, kind = _cognition(task_metadata)
     if not delegated:
+        lead = lead_snapshot(task_metadata.get(LEAD_KEY))
+        if lead and lead.get("source") == "main":
+            return
         carrier = task_lead(task_metadata)
         if carrier:
             ctx.task_model_override, ctx.task_use_local_override = carrier["model"], carrier["use_local"]

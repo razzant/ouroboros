@@ -845,8 +845,10 @@ def test_resume_attention_follows_the_parked_rows_release_rule(tmp_path, cause, 
     re-classifies a pause by its display cause. A held saved sleep needs Resume;
     own Pause and a sleep that wakes itself stay quiet without an incompleteness gap."""
     project = project_task(tmp_path)
+    run_title = {"text": "Own time", "task_attempt": 1, "own_time_title": True}
     activity = {"activity_id": "task", "project_id": project["id"], "phase": "budget_paused",
-                "pause_cause": cause, "can_resume": can_resume, "cancelable": True}
+                "pause_cause": cause, "can_resume": can_resume, "cancelable": True,
+                "task_attempt": 1, "run_title": run_title}
     snapshot = main_decisions_snapshot(tmp_path, [activity], {})
     rows = snapshot["main_attention"]
     assert snapshot["main_attention_complete"] is True and snapshot["main_attention_gaps"] == []
@@ -854,6 +856,7 @@ def test_resume_attention_follows_the_parked_rows_release_rule(tmp_path, cause, 
     if rows:
         assert rows[0]["can_resume"] is True and rows[0]["cancelable"] is True
         assert rows[0]["attention_reason"] == reason
+        assert rows[0]["run_title"] == run_title
     # Pausing is not yet parked: no Resume is offered before the boundary.
     activity.update(phase="budget_pausing", live=True)
     assert main_decisions_snapshot(tmp_path, [activity], {})["main_attention"] == []
@@ -989,3 +992,59 @@ def test_unreadable_ancestor_never_hides_a_retained_main_ask_as_unbound(tmp_path
     snapshot = main_decisions_snapshot(tmp_path, [], {})
     assert snapshot["current_questions_complete"] is False
     assert snapshot["current_questions_gaps"] == [{"reason": "question_source_unavailable", "task_id": "child"}]
+
+
+def _published(root, asker, quiz_id, chat_id, at, *, named=True):
+    """``asker``'s question card as published in ``chat_id`` (named as ``message_bus.send_quiz`` names it, or as cards
+    were before they were named): its row address."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+
+    record_asked(root, asker, quiz_id=quiz_id, question="Which route?", options=["River", "Weir"],
+                 wait_for_answer=True, chat_id=chat_id)
+    record_publication(root, asker, quiz_id, chat_id)
+    row = ds.append(root, "chat", {"chat_id": chat_id, "ts": f"2026-11-30T09:00:0{at}+00:00", "direction": "out",
+                                   "type": "quiz", "task_id": asker, "text": "Which route?",
+                                   "quiz": {"quiz_id": quiz_id, "state": "open"},
+                                   **({"client_message_id": f"quiz_publication:{asker}:{quiz_id}"} if named else {})},
+                    feed=True).row
+    return format_address(row_address(row))
+
+
+def test_a_census_copy_names_its_cards_own_row_as_published_from_one_named_lookup(gateway, monkeypatch):  # noqa: F811
+    """Main's counter and a waiting work's ``required_question`` show a Project question before any history page: each
+    names the card's own row for its Reply, as published, from one lookup of the cards' names, also for work moved
+    from Main to a Project after asking. A card published before cards were named, or standing in another room than
+    its publication, gets none here (its opening reads the detail): the census never reads an asker's history."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.owner_wait import set_owner_wait
+    from ouroboros.projects_registry import bind_task_to_project
+
+    root = gateway.root
+    project = create_project(root, "survey", name="Survey notes", origin="owner_ui")
+    room = project["chat_id"]
+    write_task_result(root, "asker", "running", project_id=project["id"], chat_id=room)
+    question = _published(root, "asker", "route", room, 0)
+    second = _published(root, "asker", "second", room, 1)
+    _published(root, "asker", "legacy", room, 2, named=False)
+    record_asked(root, "asker", quiz_id="elsewhere", question="Which weir?", options=["Old", "New"], chat_id=room)
+    record_publication(root, "asker", "elsewhere", room)
+    ds.append(root, "chat", {"chat_id": 1, "ts": "2026-11-30T09:00:03+00:00", "direction": "out", "type": "quiz",
+                             "task_id": "asker", "text": "Which weir?", "client_message_id": "quiz_publication:asker:elsewhere",
+                             "quiz": {"quiz_id": "elsewhere", "state": "open"}}, feed=True)
+    write_task_result(root, "moved", "running", chat_id=1)
+    in_main = _published(root, "moved", "plan", 1, 4)  # asked and published in Main; its work then moved
+    bind_task_to_project(root, "moved", project["id"], origin={"absent": "system"})
+    set_owner_wait(root, "asker", {"quiz_id": "route", "wait_id": "w1", "state": "waiting"})
+    gateway.running["asker"] = {"task": {"id": "asker", "project_id": project["id"], "chat_id": room}}
+    probes = []
+    real = ds.iter_probes
+    monkeypatch.setattr(ds, "iter_probes", lambda r, stream, keys, **kw: probes.append(list(keys)) or real(r, stream, keys, **kw))
+    state = read_state(gateway)
+    pointers = {row["quiz_id"]: row.get("row_address") for row in state["current_questions"]}
+    waiting = next(row for row in state["active_chat_activities"] if row["activity_id"] == "asker")
+    assert pointers == {"route": question, "second": second, "legacy": None, "elsewhere": None, "plan": in_main}
+    assert waiting["required_question"]["row_address"] == question
+    assert not [keys for keys in probes if ("task_id", "asker") in keys or ("task_id", "moved") in keys]
+    assert len([keys for keys in probes if keys and all(column == "client_message_id" and value.startswith(
+        "quiz_publication:") for column, value in keys)]) == 1  # the counter and the waiting work: one lookup

@@ -1254,6 +1254,7 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
 
 
 _DRIVE_POINTER = r"\.review-drive/([A-Za-z0-9_.-]+)/([0-9a-f]{64})\.txt"
+_FRAME_POINTER = r"\.review-drive/([A-Za-z0-9_.-]+)/frames/([0-9a-f]{64})\.([a-z0-9]+)"  # an author's frame (``review_frames``)
 
 
 def readonly_scope_root(body: Dict[str, Any]) -> str:
@@ -1300,8 +1301,10 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
     """What a released read-only checkout held, from records only, never today's index or worktree (#2796): the
     subject its review record names (recorded parent and tree; their patch must give the recorded diff) and the exact
     ref of every ``.review-drive`` view the seat's original request names, transitively (a paged turn names the paged
-    brief, which names the paged diff and evidence). The mapping rides the successor's START row (``review_continuation.RESTORE_KEY``),
-    so every send of it, a crash replay included, restores from these refs alone (``restore_released_subject``).
+    brief, which names the paged diff and evidence). An author's frame is optional: mapped from its frozen store copy
+    while that copy is held, left out otherwise. The mapping rides the successor's START row
+    (``review_continuation.RESTORE_KEY``), so every send of it, a crash replay included, restores from these refs alone
+    (``restore_released_subject``).
     ``owner``: the task deciding the continuation. Raises ``ValueError``."""
     import json
     import pathlib
@@ -1326,7 +1329,8 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
     sources: Dict[str, Dict[str, Any]] = {}
     pending = [json.dumps(invocation.get("request") or {}, ensure_ascii=False)]
     while pending:
-        for task, digest in re.findall(_DRIVE_POINTER, pending.pop()):
+        text = pending.pop()
+        for task, digest in re.findall(_DRIVE_POINTER, text):
             relative = f".review-drive/{task}/{digest}.txt"
             if relative not in sources:
                 ref = _source_ref(data_root, validate_task_id(task), digest, recorded)
@@ -1334,6 +1338,15 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
                     raise ValueError(f"the retained source {relative} its request names is no longer held")
                 sources[relative] = {**ref, "task_id": task}
                 pending.append(read_actor_source_bytes(data_root, task, ref).decode("utf-8", "replace"))
+        for task, digest, extension in re.findall(_FRAME_POINTER, text):
+            # A frame is optional: mapped while its frozen copy is held and readable, left out otherwise (its seat
+            # says "not seen"), so words that only look like a frame's path refuse nothing.
+            try:
+                ref = _source_ref(data_root, validate_task_id(task), digest, recorded)
+            except (OSError, ValueError):
+                ref = {}
+            if ref:
+                sources[f".review-drive/{task}/frames/{digest}.{extension}"] = {**ref, "task_id": task}
     return {"root": root, "owner_task": str(owner or record.get("task_id") or ""),
             "subject": {"root": repo, "base": parent, "tree_sha": tree, "diff_sha": diff_sha},
             "sources": [{"relative": relative, **ref} for relative, ref in sorted(sources.items())]}
@@ -1342,14 +1355,16 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
 def restore_released_subject(data_root: Any, mapping: Dict[str, Any]) -> bool:
     """Put back at ``mapping["root"]`` exactly what it recorded (``released_subject``): the frozen subject through the
     isolated checkout's own materialization (``write-tree`` equals the recorded tree), then every recorded view, read
-    by its exact ref. Under ``task_custody_lock`` of the checkout's current marker owner and of the deciding task, the
-    locks the checkout pass's removal takes (``owner_keep.gate``), and with a marker naming the deciding task, so a
-    pass that already judged the old checkout re-reads that marker under its gate and keeps it
+    by its exact ref (an author's frame whose frozen copy cannot be read now is left out: it is optional). Under
+    ``task_custody_lock`` of the checkout's current marker owner and of the deciding task, the locks the checkout
+    pass's removal takes (``owner_keep.gate``), and with a marker naming the deciding task, so a pass that already
+    judged the old checkout re-reads that marker under its gate and keeps it
     (``review_checking_prune._remove_unless_kept``). Every call takes those locks and rewrites that marker (``used_at``),
     an intact checkout included: a pass that judged it before this send re-reads a changed marker and keeps it; an intact
     tree another seat reads is never rebuilt. Returns whether it put back a tree or a view; raises ``ValueError``."""
     import contextlib
     import json
+    import re
 
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_custody import task_custody_lock
@@ -1390,7 +1405,12 @@ def restore_released_subject(data_root: Any, mapping: Dict[str, Any]) -> bool:
                 atomic_write_json(checkout.parent / CHECKOUT_MARKER, {"task_id": owner, "created_at": utc_now_iso(),
                                                                        "used_at": utc_now_iso(), "schema_version": 1})
             for view in views:
-                target, raw = checkout / view["relative"], read_actor_source_bytes(data_root, view["task_id"], view)
+                try:
+                    target, raw = checkout / view["relative"], read_actor_source_bytes(data_root, view["task_id"], view)
+                except (OSError, ValueError):
+                    if re.fullmatch(_FRAME_POINTER, view["relative"]):
+                        continue  # a frame whose frozen copy cannot be read now is left out, never the subject's refusal
+                    raise
                 if not target.is_file() or target.read_bytes() != raw:
                     write_bytes_atomic(target, raw)
             wrote = True
@@ -1432,18 +1452,19 @@ def assigned_seats(triad_seat_ids: Any, scope_seat_ids: Any) -> Tuple[Tuple[str,
 
 
 def review_round_sha(frozen: FrozenSubject, *, rebuttal_sha: str = "", questions: Sequence[str] = (),
-                     goal: str = "", scope: str = "", since_review: str = "") -> str:
+                     goal: str = "", scope: str = "", since_review: str = "", frames: str = "") -> str:
     """Identity (b), the LOGICAL round of one subject: what the author asked of the
     reviewers this time — the rebuttal (its sha), the author questions, the semantic
-    brief (goal, scope), the earlier review named for comparison (``since_review``) —
-    and the resolved revisions the record names (parent and head: two commits with one
+    brief (goal, scope), the earlier review named for comparison (``since_review``), the
+    author's frames (``frames``: their manifest digest, ``review_frames``) — and the
+    resolved revisions the record names (parent and head: two commits with one
     tree are two rounds). It enters identity (a), so a changed brief never reuses an old
     answer, and identity (c), so a new round is a new physical operation while a retry
     of the SAME round rejoins the old one. Host observations never enter it."""
     from ouroboros.review_ledger import round_sha_of
 
     return round_sha_of(rebuttal_sha=rebuttal_sha, questions=questions, goal=goal, scope=scope,
-                        base=frozen.parent_sha, head=frozen.spec.head, since_review=since_review)
+                        base=frozen.parent_sha, head=frozen.spec.head, since_review=since_review, frames=frames)
 
 
 def review_reuse_key(frozen: FrozenSubject, *, layer: str, assigned: Any, enforcement: str,

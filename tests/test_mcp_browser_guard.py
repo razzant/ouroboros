@@ -619,7 +619,7 @@ def _packed_checkpoint(data, task_id, raw):
     from ouroboros import evidence_packs
 
     ref = artifacts.store_actor_source_bytes(data, task_id, category="context_checkpoints", source_id="checkpoint",
-                                             data=raw, extension="json")
+                                             data=raw, extension="json", loose=True)
     loose = task_artifact_dir_path(data, task_id) / ref["path"]
     pack, sidecar = evidence_packs.write_pack(data, task_id, 1, [{
         "sha256": ref["sha256"], "size": len(raw), "kind": evidence_packs.CHECKPOINT, "path": ref["path"],
@@ -631,10 +631,9 @@ def _packed_checkpoint(data, task_id, raw):
 
 
 def test_file_intake_offers_a_packed_checkpoint_as_read_file_does_and_nothing_else(tmp_path):
-    """An earlier task's checkpoint, packed after it finished, is read by its runtime-data path (no binding restores
-    it): ``read_file`` and ``send_file`` write it back beside its name before reading it; the intake does the same
-    for an admitted path, and only for a checkpoint a pack holds: a refused path, another missing file or a damaged
-    pack restores nothing."""
+    """An earlier task's checkpoint, packed after it finished, is read virtually by its runtime-data path:
+    ``read_file`` and the intake read packed bytes without extracting loose files to disk, while refused,
+    absent, or damaged pack entries still block or fail closed."""
     from ouroboros.tools.core_file_tools import _read_file
     from ouroboros.tools.tool_resolution import _root_containing_absolute_path
 
@@ -647,16 +646,14 @@ def test_file_intake_offers_a_packed_checkpoint_as_read_file_does_and_nothing_el
         assert answer["block"] == "", answer
         (row,) = answer["files"]
         assert pathlib.Path(row["path"]).read_bytes() == raw and row["name"] == loose.name
-        assert loose.read_bytes() == raw  # restored exactly where read_file restores it
-        loose.unlink()
-        assert "точно" in _read_file(ctx, str(loose)) and loose.read_bytes() == raw  # the same parity, read_file's side
+        assert not loose.exists()  # virtual intake never extracts packed checkpoints back to disk
+        assert "точно" in _read_file(ctx, str(loose)) and not loose.exists()  # same virtual parity on read_file's side
 
         never = loose.with_name("checkpoint-" + "0" * 64 + ".json")  # a checkpoint spelling no pack holds
         elsewhere = loose.parent.parent / "tool_results" / loose.name  # outside the checkpoint subtree
         for absent in (never, elsewhere):
             assert _intake(guard, {"path": str(absent)})["block"].endswith("does not exist")
             assert not absent.exists()
-        loose.unlink()
         ctx.task_contract = {"resource_policy": {"protected_artifacts": [{
             "id": "checkpoint", "role": "black_box_reference", "paths": [str(loose)]}]}}
         assert " is refused: " in _intake(guard, {"path": str(loose)})["block"]
@@ -760,3 +757,23 @@ def test_file_intake_answers_no_file_once_its_session_closes_or_without_its_toke
         failed = _intake(guard, {"path": "upload/b.bin"}, {"path": "upload/a.bin"})
     assert failed == {"block": "BROWSER_FILE_INTAKE_BLOCKED: the selected files could not be retained (OSError)"}
     assert "disk full" not in failed["block"]
+
+
+def test_file_intake_rejects_oversized_container_checkpoint_without_decompression(tmp_path, monkeypatch):
+    """Virtual intake on ``ctx.task_id`` rejects oversized container checkpoints before decompression."""
+    from ouroboros import task_source_store as tss
+
+    ctx, _folder = _intake_world(tmp_path)
+    monkeypatch.setattr(mcp_browser_guard, "FILE_INTAKE_BYTES", 64)
+    big_payload = (b'{"oversized": "' + (b"Z" * 1024) + b'"}\n')
+    ref = artifacts.store_actor_source_bytes(ctx.drive_root, ctx.task_id, category="context_checkpoints", source_id="ckpt", data=big_payload, extension="json")
+    loose = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / ref["path"]
+    assert not loose.exists()
+    decomp_calls = []
+    real_decomp = tss._decompress_piece
+    monkeypatch.setattr(tss, "_decompress_piece", lambda *a, **kw: decomp_calls.append(1) or real_decomp(*a, **kw))
+    with _guard(ctx) as guard:
+        res = _intake(guard, {"root": "artifact_store", "path": ref["path"]})
+    assert "exceeds the 64 bytes the selection may hold together" in res["block"]
+    assert decomp_calls == []
+    assert _retained(ctx) == []

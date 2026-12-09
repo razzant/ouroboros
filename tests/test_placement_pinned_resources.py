@@ -41,13 +41,17 @@ def test_explicit_resource_survives_real_placement_assignment(host, tmp_path, mo
     move_task_to_project(host.root, "one", "room", origin=ORIGIN,
                         basis=placement_basis(host.root, "one", "room"), running=workers.RUNNING, pending=host.pending)
     sent = worker(host, monkeypatch)
-    workers.RUNNING["occupied"] = {"task": {"id": "occupied", "project_id": "room"}}
-    workers.assign_tasks()
-    assert not sent and task.get("workspace_root") == before.get("workspace_root")
-    workers.RUNNING.clear()
-    workers.assign_tasks()
-    assert [t["id"] for t in sent] == ["one"]
     expected = str(source) if pinned else str(destination) if destination_has_folder else ""
+    occupied = {"id": "occupied", "project_id": "room"}
+    if expected:  # #4538: only a work in the folder this one will write keeps it waiting, its resources unchanged
+        occupied.update(workspace_root=expected, workspace_mode="external")
+    workers.RUNNING["occupied"] = {"task": occupied}
+    workers.assign_tasks()
+    if expected:
+        assert not sent and task.get("workspace_root") == before.get("workspace_root")
+        workers.RUNNING.clear()
+        workers.assign_tasks()
+    assert [t["id"] for t in sent] == ["one"], "no shared folder: it starts beside the room's running work"
     assert sent[0].get("workspace_root", "") == expected
     assert sent[0]["task_contract"]["workspace"]["root"] == expected
     assert sent[0]["project_id"] == "room"
@@ -271,9 +275,12 @@ def test_placed_continue_keeps_the_resource_its_predecessor_chose(host, body, tm
     expected = str({"folder": folder, "legacy": folder, "room_default": destination}.get(producer, ""))
     assert sent[0].get("workspace_root", "") == sent[0]["task_contract"]["workspace"]["root"] == expected
     assert sent[0]["project_id"] == "room"
-    # Children copy the label by value; a follow-up carries it (an unlabelled one recovers from the record).
+    # Children copy the label by value; a follow-up carries it, and an unlabelled one records its author's own folder
+    # when it is written, the one this successor runs in (never a wait on an unknown folder at fire time).
     assert sent[0]["metadata"].get("resource_intent") == chosen
-    assert followup_resource_intent(SimpleNamespace(), sent[0]["metadata"], "room") == (chosen or {})
+    author = SimpleNamespace(workspace_root=sent[0].get("workspace_root"), task_contract=sent[0]["task_contract"])
+    assert followup_resource_intent(author, sent[0]["metadata"], "room") == (
+        chosen or {"kind": "explicit_resource", "root": expected})
     assert carried == [chosen, chosen]  # the queue row, and the result a never-started successor hands on
 
 

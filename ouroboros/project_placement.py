@@ -74,8 +74,41 @@ def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes:
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 
+def is_main_room_record(
+    record: Any, *, drive_root: Any = None, project_chat_ids: Any = (), place_chats: Any = (),
+) -> bool | None:
+    """True when ``record`` lives in canonical Main (Web chat 1, non-reserved owner room, or
+    colliding Telegram DM not addressed to the Project); False for Project/Place/hidden/A2A rooms."""
+    from collections.abc import Mapping
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    chat = record.get("chat_id") if isinstance(record, Mapping) else None
+    if not isinstance(chat, int) or isinstance(chat, bool):
+        return None
+    if chat == WEB_UI_CHAT_ID:
+        return True
+    if not (OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]) or chat in place_chats:
+        return False
+    if chat not in project_chat_ids:
+        return True
+    if drive_root is None:
+        return False
+    from ouroboros.main_room_state import _is_colliding_telegram_dm_task
+
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    return _is_colliding_telegram_dm_task(
+        drive_root, chat, meta.get("source") or record.get("source"),
+        meta.get("client_message_id") or record.get("client_message_id"),
+        meta.get("reply_to") or record.get("reply_to"),
+        record.get("origin_message_ref") or meta.get("origin_message_ref"),
+        frozenset(project_chat_ids),
+    )
+
+
 def convertible_to_project(
     record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+    check_binding: bool = True,
 ) -> bool:
     """Single server truth for the Main card's 1-click ``Turn into project`` control (and row menu).
 
@@ -111,11 +144,19 @@ def convertible_to_project(
     if (is_own_clock_wake(metadata) or is_focus_wake(metadata)
             or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
         return False
+    task_id = str(record.get("task_id") or record.get("id") or "").strip()
     is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
-    if (is_continuation or record.get("continued_by")) and drive_root is not None:
-        task_id = str(record.get("task_id") or record.get("id") or "").strip()
-        if task_id:
-            try:
+    if task_id and drive_root is not None:
+        try:
+            if check_binding:
+                seen_ids: set[str] = set()
+                for cand in (task_id, record.get("parent_task_id"), record.get("root_task_id"), record.get("original_task_id")):
+                    cid = str(cand or "").strip()
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        if _work_binding(drive_root, cid).get("project_id"):
+                            return False
+            if is_continuation or record.get("continued_by"):
                 from supervisor.continuation_admission import verified_work_episodes
 
                 episodes = verified_work_episodes(drive_root, task_id)
@@ -128,14 +169,15 @@ def convertible_to_project(
                     if isinstance(first_rec, Mapping):
                         return convertible_to_project(first_rec, main_room=main_room, bound=bound)
                     return False
-            except Exception:
-                return False
+        except Exception:
+            return False
     title = record.get("title")
     if (isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX
             and not (is_continuation and title.lstrip().startswith(CONTINUE_TITLE_PREFIX))):
         return True
     coined = record.get("model_coined_name")
-    if isinstance(coined, str) and coined.strip() and coined == record.get("suggested_name"):
+    if (isinstance(coined, str) and coined.strip() and len(coined.strip()) <= PROJECT_NAME_MAX
+            and coined == record.get("suggested_name")):
         return True
     ref = record.get("origin_message_ref") or metadata.get("origin_message_ref")
     if owner_message_ref_is_valid(ref):
@@ -157,7 +199,7 @@ def convertible_to_project(
     return False
 
 
-def _had_main_delivery(record: Any) -> bool:
+def had_main_delivery(record: Any) -> bool:
     """True when ``record`` holds direct or historical evidence of a Main message or published Main quiz."""
     from collections.abc import Mapping
 
@@ -182,20 +224,66 @@ def _had_main_delivery(record: Any) -> bool:
     return False
 
 
+_had_main_delivery = had_main_delivery
+
+
 def card_role_meta(
     record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+    check_binding: bool = True,
 ) -> dict:
     """Read-time card facts projected onto history rows and live frames beside ``initiator_meta``."""
     if not isinstance(record, dict):
         return {}
     facts: dict = {
         "convertible_to_project": convertible_to_project(
-            record, main_room=main_room, bound=bound, drive_root=drive_root,
+            record, main_room=main_room, bound=bound, drive_root=drive_root, check_binding=check_binding,
         )
     }
-    if _had_main_delivery(record):
+    if had_main_delivery(record):
         facts["main_message_sent"] = True
     return facts
+
+
+def live_card_origin_meta(task: Any = None, metadata: Any = None) -> dict:
+    """Immutable origin/schedule facts plus live-only ``convertible_to_project`` for first narration/tool frames.
+
+    Emits ``convertible_to_project`` only when definitively known from task/metadata (never guessing ``False``
+    for untitled direct Main turns or ``True`` for unverified non-Web rooms); ``message_bus.send_with_budget``
+    strips ``convertible_to_project`` before persisting rows to disk.
+    """
+    from collections.abc import Mapping
+    from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.subagent_messages import initiator_meta, place_origin
+    from ouroboros.task_finalization import schedule_report_run
+
+    tmap = dict(task) if isinstance(task, Mapping) else {}
+    tmeta = tmap.get("metadata") if isinstance(tmap.get("metadata"), Mapping) else {}
+    mmap = {**tmeta, **(dict(metadata) if isinstance(metadata, Mapping) else {})}
+    merged = {**tmap, "metadata": mmap}
+    out = dict(initiator_meta(merged))
+    sched = str(merged.get("schedule_name") or mmap.get("schedule_name") or "").strip()
+    if sched:
+        out["schedule_name"] = sched
+    bound = bool(merged.get("project_id") or mmap.get("project_id"))
+    subagent = bool(
+        str(merged.get("delegation_role") or mmap.get("delegation_role") or "").strip().lower() == "subagent"
+        or merged.get("parent_task_id") or mmap.get("parent_task_id") or merged.get("subagent_task_id")
+    )
+    definitely_non_convertible = (
+        bound or subagent or bool(out.get("place_origin")) or bool(place_origin(mmap))
+        or is_presence_task(merged) or is_presence_task({"metadata": mmap})
+        or is_own_clock_wake(mmap) or is_focus_wake(mmap)
+        or schedule_report_run(merged) or bool(mmap.get("schedule_occurrence")) or bool(sched)
+    )
+    if definitely_non_convertible:
+        out["convertible_to_project"] = False
+    else:
+        chat = merged.get("chat_id")
+        web_or_unscoped = chat is None or (isinstance(chat, int) and not isinstance(chat, bool) and chat == 1)
+        if web_or_unscoped and convertible_to_project(merged, main_room=True, bound=False):
+            out["convertible_to_project"] = True
+    return out
 
 
 def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name: str = "",
@@ -309,9 +397,12 @@ def pending_placement(drive_root: Any, task: dict, *, bindings_snapshot: dict | 
 def placement_folder(drive_root: Any, task: dict, project: dict | None, *, own: bool | None = None) -> str:
     """The folder a moved work's readmission selects, as its lane reads it until then (``project_lease.lane_folder``):
     its own recorded one when it keeps its resource (``own``, else ``keeps_own_resource``: an explicit folder or
-    opt-out, or body work), else the room's recorded one (``project``: that room's registry row)."""
+    opt-out, or body work; read as the lane reads a top-level row, any mode beside a root:
+    ``project_lease.recorded_folder``), else the room's recorded one (``project``: that room's registry row)."""
+    from ouroboros.project_lease import recorded_folder
+
     if keeps_own_resource(drive_root, task)[0] if own is None else own:
-        return str(task.get("workspace_root") or "") if task.get("workspace_mode") == "external" else ""
+        return recorded_folder(task)
     return str((project or {}).get("working_dir") or "").strip()
 
 
@@ -358,25 +449,26 @@ def settle_resource(task: dict, basis: dict, own: bool, body: bool) -> bool:
     return True
 
 
-def queued_lane_folder(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> str:
-    """Off Q, for a queued row as a queue publication shows it: the folder lane it holds or waits for, as the
-    chooser reads it (a pending move's ``placement_folder`` from its durable binding and that room's row, else
-    its recorded folder). A readmitted or RUNNING row's lane is its recorded folder (``project_lease.lane_folder``)."""
-    from ouroboros.project_lease import lane_folder
+def queued_lane_folders(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> tuple:
+    """Off Q, for a queued row as a queue publication shows it: the folder lanes it holds or waits for, as the
+    chooser reads them (``project_lease.wait_folders``: a pending move's ``placement_folder`` from its durable binding
+    and that room's row, else its recorded folder; a writing subagent's in-place one and its tree's). A readmitted or
+    RUNNING row's lane is its recorded folder (``project_lease.lane_folder``)."""
+    from ouroboros.project_lease import wait_folders
     from ouroboros.projects_registry import get_project
 
     task = {key: value for key, value in task.items() if key != "_placement_folder"}
     binding = pending_placement(drive_root, task, bindings_snapshot=bindings_snapshot)
     if not binding:
-        return lane_folder(task)
+        return wait_folders(task)
     moved = {**task, "project_id": binding["project_id"]}
     room = get_project(drive_root, binding["project_id"], strict=True)
-    return lane_folder({**moved, "_placement_folder": placement_folder(drive_root, moved, room)})
+    return wait_folders({**moved, "_placement_folder": placement_folder(drive_root, moved, room)})
 
 
 def refresh_pending_placement(drive_root: Any, task: dict, *, binding: dict | None = None,
                               lane: bool = False) -> bool:
-    """Refresh pending lease identity before selection, keeping folder access unchanged.
+    """Refresh a pending move's room identity before selection, keeping folder access unchanged.
 
     ``lane`` (the chooser's stat read, ``worker_assignment._candidate_ineligible``): the folder lane meanwhile reads
     ``_placement_folder``, the folder this work's readmission will select, so the chooser waits for the folder it
@@ -428,12 +520,12 @@ def keeps_own_resource(drive_root: Any, task: dict) -> tuple[bool, bool]:
 
 
 def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: Any, pending: Any) -> bool:
-    """Under Q, acquire the selected room's lease and its folder's before changing execution resources.
+    """Under Q, wait for the lane of the folder the selected resource works in before changing execution resources.
 
     ``running``: what holds lanes now, RUNNING with the launches claimed beside it
     (``worker_assignment._started_projection``); a mapping is read by its values."""
     from ouroboros.project_admission import project_admission_basis, project_admission_guard
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, running_project_ids
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders, recorded_folder
     from ouroboros.workspace_admission import validate_workspace_root
     from supervisor.conversation_lane import resumes_on_lane
 
@@ -443,13 +535,10 @@ def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: An
     if not refresh_pending_placement(drive_root, task, binding=binding, lane=False):
         return False
     running = list(running.values() if hasattr(running, "values") else running or ())
-    leased, holders = running_project_ids(running), lane_holders(running, pending)
-    # My human's returned turn holds no room lease, as on its lane (``resumes_on_lane``) and as a fresh turn: neither
-    # the room's running writer nor a tree that keeps its lane holds it; pooled work still serializes on both. The
-    # room's lane is read first, as before; the folder's once the resource below is selected.
+    holders = lane_holders(running, pending)
+    # My human's returned turn takes no folder lane, as on its lane (``resumes_on_lane``) and as a fresh turn; pooled
+    # work waits for the folder the resource below selects, whichever room holds it.
     pooled = not resumes_on_lane(task)
-    if pooled and not candidate_is_leasable({**task, "_placement_folder": ""}, leased, holders=holders):
-        return False
     metadata = task.setdefault("metadata", {})
     kind = (metadata.get("resource_intent") or {}).get("kind")
     pinned, body = keeps_own_resource(drive_root, task)  # the launch reads it afresh, as it always did
@@ -460,8 +549,8 @@ def readmit_placement(drive_root: Any, task: dict, *, repo_dir: Any, running: An
         if not pinned:
             folder = validate_workspace_root(project.get("working_dir"), system_repo_dir=repo_dir, drive_root=drive_root)
             workspace = {"root": str(folder or ""), "mode": "external" if folder else ""}
-        selected = workspace["root"] if workspace["mode"] == "external" else ""
-        if pooled and not candidate_is_leasable({**task, "_placement_folder": selected}, leased, holders=holders):
+        selected = recorded_folder({**task, "workspace_root": workspace["root"], "workspace_mode": workspace["mode"]})
+        if pooled and not candidate_is_leasable({**task, "_placement_folder": selected}, holders):
             # The folder it would select is held: nothing of this work changed; the chooser waits for that folder.
             task["_placement_folder"] = placement_folder(drive_root, task, project, own=pinned)
             return False

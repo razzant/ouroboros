@@ -46,13 +46,17 @@ function node(tag, className, content) {
     return el;
 }
 
-/** The first readable line of a message, markup marks dropped and cut at a word: what a reply quote shows. */
-export function replySnippet(text, limit = 160) {
-    const line = String(text ?? '').split('\n').map((part) => oneSpace(part.replace(/^[#>\s]+/, '').replace(/[*`]+/g, ''))).find(Boolean) || '';
+/** The first line of words as drawn (`askedWords`), cut at a word: what a reply quote shows. */
+export function replyLine(words, limit = 160) {
+    const line = String(words ?? '').split('\n').map(oneSpace).find(Boolean) || '';
     if (line.length <= limit) return line;
     const cut = line.slice(0, limit);
     return ellipsize(cut.slice(0, Math.max(cut.lastIndexOf(' '), limit >> 1)));
 }
+
+/** `replyLine` of a raw source (a work's stored name), its markup marks dropped. */
+export const replySnippet = (text, limit = 160) => replyLine(String(text ?? '').split('\n')
+    .map((part) => part.replace(/^[#>\s]+/, '').replace(/[*`]+/g, '')).join('\n'), limit);
 
 /** The host's typed `reply_to` as a safe reference, or null when it carries nothing to show. */
 export function normalizeReplyRef(raw) {

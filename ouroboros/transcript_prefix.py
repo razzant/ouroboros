@@ -780,7 +780,8 @@ def _previous_call_money(previous: Mapping[str, Any]) -> str:
 
 def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     """The previous request's cache share as its provider reported it, the cache TTL its send stamped, its own
-    money, and a change of sent history before it."""
+    money, the effort it was asked and sent at when they differ, and a change of sent history before it."""
+    from ouroboros.effort_evidence import asked_and_sent_effort_words
     from ouroboros.event_usage import event_token_counts
     from ouroboros.llm_attempt import cache_ttl_seconds
 
@@ -794,15 +795,13 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     ttl = str(usage.get("_last_prompt_cache_ttl") or "").strip()
     stamped = f", cache TTL {ttl}" if cache_ttl_seconds(ttl) is not None else ""
     if previous:
-        account, moved = previous.get("served_account"), previous.get("previous_served_account")
-        upstream, moved_up = previous.get("served_upstream"), previous.get("previous_served_upstream")
-        served = (f", served by account {account}" + (f" (moved from {moved})" if moved and moved != account else "")
-                  if account else
-                  f", served by upstream {upstream}" + (f" (moved from {moved_up})" if moved_up and moved_up != upstream else "")
-                  if upstream else "")
+        kind = "account" if previous.get("served_account") else "upstream"  # an engine's account, else an API upstream
+        name, moved = previous.get(f"served_{kind}"), previous.get(f"previous_served_{kind}")
+        served = f", served by {kind} {name}" + (f" (moved from {moved})" if moved and moved != name else "") if name else ""
         cache += f" [round {previous['round']}, {previous.get('provider') or 'provider unknown'}, {previous.get('model') or 'model unknown'}{served}{stamped}]"
         cache += f"; write {int(written):,} tokens" if written is not None else "; write unknown"
-        cache += _previous_call_money(previous) + history_change_text(usage.get("_recent_prefix_breaks"), previous["round"])
+        cache += _previous_call_money(previous) + asked_and_sent_effort_words(previous)
+        cache += history_change_text(usage.get("_recent_prefix_breaks"), previous["round"])
     elif stamped:
         cache += f"; last recorded request cache TTL {ttl}"
     return cache

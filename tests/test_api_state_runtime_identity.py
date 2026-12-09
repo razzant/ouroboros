@@ -206,7 +206,7 @@ def test_api_state_serves_the_honest_identity(tmp_path, monkeypatch, stamped, de
     if detached:
         (repo / ".git" / "HEAD").write_text(SHA + "\n", encoding="utf-8")
     monkeypatch.setattr(config, "REPO_DIR", repo)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(state, "load_state", lambda: (
         {"current_branch": "managed-branch", "current_sha": OTHER}
         if stamped else {"current_branch": None, "current_sha": None}
@@ -272,7 +272,7 @@ def state_http(tmp_path, monkeypatch):
     (root / "logs").mkdir(parents=True)
     usage_store.migrate_from_journal(root)
     monkeypatch.setattr(utils, "_RACY_NS", 0)  # this test's files are seconds old
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
     monkeypatch.setattr(workers, "RUNNING", {})

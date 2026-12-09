@@ -14,7 +14,8 @@ const CAVEAT_GLYPH = fluentIcon('warning', 16, 'filled');
 const STAGE_GLYPH = fluentIcon('arrow-sync', 16, 'filled');
 const RESTART_GLYPH = fluentIcon('arrow-clockwise', 16, 'regular');
 const UNRESOLVED_GLYPH = fluentIcon('alert', 16, 'filled');
-import { bindUpdateRefreshEvents, checkFailure, updateVerdict } from '../modules/updates.js';
+import { bindUpdateRefreshEvents } from '../modules/update_status.js';
+import { checkFailure, updateVerdict } from '../modules/updates.js';
 import { apiClient } from '../modules/api_client.js';
 
 const VERSION = 'v7.11.1-alpha.0';
@@ -1166,6 +1167,22 @@ test('a check answer delayed in transit cannot erase an attempt or a needed rest
     });
 });
 
+test('an answer carrying the end the executor gave the running attempt is the later reading, though no stamp moved', async () => {
+    // The executor ends an attempt (`active: false` and its result) without a new stamp; the same moment, a further step.
+    const running = { operation_id: 'attempt-same', generation: 'server-a', stage: 'applying', active: true,
+        started_at: '2026-11-21T21:00:00Z', stage_started_at: '2026-11-21T21:00:05Z' };
+    await withIndicator(async ({ parts, show, world }) => {
+        await show({ managed: true, available: false, checked_at: 't0' });
+        parts().check.click();
+        await show({ managed: true, available: false, checked_at: 't0', update_progress: running });
+        assert.equal(parts().pill.textContent, 'Applying update…');
+        world.checks[0].resolve({ managed: true, available: false, check_ok: true, checked_at: 't1',
+            update_progress: { ...running, active: false, result: 'restart_required', restart_required: true } });
+        await settle();
+        assert.equal(parts().pill.textContent, 'Restart needed', 'the end of that moment takes the row from its running stage');
+    });
+});
+
 test('an answer for the selection the row has left is not the row\'s: neither facts nor words', async () => {
     await withIndicator(async ({ parts, show, world }) => {
         await show({ managed: true, available: false, checked_at: 't0', update_channel: 'stable' });
@@ -1493,7 +1510,7 @@ test('a resolved POST that names another channel is not the pressing selection\'
 test('a saved channel selection invalidates the old selection\'s outcomes and in-flight answers', async () => {
     const channelSaved = () => globalThis.window.emit('ouro:settings-updated',
         { detail: { reason: 'setting saved', source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL',
-            page: 'dashboard:updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } });
+            page: 'updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } });
     // A standing offer of the old selection, then the accepted channel save: the offer, its words and every
     // outcome kind are invalidated at once, and the row reads the new selection's own state.
     await withIndicator(async ({ parts, show, world }) => {
@@ -1525,7 +1542,7 @@ test('a saved channel selection invalidates the old selection\'s outcomes and in
         parts().check.click();
         world.status = { managed: true, available: false, check_ok: true, checked_at: '', update_channel: 'development' };
         globalThis.window.emit('ouro:settings-updated',
-            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' } });
+            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' } });
         world.checks[0].resolve({ managed: true, available: true, check_ok: true, checked_at: 't9',
             update_channel: 'stable', local_changes: 'absent', latest_version: '7.2.0' });
         await settle();
@@ -1634,7 +1651,7 @@ test('after an accepted channel save the version is plain until the row\'s own r
         // The Dashboard card's save is one entry (row); the Settings page's is the other (keys). While the save's own
         // read is pending, no press can name a selection the row cannot vouch for: the stale channel keys no POST.
         check().focus();
-        saved({ row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' });
+        saved({ row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' });
         assert.deepEqual([check().hidden, $('nav-version').parentElement], [true, row],
             'the accepted save leaves the selection unknown: the version is the plain text it was');
         assert.equal(env.doc.activeElement, settings, 'the check that held the focus hands it to the row above the version');
@@ -1681,7 +1698,7 @@ test('a press the save overtakes completes with no outcome, and the next press i
         // The channel is saved while the press is in flight; the row reads the new selection before the answer lands.
         world.status = { managed: true, available: false, check_ok: null, update_channel: 'development' };
         globalThis.window.emit('ouro:settings-updated',
-            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' } });
+            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' } });
         world.checks[0].resolve({ managed: true, available: true, check_ok: true, checked_at: 't9',
             latest_version: '7.2.0', local_changes: 'absent', update_channel: 'stable' });
         await settle();
@@ -1717,7 +1734,7 @@ test('the old selection\'s unanswered check neither blocks nor clears the new se
             // The channel is saved elsewhere while A is unanswered; the row stays plain until its own read names it.
             world.status = { managed: true, available: false, check_ok: null, update_channel: 'development' };
             globalThis.window.emit('ouro:settings-updated',
-                { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' } });
+                { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' } });
             assert.equal(parts().check.hidden, true, 'the accepted save leaves the selection unknown');
             await settle();  // the save\'s own read names B
             assert.equal(parts().check.hidden, false, 'the read names B: the version is the check again');

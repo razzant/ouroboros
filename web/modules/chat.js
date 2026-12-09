@@ -12,7 +12,7 @@ import { roomCovered, roomNotice, watchRoomCover } from './room_notice.js';
 import { anchorCard, bindLiveChildAnswer, childCardRow, childLineKey, createCardEvidence, createChildBubbles, isChildAnswer, lineReplyFields, childRowPlacement, placedCardRow, createPlacedCardAnchors, replayConcludesTask, takeChildAnswer } from './chat_row_placement.js';
 import { appendProjectRow, openAnswerAt, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
 import { createWorkPortals, isPortal, reconcilePortalNotes } from './work_portal.js';
-import { createTaskEpisodes, namedFacts } from './task_episodes.js';
+import { createTaskEpisodes, episodeHead, namedFacts, workTitle } from './task_episodes.js';
 import { syncSwarmReceipt } from './swarm_presentation.js';
 import { syncCostBreakdown } from './cost_breakdown_presentation.js';
 import { createChatMedia, showTaskIncidentToast } from './chat_media.js';
@@ -26,13 +26,13 @@ import { createOwnerSendReceipts } from './chat_send_receipts.js';
 import { createChatDecision } from './chat_decision.js';
 import { createRoomWork } from './room_work.js';
 import { SERVER_ANSWERS_EVENT } from './ws.js';
-import { disposeCardModel, followCardCatalogue } from './card_model.js';
+import { disposeCardModel, followCardCatalogue, paintCardModel } from './card_model.js';
 import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, ownStopPress, promoteChildCard, reconcileWorkState, roomStatusView, syncCardControls } from './work_status.js';
 import { statusMarkHtml } from './status_mark.js';
 import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
-import { acceptLiveFrame, applyCardEnding, attemptOf, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, noteHandoverAttempt, readCardDetail, readMissingCardDetail, refreshSettledCardDetail, replayedTerminalRecords, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
+import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, noteHandoverAttempt, readCardDetail, readMissingCardDetail, refreshSettledCardDetail, replayedTerminalRecords, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
 import { noteOrigin, paintOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
 import { createRowSleep } from './chat_row_sleep.js';
@@ -81,7 +81,6 @@ import {
     frameObservesPhase,
     markOwnerHurry,
     observeChildPhase,
-    observeChildStart,
     replayTerminalPhase,
     restoreLiveCardPhaseState,
     setLiveCardPhase,
@@ -138,6 +137,7 @@ import {
     isTerminalTaskPhase,
     bindLiveCardTimeline,
     subagentIdentityTitle,
+    subagentRole,
     subagentTwin,
     mergeStickyCostMeta,
     applyToolObservation,
@@ -169,7 +169,6 @@ import {
 } from './chat_activity.js';
 
 
-const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
 
 
 export function initChat(ctx) {
@@ -290,6 +289,7 @@ export function createChatInstance({
         removeMessageNode: (node) => withStableViewport(() => { releaseMessageNode(node); return true; },
             { excludeAnchorNode: node }),
         focusAfterRemoval: () => input?.focus?.({ preventScroll: true }),
+        stampReply: (bubble, row) => replies.stamp(bubble, row),
     });
 
     // Sent attachment messages not yet confirmed saved: "Send again" with one id, kept by this tab across a reload.
@@ -509,7 +509,7 @@ export function createChatInstance({
         activity: (record) => currentActivity(record), follow: portals.follow,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
-        readControls: cardOffer, afterAction: reread });
+        readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow });
 
     let childHoldRead = false;
     async function refreshChildProjectHolds() {
@@ -703,10 +703,9 @@ export function createChatInstance({
             || record.toolErrors > 0;
     }
 
-    // Child or project names the card; an unnamed root uses narration, `Task activity` once ended.
     function cardTitle(record, work = blockHasWork(record)) {
-        return record.isSubagent ? childTitle(record) : record.suggestedName
-            || (work ? authoredTitle(record) || (record.finished ? 'Task activity' : '') : '');
+        return record.isSubagent ? childTitle(record) : workTitle(record.suggestedName, record.ownTimeTitle)
+            || (work && (authoredTitle(record) || (record.finished && tr('task.title.task_activity', 'Task activity')))) || '';
     }
 
     // Change only (a rewrite loses a copy selection). A finished root's own sentence, not narration, is its line
@@ -716,6 +715,8 @@ export function createChatInstance({
         const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title) : record.collapsedActivity;
         if (record.titleEl.textContent !== title) { record.titleEl.textContent = title; portals.relabel(record); }
         paintOrigin(record);  // the name may already say the place
+        const failure = childFailureLine(record);
+        if (failure !== null) return renderCollapsedActivity(record, boundActivityPreview(failure), '');
         // An untitled incident is not the title's duplicate: no other line in this card names its cause.
         return renderCollapsedActivity(record, !title && record.causeHeld && record.showUntitledCause
             ? line : projectCollapsedActivity({ record, suggestedName: title, headline: line, body: line }));
@@ -950,7 +951,8 @@ export function createChatInstance({
             const groups = reviewGroupsFromTaskDetail(detail, id);
             const record = liveCardRecords.get(id) || (groups.length ? getLiveCardRecord(id) : null);
             const filed = !stale && noteTaskDetails(record, detail, stored);
-            const reconciled = !stale && (portal || groups.length) && reconcileCancelCardFromDetail(record, id, detail);
+            const reconciled = !stale && ((stored && reconcileFailedChildDetail(record, id, detail, settleChildFrom))
+                || ((portal || groups.length) && reconcileCancelCardFromDetail(record, id, detail)));
             if (!groups.length) return Boolean(filed || reconciled);
             if (!prior) reanchorTaskCard(record, detail?.ts || detail?.timestamp || '');
             const changed = record.reviewController.updateMany(groups);
@@ -1061,11 +1063,11 @@ export function createChatInstance({
     function admitCardMetadata(row) {
         if (row.system_type === 'task_evidence') {
             if (!_historyReplayActive) noteToolMetrics(row.task_id, row, row.ts);
-            // The task's own evidence: mints its card at the carrier's row (zero tools included).
-            const record = getLiveCardRecord(row.task_id);
+            const record = getLiveCardRecord(row.task_id); // evidence carrier
+            if (noteOrigin(record, row)) syncBlockChrome(record);
             const activity = currentActivity(record);
             if (row.ts) reanchorTaskCard(record, row.ts);
-            if (row.suggested_name) applySuggestedName(row.task_id, row.suggested_name);
+            applySuggestedName(row);
             if (row.task_phase === 'finalizing') markLiveCardFinalizing(row.task_id, row);
             else if (!row.task_terminal_status && !activity && !isPortal(record)) setHistoricalUnconfirmed(record);
             if (isPortal(record)) portals.present(record);
@@ -1122,7 +1124,7 @@ export function createChatInstance({
                         <span class="chat-live-hurry" data-live-hurry role="img" hidden></span>
                         <span class="chat-live-when" data-live-when hidden></span>
                     </div>
-                    <span class="chat-live-title" data-live-title></span>
+                    <span class="chat-live-title" data-live-title data-i18n-authored></span>
                     <div class="chat-live-doors">
                     <button type="button" class="chat-live-review-summary ui-hit-area" data-live-review-summary aria-expanded="false" hidden>${CHEVRON}</button>
                     <button type="button" class="chat-live-summary-side ui-hit-area" data-live-disclosure aria-expanded="false" aria-controls="${escapeHtmlAttr(timelineId)}">
@@ -1135,6 +1137,7 @@ export function createChatInstance({
                 <div class="chat-live-activity" data-live-activity></div>
             </div>
             <div class="chat-live-foot" data-live-foot>
+                <div class="chat-live-model" data-live-model hidden></div>
                 <div class="chat-live-meta" data-live-meta></div>
                 <div class="chat-live-foot-end" data-live-foot-end></div>
             </div>
@@ -1161,6 +1164,7 @@ export function createChatInstance({
             disclosureEl: part('disclosure'),
             footEl: part('foot'),
             footEndEl: part('foot-end'),
+            modelEl: part('model'),
             metaEl: part('meta'),
             reviewSummaryEl: part('review-summary'),
             toggleEl: part('toggle'),
@@ -1234,7 +1238,8 @@ export function createChatInstance({
         if (early && !record.isSubagent) {
             pendingSuggestedNames.delete(normalizedGroupId);
             record.episode = early;
-            record.suggestedName = record.titleEl.textContent = early.name;
+            record.ownTimeTitle = early.ownTimeTitle === true;
+            record.suggestedName = record.titleEl.textContent = episodeHead(early);
         }
         clearStickyCardState(record);
         setLiveCardPhase(record, 'working');
@@ -1266,21 +1271,27 @@ export function createChatInstance({
             : createLiveCardRecord(normalizedGroupId));
     }
 
-    // Apply a coined name to a visible main card; buffer an early task_named frame.
-    function applySuggestedName(taskId, name, title, modelCoined) {
-        return withStableViewport(() => {
-            const tid = taskKey(taskId);
-            const nm = taskKey(name);
-            if (!tid || !nm) return false;
-            const record = liveCardRecords.get(tid);
-            if (record) return episodes.rename(record, nm, title, modelCoined);
+    // Apply a coined name to a visible main card; buffer an early task_named frame. `frame` is a task_named frame or a
+    // row that carries `suggested_name`, with what it says of that name: `own_time_title`, task_named's `model_coined`.
+    // `title` is passed only for task_named, as the author's adoption; a row's own `title` goes to noteEpisodeFacts.
+    function applySuggestedName(frame, taskId = frame?.task_id, title = undefined) {
+        if (!frame?.suggested_name) return false;
+        return withStableViewport(() => applyName(taskKey(taskId), frame, title));
+    }
+
+    function applyName(tid, frame, title) {
+        const nm = taskKey(frame.suggested_name);
+        if (!tid || !nm) return false;
+        const record = liveCardRecords.get(tid);
+        if (!record) {
             // task_named reaches every instance, so bound the early-name buffer.
-            pendingSuggestedNames.set(tid, namedFacts(pendingSuggestedNames.get(tid), nm, title, false, modelCoined));
+            pendingSuggestedNames.set(tid, namedFacts(pendingSuggestedNames.get(tid), nm, title, false, frame));
             if (pendingSuggestedNames.size > 100) {
                 pendingSuggestedNames.delete(pendingSuggestedNames.keys().next().value);
             }
             return false;
-        });
+        }
+        return episodes.rename(record, nm, title, frame);
     }
 
     // A parent card comes only from the parent's OWN evidence here (its record, a census
@@ -1676,6 +1687,7 @@ export function createChatInstance({
         cancelableTaskIds.delete(record.groupId);
         missingManagedTaskIds.delete(record.groupId);
         syncCancelRunButton(record);
+        paintCardModel(record, null);
         modelWaits.finish(record.groupId);
         // A lost task_done is healed only by refetching; a block nobody sees
         // owes no refetch.
@@ -1718,8 +1730,7 @@ export function createChatInstance({
         if (!acceptLiveFrame(msg, _historyReplayActive, () => record, (card, words) => { changed = noteTaskDetails(card, words) || changed; })) {
             return renderLiveCardMeta(record, taskCostProjection(msg, rawTs)) || changed;
         }
-        // Restore historical task name.
-        if (msg?.suggested_name) changed = applySuggestedName(taskId, msg.suggested_name) || changed;
+        changed = applySuggestedName(msg) || changed;
         const finalizing = msg?.task_phase === 'finalizing' || msg?.outcome_final === false;
         // `currentOutcome` marks the host's composed selected ending: the count it carries is a record.
         changed = noteToolMetrics(taskId, msg, rawTs, { suppressDomInsert, recorded: currentOutcome }) || changed;
@@ -1838,8 +1849,7 @@ export function createChatInstance({
         if (!summary) return changed;
         if (!summary.activity) Object.assign(summary, lineReplyFields(msg));
         changed = queueTaskLiveUpdate(withTaskCostMeta(summary, msg, { rawTs }), taskId, rawTs) || changed;
-        // History carries task_named's title.
-        if (msg.suggested_name) changed = applySuggestedName(taskId, msg.suggested_name) || changed;
+        changed = applySuggestedName(msg, taskId) || changed;
         // Outcome survives a lost summary even while post-work keeps controls live.
         if (
             (msg.task_phase === 'finalizing' || (!_historyReplayActive && taskDoneIsTerminal(msg)))
@@ -1850,30 +1860,10 @@ export function createChatInstance({
         return changed;
     }
 
-    function updateSubagentCardFromEvent(evt, tsValue) {
-        const child = registerChild(evt);
-        if (!child) return undefined;  // not a subagent frame: callers fall through
-        const { childId, parentId, role } = child;
-        const event = String(evt.subagent_event || '').toLowerCase();
-        // Worker narration also carries subagent_event="progress": activity, not a lifecycle row. Its key keeps a later
-        // terminal frame from overwriting the only full narration disclosure.
-        if (!SUBAGENT_LIFECYCLE_EVENTS.has(event)) {
-            return routeSubagentProgressToCard(childId, evt);
-        }
-        const rawTs = tsValue || new Date().toISOString();
-        const summary = summarizeSubagentCardFrame(evt, childId, {}, rawTs);
-        if (!summary) return false;
-        summary.dedupeKey = `subagent-lifecycle:${childId}`;
-        // Interrupted is retryable and therefore non-terminal; the canonical
-        // projector owns that distinction for both live and replay paths.
-        if (summary.terminal) subagentTerminalChildren.add(childId);
-        const record = getSubagentCardRecord(childId, parentId, role, rawTs);
-        anchorCard(record, rawTs);
-        observeChildStart(record, evt);
-        const reviewsChanged = attachTaskDetailReviews(childId, evt);
-        const updated = queueTaskLiveUpdate(summary, childId, rawTs);
-        return Boolean(reviewsChanged || updated);
-    }
+    const updateSubagentCardFromEvent = childLifecycleWriter({
+        registerChild, routeSubagentProgressToCard, summarizeSubagentCardFrame, subagentTerminalChildren,
+        getSubagentCardRecord, attachTaskDetailReviews, queueTaskLiveUpdate,
+    });
 
     const childCard = (id, ts) => { const { parentId, role } = subagentChildParents.get(id); return getSubagentCardRecord(id, parentId, role, ts); };
     // A known child's own (non-lifecycle) progress updates the linked child card.
@@ -2024,6 +2014,8 @@ export function createChatInstance({
         if (existing) earlyRows.delete(address);
         const { bubble, rich } = drawTextBubble(text, role, { markdown, ts, isProgress, meta, legacyKey, opts, existing });
         insertMessageNode(bubble, { forceStick: !!opts.forceStick, reorderExisting: Boolean(existing) });
+        if (role === 'assistant' && !isProgress && !existing && !_historyAppending && (historyLoaded || !_historyReplayActive)
+                && !opts.originProjected && !opts.evidenceRef && (!opts.systemType || opts.reply?.completion_answer)) reading.replyArrived(bubble);
         if (rich) enhanceMountedMarkdown(bubble);
         chatDecision.renderRoutingDecision(bubble, opts.chatAnnotation);
         if (isMain) reconcilePortalNotes(messagesDiv, bubble);
@@ -2133,7 +2125,7 @@ export function createChatInstance({
                     const taskId = msg.task_id || '';
                     if (!taskId || msg.peer_letter_card) continue;
                     if (msg.is_progress) {
-                        if (msg.suggested_name) applySuggestedName(taskId, msg.suggested_name);
+                        applySuggestedName(msg, taskId);
                         updateLiveCardFromProgressMessage(msg, { grantCancelAuthority: msg.project_mirror !== true });
                         const historyCard = liveCardRecords.get(taskId);
                         if (msg.review_overrides) noteTaskDetails(historyCard, msg);
@@ -2166,7 +2158,6 @@ export function createChatInstance({
                     insertedCardTaskIds.add(taskId);
                     mountReplayedCard(liveCardRecords.get(taskId));
                 }
-                // A stored row as its bubble: its own identity and labels, plus what its kind adds.
                 const addStoredRow = (msg, taskId, extra) => addMessage(msg.text, msg.role, !!msg.markdown, msg.ts || null, false, {
                     presenceContact: msg.presence_contact,
                     historyId: msg.history_id, historyPosition: msg.history_position,
@@ -2252,7 +2243,7 @@ export function createChatInstance({
                     record.quietEffective = detail.quiet_effective ?? record.quietEffective;
                     insertCardIfNeeded(tid);
                     if (rich) appendTaskSummaryToLiveCard(detail, { currentOutcome: true, drawn });
-                    else { if (detail.suggested_name) applySuggestedName(tid, detail.suggested_name);
+                    else { applySuggestedName(detail, tid);
                         noteTaskDetails(record, detail); finishLiveCard(tid, phase); }
                 }
                 _historyRow = null;
@@ -2677,7 +2668,8 @@ export function createChatInstance({
         if (historyStamps(messagesDiv).some(([id, node]) => ids.has(id) && historyNodeIsProtected(node, messagesDiv))) return true;
         return [...liveCardRecords.values()].some(record =>
             [...(record.historyIds || [])].some(id => ids.has(id))
-            && [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv)));
+            && (Boolean(record.modelEl?.querySelector?.('[aria-expanded="true"]'))
+                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv))));
     }
 
     // One retirement path per message node: media, decision views and markdown go with it.
@@ -2818,7 +2810,13 @@ export function createChatInstance({
     }
     const handleHistoryLanguage = () => withStableViewport(() => {
         syncLoadOlderControl();
-        for (const record of liveCardRecords.values()) { renderLiveCardMeta(record); resayLiveCard(record); }  // its line's own words (modelWords, clockLabel), its disclosures'
+        for (const record of liveCardRecords.values()) {
+            renderLiveCardMeta(record);  // its line's own words (modelWords, clockLabel)
+            if (record.episodeName) episodes.sync(record);
+            else if (record.childFailure || record.ownTimeTitle || (record.isSubagent ? !subagentRole(subagentChildParents.get(record.groupId))
+                    : record.finished && !record.suggestedName && !authoredTitle(record) && blockHasWork(record))) syncCardHeadline(record);
+            resayLiveCard(record);
+        }
         replies.retranslateDerivedQuotes();  // a mounted derived question quote's lead, room label and aria follow the new dictionary
     });
     window.addEventListener('ouro:language-changed', handleHistoryLanguage);
@@ -3211,7 +3209,7 @@ export function createChatInstance({
 
     // This broadcast names work by task_id, whether its card is mounted yet or not.
     onWs('task_named', (msg) => {
-        withRemoteActivity(() => applySuggestedName(msg?.task_id, msg?.suggested_name, msg?.title, msg?.model_coined));
+        withRemoteActivity(() => applySuggestedName(msg, msg?.task_id, msg?.title));
     });
 
     onWs('outbound_sent', (evt) => {

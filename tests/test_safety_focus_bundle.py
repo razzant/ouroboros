@@ -720,6 +720,94 @@ def test_one_source_carried_twice_is_sent_once_whole_with_its_time_beside_one_no
     assert datetime.fromisoformat(now).microsecond == 0 and len(now) == len(shown[1]["ts"]) and now.endswith("+00:00")
 
 
+GARDEN = "".join(f"Bed {n}: sow the beans after the frost, label each tray. " for n in range(40))
+GARDEN_AT = "2026-11-20T09:00:00+00:00"
+
+
+@pytest.mark.parametrize("shape, pointer", [
+    ("four_field_copy", {"content": "occasion.sources[0].content"}),
+    ("two_field_rows", {"content": "occasion.sources[1].content"}),
+    ("cited_copy", {"content": "occasion.sources[0].content"}),
+])
+def test_words_listed_twice_are_read_once_and_both_rows_keep_their_own_facts(monkeypatch, tmp_path, shape, pointer):
+    """My human's long message listed twice as checks record it: its origin row beside a cite an older Continue kept as
+    four fields, two rows of a helper's inherited field, or a copy the run cited (``basis: cited``). Equal words never
+    make the two one source, so both rows stay, each with its own source, reference, carrier, basis and author; the
+    Supervisor reads the words once, in the first row, and the later row names where they stand in their place, by the
+    host's one convention for words given once in the same prompt (``host_given_once_at``). Rows, their order, every
+    other field and my human's identities are those the bundle had with the words twice."""
+    from ouroboros import safety_evidence
+    from ouroboros.owner_words import FIELD, safety_owner_ids
+
+    if shape == "two_field_rows":
+        field = [{"source": "origin_message", "text": GARDEN, "ref": "chat 1 / c2", "carrier": "ctx", "task_id": "root",
+                  "ts": GARDEN_AT, "row_sha256": "b" * 64},
+                 {"source": "owner_mailbox", "text": GARDEN, "ref": "msg chat 1 / c2", "carrier": "ctx",
+                  "task_id": "root"}]
+        ctx = SimpleNamespace(task_id="helper", drive_root=tmp_path, _owner_directives=[
+            {"source": "initial_text", "content": "Label the trays."}], task_metadata={
+            "delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root", FIELD: field})
+    else:
+        later = ({"source": "owner_mailbox", "content": GARDEN, "msg_id": "chat 1 / c2", "carried": True}
+                 if shape == "four_field_copy" else {"source": "origin_message", "content": GARDEN,
+                                                     "cited": GARDEN[:40], "basis": "cited", "carried": True,
+                                                     "msg_id": "chat 1 / host-1"})
+        ctx = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path, _owner_directives=[
+            {"source": "origin_message", "content": GARDEN, "chat_id": "1", "client_message_id": "c2", "ts": GARDEN_AT,
+             "row_sha256": "a" * 64}, later])
+    identities, once = safety_owner_ids(ctx), _sources(ctx)
+    monkeypatch.setattr(safety_evidence, "same_words_once", lambda _render, sources, compact=False: list(sources),
+                        raising=False)  # the bundle as it read before words were given once
+    twice = _sources(ctx)
+    rows, plain = once["occasion"]["sources"], twice["occasion"]["sources"]
+    *before, first, copy = rows
+    assert len(identities) == 2 and safety_owner_ids(ctx) == identities and len(rows) == len(plain)
+    assert [*before, first] == plain[:-1] and first["content"] == GARDEN  # the first keeps its words
+    assert copy["host_given_once_at"] == pointer and "content" not in copy
+    assert list(copy) == ["host_given_once_at" if key == "content" else key for key in plain[-1]]  # in their place
+    assert _resolved(once) == twice  # every other fact as it was, and the path names exactly the words
+    assert json.dumps(once).count(GARDEN) == 1 and json.dumps(twice).count(GARDEN) == 2
+
+
+def test_only_an_earlier_rows_exact_words_are_named_and_only_where_naming_is_shorter(tmp_path):
+    """Three rows in the same words: the second and third name the first, which keeps them, and no row names a later
+    one. Words one byte apart are both read whole, and a short answer said twice is read twice: naming its row would
+    take more bytes than the answer."""
+    rows = [{"source": "owner_mailbox", "content": words, "msg_id": f"m{n}", "mail_kind": "owner_text"}
+            for n, words in enumerate((GARDEN, GARDEN[:-1] + "!", GARDEN, GARDEN, "yes", "yes"))]
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path, _owner_directives=rows)
+    shown = _sources(ctx)["occasion"]["sources"]
+    assert [row.get("content") for row in shown] == [GARDEN, GARDEN[:-1] + "!", None, None, "yes", "yes"]
+    assert [row.get("host_given_once_at") for row in shown] == [
+        None, None, *[{"content": "occasion.sources[0].content"}] * 2, None, None]
+    assert [row["msg_id"] for row in shown] == [row["msg_id"] for row in rows]
+
+
+@pytest.mark.parametrize("labels, holders", [
+    (("principal_task_message", "origin_message", "owner_mailbox"), [None, None, 1]),
+    (("relayed_peer_message", "place_confirmed", "owner_mailbox", "relayed_peer_message"), [None, None, 1, 0]),
+    (("origin_message", "principal_task_message", "owner_mailbox"), [None, 0, 0]),
+])
+def test_a_row_of_my_humans_names_only_a_row_of_theirs_and_any_other_row_names_the_first(
+        monkeypatch, tmp_path, labels, holders):
+    """My human's long message also stands whole in mail another actor wrote, a parent task's or a sibling's relayed
+    mail, ahead of my human's own rows or after them. A row of my human's (their labels, a confirmed place's included)
+    keeps the words unless an earlier row of theirs holds them, so the words stand under their label, the only text
+    the Supervisor reads as theirs; a later row of theirs names that row, and another author's row names the first row
+    holding the words, theirs or not. Every row keeps its label, author and every other fact."""
+    from ouroboros import safety_evidence
+
+    rows = [{"source": label, "content": GARDEN, "msg_id": f"m{n}",
+             **({"mail_kind": "owner_text"} if label == "owner_mailbox" else {})} for n, label in enumerate(labels)]
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path, _owner_directives=rows)
+    once = _sources(ctx)
+    monkeypatch.setattr(safety_evidence, "same_words_once", lambda _render, sources, compact=False: list(sources))
+    twice = _sources(ctx)
+    assert [row.get("host_given_once_at") for row in once["occasion"]["sources"]] == [
+        None if at is None else {"content": f"occasion.sources[{at}].content"} for at in holders]
+    assert _resolved(once) == twice  # each row's label, author and every other fact as with the words twice
+
+
 def test_a_helper_reads_the_words_carried_to_its_work_and_never_a_siblings(checker, tmp_path):
     """A helper's Supervisor reads my human's later words the host carried to its work, shaped as the corpus rows it
     already reads and with the card they answer; a row held as context because it went to a sibling stays out. A
@@ -1083,10 +1171,10 @@ def _evidence_and_arguments(prompt):
     return head, evidence, arguments
 
 
-def _confirmed_reply(focus, monkeypatch, checker, events, *, reply_words=None):
+def _confirmed_reply(focus, monkeypatch, checker, events, *, reply_words=None, before=()):
     """A book-club reply from my human's confirmed account to another member's message, quoting a fragment of it: the
-    confirmed row and the typed event both carry its words and the words it answers. ``send(budget)`` checks the
-    same reply under that bound."""
+    confirmed row and the typed event both carry its words and the words it answers (``before``: rows listed ahead of
+    them). ``send(budget)`` checks the same reply under that bound."""
     from ouroboros import safety
     from ouroboros.loop_messages import _initialize_owner_directives
     from ouroboros.place_reply import prepare_focus_reply
@@ -1102,6 +1190,7 @@ def _confirmed_reply(focus, monkeypatch, checker, events, *, reply_words=None):
     task, content = _focus_task(root, text=REPLY, message=message)
     ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
     _initialize_owner_directives(ctx, [{"role": "user", "content": content}])
+    ctx._owner_directives[:0] = before
 
     def send(budget):  # each send its own words of one length: an accepted reply is not checked again
         reset_safety_stores()
@@ -1122,6 +1211,18 @@ def _at(document, path, value=None):
     if value is not None:
         document[parts[-1]] = value
     return document[parts[-1]]
+
+
+def _resolved(document):
+    """``document`` with each row's ``host_given_once_at`` resolved from the prompt as sent: every field it names holds
+    the value its path names there, so a path to a field that was itself taken out fails here."""
+    import copy
+
+    whole = copy.deepcopy(document)
+    for row in whole["occasion"]["sources"]:
+        for field, path in row.pop("host_given_once_at", {}).items():
+            _at(row, field, _at(document, path))
+    return whole
 
 
 @pytest.mark.parametrize("reply_field, reply_words", [
@@ -1250,6 +1351,58 @@ def test_a_repeat_folds_only_where_the_producers_facts_prove_one_message_and_rev
                    lambda b, r, e: r.update(message_id="m3"), lambda b, r, e: r.update(carried=False),
                    lambda b, r, e: b["work"].update(task_id=""), lambda b, r, e: b["occasion"]["focus"].pop("room_chat_id")):
         assert folded(change) == ([], 0)
+
+
+def test_over_the_bound_the_repeat_is_given_from_the_rows_as_shown(focus, monkeypatch, checker):
+    """The confirmed reply's words also stand in an earlier relayed row, so the confirmed row names where they stand.
+    Over the bound the event's copy of the quote it answers is still given once, but its copy of the words is never
+    given by a path to the confirmed row, which no longer holds them: every path the host writes resolves."""
+    relayed = {"source": "owner_mailbox", "content": REPLY, "msg_id": "relayed-reply", "carried": True}
+    send = _confirmed_reply(focus, monkeypatch, checker, [], before=[relayed])
+    _ok, _said, [indented] = send(512_000)
+    _ok, _said, [compact] = send(len(indented.encode()) - 1)
+    ok, _said, [folded] = send(len(compact.encode()) - 1)
+    shown = json.loads(_evidence_and_arguments(folded)[1])
+    first, confirmed, event_row = shown["occasion"]["sources"]
+    assert ok and first["content"] == REPLY
+    assert confirmed["host_given_once_at"] == {"content": "occasion.sources[0].content"} and "content" not in confirmed
+    assert event_row["host_given_once_at"] == {
+        "event.message.reply_to_message.text": "occasion.sources[1].reply_to.text"}
+    assert all(_at(shown, path) == QUOTED for path in event_row["host_given_once_at"].values())
+    assert "message_text" in event_row and folded.count(REPLY.strip()) == 2 and folded.count(QUOTED.strip()) == 1
+
+
+def test_over_the_bound_the_reply_is_still_given_once_after_other_words_were(focus, monkeypatch, checker):
+    """Another message of my human's stands twice ahead of the reply, its origin row and the copy a run cited, so the
+    copy names where its words stand. Over the bound the event's copies of the reply and of the quote it answers are
+    still given once, by paths to the confirmed row: both producers write the one convention, every path resolves in
+    the prompt as sent, resolving them all gives back the bundle with every row's words, and a hold counts only the
+    fields the fold took out."""
+    from ouroboros import safety_evidence
+
+    events = []
+    origin = {"source": "origin_message", "content": GARDEN, "chat_id": "1", "client_message_id": "c2", "ts": GARDEN_AT,
+              "row_sha256": "a" * 64}
+    cited = {"source": "origin_message", "content": GARDEN, "cited": GARDEN[:40], "basis": "cited", "carried": True,
+             "msg_id": "chat 1 / host-1"}
+    send = _confirmed_reply(focus, monkeypatch, checker, events, before=[origin, cited])
+    _ok, _said, [indented] = send(512_000)
+    _ok, _said, [compact] = send(len(indented.encode()) - 1)
+    ok, _said, [folded] = send(len(compact.encode()) - 1)
+    shown = json.loads(_evidence_and_arguments(folded)[1])
+    first, copy, confirmed, event_row = shown["occasion"]["sources"]
+    assert ok and first["content"] == GARDEN and copy["basis"] == "cited" and "content" not in copy
+    assert copy["host_given_once_at"] == {"content": "occasion.sources[0].content"}
+    assert confirmed["content"] == REPLY and event_row["host_given_once_at"] == {
+        "message_text": "occasion.sources[2].content",
+        "event.message.reply_to_message.text": "occasion.sources[2].reply_to.text"}
+    assert folded.count(GARDEN) == folded.count(REPLY.strip()) == folded.count(QUOTED.strip()) == 1
+    ok, _said, sent = send(len(folded.encode()) - 1)
+    [hold] = [event for event in events if event["type"] == "safety_hold"]
+    assert not ok and sent == [] and hold["sizes"]["repeats_folded"] == 2  # the fold's two fields, not the copy's
+    monkeypatch.setattr(safety_evidence, "same_words_once", lambda _render, sources, compact=False: list(sources))
+    _ok, _said, [plain] = send(512_000)  # the same capture as it read before words were given once
+    assert _resolved(shown) == json.loads(_evidence_and_arguments(plain)[1])
 
 
 def test_a_repair_retry_is_fitted_with_its_instruction_and_never_sent_over_the_bound(focus, monkeypatch, checker):

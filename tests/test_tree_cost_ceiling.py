@@ -1466,3 +1466,67 @@ class TestGlobalBudgetDefault:
         disabled = task_pacing.resolve_cost_ceiling(None, normalize_budget_profile(None))
 
         assert _check_budget_limits(ctx, None, disabled) is None
+
+    @staticmethod
+    def _dispatch_room(monkeypatch, tmp_path, saved=None):
+        """``budget_remaining`` (the supervisor's dispatch authority) on an empty ledger, after an optional hand edit
+        of the settings document: written directly, with no save call and no refresh."""
+        import json
+
+        from ouroboros import config, usage_store
+        from supervisor import state
+
+        monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+        if saved is not None:
+            (tmp_path / "settings.json").write_text(json.dumps(saved), encoding="utf-8")
+        root = tmp_path / "data"
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        usage_store.migrate_from_journal(root)
+        monkeypatch.setattr(state, "DRIVE_ROOT", root)
+        return state.budget_remaining({}, strict=True)
+
+    @pytest.mark.parametrize("saved", [None, {"OUROBOROS_MODEL": "openai/gpt-5.2"}, {"TOTAL_BUDGET": "not-a-number"}],
+                             ids=["no-document", "absent-key", "invalid-value"])
+    def test_the_dispatch_authority_reads_the_default_for_an_absent_or_invalid_budget(self, monkeypatch, tmp_path,
+                                                                                      saved):
+        from ouroboros.config import SETTINGS_DEFAULTS
+
+        monkeypatch.delenv("TOTAL_BUDGET", raising=False)
+
+        assert self._dispatch_room(monkeypatch, tmp_path, saved) == float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
+
+    def test_the_dispatch_authority_reads_a_hand_edited_document_with_no_save(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TOTAL_BUDGET", "90")  # the saved document wins over the environment's projection
+
+        assert self._dispatch_room(monkeypatch, tmp_path, {"TOTAL_BUDGET": 12.5}) == 12.5
+        assert self._dispatch_room(monkeypatch, tmp_path, {"TOTAL_BUDGET": 30}) == 30.0  # edited again by hand
+
+    def test_no_limit_is_unbounded_and_an_unreadable_run_cap_is_a_zero_allowance(self, monkeypatch, tmp_path):
+        """The resolver's ``None`` (a non-positive TOTAL_BUDGET) is the owner's "no limit"; its ``0.0`` (an unreadable
+        isolated-review run cap) is a zero allowance decided on the ledger, never read as "no limit"."""
+        import math
+
+        monkeypatch.setenv("TOTAL_BUDGET", "0")
+        assert math.isinf(self._dispatch_room(monkeypatch, tmp_path))
+        monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", "unreadable")
+        assert self._dispatch_room(monkeypatch, tmp_path) == 0.0
+
+    def test_the_dispatch_authority_reads_the_ledger_it_is_handed(self, monkeypatch, tmp_path):
+        from ouroboros import usage_store
+        from supervisor import state
+
+        monkeypatch.setenv("TOTAL_BUDGET", "10")
+        spent, other = tmp_path / "spent", tmp_path / "other"
+        for root in (spent, other):
+            (root / "state").mkdir(parents=True)
+            usage_store.migrate_from_journal(root)
+        reservation = usage_accounting.reserve_attempt(usage_accounting.AttemptRequest(
+            model="openai/gpt-5.2", provider="openai", reservation_usd=0.01, drive_root=spent,
+            task_id="t", root_task_id="t", source="test"))
+        usage_accounting.mark_dispatched(reservation)
+        usage_accounting.settle_attempt(reservation, {"prompt_tokens": 5, "completion_tokens": 2}, cost_usd=3.0,
+                                        cost_final=True)
+        monkeypatch.setattr(state, "DRIVE_ROOT", other)
+
+        assert state.budget_remaining({}, strict=True, drive_root=spent) == pytest.approx(7.0)
+        assert state.budget_remaining({}, strict=True) == pytest.approx(10.0)  # the module's own root by default

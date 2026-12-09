@@ -764,13 +764,14 @@ def capture_projection(root, entry, *, reader_task_id="") -> dict | None:
 
 def capture_readers(block, entry, task_id):
     """Another admitted reader (retry successor, orphan) gets the starter's exact capture files by absolute
-    artifact path, even before publication: the patch, the manifest, the named-evidence summary and the run's kept
-    ignored outputs (``returned_outputs``). Only a
+    artifact path, even before publication: the patch, the manifest, a folder copy's publication receipt, the
+    named-evidence summary and the run's kept ignored outputs (``returned_outputs``). Only a
     summary the starter's own capture folder holds is addressed; the reader still validates every path."""
     if not block or not task_id or task_id == entry.task_id:
         return block
     shown = {**block, **{f"{kind}_read": {"root": "artifact_store", "path": block[f"{kind}_artifact"]}
-                         for kind in ("patch", "manifest") if block.get(f"{kind}_read") and block.get(f"{kind}_artifact")}}
+                         for kind in ("patch", "manifest", "published")
+                         if block.get(f"{kind}_read") and block.get(f"{kind}_artifact")}}
     named, home = block.get("named_evidence"), pathlib.Path(str(block.get("manifest_artifact") or "")).parent
     relative = pathlib.PurePosixPath(str(((named or {}).get("summary_read") or {}).get("path") or ""))
     if (isinstance(named, dict) and block.get("manifest_artifact") and len(relative.parts) == 4

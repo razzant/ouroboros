@@ -449,7 +449,9 @@ def _handle_toggle_consciousness(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_owner_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
-    """Log owner injections so health checks can detect duplicate processing."""
+    """The quiz, relay and card acknowledgements publish their live state; any other row is a record of owner
+    text reaching a task, appended to ``logs/events.jsonl``. One owner message may lawfully reach several tasks,
+    and no health check reads this record."""
     if evt.get("quiz_ack"):
         from ouroboros.owner_quiz import quiz_states, question_delivery_projection
         from ouroboros.gateway.task_decision import _answer_fields, _send_quiz_state
@@ -487,9 +489,11 @@ def _handle_owner_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
 
 def _handle_rollback_request(evt: Dict[str, Any], ctx: Any) -> None:
     """The agent's ``vcs_rollback`` (P4-S): the UI Rollback button's own procedure, off the event
-    loop. Every writer is stopped first (the requesting task included), so the outcome reaches
-    the owner's chat, not the tool's answer; a fence refusal names its blockers there."""
-    target = str(evt.get("target") or evt.get("target_sha") or "").strip()
+    loop, on the commit the tool resolved (``target_sha``; a request without one names its ref), named
+    by the ref the mind asked for. Every writer is stopped first (the requesting task included), so the
+    outcome reaches the owner's chat, not the tool's answer; a fence refusal names its blockers there."""
+    target = str(evt.get("target_sha") or evt.get("target") or "").strip()
+    label = str(evt.get("target") or "").strip() or target
     if not target:
         return
 
@@ -501,7 +505,8 @@ def _handle_rollback_request(evt: Dict[str, Any], ctx: Any) -> None:
         from ouroboros.gateway.control import rollback_through_door
 
         try:
-            status, payload = rollback_through_door(target, door="vcs_rollback", request_restart=_restart)
+            status, payload = rollback_through_door(target, door="vcs_rollback", request_restart=_restart,
+                                                    label=label)
         except Exception as exc:  # the door raised past its own typed answers
             status, payload = 500, {"error": str(exc)}
         if status == 200:  # the target commit and the door's own message are the notice's details
@@ -514,11 +519,11 @@ def _handle_rollback_request(evt: Dict[str, Any], ctx: Any) -> None:
                     (True, False): "Ouroboros recorded a rollback at its own request; the code switches at the next restart, "
                                    "which could not be requested."}[(deferred, restarting)]
             notice = fields("rollback_recorded" if deferred else "rollback_done", step="" if restarting else "restart",
-                            details=f"to {target[:12]}: {payload.get('message') or 'done'}")
+                            details=f"to {label}: {payload.get('message') or 'done'}")
         else:
             blockers = payload.get("blockers")
             text = "Ouroboros asked to roll its code back, and the rollback was refused."
-            notice = fields("rollback_refused", details=f"to {target[:12]}: {payload.get('error') or payload.get('message') or status}"
+            notice = fields("rollback_refused", details=f"to {label}: {payload.get('error') or payload.get('message') or status}"
                             + (f"; blockers: {blockers}" if blockers else ""))
         try:
             st = ctx.load_state()

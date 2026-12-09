@@ -419,8 +419,12 @@ def _drive_settlement(tmp_path) -> None:
 
     tmp_path.mkdir(parents=True)
     data, drive, _record = _cancelled_with_capture(tmp_path)
+    from ouroboros import task_source_store as tss
+
+    tss.put_source(drive, TASK, "workspace_residual/q.json", b'{"q":1}', category="workspace_residual", source_id="q1")
     assert task_custody.settle_child_drive(data, TASK, drive, live=not_live,
                                            guard=task_settlement_interlock)["status"] == "removed"
+    assert tss.get_source_bytes(data, TASK, "workspace_residual/q.json") == b'{"q":1}'
 
 
 # ---- the laws --------------------------------------------------------------------------------------------------------

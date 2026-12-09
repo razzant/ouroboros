@@ -39,7 +39,6 @@ log = logging.getLogger(__name__)
 
 # Prompt bounds: the overflow count is disclosed instead of silently dropped.
 _SEALED_MANIFEST_MAX_FILES = 200
-_SEALED_FINAL_TEXT_PROMPT_CHARS = 4000
 _COMPLETION_SKILL_PREVIEW_ROWS = 20
 
 # Closed producer vocabulary. Missing remains a valid legacy state and must
@@ -488,6 +487,67 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     return fields
 
 
+def typed_cause(row: Dict[str, Any]) -> str:
+    """A row's recorded cause, or in place of a pre-start control's generic one its typed cause (the host's ceiling or
+    deadline, ``worker_chat_lane.conversation_exception_terminal``), as every reader of that end names it."""
+    from ouroboros.outcomes import recorded_cause
+
+    cause, axes = recorded_cause(row), row.get("outcome_axes") if isinstance(row.get("outcome_axes"), dict) else {}
+    review, execution = (axes.get(key) if isinstance(axes.get(key), dict) else {} for key in ("review", "execution"))
+    if cause in ("cancelled", "finalize_requested") and review.get("trigger") == "before_task_start":
+        return str(execution.get("reason_code") or cause)
+    return cause
+
+
+def ended_by(row: Dict[str, Any]) -> str:
+    """What decided an attempt's end, as its terminal row (or the registration's view of one) records it, ``""`` for a
+    technical or any other end: my human's Wrap up (``owner_requested_finalization``, or a forced rail keeping that
+    control beside a provider's facts, ``loop_round_limits._handle_provider_unavailable``), their Stop or Wrap up
+    before the body (the control as its cause beside that start, ``worker_chat_lane.conversation_exception_terminal``,
+    unless its typed cause is a technical ceiling's; any other ``cancelled`` is a cancel whose cause is its origin), a
+    required extension's hold (``HOLD_REASON``, both writers), their Stop's origin (an immediate Stop's first), or, on an
+    adopted answer, what that answer's registration recorded (``finalization_recovery.ended_by``, ``ended_by_event``)."""
+    from ouroboros.deployment_extensions import HOLD_REASON
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, recorded_cause
+    from ouroboros.owner_continue import OWNER_STOP_SOURCES, TECHNICAL_CANCEL_SOURCES
+
+    def record(value: Any) -> Dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    cause, axes, origin = recorded_cause(row), record(row.get("outcome_axes")), record(row.get("cancel_origin"))
+    if origin.get("source") in TECHNICAL_CANCEL_SOURCES:
+        return ""  # the host's own stop (Restart, shutdown, a restore): an open Stop of my human's keeps its origin
+    # A pre-start control's typed cause: a technical ceiling or deadline the host sent keeps its own (``control_cause``).
+    if cause in ("cancelled", "finalize_requested") and typed_cause(row) == cause and record(
+            axes.get("review")).get("trigger") == "before_task_start":
+        return cause
+    # A forced rail's control is a model wait's own (``_handle_model_wait_control``: none below) or my human's Wrap up.
+    forced = record(record(row.get("trace_refs")).get("forced_finalization")).get("control_reason")
+    # Stop now and Wrap up share one loop reason; an immediate Stop's recorded source names it (``owner_stop_origin``).
+    for found in (origin.get("source") if origin.get("stop_policy") == "immediate" else None, cause, forced,
+                  origin.get("source"), record(row.get("finalization_recovery")).get("ended_by")):
+        if isinstance(found, str) and found in {REASON_OWNER_REQUESTED_FINALIZATION, HOLD_REASON} | OWNER_STOP_SOURCES:
+            return found
+    return ""
+
+
+def owner_ended(row: Dict[str, Any]) -> bool:
+    """My human's Stop or Wrap up ended it (``ended_by``, a hold apart): the one test the wake's interruption lines and
+    its standing list share."""
+    from ouroboros.deployment_extensions import HOLD_REASON
+
+    return ended_by(row) not in ("", HOLD_REASON)
+
+
+def ended_by_event(send_event: Dict[str, Any], reason_code: str, usage: Dict[str, Any], trace_refs: Any) -> dict:
+    """The registered answer's decided end (``ended_by`` over the facts its stored row will carry) with its producing
+    attempt, so adoption keeps it only for that exact attempt (``terminal_outbox.registered_answer``); local custody
+    beside the event, never chat metadata. ``{}`` without such an end or a known attempt."""
+    attempt, origin = send_event.get("task_attempt"), usage.get("cancel_origin")
+    cause = ended_by({"reason_code": reason_code, "cancel_origin": origin, "trace_refs": trace_refs})
+    return {"ended_by": {"cause": cause, "task_attempt": attempt}} if cause and type(attempt) is int else {}
+
+
 def deliver_final_message_live(
     event_queue: Any, pending_events: List[Dict[str, Any]], task_id: str,
     *, drive_root: Any = None, register: bool = True,
@@ -885,18 +945,20 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
     """Seal recorded reply preparation and artifact facts, not delivery receipts.
 
     The manifest comes from the DURABLE task result the pipeline just stored
-    (whose ``artifacts`` were merged from ``collect_task_artifact_records``,
-    the one artifact-store authority) via ``artifact_bundle_from_result``,
-    which only re-stats existence on the already-known list — never an
-    independent filesystem walk (no second source of truth).
+    (whose ``artifacts`` merge the run's own store with the files helpers
+    returned to its task, said so on their rows: a run's own file may have
+    one's name) via ``artifact_bundle_from_result``, which only re-stats
+    existence on the already-known list — never an independent filesystem walk.
     """
+    from ouroboros.delegate_folder_results import RESULT_KIND
     from ouroboros.outcomes import artifact_bundle_from_result
     from ouroboros.dialogue_provenance import is_presence_task
 
     row = result_row if isinstance(result_row, dict) else {}
     manifest = [
         {"name": record["name"], "size_bytes": int(record.get("size") or 0),
-         "status": str(record.get("status") or "")}
+         "status": str(record.get("status") or ""),
+         **({"returned_by_helper": True} if record.get("kind") == RESULT_KIND else {})}
         for record in (artifact_bundle_from_result(row).get("artifacts") or [])
         if isinstance(record, dict) and record.get("name")
     ]
@@ -933,15 +995,14 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
 
 
 def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
-    """Render the sealed package as mandatory ground truth for synthesis prompts."""
+    """Render the sealed package as mandatory ground truth for synthesis prompts: every recorded
+    text whole; only the artifact manifest is bounded (``_SEALED_MANIFEST_MAX_FILES``, its omitted count named)."""
     if not isinstance(sealed_final, dict) or not sealed_final:
         return ""
-    final_text = truncate_review_artifact(
-        str(sealed_final.get("final_result_text") or ""),
-        limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-    ).strip() or "(empty final message)"
+    final_text = str(sealed_final.get("final_result_text") or "").strip() or "(empty final message)"
     rows = [
         f"- {path_for_prose(str(item.get('name')))} ({item.get('size_bytes')} bytes)"
+        + (" [returned by a helper]" if item.get("returned_by_helper") else "")
         + (f" [{item.get('status')}]" if item.get("status") not in ("", "ready", None) else "")
         for item in (sealed_final.get("artifact_manifest") or [])
         if isinstance(item, dict) and item.get("name")
@@ -952,9 +1013,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
     manifest_text = "\n".join(rows) if rows else "(no files in the artifact store)"
     observations = json_dumps_utf8(sealed_final.get("completion_observations") or {"status": "unavailable"},
                                    ensure_ascii=False, default=str)
-    host_notice = truncate_review_artifact(
-        str(sealed_final.get("terminal_host_notice") or ""), limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-    )
+    host_notice = str(sealed_final.get("terminal_host_notice") or "")
     introduction = (
         "Below are the final answer submitted for delivery and a host-built\n"
         "manifest of this task's durable artifact store (plain filesystem facts).\n"
@@ -971,12 +1030,11 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
             if sealed_final.get("owner_message_sent") is True else
             "(none: the run finished silently; no model words were submitted)")
         if raw := str(sealed_final.get("internal_terminal_text") or ""):
-            internal_text = "Internal run result (retained, never sent to the owner):\n" + truncate_review_artifact(
-                raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+            internal_text = "Internal run result (retained, never sent to the owner):\n" + raw + "\n"
     if partial := sealed_final.get("intermediate_result_text"):
         introduction = "The work stopped before it submitted a final answer. The host retained its intermediate output.\n"
         heading, final_text = "Final result text:\n", "(none submitted)"
-        internal_text = "Retained intermediate output:\n" + truncate_review_artifact(partial, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+        internal_text = "Retained intermediate output:\n" + str(partial) + "\n"
     if isinstance(presence, dict):
         introduction = (
             "The recorded automatic-reply body was prepared for the Presence adapter;\n"
@@ -990,9 +1048,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
             final_text = "(automatic reply record unavailable)"
         raw = str(sealed_final.get("internal_terminal_text") or "")
         if raw and raw != str(sealed_final.get("final_result_text") or ""):
-            internal_text = "Internal terminal text (separate from the automatic reply):\n" + truncate_review_artifact(
-                raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-            ) + "\n"
+            internal_text = "Internal terminal text (separate from the automatic reply):\n" + raw + "\n"
     return (
         "## Sealed final outcome (host-attested ground truth)\n"
         + introduction +

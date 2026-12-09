@@ -128,7 +128,9 @@ def _live_root_task(task_id: str, *, holds_mail: bool = False) -> Tuple[Optional
     from ouroboros.conversation_lease import presence_author_agent
     running = (task_id in q.RUNNING or direct_chat_turn(task_id) is not None
                or presence_author_agent(q.DRIVE_ROOT, task_id) is not None)
-    if not (is_reading(drive, task_id, task, running=running) or unheld_cold_sleep(drive, task_id, task)):
+    # The owner's Pause is written on the canonical data root, whichever drive the root runs on (its mail, its end).
+    if not (is_reading(drive, task_id, task, running=running, canonical=q.DRIVE_ROOT)
+            or unheld_cold_sleep(drive, task_id, task, canonical=q.DRIVE_ROOT)):
         return (task if holds_mail else None), "task_not_reading"
     return task, ""
 
@@ -257,14 +259,14 @@ def _late_answer_destination(
     Main.
     """
     from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
+    from ouroboros.owner_quiz import proven_publication
 
-    raw = block.get("publication_chat_id")
-    if type(raw) is not int or block.get("publication_evidence") not in {"pre_exposure", "history"}:
+    chat_id = proven_publication(block)
+    if chat_id is None:
         # An ask-time chat or today's Project binding cannot prove where an old
         # card was exposed. The explicit startup import may attach an exact
         # history witness; absent that, retain a routing gap and never guess.
         return None, "publication_address_unknown"
-    chat_id = raw
     if is_a2a_chat_id(chat_id):
         return None, "a2a_chat"
     if chat_id == HIDDEN_CHAT_ID:

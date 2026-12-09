@@ -19,7 +19,7 @@ def isolated_runtime(tmp_path, monkeypatch):
                         ("REPO_DIR", repo), ("SETTINGS_PATH", data / "settings.json"),
                         ("HOME", root / "home")):
         monkeypatch.setattr(config, name, value)
-    for key in set(config.SETTINGS_DEFAULTS) | set(config.RETIRED_COMMA_LIST_SETTING_KEYS):
+    for key in set(config.SETTINGS_DEFAULTS) | set(config.RETIRED_SETTING_KEYS) | set(config.RETIRED_COMMA_LIST_SETTING_KEYS):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv(config.SETTINGS_INTEGRITY_ENV, raising=False)
     monkeypatch.delenv("OUROBOROS_MODEL_FALLBACK", raising=False)
@@ -27,7 +27,7 @@ def isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(config.SETTINGS_PATH))
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
-    state.init(data, 200.0)
+    state.init(data)  # the global limit resolves to the product default: no saved TOTAL_BUDGET, none in the env
     queue.init(data)
     for module in (git_ops, workers):
         monkeypatch.setattr(module, "DRIVE_ROOT", data)

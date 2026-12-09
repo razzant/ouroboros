@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import pathlib
+import re
 from typing import Any, Dict, List, Optional
 
 from ouroboros.finalization_timing import without_finalization_timing
@@ -37,6 +38,47 @@ def model_answer_receipt_identity(receipt: dict) -> tuple[str, str, str, int] | 
             and type(room) is type(receipt.get("resolved_chat_id")) is int and room == receipt["resolved_chat_id"] >= 0):
         return tid, did, digest, attempt
     return None
+
+
+def exact_sender_fields(record: dict, attempt: Any) -> dict:
+    """An exact native sender's receipt fields beside its bytes, for the frame's producing ``attempt``: the model
+    final's attempt and origin (``model_answer_receipt_identity``), and, for that attempt, its decided end
+    (``task_finalization.ended_by_event``) beside a model final or a stamped host notice or salvage, which recovery
+    keeps while the source is unreadable and which the readable bytes must repeat (``read_emitted_answer``). A host
+    receipt never gains the attempt that would bind model bytes."""
+    from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS
+
+    ended, origin = record.get("ended_by"), record["terminal_origin"]
+    end = ({"ended_by": dict(ended)} if isinstance(ended, dict) and type(attempt) is int and attempt >= 0
+           and type(ended.get("task_attempt")) is int and ended["task_attempt"] == attempt else {})
+    if "task_attempt" in record:
+        return {"task_attempt": attempt, "terminal_origin": origin, **end}
+    return {"terminal_origin": origin, **end} if end and origin in HOST_AUTHORED_TERMINAL_ORIGINS else {}
+
+
+def emitted_answer_record(delivery_id: str, task_id: str, text: str, emitted: dict) -> tuple[dict, dict]:
+    """One returned terminal send's retained source (``read_emitted_answer`` confirms it) and its sender's receipt
+    fields (``exact_sender_fields``): exact text, actual room, the sender's room choice, its producing attempt and
+    that attempt's validated decided end alone."""
+    record = {"delivery_id": delivery_id, "task_id": task_id, "chat_id": int(emitted["chat_id"]),
+              "text": text, "sent_at": emitted.get("sent_at") or utc_now_iso(), "basis": "send_handler_returned",
+              **{key: str(emitted.get(key) or "") for key in ("format", "role", "system_type", "terminal_origin")}}
+    # A Presence root's final keeps its conversation's own delivery (``registered_answer``).
+    record.update({key: dict(emitted[key]) for key in ("routing", "presence_delivery")
+                   if isinstance(emitted.get(key), dict)})
+    if isinstance(emitted.get("terminal_record"), str):
+        record["terminal_record"] = emitted["terminal_record"]
+    if type(resolved := emitted.get("resolved_chat_id")) is type(emitted["chat_id"]) is int:
+        record["resolved_chat_id"] = resolved
+    attempt = emitted.get("task_attempt")
+    if (type(attempt) is int and attempt >= 0
+            and not emitted.get("is_progress") and not record["system_type"] and record["role"] != "system"):
+        record["task_attempt"] = attempt
+    sender = exact_sender_fields({**record, "ended_by": emitted.get("ended_by")},
+                                 None if emitted.get("is_progress") else attempt)
+    if "ended_by" in sender:
+        record["ended_by"] = sender["ended_by"]
+    return record, sender
 
 
 def read_emitted_answer(root: Any, task_id: str, receipt: dict) -> dict:
@@ -68,15 +110,25 @@ def read_emitted_answer(root: Any, task_id: str, receipt: dict) -> dict:
     if (record.get("task_id") != task_id or record.get("basis") != "send_handler_returned"
             or not digest or receipt.get("text_sha256") != digest or receipt.get("text_chars") != len(text)
             or ("terminal_origin" in receipt and receipt["terminal_origin"] != record.get("terminal_origin"))
-            or (record.get("terminal_origin") == "model_final" and record.get("terminal_record", text) != text)):
+            or (record.get("terminal_origin") == "model_final" and record.get("terminal_record", text) != text)
+            or ("ended_by" in receipt and receipt["ended_by"] != record.get("ended_by"))):
         raise InvalidAnswerSource("terminal answer source describes different words or provenance")
     return record
 
 
-def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) -> dict:
-    """Outbox custody, never result prose. Unknown evidence still refuses a second generation."""
+def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, registry: Any = None) -> dict:
+    """Outbox custody, never result prose. Unknown evidence still refuses a second generation. ``registry`` is
+    the wake's one shared read; an owed ID without a readable row for this task also leaves it a reading gap."""
     from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS
     from supervisor.terminal_delivery import delivery_id_for, terminal_answer_receipts
+
+    def decided(source):
+        # The registered decided end (``task_finalization.ended_by_event``) counts only for this exact attempt.
+        ended = source.get("ended_by")
+        ended = ended.get("cause") if isinstance(ended, dict) and attempt is not None and ended.get(
+            "task_attempt") == attempt and type(ended.get("task_attempt")) is int else None
+        return {"ended_by": ended} if isinstance(ended, str) and ended else {}
 
     def carried(source, basis):
         delivery = source.get("presence_delivery")
@@ -84,13 +136,17 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) ->
                 "text": str(source.get("terminal_record") or source.get("text") or ""),
                 "terminal_origin": str(source.get("terminal_origin") or ""),
                 **({"presence_delivery": dict(delivery)} if isinstance(delivery, dict) else {}),
+                **decided(source),
                 **({"preserved_path": str(source["preserved_path"])} if source.get("preserved_path") else {})}
 
     def witness(did, basis="delivered"):
         return {"basis": basis, "text": "", "delivery_id": did, "terminal_origin": ""}
 
-    receipts = terminal_answer_receipts(root, task_id)
+    receipts = terminal_answer_receipts(root, task_id, **({"registry": registry} if registry is not None else {}))
     if receipts.get("registry") == "unreadable":
+        return witness("", "unreadable")
+    if registry is not None and set(receipts["owed_delivery_ids"]).difference(
+            row["delivery_id"] for row in receipts["owed"]):
         return witness("", "unreadable")
     unverified = [str(did) for did in receipts.get("unverified_delivery_ids", ())]
     unverified_outbox = {}
@@ -123,8 +179,14 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) ->
             continue
         except OSError:
             if identity and identity[0] == task_id:
-                # Keep this exact receipt selected. The addressed outbox binding, not a new send, will retry it.
-                return {**witness(did), "source_pending": {"ref": receipt["source_ref"], "text_sha256": identity[2]}}
+                # Keep this exact receipt selected, with the end its sender recorded beside it. The addressed outbox
+                # binding, not a new send, will retry the source.
+                return {**witness(did), **decided(receipt),
+                        "source_pending": {"ref": receipt["source_ref"], "text_sha256": identity[2]}}
+            if (receipt.get("basis") == "send_handler_returned" and receipt.get("task_id") == task_id
+                    and receipt.get("terminal_origin") in HOST_AUTHORED_TERMINAL_ORIGINS
+                    and re.fullmatch(rf"final:{re.escape(task_id)}:[0-9a-f]{{16}}", did) and (end := decided(receipt))):
+                return {**witness(did), **end}  # a host notice's or salvage's decided end alone: no words, no retry
             continue
         if record.get("terminal_origin") == "model_final" and not identity:
             continue  # legacy or malformed sender evidence proves no selected model answer
@@ -271,6 +333,32 @@ def _delivered_rows(current: Dict[str, Any], *, strict: bool = False) -> List[st
     if strict and delivered is not None:
         raise ValueError("terminal-delivery registry 'delivered' is malformed (not a list)")
     return []
+
+
+def answer_stands(drive_root: Any, delivery_id: str, standing: Optional[Dict[str, Any]]) -> bool:
+    """Whether these words would meet an answer already standing, so that they are never shown. With ``standing`` (a
+    work Reply's one answer, registered once): history records it or cannot rule it out, or the outbox keeps the id in
+    any disposition. Without it (any other answer under this id): the id is delivered, so the supervisor suppresses
+    this copy; a pending or exhausted one may still send it. An unlocked read for a caller that skips work on words
+    never shown (#4927's diagram repair), as strict as registration's own and in its order
+    (``supervisor.terminal_delivery.register_pending_delivery``): a delivered id is read first, then every map and the
+    owed row the registration reads; whatever it would refuse raises, never reading as no answer, and the locked
+    registration still decides."""
+    current = _read_registry(drive_root)
+    if delivery_id in _delivered_rows(current, strict=True):
+        return True
+    pending = _mapping_rows(current, "pending", strict=True)
+    exhausted, superseded = (_mapping_rows(current, key, strict=True) for key in ("exhausted", "superseded"))  # both
+    kept = delivery_id in exhausted or delivery_id in superseded
+    if standing is not None and (kept or isinstance(pending.get(delivery_id), dict)
+                                 or standing.get("recorded", False) is not False):
+        return True
+    if not kept and delivery_id in pending and not isinstance(pending[delivery_id], dict):
+        raise ValueError(f"terminal-delivery registry pending row for {delivery_id} is malformed")
+    if not kept and delivery_id not in pending:  # a new owed row's document keeps these maps as they are
+        for key in ("receipts", "answer_bindings"):
+            _mapping_rows(current, key, strict=True)
+    return False
 
 
 def _dispatch_attempts(row: Dict[str, Any]) -> Optional[int]:

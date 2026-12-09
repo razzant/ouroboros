@@ -18,13 +18,15 @@ from ouroboros.task_results import write_task_result
 
 
 def _packed(root, task="wanted"):
+    from ouroboros import task_source_store as tss
+
     raw = b"exact checkpoint bytes"
     ref = artifacts.store_actor_source_bytes(root, task, category="context_checkpoints", source_id="record",
                                              data=raw, extension="json")
     loose = artifacts.task_artifact_dir_path(root, task) / ref["path"]
     pack, sidecar = packs.write_pack(root, task, 1, [{"sha256": ref["sha256"], "size": len(raw),
-        "kind": packs.CHECKPOINT, "path": ref["path"], "source": loose}])
-    loose.unlink()
+        "kind": packs.CHECKPOINT, "path": ref["path"], "source": tss.container_path_for_task(root, task), "container": True}])
+    tss.delete_source(root, task, ref["path"])
     return ref, raw, loose, pack, sidecar
 
 
@@ -90,8 +92,10 @@ def test_confined_and_existing_source_fallback_outcomes(tmp_path, fault, metadat
             reader(root, "wanted", ref["path"], **kwargs)
             _finish_stream_lease(pack)
         if fault == "loose_good":
+            loose.parent.mkdir(parents=True, exist_ok=True)
             loose.write_bytes(raw)
         if fault in {"loose_bad", "bad_loose_missing_pack"}:
+            loose.parent.mkdir(parents=True, exist_ok=True)
             loose.write_bytes(b"wrong")
         if fault == "pack_bad":
             pack.write_bytes(b"broken stream")

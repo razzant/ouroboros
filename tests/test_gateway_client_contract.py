@@ -389,6 +389,39 @@ def test_published_update_status_letter_matches_the_real_projection(tmp_path):
     assert project_letter(None, head_sha="", latest_sha="") is None
 
 
+def test_published_remote_return_receipt_names_an_unlisted_ending_beside_the_earlier_form(tmp_path):
+    """The card's delivery receipt as ``GET /api/contract`` publishes it: ``outcome`` is optional and only ``released``,
+    ``unavailable`` or ``ended``, how an ``unlisted`` return settled (``delegate_folder_results._unlisted``). A receipt kept
+    before it has none; the card's reader (``remote_returns.card_return_receipt``) reads each from its capture's
+    ``returned.json`` as kept, and each matches the published shape."""
+    from ouroboros.gateway.engine_connection_contracts import RemoteReturned
+    from ouroboros.remote_returns import RETURNED_MANIFEST, card_return_receipt
+
+    with TestClient(_contract_app(tmp_path)) as client:
+        reply = client.get("/api/contract")
+    assert reply.status_code == 200
+    listing = reply.json()["schemas"]["EngineConnectionsResponse"]["properties"]
+    shape = json_schema_for(RemoteReturned)
+    for carrier in (listing["sessions"]["items"], listing["places"]["items"]):
+        assert carrier["properties"]["returned"]["anyOf"] == [shape, {"type": "null"}]
+    assert shape["properties"].get("outcome") == {"enum": ["released", "unavailable", "ended"]}
+    assert shape["properties"]["state"] == {"type": "string"}
+    assert shape["required"] == ["at", "changed_files", "evidence_files", "ignored", "state"]
+
+    kept = {"earlier": {"state": "applied", "changed_files": 2, "evidence_files": 1, "at": 1795000000.0},
+            "unlisted": {"state": "unlisted", "outcome": "unavailable", "changed_files": None, "evidence_files": None,
+                         "at": None}}
+    for name, receipt in kept.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / RETURNED_MANIFEST).write_text(json.dumps(
+            {"folder": "", "files": [], "receipt": receipt, "receipted_outputs": 0}), encoding="utf-8")
+        read = card_return_receipt(tmp_path / name)
+        assert read == {**receipt, "ignored": 0} and not validate_ingress(read, RemoteReturned), (name, read)
+    assert [validate_ingress({**read, "outcome": value}, RemoteReturned)
+            for value in ("released", "unavailable", "ended", "delivered")] == [
+        [], [], [], ["outcome must be one of: released, unavailable, ended"]]
+
+
 def test_contract_modules_name_typed_dicts_only():
     for module_name in CONTRACT_MODULES:
         module = __import__(module_name, fromlist=["__all__"])

@@ -348,7 +348,8 @@ def test_failed_check_reaches_every_consumer_as_one_completed_call(process_conte
     assert process_tool_results([exec_result], messages, llm_trace, lambda _m: None) == 0
     facts = messages[-1][TOOL_RESULT_RECORD_KEY]["facts"]
     assert facts["verification"] == {"status": "fail", "contract_kind": "explicit_command",
-                                     "expected_match": "substring", "matched": False, "criterion_id": "C1"}
+                                     "expected_match": "substring", "matched": False, "criterion_id": "C1",
+                                     "criterion_source": "agent_defined"}
     assert (facts["status"], facts["is_error"], facts["exit_code"]) == ("ok", False, 0)
     [row] = llm_trace["tool_calls"]
     assert row["verification"] == verdict and row["status"] == "ok"

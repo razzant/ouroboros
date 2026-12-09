@@ -121,7 +121,7 @@ def test_cascade_stop_cost_does_not_grow_with_other_trees_open_work(tmp_path, mo
                 _put(txn, f"foreign-{index}", state="held", _payload="UNRELATED_BODY")
                 txn.put_row("custody_open", f"invocation:{index}", {"resume_decisions": {"foreign": {}},
                             "request": {"task_id": "foreign", "root_task_id": "foreign", "_payload": "UNRELATED_BODY"}})
-            # Legacy starts without a root are indexed under their starter, even after its queue row is gone.
+            # An accepted start no run answers is a fact on its task, not Stop custody, even under its own starter.
             txn.put_row("custody_open", "invocation:lost", {"resume_decisions": {"tree": {}},
                         "request": {"task_id": "leaf"}})
             _put(txn, "live", state="held", task_id="bound-leaf", root_task_id="tree")
@@ -130,8 +130,8 @@ def test_cascade_stop_cost_does_not_grow_with_other_trees_open_work(tmp_path, mo
             results, counts = _measure(root, monkeypatch, lambda r: (
                 [current.cascade_work_open(r, tid) for tid in ("tree", "child", "sibling")],
                 [row.run_id for row in tree_open_runs(r, "bound")]))
-        assert reads.call_count == 4  # one snapshot per selection, across pending -> STARTED
-        assert results == ([True, True, False], ["live"]) and counts["unrelated_bytes"] == 0
+        assert reads.call_count == 4  # one snapshot per selection
+        assert results == ([True, False, False], ["live"]) and counts["unrelated_bytes"] == 0
         measurements.append(counts)
     assert measurements[1]["steps"] <= measurements[0]["steps"] + 128
 
@@ -166,45 +166,22 @@ def test_activity_and_boot_read_current_custody_without_replaying_closed_history
     assert counts[1]["steps"] <= counts[0]["steps"] + 64
 
 
-@pytest.mark.parametrize("lineage", ["absent", "implicit_self", "old_metadata", "damaged_body"])
-def test_cascade_stop_finds_the_requests_owner_with_incomplete_task_lineage(tmp_path, lineage):
-    with store.open_store(tmp_path, write=True) as txn:
-        if lineage != "absent":
-            txn.store_task({"task_id": "child", "status": "completed",
-                            **({"metadata": {"root_task_id": "tree"}} if lineage == "old_metadata" else {})})
-        if lineage in ("old_metadata", "damaged_body"):
-            txn.conn.execute("UPDATE tasks SET root_task_id=NULL WHERE task_id='child'")
-        if lineage == "damaged_body":
-            txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='child'")
-        request = {"task_id": "child", "root_task_id": "tree"}
-        txn.put_row("custody_open", "invocation:lost", {"request": request})
-    assert not current.cascade_work_open(tmp_path, "child")
-    with store.open_store(tmp_path, write=True) as txn:
-        # The older writer invalidates the request's tree projection.
-        txn.conn.execute("UPDATE obligations SET facts=? WHERE set_name='custody_open' AND id='invocation:lost'",
-                         (json.dumps({"request": request, "resume_decisions": {"tree": {}}}),))
-    assert current.cascade_work_open(tmp_path, "child")
-    assert current.cascade_work_open(tmp_path, "tree")
-    assert not current.cascade_work_open(tmp_path, "elsewhere")
-
-
 @pytest.mark.parametrize("pre_index_schema", [False, True])
-@pytest.mark.parametrize("damage", ["invalid_json", "missing_request"])
-def test_cascade_stop_reads_legacy_held_facts_and_propagates_unreadable_requests(tmp_path, pre_index_schema, damage):
+def test_cascade_stop_reads_legacy_held_facts_and_no_start(tmp_path, pre_index_schema):
+    """The Stop's custody is the tree's open bound runs, legacy facts included; an accepted start no run answers,
+    or an open start row it cannot decode, is no Stop custody and no read failure."""
     with store.open_store(tmp_path, write=True) as txn:
         txn.store_task({"task_id": "child", "root_task_id": "tree", "status": "completed"})
         txn.store_task({"task_id": "unrelated", "root_task_id": "unrelated", "status": "completed"})
         _put(txn, "old", legacy=True, task_id="child", root_task_id="tree", state="held", spend=float("nan"))
-        if damage == "invalid_json":
-            txn.conn.execute("INSERT INTO obligations(set_name,id,facts) VALUES ('custody_open','invocation:bad','{')")
-        else:
-            txn.put_row("custody_open", "invocation:bad", {"resume_decisions": {"tree": {}}})
+        txn.put_row("custody_open", "invocation:lost", {"resume_decisions": {"unrelated": {}},
+                    "request": {"task_id": "unrelated", "root_task_id": "unrelated"}})
+        txn.conn.execute("INSERT INTO obligations(set_name,id,facts) VALUES ('custody_open','invocation:bad','{')")
         if pre_index_schema:
             txn.set_meta("schema_version", hot.VERSION - 1)
     assert current.cascade_work_open(tmp_path, "tree")
     assert current.cascade_work_open(tmp_path, "child")
-    with pytest.raises(ValueError, match="Expecting|no task or tree"):
-        current.cascade_work_open(tmp_path, "unrelated")
+    assert not current.cascade_work_open(tmp_path, "unrelated")
 
 
 @pytest.mark.parametrize("complete,consumed,settled,disposed", [

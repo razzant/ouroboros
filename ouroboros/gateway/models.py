@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
-from ouroboros.llm_pricing import openrouter_catalog_price
+from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_catalog_price
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
@@ -42,6 +42,9 @@ from ouroboros.provider_models import (
     compatible_endpoint_configured,
     connection_id,
     parse_model_route,
+)
+from ouroboros.qwencloud import (
+    is_qwencloud_payg, is_qwencloud_row, is_qwencloud_target, profile_error, qwencloud_key_moves, qwencloud_row_error,
 )
 from ouroboros.settings_integrity import skill_settings
 
@@ -135,7 +138,11 @@ async def _fetch_openrouter_model_catalog(
         window = item.get("context_length")
         if type(window) is int and window > 0:
             entry["context_window"] = window
-        models.append(entry if price is None else {**entry, "price": price})
+        if price is not None:
+            entry = {**entry, "price": price}
+            if conditional := classify_openrouter_tariff(item.get("pricing"), allow_unreadable_cache_rates=True)[1]:
+                entry["conditional_charges"] = list(conditional)
+        models.append(entry)
     return models
 
 
@@ -280,6 +287,10 @@ _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSe
                    "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
 
 
+async def _no_listed_models(_client) -> list[dict]:
+    return []
+
+
 def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_ttl: str = ""):
     """Read ``/models`` using one resolved key and endpoint."""
     key, base = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
@@ -292,6 +303,8 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
         # client and uses the gigachat library directly (auth via key or basic).
         return lambda _client: _fetch_gigachat_model_catalog(
             key, target["scope"], base, target["verify_ssl_certs"], target["user"], target["password"])
+    if is_qwencloud_target(target):
+        return _no_listed_models  # QwenCloud serves no /models: its model is typed in by hand (``ouroboros.qwencloud``)
     # These routes share the OpenAI list shape.
     record = {"record_image_input": True} if record_image_input and kind in {"deepseek", "openai-compatible"} else {}
     return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
@@ -945,8 +958,8 @@ async def api_local_model_test(request: Request) -> JSONResponse:
         return json_exception(e)
 
 
-_DEDICATED_KEY, _DEDICATED_URL, _COMPATIBLE_CONSENT = (
-    PROVIDER_KINDS["openai-compatible"].flat_key(field) for field in ("api_key", "base_url", "continue_unconfirmed"))
+_DEDICATED_KEY, _DEDICATED_URL, *_COMPATIBLE_CHOICES = (PROVIDER_KINDS["openai-compatible"].flat_key(field) for field in (
+    "api_key", "base_url", "continue_unconfirmed", "ollama_keep_alive"))
 # The built-in compatible connection's two pairs, key setting → address setting (``compatible_endpoint``).
 # Discovery and Test name the pair a draft reaches, since both may be saved, even for one address: a kept
 # key is read from the named pair and never guessed from an address.
@@ -966,6 +979,9 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
         key_setting = str(body.get("apiKeySetting") or "").strip()
         if key_setting and (name or key_setting not in _COMPATIBLE_PAIRS):
             return json_error(f"apiKeySetting must be {' or '.join(_COMPATIBLE_PAIRS)}, for the built-in pair only", 400)
+        saved_rows = connection_rows(skill_settings(load_settings).get(CONNECTIONS_KEY)) if name else ()
+        if is_qwencloud_row(find_row(saved_rows, "openai-compatible", name)):
+            return JSONResponse({"models": []})  # a QwenCloud key lists nothing (``ouroboros.qwencloud``): nothing is read
         # A wizard reopening an install holds a masked key, just as Settings does.
         # Resolve only the selected identity, for the address it was saved with: any page can post
         # here, so a placeholder never carries a key elsewhere. An explicit blank still means no auth.
@@ -1053,6 +1069,23 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
     return asyncio.run(load_first())
 
 
+QWENCLOUD_NO_MODEL = ("No model chosen: QwenCloud publishes no model list. In Models, choose this key and enter "
+                      "a model ID such as qwen3.8-flash, then Test again")
+
+
+def _qwencloud_test_refusal(provider_id: str, connection: str, settings: dict, model: str) -> dict | None:
+    """A QwenCloud key's draft (``ouroboros.qwencloud``) without its pay-as-you-go address, its key or a model: it
+    has no keyless setting and serves no ``/models``; nothing is sent or read. Its save's own words for the address."""
+    row = find_row(connection_rows(settings.get(CONNECTIONS_KEY)), provider_id, connection) if connection else None
+    if not is_qwencloud_row(row):
+        return None
+    if not is_qwencloud_payg(row.get("base_url")):
+        return {"ok": False, "error": f"QwenCloud: {qwencloud_row_error(row)}", "exception_type": "ProviderNotConfigured"}
+    if not str(row.get("api_key") or "").strip():
+        return {"ok": False, "error": "Provider is not configured", "exception_type": "ProviderNotConfigured"}
+    return None if model else {"ok": False, "error": QWENCLOUD_NO_MODEL, "exception_type": "ModelNotChosen"}
+
+
 def _provider_test_log(provider_id: str, model: str, result: dict, duration_ms: int) -> None:
     facts = redact_projection({
         "provider_id": provider_id,
@@ -1079,9 +1112,12 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
     model = ""
     try:
         model = _provider_test_model(provider_id, settings, connection)
-        if not model:
+        refused = _qwencloud_test_refusal(provider_id, connection, settings, model)
+        if not model and not refused:
             model = _discover_provider_test_model(connection_id(provider_id, connection), settings)
-        if not model:
+        if refused:
+            result = {**refused, "status_code": None}
+        elif not model:
             result = {
                 "ok": False,
                 "error": "Provider is not configured",
@@ -1141,10 +1177,13 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
         else:
             settings = _builtin_test_settings(provider_id, settings, draft)
         read = lambda field: settings.get(PROVIDER_KINDS[provider_id].flat_key(field))  # noqa: E731
-    problem = next((field for field in ("region", "plan", "api_surface") if choice_error(provider_id, field, read(field))), "")
+    unknown = {"region": "unknown MiniMax region", "plan": "unknown Z.ai plan", "api_surface": "unknown OpenAI API",
+               "ollama_keep_alive": "unknown time to keep the model loaded"}
+    problem = next((field for field in unknown if choice_error(provider_id, field, read(field))), "")
     if problem:
-        return {"error": {"region": "unknown MiniMax region", "plan": "unknown Z.ai plan",
-                          "api_surface": "unknown OpenAI API"}[problem], "_http_status": 400}
+        return {"error": unknown[problem], "_http_status": 400}
+    if connection and (wrong := profile_error(row.get("profile", ""))):  # its address: ``_qwencloud_test_refusal``
+        return {"error": wrong, "_http_status": 400}
     settings[CONNECTIONS_KEY] = rows
     seed_new_api_surfaces(settings, before)  # a draft not saved yet is tested on the API its save would store
     # A named pair is as ready as the runtime reads it: a legacy address without its key sends nothing.
@@ -1191,6 +1230,13 @@ def _sent_secrets(target: dict) -> list[str]:
     return [text("api_key")] if text("api_key") else []
 
 
+def _same_endpoint(before: dict, target: dict) -> bool:
+    """Where a kept key may go: the same endpoint, and a QwenCloud key also on its own profile and canonical address
+    (``qwencloud_key_moves``), whose narrow client (``qwencloud_client_class``) no other row gets."""
+    return (_endpoint_identity(before.get("base_url")) == _endpoint_identity(target.get("base_url"))
+            and not qwencloud_key_moves(before, target))
+
+
 def _saved_secret_moved(source_id: str, saved: dict, draft: dict, fresh: set[str]) -> str:
     """Why the draft would send a saved secret somewhere it was not saved for, or ''.
 
@@ -1213,7 +1259,7 @@ def _saved_secret_moved(source_id: str, saved: dict, draft: dict, fresh: set[str
         before = resolve_target(f"{source_id}::probe", saved)
     except Exception:
         before = {}
-    if _endpoint_identity(before.get("base_url")) != _endpoint_identity(target.get("base_url")):
+    if not _same_endpoint(before, target):
         return "This server's address changed since its key was saved. Enter its key again to test the new address."
     if before.get("verify_ssl_certs", True) and not target.get("verify_ssl_certs", True):
         return "Certificate checking was turned off since this key was saved. Enter its key again to test without it."
@@ -1226,7 +1272,7 @@ def _pair_test_settings(settings: dict, overrides: dict[str, str], key_setting: 
     draft reaches (``compatible_endpoint``), with no historical fallback and no key from the other pair."""
     pair = (key_setting, _COMPATIBLE_PAIRS[key_setting])
     other = [key for item in _COMPATIBLE_PAIRS.items() if item != pair for key in item]
-    carried = (*pair, _COMPATIBLE_CONSENT)  # the key's consent belongs to either pair
+    carried = (*pair, *_COMPATIBLE_CHOICES)  # the key's own choices (its consent, Ollama's keep-alive) belong to either pair
     return {**settings, **{key: value for key, value in overrides.items() if key in carried}, **dict.fromkeys(other, "")}
 
 
@@ -1294,6 +1340,7 @@ async def api_provider_test(request: Request) -> JSONResponse:
         return json_error("overrides must be an object", 400)
     # Only the tested connection's own fields (and its named pair's): another kind's key never rides this probe.
     allowed = {field if connection else flat for field, flat, _secret in PROVIDER_KINDS[provider_id].fields}
+    allowed.update(("profile",) if connection and provider_id == "openai-compatible" else ())  # a QwenCloud draft's
     allowed.update((key_setting, _COMPATIBLE_PAIRS[key_setting]) if key_setting else ())
     unknown = sorted(str(key) for key in overrides if str(key) not in allowed)
     if unknown:

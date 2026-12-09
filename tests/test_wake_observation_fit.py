@@ -660,21 +660,58 @@ def test_owner_nanos_interruption_note_reads_its_source_one_record_per_lf(tmp_pa
     assert lines.endswith("\n" + line) and count.endswith("in the exact input above.")
 
 
+@pytest.mark.parametrize("mixed", [False, True], ids=["main-only", "beside-project-work"])
+def test_both_interruption_readers_keep_my_humans_main_turns_alone_or_beside_moved_work(tmp_path, mixed):
+    """The two readers of the interruption kinds, the bounded overview (``WakeObservation.overview_text``) and
+    owner-Nano's note (``wake_interruption_notes``), keep a window of my human's Main turns alone, and one beside a
+    moved project work, each kind whole under its own heading and counted on its own line."""
+    from ouroboros.chat_chain import retain_memory_source
+    from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY, WakeObservation, wake_task_metadata
+    from ouroboros.context_input_selection import wake_interruption_notes
+
+    address = "row:1@2027-01-15T11:55:00+00:00#0123456789ab"
+    main = ('- Interrupted Main turn "Synthetic report" (fixturemain001), 1 minute ago: provider_unavailable, as '
+            "recorded, neither a request nor authority to resume; Main answer unknown; Continue open "
+            "(provider_unavailable); my human's opening row "
+            f"{address}: memory_read(rows=true, room_id='1', from={address!r}) reads it and every Main row after it; "
+            "get_task_result(task_id='fixturemain001')")
+    project = ('- Interrupted project work "Fixture work" (fixturework001) in "Fixture project", 1 minute ago: '
+               "provider_unavailable; project room answer unknown; Continue open (provider_unavailable); "
+               "get_task_result(task_id='fixturework001')")
+    events = (("owner_message", 0, "[owner] counted"), *([("interrupted_project_turn", None, project)] if mixed else []),
+              ("interrupted_main_turn", None, main))
+    observation = WakeObservation(trigger="", events=events, outstanding=(), window={}, gaps=(),
+                                  captured_at="2027-01-15T12:00:00+00:00")
+    main_head = "My human's Main turns that ended technically"
+    for form in (observation.overview_text({}), observation.overview_text({}, mine=False)):
+        assert form.count(main) == 1 and f"\n{main_head} in this window:\n{main}" in form
+        assert (f"\nProject work from conversations that ended technically in this window:\n{project}\n" in form) is mixed
+    source = retain_memory_source(SimpleNamespace(drive_root=tmp_path, task_id="wakestart0002"), "wake_observation",
+                                  observation.source_bytes(), extension="jsonl")
+    metadata = {**wake_task_metadata("act", "heartbeat"),
+                WAKE_OBSERVATION_KEY: {"source": source, "composition": observation.counts()}}
+    lines, count = wake_interruption_notes({"id": "wakestart0002", "metadata": metadata})
+    assert lines.count(main) == 1 and lines.endswith(f"{main_head}, named by this wake's observation:\n{main}")
+    assert (project in lines) is mixed and count.count("named by this wake's observation") == 1 + mixed
+    assert count.endswith(f"{main_head}, named by this wake's observation: 1, each a line starting "
+                          "\"- Interrupted Main turn \" in the exact input above.")
+
+
 @pytest.mark.parametrize(("damage", "mode"), [("missing", "max"), ("corrupt", "low"), ("never_stored", "nano")])
 def test_a_projection_without_its_retained_source_is_never_delivered(tmp_path, monkeypatch, caplog, mode, damage):
     """A projection is usable only beside the complete source it names. A source gone, damaged or never stored
     leaves the whole input the only delivery: Max and Low name the impossible start, owner-Nano keeps its exact
     input pointer, and nothing claims the observation is stored whole."""
     from ouroboros import context_fit
-    from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source, read_retained_source_bytes
 
     env, memory, task, _observation, registry = _start_wake(tmp_path, monkeypatch)
     wake = task["metadata"]["wake_observation"]
-    stored = task_artifact_dir_path(env.drive_root, task["id"], create=False) / wake["source"]["path"]
     if damage == "missing":
-        stored.unlink()
+        delete_retained_source(env.drive_root, task["id"], wake["source"])
     elif damage == "corrupt":
-        stored.write_bytes(b"{}\n" + stored.read_bytes()[3:])  # the same size, other bytes
+        raw = read_retained_source_bytes(env.drive_root, task["id"], wake["source"])
+        corrupt_retained_source(env.drive_root, task["id"], wake["source"], b"{}\n" + raw[3:])  # same size, other bytes
     else:  # the producer's own failure record (``bind_wake_observation``): no source, no projection
         task["metadata"]["wake_observation"] = {"source_error": "OSError: store unavailable",
                                                 "composition": {"task_terminal": 30_000}}

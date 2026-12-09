@@ -177,3 +177,20 @@ test('skills\' message actions join after the host\'s own, on Ouroboros\'s saved
     assert.deepEqual(registry.actionsFor(answer).map((action) => action.key), ['read_aloud']);
     assert.equal(listener, null, 'the store subscription is released');
 });
+
+test('a question card\'s row reads its question alone: never its options, its field or a requested secret\'s form', () => {
+    const env = installDomDouble();
+    try {
+        const { el } = env;
+        const question = el('div', { className: 'chat-quiz-question', text: ' Which project? ' });
+        const bubble = el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:23@q#a', taskId: 't-1' } },
+            el('div', { className: 'sender', text: 'Ouroboros' }),
+            el('div', { className: 'chat-quiz-card' }, el('div', { className: 'chat-quiz-head', text: 'Waiting for your answer' }),
+                question, el('button', { className: 'chat-quiz-option', text: 'Storage' }),
+                el('textarea', { className: 'chat-quiz-comment', text: 'a half-typed answer' })));
+        const row = messageRow(bubble);
+        assert.deepEqual([row.address, row.text, row.content], ['row:23@q#a', 'Which project?', question]);
+        question.replaceChildren(el('span', { text: 'Which project?' }), el('br'), el('span', { text: 'Mine or yours?' }));
+        assert.equal(messageRow(bubble).text, 'Which project?\nMine or yours?');
+    } finally { env.restore(); }
+});

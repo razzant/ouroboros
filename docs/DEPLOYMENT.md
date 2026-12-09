@@ -70,12 +70,12 @@ does not save wizard choices; what the wizard would have asked keeps its factory
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: checks outgoing actions plus selected commands and edits, without inspecting files a command loads or restricting program access | `light`: checks outgoing actions (background consciousness keeps `full`) |
+| Safety coverage | `light` (Outgoing) for the work you give it: outgoing actions are checked; background consciousness keeps `full` (+ Commands) | the same |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |
 
-In `full`, routine reads, test runs and ordinary edits in the workspace or home usually need no model check. Some harmless calls still reach the checker because of their arguments or where they run. See [Safety and runtime mode](architecture/06-1-loop-tools-and-safety.md#safety-and-runtime-mode) for coverage.
+`light` sends messages, posts, skills, connectors and starting work to the model checker first. It does not send commands or edits: `run_command`, `run_script`, `verify_and_record`, `start_service`, the file write, edit and patch tools and browser page scripts run on the fixed rules alone, which still guard protected paths. `full` (+ Commands) also checks the commands and edits the fixed rules did not already clear: routine reads, test runs and ordinary edits in the workspace or home usually need no model check, some harmless calls still reach the checker because of their arguments or where they run, and it does not inspect files a command loads or restrict program access. To check commands and edits too, choose + Commands in Settings → Permissions and checks → Work you gave it, set `OUROBOROS_SAFETY_MODE=full` (while no level is saved: a saved one wins), or set a deployment policy floor `safety.min_coverage: full` (below). An existing settings file that holds no level keeps `full`. A server that ran an earlier release without one moves to `light` too, unless `OUROBOROS_SAFETY_MODE` or a `full` floor decides its level, and its owner is told so once in the chat, at the first start of this version after the owner has written to it (such notices come at a start, never mid-run); a save that creates the file before that start leaves it on `light`, untold. See [Safety and runtime mode](architecture/06-1-loop-tools-and-safety.md#safety-and-runtime-mode) for coverage.
 
 Reviewers and helpers are proposed from the reachable Main at each read (none while
 the keys present do not settle which provider serves Main) until they are edited on
@@ -97,7 +97,14 @@ Settings if the two differ.
 
 Permissions reports both Safety levels for new work, including forwarded
 `OUROBOROS_SAFETY_MODE` and `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` where the file
-leaves them to the environment. If an existing file lacks the own-life key, boot
+leaves them to the environment. The first save that creates the file, when it makes no
+coverage choice of its own, saves both: background consciousness `full`, and your work
+`light` unless `OUROBOROS_SAFETY_MODE`
+is set or a deployment policy floor refuses `light`, which then keeps deciding. So with
+no settings file a level set only by `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` gives way to
+the saved `full` at the first save; choose it in Settings to keep it. A saved level wins
+over the variable, the `light` an earlier setup wizard saved included; change it in
+Settings. If an existing file lacks the own-life key, boot
 or task admission can save its compatibility value (CLIENT_CONTRACT §9). A deployment
 policy file (below) can cap the Access level and raise the minimum coverage.
 
@@ -226,7 +233,11 @@ often hundreds of MB; deleting them, or the whole folder, is safe at any time.
 
 Two images, one recipe file: [`packaging/docker/compose.yaml`](../packaging/docker/compose.yaml)
 is the executable recipe for both, built from the repository root. Run one
-profile per volume set; never point two containers at one data volume.
+profile per volume set; never point two containers at one data volume. Without the
+Compose plugin, install it, or carry the `image` service's keys over to the plain
+`docker` CLI by hand, naming its volumes as Compose does (`ouroboros_image-data`,
+`ouroboros_image-work`, `ouroboros_image-home`) so that a later switch to Compose reads
+the same data.
 
 | | Immutable image (`ouroboros-web`) | Managed body (`ouroboros-managed`) |
 |---|---|---|
@@ -253,7 +264,21 @@ data stay; packages that lived only in the old venv do not.
 a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
 `127.0.0.1`; set the password before publishing further, or keep the port
-unpublished. Packaging adds no stronger boundary of its own.
+unpublished. Packaging adds no stronger boundary of its own. To publish on another
+address, pass a password of your own and replace `192.168.1.20` with the server's own
+address: the shell refuses this command while the variable is unset or empty, and
+without `--service-ports` only its own `-p` applies. Like every one-off below, it
+replaces a running instance of the service, so stop that first (Ctrl-C, or
+`docker compose -f packaging/docker/compose.yaml --profile image stop`).
+
+```bash
+OUROBOROS_NETWORK_PASSWORD="${OUROBOROS_NETWORK_PASSWORD:?set your own password}" \
+  docker compose -f packaging/docker/compose.yaml run --rm \
+  -e OUROBOROS_NETWORK_PASSWORD -p 192.168.1.20:8765:8765 image
+```
+
+Or keep the loopback port and reach it from another machine through an SSH tunnel:
+`ssh -L 127.0.0.1:8765:127.0.0.1:8765 <host>`.
 
 **Managed body.** `docker build --target managed --build-context
 ouroboros-seed=<dir> .` takes a released seed, the `repo.bundle` and
@@ -449,11 +474,20 @@ alone) fails the call instead of silently falling back to the defaults. In Docke
 mount the file and pass the setting:
 
 ```bash
-docker run --rm -p 127.0.0.1:8765:8765 \
+docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
   -v "$PWD/extra-ca.pem:/certs/extra-ca.pem:ro" \
-  -e OUROBOROS_EXTRA_CA_BUNDLE=/certs/extra-ca.pem \
-  ouroboros-web
+  -e OUROBOROS_EXTRA_CA_BUNDLE=/certs/extra-ca.pem image
 ```
+
+`run` is a one-off session (no restart policy; memory stays in the recipe's volumes);
+for the background service, put the same mount and variable under `services.image` in
+a Compose override file passed as a second `-f`, with absolute paths (relative paths
+in an override resolve against the first file's directory). A Settings save during such
+a session keeps the certificate path, so a later start without the mount fails provider
+calls until Extra certificate bundle is cleared in Settings → Host computer → Advanced
+or the mount is back; a different bundle saved earlier likewise wins over the flag until
+it is cleared or pointed at the mounted file. A lasting service therefore takes the
+override file.
 
 On a desktop install the same key lives in Settings → Host computer → Advanced. It covers the
 provider calls (model requests, model catalogs, Provider Test, pricing and

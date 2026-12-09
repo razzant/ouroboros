@@ -266,6 +266,12 @@ def patch_handoff(root: Any, task_id: str, kind: str, op_id: str,
         return None if updated is DELETE_ROW else updated
 
 
+def handoff_row(root: Any, task_id: str, op_id: str) -> Optional[Any]:
+    """One operation row as recorded (``patch_handoff``), None when absent; a read transaction, no body decoded."""
+    with open_store(root, write=False) as txn:
+        return txn.handoff(str(task_id), str(op_id))
+
+
 def put_handoffs(root: Any, task_id: str, kind: str, rows: Dict[str, Any], *, only_absent: bool = False) -> None:
     """Upsert several operation rows of one projection in one transaction (``LookupError`` as above).
     ``only_absent`` keeps a row already recorded, decided inside the same write."""
@@ -562,7 +568,7 @@ DISPLAY_DROPPED: Tuple[str, ...] = (
     "verification_ledger", "plan_review_state", "acceptance_debt", "mutation_evidence", "context",
     "continuation_narrative", "origin_message_text", "owner_mailbox", "subagent_availability", "plan_record",
     "review_status", "schedule_admission", "task_acceptance_review_accounting", "review_thread_releases",
-    "delegated_result_taken", "payload_release", "read_spans",
+    "delegated_result_taken", "payload_release", "read_spans", "admitted_opening_ref",  # the wake reads it whole
     *(f"metadata.{key}" for key in (
         "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "routing_contract",
         "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",

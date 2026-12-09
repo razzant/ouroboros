@@ -136,7 +136,7 @@ class ContextFitPlan:
     start_tool_price: Optional[StartToolPrice] = None
     start_nano_base: Optional[Tuple[str, ...]] = None  # a live call's own Nano tools, priced by its start
     cold_sample: Optional[Tuple[str, str, int, float, str]] = None  # this start's own count (``cold_start_witness``)
-    start_reasoning_effort: str = ""  # effort paired with this frame's provider for next-start pricing; ``start`` keeps history
+    start_reasoning_effort: str = ""  # effort this frame was priced with (rebinds, ``start_view``); ``start`` keeps history
     # The start fit's own mode and cause (physical, or a first-contact preference): every reprojection and
     # route rebind keeps it while ``initial_mode`` follows the current selection. ("", ""): not a built start;
     # ``UNKNOWN_START``: a restored task whose continuation did not carry its start (``restored_start``).
@@ -327,12 +327,12 @@ class ContextFitPlan:
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,
                                          current_messages=projection.rows_of(current_messages), room_data=data,
-                                         provider=self.provider, base_url=self.route_base_url))
+                                         provider=self.provider, base_url=self.route_base_url, api_surface=self.route_api_surface))
             elif projection is not None and current_messages is not None:
                 projection = replace(projection, continuation_messages_json=tail_json,
                     estimated_tokens=_request_tokens(json.loads(projection.system_content_json),
                         projection.user_content_json or self.user_content_json, current_messages=projection.rows_of(current_messages),
-                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url))
+                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url, api_surface=self.route_api_surface))
             if projection is not None and projection.mode == start and held_cost is not None:
                 projection = replace(projection, memory_facts={**projection.memory_facts,
                                                                "held_note_request_tokens": held_cost})
@@ -695,7 +695,9 @@ def narrowed_by_window(contents: Mapping[str, Tuple[Any, Mapping[str, Any], str]
     facts = contents[mode][1] or {}
     floor = facts.get("floor") or {}
     target = context_budget.context_mode_limits(preferred, preferred, state.output_reserve)[0]
-    budget = bool(target) and target < state.window_record.total_equivalent
+    budget = (floor.get("budget_allowance_tokens") is not None if "budget_allowance_tokens" in floor else
+              context_budget.target_bounds_start(target, state.window_record.total_equivalent, state.output_reserve,
+                                                 margin_count=2, input_only=preferred == "low"))
     steps = floor.get("steps") or {}
     cut = any(steps.values())
     owners = budget and not (floor.get("ordinary_unfit") and steps.get("F7"))  # no physical fold: the budget cut alone
@@ -929,7 +931,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     ``sized`` reuses (rows, schemas, characters) for the same provider/effort; ``unsent_start`` yields for a required book."""
     from ouroboros import memory_floor as floor
     from ouroboros.held_notes import HeldNoteSection, can_replay_frame, frame_key, head_steps
-    from ouroboros.memory_view import FULL_VIEW, room_chars, snapshot_from_json, story_chars
+    from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
 
     shown_mode = start or preferred
     mode = select or shown_mode
@@ -959,8 +961,8 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     previous = tuple((kept_sections or {}).get(shown_mode, ()))
     room_fact = None  # the start's Max room, named by a view lowered from Max
 
-    held = (kept or {}).get(shown_mode) or FULL_VIEW
-    whole_memory = (story_chars(snapshot), room_chars(snapshot)) if snapshot and held_heads else (0, 0)
+    held = (kept or {}).get(shown_mode) or floor.inherited_level(snapshot)  # a start's: whole, or a child's parent's
+    whole_memory = (story_chars(snapshot, floor.inherited_level(snapshot)), room_chars(snapshot)) if snapshot and held_heads else (0, 0)
     before = choose_level(snapshot, held) if snapshot and choose_level is not None else held
     story_before, room_before = (story_chars(snapshot, before), room_chars(snapshot, before)) if snapshot else (0, 0)
 
@@ -1050,7 +1052,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         boundary = record.boundary if record else None
         host_allowances = floor.floor_allowances(window_tokens=window if known_window else None,
             output_reserve_tokens=reserve, non_memory_tokens=0, target_tokens=target if kept is None else None,
-            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary)
+            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary, target_input_only=selected == "low")
         least_level = [None]  # reprice this frame's shortest level after each host step, walk again on a miss
         frame_view = partial(view, selected, sent, window=window, boundary=boundary, kept=None if kept is None else held)
         def shortest(forms, physical):  # what a start sends once its own walk took each form before uncovered owner rows
@@ -1080,7 +1082,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
             slack=max(slack, slack + host_saving - asked) if running else slack,  # a trial's growth buys no host outline
             root=core.section_root, task_id=core.section_task_id, bare=lambda forms: measure(selected, sent, forms),
             allowance=host_allowances["margin" if kept is None or start_work else "physical"],
-            budget_mode=selected if kept is None and target and target < window else None,
+            budget_mode=selected if kept is None and host_allowances["budget"] is not None else None,
             window_bound=host_allowances["window"], retain=retain,  # the window's own start bound, whatever target frames the start
             optional_walk=frame_view if snapshot else None, map_held=tellings_only,  # a numberless first pass yields no Map
             # The Map: whole while every memory item of this frame stands at a telling or better beside it (BIBLE P1).
@@ -1089,12 +1091,13 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         fixed = measure(selected, sent, section_views(sections[selected], receipts))
         allowances = floor.floor_allowances(window_tokens=window if known_window else None,
             output_reserve_tokens=reserve, non_memory_tokens=fixed, target_tokens=target if kept is None else None,
-            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary)
+            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary, target_input_only=selected == "low")
         return sent, fixed, reserve, window, boundary, allowances, receipts
 
     sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
     def work():
-        return math.ceil(min(boundary or window, limits(mode)[0] or window) / context_budget.RECLAIM_LOW_WATER_DIVISOR) * levels
+        return context_budget.request_context_budget(window_tokens=window, output_reserve_tokens=reserve, non_memory_tokens=0,
+            target_tokens=limits(mode)[0], margin_count=levels, boundary_tokens=boundary, target_input_only=mode == "low")["working_margin_tokens"]
 
     if (kept is None or start_work) and mode == "max":
         forms = section_views(sections[mode], receipts)
@@ -1211,12 +1214,12 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 def _whole_request(core, governance, mode, current_messages=None, texts=None):
     """Uncut selected request for a route's comparable density witness, before any floor step: the request with
     one-letter memory texts (``texts``: the story and room to stand there instead) and the characters the whole
-    story and room add beyond those letters."""
+    story (a child's at its parent's level, where its start begins) and room add beyond those letters."""
     from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
-    from ouroboros.memory_floor import program_history_head
+    from ouroboros.memory_floor import inherited_level, program_history_head
 
     snapshot = snapshot_from_json(core.memory_view_json) if core.memory_view_json else None
-    story, room = (story_chars(snapshot), room_chars(snapshot)) if snapshot else (0, 0)
+    story, room = (story_chars(snapshot, inherited_level(snapshot)), room_chars(snapshot)) if snapshot else (0, 0)
     form = "low" if mode == "nano" else mode  # the governance a frame carries: the Body Map steps only below Max
     blocks = governance[form] if governance is not None else _governance_blocks(None, core, mode=form)
     messages = _request_rows(_system_blocks(core, blocks, *(texts or ("s" if story else "", "r" if room else "")), mode),
@@ -1512,7 +1515,7 @@ def build_context_fit_plan(
                                               supplementary_messages_json=core.supplementary_messages_json,
                                               current_messages=current_messages, room_data=data,
                                               provider=str(route.get("provider") or ""),
-                                              base_url=str(route.get("base_url") or ""))
+                                              base_url=str(route.get("base_url") or ""), api_surface=state.api_surface)
         estimated = estimates[form]
         return ContextFitProjection(
             mode=mode,

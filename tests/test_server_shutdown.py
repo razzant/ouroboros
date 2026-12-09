@@ -554,6 +554,49 @@ def test_main_graceful_restart_cleanup_avoids_port_sweep(monkeypatch, tmp_path, 
 
 
 @pytest.mark.parametrize("launcher_managed", [True, False])
+def test_main_restarts_when_source_container_export_failed(monkeypatch, tmp_path, launcher_managed):
+    """A failed source-container export for an older checkout is a record in the outcome: the restart takes the
+    ordinary exit (42 under a launcher, the in-place restart on a direct install)."""
+    import server
+
+    class FakeServer:
+        def __init__(self, _config):
+            self.should_exit = False
+
+        def watch_launcher_stop(self):
+            pass
+
+        def run(self, *, sockets):
+            server._restart_requested.set()
+            return None
+
+    monkeypatch.setattr(server, "load_settings", lambda: {"OUROBOROS_SERVER_HOST": "127.0.0.1"})
+    monkeypatch.setattr(server, "parse_server_args", lambda *_a, **_k: SimpleNamespace(host="127.0.0.1", port=0, host_explicit=False))
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "get_network_auth_startup_warning", lambda _host: "")
+    monkeypatch.setattr(server, "validate_network_auth_configuration", lambda _host: "")
+    monkeypatch.setattr(server, "find_free_port", lambda _host, port, **_: port)
+    monkeypatch.setattr(server, "write_port_file", lambda *_a, **_k: None)
+    monkeypatch.setattr(server.uvicorn, "Config", lambda *a, **k: object())
+    monkeypatch.setattr(server, "_SignalStopServer", FakeServer)
+    monkeypatch.setattr(server, "_LAUNCHER_MANAGED", launcher_managed)
+    census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
+    monkeypatch.setattr(server, "_emergency_process_cleanup", lambda **kw: census)
+    monkeypatch.setattr(server.store_switch, "switch_at_restart", lambda *_a, **_kw: {"status": "no_intent", "source_containers": {"status": "failed", "error": "OSError: disk full"}})
+    restarts, exits = [], []
+    monkeypatch.setattr(server, "_restart_current_process", lambda *a, **kw: restarts.append((a, kw)))
+    monkeypatch.setattr(server.os, "_exit", exits.append)
+    monkeypatch.setattr(server, "_event_loop", None)
+    server._restart_requested.clear()
+    try:
+        server.main()
+    finally:
+        _stop_restart_watcher(server)
+    assert len(restarts) == (0 if launcher_managed else 1)
+    assert exits == [server.RESTART_EXIT_CODE]
+
+
+@pytest.mark.parametrize("launcher_managed", [True, False])
 def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch, tmp_path, launcher_managed):
     """The Fault door's exit (ARCHITECTURE §9) at main()'s return. Launcher-managed: 1, no cleanup here (the launcher's
     crash path restarts; never 42, never 99). Direct: the pre-exec census first, the planned-restart transaction
@@ -1881,3 +1924,32 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
         assert started == [server._supervisor_generation]  # the latch-checking thread body (#1142)
     finally:
         server._supervisor_stop.clear()
+
+
+@pytest.mark.parametrize("launcher_managed", [True, False])
+def test_fault_exit_under_a_checkout_without_container_reader_recovers(monkeypatch, tmp_path, launcher_managed):
+    """A Fault while the checked-out tree lacks the source container reader and containers exist takes the
+    ordinary Fault exit: 1 for the launcher's restart, the in-place restart on a direct install."""
+    from ouroboros import server_process
+
+    repo = tmp_path / "older"
+    (repo / "ouroboros").mkdir(parents=True)
+    container = tmp_path / "data" / "task_results" / "artifacts" / "t1" / "source_handles" / "sources.sqlite"
+    container.parent.mkdir(parents=True)
+    container.write_bytes(b"")
+    restarts = []
+    prev_source = server_process._stop_source
+    was_set = server_process._restart_requested.is_set()
+    server_process._stop_source = server_process.FAULT_BUS_LOST
+    server_process._restart_requested.clear()
+    try:
+        code = server_process._decide_fault_exit(
+            "127.0.0.1", 8765, launcher_managed=launcher_managed, repo_dir=repo,
+            cleanup=lambda: None, restart=lambda *a, **kw: restarts.append(kw),
+        )
+    finally:
+        server_process._stop_source = prev_source
+        if was_set:
+            server_process._restart_requested.set()
+    assert code == (1 if launcher_managed else 0)
+    assert len(restarts) == (0 if launcher_managed else 1)

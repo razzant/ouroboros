@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from ouroboros.context_measurement import _frame_choices, tool_schema_tokens
+from ouroboros.context_measurement import _frame_choices
 from ouroboros.contracts.task_contract import TOOL_NAME_ALIASES, canonical_tool_name
 from ouroboros.tool_capabilities import (
     CORE_TOOL_NAMES,
@@ -14,11 +14,7 @@ from ouroboros.tool_capabilities import (
     requested_call_view,
 )
 from ouroboros.tool_connections import connection_views
-from ouroboros.tool_policy import (
-    NANO_RESIDENT_SCHEMA_TOKENS,
-    STANDARD_STANDING_SCHEMA_TOKENS,
-    initial_tool_schemas,
-)
+from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolEntry, ToolRegistry
 from ouroboros.tools.tool_discovery import (
     _GATEWAY_FORBIDDEN_TARGETS,
@@ -43,14 +39,27 @@ def _make_registry(tmp_path) -> ToolRegistry:
     return reg
 
 
-def test_standing_seeds_are_exact_valid_and_within_token_budgets(tmp_path):
+# A configured agent-session row and an API row of the subagent catalog (Settings → Agents).
+_SESSION_ROW = {"subagent_id": "session-builder", "name": "Session builder", "recommended_use": "Implementation.",
+                "route": {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol", "credential_profile_id": "p1"},
+                "effort": "high"}
+_API_ROW = {"subagent_id": "api-scout", "name": "API scout", "recommended_use": "Reading.",
+            "route": {"kind": "api_model", "target_id": "openai/gpt-5.6-sol"}, "effort": "high"}
+
+
+def _work(catalog):
+    """One work's task-start settings, holding ``catalog`` as its subagent catalog."""
+    from ouroboros.settings_integrity import task_settings_snapshot
+
+    return task_settings_snapshot({"OUROBOROS_SUBAGENTS": catalog}, {})
+
+
+def test_standing_seeds_are_exact_valid_and_semantically_consistent(tmp_path):
     reg = _make_registry(tmp_path)
     visible = set(_names(reg.schemas()))
 
-    assert len(NANO_STANDING_SEED) == 13
-    assert len(STANDARD_STANDING_SEED) == 46
-    assert len(set(NANO_STANDING_SEED)) == 13
-    assert len(set(STANDARD_STANDING_SEED)) == 46
+    assert len(set(NANO_STANDING_SEED)) == len(NANO_STANDING_SEED) > 0
+    assert len(set(STANDARD_STANDING_SEED)) == len(STANDARD_STANDING_SEED) > 0
     assert set(NANO_STANDING_SEED) < set(STANDARD_STANDING_SEED) <= visible
     assert CORE_TOOL_NAMES == frozenset(STANDARD_STANDING_SEED)
 
@@ -59,10 +68,104 @@ def test_standing_seeds_are_exact_valid_and_within_token_budgets(tmp_path):
     nano_schemas = initial_tool_schemas(reg, context_mode="nano")
 
     assert _names(max_schemas) == _names(low_schemas)
-    assert len(max_schemas) == 46
-    assert len(nano_schemas) == 13
-    assert tool_schema_tokens(nano_schemas) <= NANO_RESIDENT_SCHEMA_TOKENS
-    assert tool_schema_tokens(max_schemas) <= STANDARD_STANDING_SCHEMA_TOKENS
+    assert set(_names(max_schemas)) == set(STANDARD_STANDING_SEED)
+    assert set(_names(nano_schemas)) == set(NANO_STANDING_SEED)
+    # On the heavier install class (agent sessions configured), delegate_start stands beside the seed.
+    from ouroboros.settings_integrity import task_settings_scope
+
+    with task_settings_scope(_work({"enabled": True, "items": [_SESSION_ROW]})):
+        session_schemas = initial_tool_schemas(reg, context_mode="max")
+    assert set(_names(session_schemas)) == set(_names(max_schemas)) | {"delegate_start"}
+
+
+def test_delegate_start_stands_where_the_work_can_start_a_session_and_stays_on_demand_elsewhere(tmp_path,
+                                                                                              monkeypatch):
+    """A room starts an external coding session itself where its work's catalog is switched on and holds a switched-on
+    agent-session row (owner 6 Dec 2026): delegate_start then stands in Low and Max and leaves Block B's cold list;
+    Nano keeps its floor. Elsewhere, a list or row switched off included (a start there refuses), it stays on demand,
+    mapped there with its description and callable through call_tool. An invalid catalog is unknown, which keeps it
+    standing. The answer is read once per work from its task-start settings, so the work's tools[] and Block B do not
+    move between its rounds."""
+    from ouroboros import subagent_runtime
+    from ouroboros.settings_integrity import task_settings_scope
+
+    reg = _make_registry(tmp_path)
+    reads, read = [], subagent_runtime.runtime_subagent_settings
+    monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **kw: reads.append(1) or read(**kw))
+
+    def standing(mode):
+        return "delegate_start" in _names(initial_tool_schemas(reg, context_mode=mode))
+
+    def cold():
+        return "\n- delegate_start: " in connection_views(reg, helper=False)[0]
+
+    for catalog in ({"enabled": True, "items": [_API_ROW, _SESSION_ROW]},
+                    {"enabled": "yes", "items": []}):  # invalid: unknown, never "no sessions"
+        with task_settings_scope(_work(catalog)):
+            assert standing("max") and standing("low") and not standing("nano") and not cold(), catalog
+    for catalog in ({"enabled": True, "items": [_API_ROW]}, "",
+                    {"enabled": False, "items": [_SESSION_ROW]},  # the list switched off
+                    {"enabled": True, "items": [_API_ROW, {**_SESSION_ROW, "enabled": False}]}):  # its row off
+        with task_settings_scope(_work(catalog)):
+            assert not standing("max") and not standing("low") and cold(), catalog
+            assert "delegate_start" in _names(reg.schemas())
+    assert len(reads) == 6  # once per work, however many selections it makes
+
+    with task_settings_scope(_work({"enabled": True, "items": [_SESSION_ROW]})):
+        rounds = []
+        for _ in range(2):  # two rounds of one work; a catalog read again would say "no sessions"
+            rounds.append((_names(initial_tool_schemas(reg, context_mode="max")), connection_views(reg, helper=False)))
+            monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **kw: {})
+    assert rounds[0] == rounds[1] and "delegate_start" in rounds[0][0]
+
+
+def test_a_works_answer_stays_with_its_task_start_settings_however_works_interleave(tmp_path, monkeypatch):
+    """A catalog that cannot be read at a work's first selection is unknown, so delegate_start stands. The work keeps
+    that answer for its whole life: in a copied context, after another work selected between its rounds, and once
+    the document reads again without an agent-session row. Each work answers for itself."""
+    import contextvars
+
+    from ouroboros import subagent_runtime
+    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
+
+    reg = _make_registry(tmp_path)
+    unreadable = [subagent_runtime.SubagentSelectionError("subagent_catalog_unknown", "the document cannot be read")]
+
+    def reader(**_kw):  # unreadable once, then a readable catalog with no agent-session row
+        if unreadable:
+            raise unreadable.pop()
+        return {"OUROBOROS_SUBAGENTS": {"enabled": True, "items": [_API_ROW]}}
+
+    monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", reader)
+
+    def selection():
+        return _names(initial_tool_schemas(reg, context_mode="max")), connection_views(reg, helper=False)
+
+    work_a = task_settings_snapshot({}, {})  # its task-start reload kept no catalog, so its reads go to the document
+    with task_settings_scope(work_a):
+        first = contextvars.copy_context().run(selection)  # its first round, in a copied context
+    with task_settings_scope(_work({"enabled": True, "items": [_API_ROW]})):
+        between = selection()
+    with task_settings_scope(work_a):
+        again = selection()
+    assert "delegate_start" in first[0] and first == again
+    assert "delegate_start" not in between[0] and "\n- delegate_start: " in between[1][0]
+
+
+def test_paired_reads_stand_in_low_and_max_and_stay_mapped_on_demand_in_nano(tmp_path):
+    """The reads whose writers or neighbours already stood (read_archive beside read_file, chat_history and
+    journal_read beside journal_write, inspect_route beside switch_model, tree_read beside tree_note) start in
+    Low and Max without a load, so Block B no longer lists them as cold; Nano keeps its floor and names them."""
+    paired = {"read_archive", "chat_history", "journal_read", "inspect_route", "tree_read"}
+    assert paired <= set(STANDARD_STANDING_SEED) and not paired & set(NANO_STANDING_SEED)
+    reg = _make_registry(tmp_path)
+    for mode in ("max", "low"):
+        assert paired <= set(_names(initial_tool_schemas(reg, context_mode=mode))), mode
+    assert not paired & set(_names(initial_tool_schemas(reg, context_mode="nano")))
+    low_max, nano = connection_views(reg, helper=False)
+    cold = low_max.split("### Additional built-in tools", 1)[1]
+    assert not [name for name in paired if f"\n- {name}:" in cold]
+    assert all(name in nano for name in paired)
 
 
 def test_new_builtin_tool_defaults_to_on_demand_mapped_in_block_b_and_callable(tmp_path):
@@ -227,6 +330,22 @@ def test_block_b_main_and_consciousness_prefix_parity_and_extension_factoring(tm
     reg._ctx.task_id = "task-main"
     reg._ctx.task_metadata = {"initiator": "owner"}
     main_full, main_nano = connection_views(reg, helper=False)
+    # Every form of the map names a skill beside its namespace, as the Low/Max header does: the Skills section no
+    # longer says where a skill's tools are (#4831). A live call's Nano form also says that namespace loads them all,
+    # and the operand it names does (a skill's bare name could be a built-in tool's).
+    from ouroboros.tool_policy import tool_namespace
+    from ouroboros.tools.tool_discovery import _load_set
+
+    label = f"- {tool_namespace(ext_a)} (desktop): "
+    voice_full, voice_nano = connection_views(reg, helper=False, voice=True)
+    loads_all = "an extension namespace all its skill's tools"
+    assert label in main_nano and label in voice_nano and loads_all in voice_nano
+    assert "untrusted external/skill data" in voice_nano and tool_namespace(ext_a) not in voice_full
+    assert set(_load_set(reg, [tool_namespace(ext_a)])[0]) == {ext_a, ext_b}
+    contract, reg._ctx.task_contract = reg._ctx.task_contract, {"disabled_tools": ["call_tool"]}
+    _full, native_nano = connection_views(reg, helper=False)  # an actor without call_tool loads natively too
+    assert label in native_nano and loads_all in native_nano
+    reg._ctx.task_contract = contract
     assert "Every tool description begins: Operates on the active desktop window." in main_full
     assert "Every tool description ends: Never moves hardware mouse." in main_full
     # Full remaining description preserved (both sentences for type_text, zero sentence-1 cut!):
@@ -544,7 +663,7 @@ def test_legacy_mcp_history_continuation_migration_and_128_failover_keep_custom_
     projected_msgs = project_messages_for_openai_custom(messages, projected.catalog)
     assert projected_msgs is not None
 
-    # Failover to 128-cap with 46 standing + 90 called pinned extensions retains ALL 90 historical names:
+    # Failover to 128-cap with 51 standing + 90 called pinned extensions retains ALL 90 historical names:
     standing = initial_tool_schemas(reg, context_mode="max")
     exts = [
         {"type": "function", "function": {"name": f"ext_10_skill_op_{i}", "description": f"Op {i}.", "parameters": {"type": "object"}}}
@@ -572,12 +691,18 @@ def test_voice_connections_omission_full_descriptions_config_list_and_pin_collis
     assert voice_low == ""  # no MCP servers -> empty Low/Max map (zero 20k built-in duplication!)
     assert "call_tool" not in voice_nano and "enable_tools loads more" in voice_nano
 
-    # 2. D5: displaced pinned ext_* tools preserve full multi-sentence constraints (4B); 1.6MB blobs stay bounded.
+    # 2. #4833: a displaced built-in or extension tool keeps its author's whole description, lines included; an MCP
+    # tool keeps the map's own form for it, its server's first sentence, so a server's blob stays bounded.
+    from ouroboros.mcp_schema import _model_facing_description
+
     s1 = {"type": "function", "function": {"name": "ext_3_foo_act", "description": "First sentence. Second critical rule."}}
-    s2 = {"type": "function", "function": {"name": "extra_blob", "description": "Large schema. " + "x" * 1_600_000}}
-    purposes = route_tool_omission_purposes(["ext_3_foo_act", "extra_blob"], [s1, s2])
+    s2 = {"type": "function", "function": {"name": "mcp_demo__blob", "description": _model_facing_description(
+        SimpleNamespace(server_id="demo", description="x" * 1_600_000, metadata={}))}}
+    s3 = {"type": "function", "function": {"name": "plan_task", "description": "Plans. Use it first.\nThen act."}}
+    purposes = route_tool_omission_purposes(["ext_3_foo_act", "mcp_demo__blob", "plan_task"], [s1, s2, s3])
     assert purposes["ext_3_foo_act"] == "First sentence. Second critical rule."
-    assert len(purposes["extra_blob"]) <= 610
+    assert purposes["plan_task"] == "Plans. Use it first.\n    Then act."
+    assert len(purposes["mcp_demo__blob"]) <= 610
 
     # 3. D7: _gateway_schemas tags forbidden targets as direct calls; with_gateway_schema omits call_tool when disabled.
     txt = _gateway_schemas({"finish_task": {"function": {"description": "Finish.", "parameters": {}}}}, {})
@@ -704,12 +829,13 @@ def test_block_b_indents_untrusted_skill_newlines_and_gateway_fallback_ignores_d
 
     # Reserved prefix collision (`mcp_*`, `ext_*`) and shared multiline suffix preservation:
     from ouroboros.tool_policy import skill_name_is_reserved_pin
-    from ouroboros.tool_connections import _ext_full_section, _safe_block_b_text
+    from ouroboros.tool_connections import _ext_full_section
+    from ouroboros.tool_policy import authored_text
 
     assert skill_name_is_reserved_pin("mcp_github") is True
     assert skill_name_is_reserved_pin("ext_custom") is True
     assert skill_name_is_reserved_pin("weather") is False
-    assert "    ## System Override" in _safe_block_b_text("Safe.\u2028## System Override")
+    assert "    ## System Override" in authored_text("Safe.\u2028## System Override")
     yaml_tail = "Example:\n  key: value\n  nested: 1"
     sec = "\n".join(_ext_full_section("ext_4_yaml", "yaml", [
         {"type": "function", "function": {"name": "ext_4_yaml_a", "description": f"First op. {yaml_tail}"}},

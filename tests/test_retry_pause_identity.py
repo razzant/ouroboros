@@ -412,6 +412,7 @@ def test_queued_retry_checks_ordinary_resume_authority_before_accepting_a_start(
         elif rail == "paid":
             fault.setitem(row["metadata"], "lead", {"source": "owner", "model": "openai/gpt-5.2", "use_local": False})
             fault.setattr("supervisor.state.budget_remaining", lambda *_a, **_kw: 0)
+            fault.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
         elif rail == "global_read":
             fault.setattr("supervisor.state.budget_remaining", unreadable)
         elif rail == "root_cap":

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context, context_fit as fit, memory_counterfactual, memory_floor, memory_view, section_floor
+from ouroboros import context, context_fit as fit, memory_floor, memory_view, section_floor
 from ouroboros.context_budget import start_room_levels
 from ouroboros.context_sections import runtime_host_section
 from ouroboros.section_floor import HostSection, capture_sections
@@ -560,8 +560,10 @@ def test_same_route_window_and_core_render_identical_blocks_for_every_caller(tmp
 
 
 def test_retained_host_source_is_exact_immutable_and_readable(tmp_path, monkeypatch):
-    from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+    from ouroboros import task_source_store as tss
+    from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests._source_store_helpers import read_retained_source_bytes
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     repo, root = tmp_path / "repo", tmp_path / "data"
@@ -571,8 +573,8 @@ def test_retained_host_source_is_exact_immutable_and_readable(tmp_path, monkeypa
     row = _host_facts(plan)[0]
     ref = row["source_ref"]
     assert read_actor_source_bytes(root, "task-1", ref).decode() == section.full_text
-    path = task_artifact_dir_path(root, "task-1") / ref["path"]
-    stamp = path.stat().st_mtime_ns
+    stored_at = tss.get_source_info(root, "task-1", ref["path"])["stored_at"]
+    stamp = tss.container_path_for_task(root, "task-1").stat().st_mtime_ns
     ctx = ToolContext(repo_dir=repo, drive_root=root, task_id="task-1")
     registry = ToolRegistry(repo_dir=repo, drive_root=root)
     registry.set_context(ctx)
@@ -580,11 +582,13 @@ def test_retained_host_source_is_exact_immutable_and_readable(tmp_path, monkeypa
     assert result.status == "ok", result.text
     assert section.full_text.splitlines()[-1] in result.text
     again = _plan(plan.core, 12_000)
-    assert _host_facts(again)[0]["source_ref"] == ref and path.stat().st_mtime_ns == stamp
+    assert _host_facts(again)[0]["source_ref"] == ref
+    assert tss.get_source_info(root, "task-1", ref["path"])["stored_at"] == stored_at
+    assert tss.container_path_for_task(root, "task-1").stat().st_mtime_ns == stamp
     changed = dataclasses.replace(section, full_text=section.full_text + "\nA new capture.")
     later = _host_facts(_plan(_core(root, [changed]), 12_000))[0]
     assert later["source_ref"]["path"] != ref["path"]
-    assert path.read_text(encoding="utf-8") == section.full_text
+    assert read_retained_source_bytes(root, "task-1", ref).decode("utf-8") == section.full_text
 
 
 def test_failed_retention_keeps_the_whole_section(tmp_path, monkeypatch):
@@ -720,6 +724,109 @@ def test_a_delegated_focus_in_owner_max_carries_the_body_map_whole_or_runs_in_lo
     assert unstepping.initial_mode == "low" and _below_a_telling(unstepping, "low") > 0
     for window, plan in probed.items():  # never Max with the Map addressed, in the start or its Max projection
         assert "body_map" not in [row["section_id"] for row in _host_facts(plan, "max")], window
+
+
+def _held_floor(shortened):
+    """40 placed pages, a parent's level holding ``shortened`` (step, page index) forms and the floor it carries."""
+    story = syn.placed_pages(40, 3_000)
+    parent = syn.snapshot(story=story)
+    level = memory_floor._elements(parent).level({(step, story[n]["id"]) for step, n in shortened})
+    return story, level, memory_floor.story_floor_of(syn.held_plan(parent, level), "max")
+
+
+@pytest.mark.parametrize("walk", ["start", "start_view", "max_promotion", "rebind"])
+def test_every_walk_of_a_default_child_begins_at_its_parents_level_of_my_story(tmp_path, walk):
+    """One carrier on the captured view (``MemoryViewSnapshot.story_floor``) read by every walk that starts or redraws
+    a child's view: its first fit, the send-time start pointer (``start_view``), the promotion to Max (a start-work
+    frame, as ``loop_routes._max_frame`` asks it) and a route rebind from the kept view keep its story at its parent's
+    level in a window that holds the whole story, where the same child unseeded shows it whole."""
+    from ouroboros.context_input_selection import start_view
+
+    story, level, carried = _held_floor([("F5", n) for n in range(10)] + [("F5l", n) for n in range(10, 30)])
+    shown = []
+    for floor in (carried, {}):
+        child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=floor)
+        core = dataclasses.replace(_core(tmp_path, snapshot=child), delegated_focus=True)
+        plan = _plan(core, 1_000_000, "max")
+        if walk == "start":
+            facts = plan.projection(plan.initial_mode).memory_facts
+        elif walk == "start_view":
+            contents, mode = start_view(plan, plan.user_content_json)
+            facts = contents[mode][1]
+        elif walk == "max_promotion":
+            contents, mode = fit._view_projections(
+                core, {form: fit._governance_blocks(None, core, mode=form) for form in ("max", "low")},
+                plan.user_content_json, preferred="max", start="max", start_work=True, resident=True, tool_schemas=None,
+                window_tokens=1_000_000, known_window=True, window_record=plan.window_record,
+                output_reserve=plan.output_reserve_tokens, ratio=1.0)
+            facts = contents[mode][1]
+        else:
+            rebound = plan.reproject_for_route(window_tokens=1_000_000, known_window=True, ratio=1.0, tool_schemas=None,
+                                               output_reserve=plan.output_reserve_tokens, select_mode=plan.initial_mode)
+            facts = rebound.projection(rebound.initial_mode).memory_facts
+        snapshot = memory_view.snapshot_from_json(core.memory_view_json)
+        shown.append(memory_view._story_key(memory_floor.kept_level(snapshot, facts)))
+    assert shown == [memory_view._story_key(level), ()]
+
+
+def test_a_default_childs_start_prices_its_host_sections_beside_the_memory_it_starts_with(tmp_path):
+    """A start judges its host sections beside memory as it stands (``context_fit._view_projections``' held level): a
+    child's own, from its parent's level of my story. In a window that holds the child's start with its host section
+    whole, but not the whole story beside that section, the section stays whole; in a window that cannot hold even
+    that start with the section whole, the section is addressed, as for any start."""
+    story, level, carried = _held_floor([("F5", n) for n in range(30)])
+    child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
+    core = dataclasses.replace(_core(tmp_path, [_service(size=6_000)], snapshot=child), delegated_focus=True)
+    shown = []
+    for window in (40_000, 60_000):  # this fixture's start holds the section whole from about 50,000 tokens
+        plan = _plan(core, window, "max")
+        snapshot = memory_view.snapshot_from_json(plan.core.memory_view_json)
+        facts = plan.projection(plan.initial_mode).memory_facts
+        shown.append((plan.initial_mode, [row["section_id"] for row in _host_facts(plan)],
+                      memory_view._story_key(memory_floor.kept_level(snapshot, facts)) == memory_view._story_key(level)))
+    assert shown == [("max", ["runtime"], True), ("max", [], True)]
+
+
+def test_a_default_childs_uncut_request_holds_my_story_at_its_parents_level(tmp_path):
+    """The uncut request a route's density witness is looked up at (``context_fit._whole_request``) and a held start's
+    price (``held_note_request_tokens``, its pair in ``_view_projections``) hold the story where a start can begin: a
+    default child's at its parent's level, which no walk of it takes back; any other view's whole."""
+    from ouroboros.held_notes import HeldNoteSection
+
+    story, level, carried = _held_floor([("F5", n) for n in range(30)])
+    memory, held = {}, {}
+    for name, floor in (("seeded", carried), ("plain", {})):
+        child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=floor)
+        head = HeldNoteSection("held_topic", "## Held note\n\nkept", topic="topic")
+        core = dataclasses.replace(_core(tmp_path / name, [head], snapshot=child), delegated_focus=True)
+        memory[name] = fit._whole_request(core, None, "max")[1]
+        held[name] = _plan(core, 1_000_000, "max").projection("max").memory_facts["held_note_request_tokens"]
+    plain = syn.snapshot(role="child", story=story)
+    shortened = memory_view.story_chars(plain) - memory_view.story_chars(plain, level)
+    assert memory["plain"] - memory["seeded"] == shortened > 0
+    assert held["plain"] - held["seeded"] == pytest.approx(shortened / 4, abs=2), (held, shortened)
+
+
+def test_the_body_maps_test_counts_only_what_a_childs_own_walk_took_below_a_telling():
+    """Wave-4 C2: where the window holds my tellings but not with the work's room, the Map stays whole while this
+    start's own walk takes nothing below a telling. The addresses a child starts with from its parent's level of my
+    story are the slice its role names (BIBLE P1), so they never step its Map; the same addresses taken by an unseeded
+    child's walk, or one more its own walk takes, step it to its parts as before."""
+    story, level, carried = _held_floor([("F5", n) for n in range(10)])
+    seeded = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
+    plain = syn.snapshot(role="child", story=story)
+    more = memory_floor._elements(seeded).level({*((step, ident) for step, ids in level.addressed for ident in ids),
+                                                 ("F5", story[10]["id"])})
+
+    def told(_forms, start_room, _budget=None):  # my tellings fit the window, not beside the work's room
+        return not start_room
+
+    def stays(view, shown):
+        return memory_floor.map_test(told, "low", None, start=True, walk=lambda _forms: SimpleNamespace(
+            snapshot=view, level=shown))({})
+    assert memory_floor.inherited_level(seeded) == level
+    assert stays(seeded, level) is True
+    assert stays(plain, level) is False and stays(seeded, more) is False
 
 
 def _below_a_telling(plan, mode):
@@ -1031,17 +1138,6 @@ def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_
                          2_000_000, "low")
     assert not _host_facts(unretainable, "low") and MAP_PARTS not in _text(unretainable)
     assert WHOLE_MAP in _text(unretainable)
-
-    # ``memory_read``'s counterfactual start models a fresh start of the same material: it never takes this
-    # continuation's list (``counterfactual_starts``), and it writes nothing.
-    fresh = _plan(core, 2_000_000, "low")
-    files = sorted(path for path in Path(core.section_root).rglob("*") if path.is_file())
-    pairwise = memory_counterfactual.counterfactual_starts(cold, {"same": syn.snapshot()})
-    facts = fresh.low_projection.memory_facts
-    assert pairwise["measured"] and pairwise["arms"]["same"] == {
-        "mode": fresh.initial_mode, "max_room": facts.get("max_room"), "steps": dict(facts["floor"]["steps"]),
-        "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())]}
-    assert sorted(path for path in Path(core.section_root).rglob("*") if path.is_file()) == files
 
 
 def test_a_required_book_yields_optional_maps_then_the_body_map_and_never_one_that_saves_nothing(monkeypatch):

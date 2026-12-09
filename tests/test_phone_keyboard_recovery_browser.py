@@ -2729,3 +2729,42 @@ def test_the_feeds_end_reserve_clears_a_floating_scroll_to_latest_while_typing(s
     assert state['open'] and state['shown'], ('the case: typing with ↓ shown', state)
     assert state['air'][0] == state['air'][1], ('the feed reads the composer\'s air', state)
     assert state['reserve'] <= min(state['button'], state['composer']) + 0.5, ('the end reserve clears ↓ and the composer', state)
+
+
+# Where the feed and the composer stand: the visible history rows, the feed's scroll, the composer's box, the field's top.
+FEED_PLACE = """() => { const feed = document.querySelector('#chat-messages'), area = document.querySelector('#chat-input-area');
+    const rows = [...feed.querySelectorAll('[data-history-id]')].filter((row) => { const box = row.getBoundingClientRect();
+        return box.height > 1 && box.top < 150 && box.bottom > 50; }).slice(-3).map((row) => [row.dataset.historyId, row.getBoundingClientRect().top]);
+    return { rows, scroll: feed.scrollTop, area: area.offsetHeight, field: area.querySelector('.chat-field').getBoundingClientRect().top,
+        lit: area.classList.contains('drag-active') }; }"""
+FILE_DRAG = """type => { const data = new DataTransfer(); data.items.add(new File(['x'], 'drag.txt'));
+    document.querySelector('#chat-messages').dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data })); }"""
+
+
+def test_a_file_drag_over_a_typed_draft_keeps_the_feed_still_in_a_short_room_with_a_reply_and_files(shell_ui):
+    """The words of a file drag take a line of their own above a typed draft and the composer rises into the air above
+    it, so the feed keeps its place: also in a short tablet room whose composer holds a staged reply and files, where
+    the wrap sets its own margins (DESIGN "Composer owner controls")."""
+    page, field, _ = docked_room(shell_ui, False, width=1180, height=820, touch=True, addressed=True)
+    stage_reply(page, 'chat-input')
+    page.locator('#chat-input-area input[type=file]').set_input_files(
+        [{'name': f'file-{i}.txt', 'mimeType': 'text/plain', 'buffer': b'x'} for i in range(4)])
+    field.fill('Typed draft')
+    field.focus()
+    page.evaluate('window.__viewport(295)')
+    still(page)
+    page.locator('#chat-messages').evaluate('feed => { feed.scrollTop = feed.scrollHeight; }')
+    still(page)
+    rest = page.evaluate(FEED_PLACE)
+    assert rest['rows'] and not rest['lit'], ('the case: a row of the feed on screen, no drag', rest)
+    page.evaluate(FILE_DRAG, 'dragover')
+    page.wait_for_function("document.querySelector('#chat-input-area').classList.contains('drag-active')")
+    still(page)
+    held = page.evaluate(FEED_PLACE)
+    assert held['field'] < rest['field'] - 1, ("the field rose for the words' line", rest, held)
+    assert (held['rows'], held['scroll'], held['area']) == (rest['rows'], rest['scroll'], rest['area']), ('the feed kept its place', rest, held)
+    page.evaluate(FILE_DRAG, 'dragleave')
+    page.wait_for_function("!document.querySelector('#chat-input-area').classList.contains('drag-active')")
+    still(page)
+    after = page.evaluate(FEED_PLACE)
+    assert (after['rows'], after['scroll'], after['area'], after['field']) == (rest['rows'], rest['scroll'], rest['area'], rest['field']), (rest, after)

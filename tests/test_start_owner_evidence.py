@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_store
+from ouroboros import chat_chain, dialogue_store, subagent_work_order
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chat_uploads import staging_specs, store_upload, stored_refs
 from ouroboros.context import build_user_content
@@ -286,7 +286,7 @@ def test_what_arrives_while_the_start_is_composed_rides_its_tail_under_its_own_s
     """The host's blocks are printed, its closing tail not yet: a new delivery of a printed message and a printed row under
     another destination each keep their own stamp there and name the body above. The same words in a mail that records no
     message of my human's are another row, whole. The next placement finds the tail's rows said too."""
-    work, real = _Work(tmp_path, monkeypatch), delegate.session_host_references
+    work, real = _Work(tmp_path, monkeypatch), subagent_work_order.session_host_references
     _said(tmp_path, LATER, "later", 6)
     write_owner_message(tmp_path, VALUE, "root", msg_id="delivery-1")
 
@@ -296,7 +296,7 @@ def test_what_arrives_while_the_start_is_composed_rides_its_tail_under_its_own_s
         _drain(ctx)
         _context(tmp_path, ctx, "third-work")
         return real(ctx, **facts)
-    monkeypatch.setattr(delegate, "session_host_references", tail)
+    monkeypatch.setattr(subagent_work_order, "session_host_references", tail)
     work.start(before=lambda ctx: _context(tmp_path, ctx, "other-work"))
     assert [_copies(work.text, body) for body in (ASKED, LATER, VALUE)] == [1, 1, 2], work.text
     blocks, _heading, closing = work.text.rpartition("MY HUMAN'S WORDS")
@@ -616,6 +616,31 @@ def test_an_answer_carries_what_its_frame_adds_once_by_its_card(tmp_path, monkey
         assert [request["prompt"].count(body) for body in ["Which chart?", *added]] == [1] * (1 + len(added)), request["prompt"]
         assert [work.text.count(body) for body in ["Which chart?", *added]] == [1] * (1 + len(added)), work.text
         _settle(tmp_path, run_id, "root")
+
+
+@pytest.mark.parametrize("printed", [True, False])
+def test_an_answer_carried_at_receipt_frames_only_a_session_whose_start_did_not_print_it(tmp_path, monkeypatch, printed):
+    """The answer door's carriage at receipt quotes the stored row of the letter's own snapshot as the asker's drain
+    holds it (``question_answers._carry_at_receipt`` -> ``owner_relay.carry_held_at_receipt``): a session whose START
+    printed that answer is offered no frame (its START attests it); one started before the answer gets one frame."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, drain_owner_entries
+    from ouroboros.owner_relay import carry_held_at_receipt
+
+    work = _Work(tmp_path, monkeypatch)
+    if printed:
+        _answered(tmp_path)
+    _request, payload = work.start()
+    assert payload["status"] == "started" and work.text.count("pressed «1. Bars»") == int(printed), work.text
+    if not printed:
+        _answered(tmp_path)
+    [letter] = [entry for entry in drain_owner_entries(tmp_path, "root", include_acknowledged=True)
+                if entry.get("kind") == KIND_QUIZ_ANSWER]
+    row = letter["quiz_delivery"]["answer_snapshot"]["delivery"]["answer_row"]
+    frames = _placed(monkeypatch, lambda: carry_held_at_receipt(tmp_path, "root", row, tree="root").join(10))
+    if printed:
+        assert frames == {}
+    else:
+        assert "pressed «1. Bars»" in _one(frames)
 
 
 def test_a_background_row_that_is_then_addressed_to_the_work_is_said_once_more(tmp_path, monkeypatch):

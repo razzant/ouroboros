@@ -332,16 +332,17 @@ def on_processor(cmd: list) -> list:
 
 def server_popen_kwargs(port: int) -> dict:
     """How the managed server process starts: a process group of its own, stderr kept for its exit record, and in its
-    environment this tree's import path, the last-position logits default (``with_last_position_logits``) and
-    ``HOST``/``PORT`` set to where Main and the health wait reach it (127.0.0.1 and ``port``), over inherited ones in
-    any letter case. llama-cpp-python 0.3.38 listens at ``HOST``/``PORT`` over ``--port`` and over a ``CONFIG_FILE``
-    (``server/__main__.py``): a platform's ``PORT`` would move the server off the port Ouroboros sends to, and
-    ``HOST=0.0.0.0`` would open its API to the network (Opus r5 N2, Astra r6 A6)."""
-    from ouroboros.local_model_server import with_last_position_logits
+    environment this tree's import path, the last-position logits default (``with_last_position_logits``), streams
+    never cut for a waiting request (``with_whole_streams``) and ``HOST``/``PORT`` set to where Main and the health
+    wait reach it (127.0.0.1 and ``port``), over inherited ones in any letter case. llama-cpp-python 0.3.38 listens at
+    ``HOST``/``PORT`` over ``--port`` and over a ``CONFIG_FILE`` (``server/__main__.py``): a platform's ``PORT`` would
+    move the server off the port Ouroboros sends to, and ``HOST=0.0.0.0`` would open its API to the network (Opus r5
+    N2, Astra r6 A6)."""
+    from ouroboros.local_model_server import with_last_position_logits, with_whole_streams
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     environ = {key: value for key, value in os.environ.items() if key.lower() not in ("host", "port")}
     paths = (str(pathlib.Path(__file__).resolve().parent.parent), environ.get("PYTHONPATH", ""))
     environ.update(HOST="127.0.0.1", PORT=str(port), PYTHONPATH=os.pathsep.join(filter(None, paths)))
     return {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "stdin": subprocess.DEVNULL,
-            "env": with_last_position_logits(environ), **subprocess_new_group_kwargs()}
+            "env": with_whole_streams(with_last_position_logits(environ)), **subprocess_new_group_kwargs()}

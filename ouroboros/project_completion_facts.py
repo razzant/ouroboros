@@ -185,6 +185,78 @@ def _separate_current_outcome(current, result, carriers):
     return view
 
 
+def _card_role_facts(result: dict, rooms, drive_root) -> dict:
+    """Read-time ``initiator`` and ``card_role_meta`` for ``result``, fail-closed per task."""
+    from ouroboros.project_placement import card_role_meta, is_main_room_record
+    from ouroboros.subagent_messages import initiator_meta
+
+    init = initiator_meta(result)
+    tid = str(result.get("task_id") or "")
+    role_root = drive_root if drive_root is not None else getattr(rooms, "root", None)
+    cache = getattr(rooms, "role_cache", None) if rooms is not None else None
+    cache_key = (
+        tid, bool(result.get("project_id")), result.get("chat_id"),
+        result.get("title"), result.get("suggested_name"), result.get("model_coined_name"),
+        result.get("main_message_sent") is True,
+        bool(result.get("owner_contacts")), bool(result.get("owner_quiz")),
+    ) if (isinstance(cache, dict) and tid) else None
+    if cache_key is not None and cache_key in cache:
+        return dict(cache[cache_key])
+    try:
+        checked_strict = False
+        bound = bool(result.get("project_id"))
+        if not bound and rooms is not None and tid:
+            if hasattr(rooms, "binding_chat") and getattr(rooms, "strict", True):
+                checked_strict = True
+                for candidate in (tid, result.get("parent_task_id"), result.get("root_task_id"), result.get("original_task_id")):
+                    key = str(candidate or "").strip()
+                    if key and rooms.binding_chat(key):
+                        bound = True
+                        break
+            elif callable(rooms) and rooms(tid):
+                bound = True
+        chat = result.get("chat_id")
+        if bound:
+            main_room = False
+        elif isinstance(chat, int) and not isinstance(chat, bool):
+            if chat == 1:
+                main_room = True
+            else:
+                reserved_chats = getattr(rooms, "reserved_chats", None) if rooms is not None else None
+                if reserved_chats is None:
+                    reserved_map = getattr(rooms, "reserved", None) if rooms is not None else None
+                    if reserved_map is None and role_root is not None:
+                        from ouroboros.project_admission import reserved_rooms
+
+                        reserved_map = {str(p["id"]): p for p in reserved_rooms(role_root)}
+                    reserved_chats = frozenset(
+                        int(p["chat_id"]) for p in (reserved_map or {}).values() if p.get("chat_id") is not None
+                    )
+                placed_chats = getattr(rooms, "placed", None) if rooms is not None else None
+                if placed_chats is None and role_root is not None:
+                    from ouroboros.place_arrivals import place_room_chats
+
+                    placed_chats = frozenset(int(c) for c in place_room_chats(role_root))
+                main_room = is_main_room_record(
+                    result, drive_root=role_root, project_chat_ids=reserved_chats,
+                    place_chats=placed_chats or frozenset(),
+                )
+        else:
+            main_room = None
+        facts = {
+            **init,
+            **card_role_meta(
+                result, bound=bound, main_room=main_room, drive_root=role_root,
+                check_binding=not checked_strict,
+            ),
+        }
+    except Exception:
+        facts = {**init, "convertible_to_project": False}
+    if cache_key is not None:
+        cache[cache_key] = dict(facts)
+    return facts
+
+
 def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=None, rooms=None):
     """Join one task's page carriers to its current result. Each receipt keeps its own attempt and delivery; ``rooms``:
     the page's one strict resolver, which its stated sending (``with_stated_finish``) reads."""
@@ -211,6 +283,7 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
     name = str(result.get("suggested_name") or "").strip()
     title = str(result.get("title") or "").strip()
     vouched = title or (name and result.get("model_coined_name") == result.get("suggested_name"))
+    backfill = _card_role_facts(result, rooms, drive_root)
     separate = None
     for carrier in carriers:
         recorded = carrier.get("historical_terminal") or carrier
@@ -222,6 +295,25 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
         if not status:
             status = recorded.get("status") if carrier.get("system_type") == "task_summary" else None
         publication_attempt = recorded_attempt(carrier)
+        same_carrier_attempt = matches_history_attempt(carrier, attempt)
+        if attempt is None or publication_attempt in (None, attempt):
+            for key, value in backfill.items():
+                if key == "convertible_to_project":
+                    if not carrier.get("msg_type"):
+                        carrier[key] = value
+                elif key == "main_message_sent":
+                    if same_carrier_attempt and not carrier.get("msg_type") and key not in carrier:
+                        carrier[key] = value
+                elif key not in carrier:
+                    carrier[key] = value
+            if isinstance(carrier.get("historical_terminal"), dict) and same_carrier_attempt and matches_history_attempt(
+                {**carrier["historical_terminal"], "system_type": "task_summary"}, attempt
+            ):
+                for key, value in backfill.items():
+                    if key == "convertible_to_project":
+                        carrier["historical_terminal"][key] = value
+                    elif key not in carrier["historical_terminal"]:
+                        carrier["historical_terminal"][key] = value
         if (vouched and attempt is not None and attempt == publication_attempt
                 and carrier.get("historical_terminal") and attempt == recorded_attempt(recorded)):
             # Only the display overlay changes. The frozen publication inside it still owns the original name and clock.
@@ -323,19 +415,65 @@ class PageRooms:
     nothing reads neither. A failed snapshot builds nothing, and the next question reads again. ``reads`` (the page's
     ``TaskReads``) and ``answer_ids`` share each pinned answer's words and id among its cards (``current_answer``)."""
 
-    __slots__ = ("root", "_resolve", "reads", "answer_ids")
+    __slots__ = ("root", "_resolve", "_reserved_chats", "_placed", "reads", "answer_ids", "role_cache")
 
     def __init__(self, root) -> None:
-        self.root, self._resolve, self.reads, self.answer_ids = root, None, None, {}
+        self.root, self._resolve, self._reserved_chats, self._placed, self.reads, self.answer_ids, self.role_cache = (
+            root, None, None, None, None, {}, {}
+        )
 
-    def __call__(self, task_id, parent_task_id="", root_task_id="") -> int:
+    def _ensure_resolver(self):
         from ouroboros.project_admission import reserved_rooms
         from ouroboros.projects_registry import RoomResolver
 
         if self._resolve is None:
             reserved = {str(row["id"]): row for row in reserved_rooms(self.root)}
             self._resolve = RoomResolver(self.root, strict=True, reserved=reserved)
-        return self._resolve(task_id, parent_task_id, root_task_id)
+            self._reserved_chats = frozenset(
+                int(p["chat_id"]) for p in reserved.values() if p.get("chat_id") is not None
+            )
+        return self._resolve
+
+    @property
+    def reserved(self):
+        return self._ensure_resolver().reserved
+
+    @property
+    def reserved_chats(self):
+        self._ensure_resolver()
+        return self._reserved_chats
+
+    @property
+    def placed(self):
+        if self._placed is None:
+            from ouroboros.place_arrivals import place_room_chats
+
+            self._placed = frozenset(int(c) for c in place_room_chats(self.root))
+        return self._placed
+
+    def with_saved_publication(self, endings, result: dict) -> dict:
+        """``result`` for a history read that lands between a publication's two saves (``terminal_projection._append_project``:
+        the chat row, then the marker). The saved root row only shows that this attempt's card is published; its sending is
+        proven again from the sender's receipt (``sent_room``: this attempt, the answer stored now, the room it has now),
+        never copied from that row. A view for this page alone: nothing is written, and a saved marker is never replaced."""
+        from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness
+        from supervisor.terminal_delivery import terminal_answer_receipts
+
+        ready, attempt = result.get("canonical_terminal_projection_ready"), recorded_attempt(result)
+        if (not finished_unsigned(result) or publication_for_attempt(result) or not isinstance(ready, dict)
+                or not same_attempt_witness(task_attempt_witness(result), ready.get("attempt"))
+                or not any(row.get("historical_terminal") and row.get("summary_kind") == "terminal_root_projection"
+                           and matches_history_attempt(row, attempt) for row in endings)):
+            return result
+        sent = sent_room(self.root, result, terminal_answer_receipts(self.root, result["task_id"]), rooms=self)
+        return result if sent is None else {**result, "canonical_terminal_projection": {
+            "attempt": ready["attempt"], "task_attempt": attempt, "answer_sent_to": sent}}
+
+    def binding_chat(self, task_id: str) -> int:
+        return self._ensure_resolver().binding_chat(task_id)
+
+    def __call__(self, task_id, parent_task_id="", root_task_id="") -> int:
+        return self._ensure_resolver()(task_id, parent_task_id, root_task_id)
 
 
 def answer_room(root, row, *, strict: bool = False, rooms=None) -> int | None:
@@ -361,7 +499,7 @@ def answer_room(root, row, *, strict: bool = False, rooms=None) -> int | None:
         return 0
 
 
-def sent_room(root, row, receipts, *, strict: bool = False) -> dict | None:
+def sent_room(root, row, receipts, *, strict: bool = False, rooms=None) -> dict | None:
     """The room and answer this attempt's stored model final reached beside its author's finish without sign-off, else
     ``{}`` (unconfirmed, never denied); ``None`` where the card states neither (no such finish, or no local final owed:
     ``answer_room``). Only the native sender's own receipt proves it (``terminal_outbox.model_answer_receipt_identity``:
@@ -369,16 +507,17 @@ def sent_room(root, row, receipts, *, strict: bool = False) -> dict | None:
     addressed source confirms it (``read_emitted_answer``). An adopted recovery binds its own way
     (``terminal_projection.bind_recovered_answer_delivery``); text, ids, times and host bytes prove nothing here.
     ``strict``: a reading that failed now (the room rule, the stored answer, a matching receipt's source) raises
-    ``OSError`` instead of ``{}``, so a durable receipt is kept for the next pass; a checked mismatch is ``{}``."""
+    ``OSError`` instead of ``{}``, so a durable receipt is kept for the next pass; a checked mismatch is ``{}``.
+    ``rooms``: a history page's one resolver, which also names the stored words its compact view omits."""
     from ouroboros.terminal_outbox import InvalidAnswerSource, model_answer_receipt_identity, read_emitted_answer
 
-    if not finished_unsigned(row) or (room := answer_room(root, row, strict=strict)) is None:
+    if not finished_unsigned(row) or (room := answer_room(root, row, strict=strict, rooms=rooms)) is None:
         return None
     attempt, delivered = recorded_attempt(row), (receipts or {}).get("delivered") or ()
     if not room or attempt is None or row.get("terminal_origin") != "model_final" or row.get("finalization_recovery"):
         return {}
     try:
-        answer_id, text = current_answer(root, row, attempt) if delivered else (None, None)
+        answer_id, text = current_answer(root, row, attempt, rooms=rooms) if delivered else (None, None)
     except Exception as exc:
         if strict:
             raise OSError("the stored answer is unreadable now") from exc
@@ -452,8 +591,6 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
     from ouroboros.history_retention import retention_summary
     from ouroboros.project_dialogue import outcome_phase
     from ouroboros.project_naming import summary_name_word
-    from ouroboros.project_placement import card_role_meta
-    from ouroboros.subagent_messages import initiator_meta
     from ouroboros.terminal_projection import provider_completion_fields
     from ouroboros.terminal_time import terminal_time_fact
 
@@ -468,7 +605,7 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
         "outcome_axes": axes, "_is_direct_chat": bool(result.get("_is_direct_chat")),
         "outcome_phase": phase, "outcome_final": final,
         **({"terminal_delivery": delivery} if delivery else {}),
-        **initiator_meta(result), **card_role_meta(result, drive_root=drive_root if drive_root is not None else getattr(rooms, "root", None))}  # + the origin label and card role, from the persisted metadata
+        **_card_role_facts(result, rooms, drive_root)}  # + the origin label and card role, from the persisted metadata
     if final:
         ending.update(provider_completion_fields({**result, "outcome_axes": axes, "terminal_delivery": delivery or {}}))
     for key in ("model_execution", "cancel_origin", "review_projection", "review_overrides", "finalization_recovery"):
@@ -476,8 +613,8 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
             ending[key] = dict(result[key])
     if isinstance(result.get("body_adoptions"), list):  # its settled adoptions, read beside its Reviews
         ending["body_adoptions"] = [dict(row) for row in result["body_adoptions"] if isinstance(row, dict)]
-    ending.update({key: str(result[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name", "terminal_origin")
-                   if result.get(key)})  # a name always beside its title: a title alone is never a row's name
+    ending.update(recorded_task_name(result))
+    ending.update({key: str(result[key]) for key in ("wake_summary", "schedule_name", "terminal_origin") if result.get(key)})
     if schedule_report_run(result):
         ending.pop("wake_summary", None)
         ending["schedule_report_only"] = True
@@ -504,16 +641,41 @@ def apply_current_ending(row: dict, facts: dict) -> None:
     """Backfill current metadata without replacing a same-attempt publication's notice."""
     if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
         facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
-    if row.get("msg_type"):  # a links or card row's ``title`` is its own heading
-        facts = {key: value for key, value in facts.items() if key != "title"}
+    if facts.get("suggested_name") and not facts.get("own_time_title"):
+        row.pop("own_time_title", None)  # absence in the selected name supersedes an earlier stamp
+    if row.get("msg_type"):  # a links, media or card row owns its own heading and is never a convertible task card
+        facts = {key: value for key, value in facts.items()
+                 if key not in {"title", "convertible_to_project", "main_message_sent"}}
     row.update(facts)
+
+
+def recorded_task_name(row: dict) -> dict:
+    """Project a name from one record. An authored title never inherits the clock's stamp."""
+    name, title = (str(row.get(key) or "").strip() for key in ("suggested_name", "title"))
+    return {**({"suggested_name": name} if name else {}), **({"title": title} if title else {}),
+            **({"own_time_title": True} if name and not title and row.get("own_time_title") is True else {})}
+
+
+def restate_copied_endings(endings, result: dict, truth: dict) -> dict:
+    """``truth``, after each root receipt among ``endings`` that copies its publication's ending details
+    (``remember_terminal``) for the stored result's own final attempt takes it as that attempt's summary does
+    (``apply_current_ending``). Its sending beside an author's finish and its Continue offer are read now: a copy frozen
+    at publication would outrank the carrier it duplicates and state neither. Unread or another attempt's: unchanged."""
+    if truth.get("outcome_final") is True:
+        attempt = recorded_attempt(result)
+        for row in endings:
+            if (row.get("historical_terminal") and row.get("summary_kind") == "terminal_root_projection"
+                    and "outcome_axes" in row and matches_history_attempt(row, attempt)):
+                apply_current_ending(row, truth)
+    return truth
 
 
 def recorded_ending_labels(row: dict) -> dict:
     """The names, place and quiet flags that survive on both a summary and its compact replay row."""
     report_only = row.get("schedule_report_only") is True or schedule_report_run(row)
-    labels = {key: str(row[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name")
-              if row.get(key) and (key != "wake_summary" or not report_only)}
+    labels = recorded_task_name(row)
+    labels.update({key: str(row[key]) for key in ("wake_summary", "schedule_name", "initiator", "continue_requester")
+                   if row.get(key) and (key != "wake_summary" or not report_only)})
     if report_only:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):
@@ -528,10 +690,13 @@ def recorded_ending_labels(row: dict) -> dict:
 def recorded_ending_details(row: dict) -> dict:
     """Only the publication owns its explanation. Its small lifecycle stamp can also ride on narration."""
     keys = ("reason_code", "terminal_origin", "outcome_axes", "finalization_recovery", "cancel_origin",
-            "delegated_runs_unreconciled", "review_projection")
+            "delegated_runs_unreconciled", "review_projection", "review_overrides")
     details = {key: row[key] for key in keys if key in row}
     if type(row.get("_result_text_present")) is bool:
         details["_result_text_present"] = row["_result_text_present"]
+    notice = row.get("completion_notice")
+    if isinstance(notice, dict) and notice.get("review_gate"):
+        details["completion_notice"] = dict(notice)
     return details
 
 
@@ -560,8 +725,26 @@ def remember_terminal(latest: dict, row: dict) -> dict:
         latest[task_id] = frozen
     receipt = {**facts, "historical_terminal": frozen}
     # Roots already have their published phase and time. A nested card can have only
-    # this receipt to explain its ending; a recovered answer also needs its custody facts.
-    if row.get("summary_kind") == "terminal_result_projection" or row.get("finalization_recovery"):
+    # this receipt to explain its ending; a recovered answer also needs its custody facts;
+    # and a root receipt with a material caveat/review override keeps its details on replay
+    # so sparse receipt-only pages never fold a card with material warnings.
+    material_ending = False
+    if row.get("summary_kind") == "terminal_root_projection":
+        notice = row.get("completion_notice")
+        has_review_gate = isinstance(notice, dict) and bool(notice.get("review_gate"))
+        if ((isinstance(row.get("review_overrides"), dict) and row["review_overrides"])
+                or has_review_gate
+                or (isinstance(row.get("delegated_runs_unreconciled"), list) and row["delegated_runs_unreconciled"])):
+            material_ending = True
+        elif row.get("outcome_axes") or row.get("reason_code"):
+            from ouroboros import project_dialogue as dialogue
+
+            exec_axis = (row.get("outcome_axes") or {}).get("execution") if isinstance(row.get("outcome_axes"), dict) else None
+            material_ending = (
+                bool(dialogue._completion_verdict(row, {}, include_review_details=False))
+                or (isinstance(exec_axis, dict) and exec_axis.get("plan_review") == "awaiting")
+            )
+    if row.get("summary_kind") == "terminal_result_projection" or row.get("finalization_recovery") or material_ending:
         receipt.update(recorded_ending_details(row))
     _copy_recorded_outcomes(receipt, row)
     return receipt

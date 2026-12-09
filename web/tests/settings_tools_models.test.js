@@ -1213,9 +1213,10 @@ test('the Models list shows each role\'s route in the picture\'s order, and the 
     assert.match(head(page.container, 'fallback/2').textContent, /2.*kimi.*OpenRouter · by API key/s);
     const value = (id) => inside(page.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
     assert.deepEqual(['light', 'safety', 'vision', 'consciousness', 'websearch'].map((slot) => value(`models:${slot}`)),
-        ['gpt-light', 'gpt-light · as Light', 'Main model', 'Main model', 'Auto'], 'an empty Supervisor names the model it checks with');
+        ['gpt-light', 'gpt-light · 64K window · as Light', 'Main model', 'Main model · Flex', 'Auto'],
+        'empty roles surface inherited tier and window inline');
     assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local', 'models:catalogue']);
-    assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROCESSING_PREFERENCE', 'OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
+    assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
     // A request over the limit waits in line and is never sent elsewhere for waiting: the queue names no clock of its own.
     const limit = page.container.querySelector('[data-setting-row="OUROBOROS_MODEL_MAX_CONCURRENCY"]').textContent;
     assert.match(limit, /waits in line until a slot frees.*never sent elsewhere for waiting/s);
@@ -1484,9 +1485,9 @@ test('the Models summary keeps provider marks and key warnings on flag-off chat 
     const visionRow = page.container.querySelector('[data-setting-row="models:vision"]');
     assert.equal(inside(visionRow, '[data-row-value]').textContent, 'Local model');
     assert.equal(inside(visionRow, '[data-setting-meta]').getAttribute('data-tone'), null);
-    // Safety follows Main's network route on its account: the label is part of that id, never a local lane.
+    // Safety follows Main's network route on its account and manual context window: the label is part of that id, never a local lane.
     assert.equal(inside(page.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]').textContent,
-        'gpt-main (local) · account studio-01 · as Main, via Light');
+        'gpt-main (local) · account studio-01 · 64K window · as Main, via Light');
     const safety = await open(t, 'models/role/safety');
     assert.equal(safety.container.querySelector('.settings-page-lead').textContent,
         'Checks selected actions before they run. Empty uses the Light model.');
@@ -1984,15 +1985,33 @@ test('translation fills the pending file locally and keeps loader output out of 
     }
 });
 
-test('an empty Safety Supervisor shows what the runtime gives it along Safety → Light → Main: the model, the account, the tier', async (t) => {
+test('empty roles follow Main for ordinary tier and manual window (never Ultrafast or account pin); Safety breaks on local Light', async (t) => {
     const page = await open(t, 'models', { values: { OUROBOROS_MODEL_LIGHT: '',
+        [MODEL_CONTEXT_KEY]: { main: 64000 },
         [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast', consciousness: 'economy' } } });
     const value = (id) => inside(page.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
-    assert.equal(value('models:safety'), 'gpt-main · account studio-01 · Fast · as Main, via Light');
+    assert.equal(value('models:safety'), 'gpt-main · account studio-01 · Fast · 64K window · as Main, via Light');
+    assert.equal(value('models:light'), 'Main model · Fast · 64K window');
+    assert.equal(value('models:vision'), 'Main model · Fast · 64K window');
+    assert.equal(value('models:consciousness'), 'Main model · Flex · 64K window');
+    // Ultrafast stays on Main and Safety only, never cascading to empty Light/Vision/Consciousness.
+    const ultra = await open(t, 'models', { values: { OUROBOROS_MODEL_LIGHT: '',
+        [MODEL_CONTEXT_KEY]: { main: 64000 },
+        [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'ultrafast' } } });
+    const uval = (id) => inside(ultra.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
+    assert.equal(uval('models:safety'), 'gpt-main · account studio-01 · Ultrafast · 64K window · as Main, via Light');
+    assert.equal(uval('models:light'), 'Main model · 64K window');
+    assert.equal(uval('models:consciousness'), 'Main model · 64K window');
     // Light's own model ends the chain: Light's options, and none of Main's.
     const light = await open(t, 'models', { values: { [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' } } });
     const lightValue = inside(light.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]')?.textContent;
-    assert.equal(lightValue, 'gpt-light · as Light');
+    assert.equal(lightValue, 'gpt-light · 64K window · as Light');
+    // Local Light under a cloud Main breaks the follow chain: Safety must NOT inherit Main's cloud window or tier.
+    const localLight = await open(t, 'models', { values: { OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: true,
+        USE_LOCAL_MAIN: false, [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' },
+        [MODEL_CONTEXT_KEY]: { main: 1000000 } } });
+    const llVal = inside(localLight.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]')?.textContent;
+    assert.doesNotMatch(llVal, /1M window|Fast|studio-01/);
 });
 
 /* Two windows on Main's page (or another role's, `path`): this one typed a new model; the other saved something meanwhile. */

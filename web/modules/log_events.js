@@ -135,6 +135,12 @@ export function childCauseFacts(evt) {
     return facts;
 }
 
+// Only a selected catalogue key or the short English host incident can be said again in another language.
+// An error, receipt explanation or mixed fallback is already literal; its words never go through tx/tr.
+export function childFailureText({ kind, value }) {
+    return kind === 'code' ? taskReasonPhrase(value) : kind === 'incident' ? tx(value) : value;
+}
+
 export function childLineCause(evt) {
     const event = String(evt.subagent_event || '').toLowerCase(), debt = evt.delegated_runs_unreconciled;
     const cancelled = evt.cancel_origin && (event === 'cancelled' || (event === 'completed' && taskOutcomeSeverity(evt) === 'cancelled'));
@@ -144,16 +150,21 @@ export function childLineCause(evt) {
     const originless = !evt.cancel_origin && typeof earlier === 'string' && Boolean(earlier)
         && (event === 'cancelled' || (event === 'completed' && taskOutcomeSeverity(evt) === 'cancelled'));
     const stopped = (evt.task_completion ?? evt.outcome_axes?.execution?.task_completion)?.action === 'stop';
+    const failed = event === 'failed' || (event === 'completed' && taskOutcomeSeverity(evt) === 'error');
     const composed = cancelled || originless || stopped || taskStoppedWithSummary(evt) || evt.terminal_plan_review_open === true
-        || evt.outcome_axes?.execution?.plan_review || (['completed', 'completed_warn', 'failed'].includes(event) && (evt.outcome_axes || debt !== undefined))
+        || evt.outcome_axes?.execution?.plan_review || failed || (['completed', 'completed_warn'].includes(event) && (evt.outcome_axes || debt !== undefined))
         || (event === 'cancelled' && Array.isArray(debt));  // an origin-less stop folds its custody debt; a stated list, [] too, answers the stamp — no actor
     const record = cancelled && event === 'cancelled' && taskOutcomeSeverity(evt) !== 'cancelled'
         ? { ...evt, task_terminal_status: 'cancelled', outcome_axes: { ...evt.outcome_axes, lifecycle: { status: 'cancelled' } } } : evt;
     const codes = [];
-    const cause = composed ? taskReasonDetail(record, codes)
-        : evt.reason_code ? taskReasonPhrase(configuredActorCauseKey(resourceRefusalCause(evt, evt.reason_code), evt.outcome_axes?.execution)) : '';
-    return { detail: [cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'),
-        lead: cancelled || originless || stopped || UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? cause : '' };
+    const { detail: cause, primary } = composed ? taskReasonView(record, codes) : { detail: evt.reason_code
+        ? taskReasonPhrase(configuredActorCauseKey(resourceRefusalCause(evt, evt.reason_code), evt.outcome_axes?.execution)) : '' };
+    const lead = cancelled || originless || stopped || UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? cause : '';
+    const fallback = failed ? lead || shortText(evt.error, 220) : '';
+    const failure = failed ? primary || (fallback ? {
+        text: fallback, priority: lead ? 2 : 1, source: { kind: 'literal', value: fallback },
+    } : null) : null;
+    return { detail: [cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'), lead: failure?.text || lead, failure };
 }
 
 // A cost in Logs reads as every call's cost on the Dashboard (storage_format.formatUsd); a zero says nothing and is
@@ -382,12 +393,21 @@ export function taskReasonCodes(evt) {
     return codes;
 }
 
-export function taskReasonDetail(evt, codes = []) {
+export function taskReasonDetail(evt, codes = [], { includeDetails = true } = {}) {
+    return taskReasonView(evt, codes, { includeDetails }).detail;
+}
+
+const ARTIFACT_FAILURE_CAUSE = 'artifacts_unavailable';
+const severityOf = outcome => outcome === ARTIFACT_FAILURE_CAUSE ? 'error' : outcome;
+
+// includeDetails=false keeps the detail-only warnings and an accepted earlier revision out of the line; ``primary``
+// (the failure this attempt names) is the same either way.
+function taskReasonView(evt, codes, { includeDetails = true } = {}) {
     const phrase = (code) => describedCause(code, codes);
     const record = normalizeTaskTerminalRecord(evt);
     const canonicalReview = record.outcome_axes?.review, decision = canonicalReview != null
         ? canonicalReview.acceptance_decision : record.review_status?.acceptance_decision;  // the legacy carrier is read only when the canonical axis is absent
-    const severity = taskOutcomeSeverity(evt);
+    const outcome = taskOutcome(evt, record), severity = severityOf(outcome);
     const decisionCause = String(decision?.reason || '');
     const { objective, execution } = record.outcome_axes || {};
     const completion = record.task_completion ?? record.outcome_axes?.execution?.task_completion;
@@ -408,14 +428,21 @@ export function taskReasonDetail(evt, codes = []) {
         finalization_grace: 'acceptance_bypassed_deadline', deadline_local: 'acceptance_bypassed_deadline',
         provider_unavailable: 'acceptance_bypassed_provider_unavailable', context_overflow: 'acceptance_bypassed_context_overflow',
         children_unabsorbed: 'acceptance_bypassed_children_unabsorbed', owner_requested_finalization: 'acceptance_bypassed_owner_requested_finalization' };
-    let clause = '', firstAttempt = '';  // firstAttempt: the first coding attempt's proven fact beside a different primary reason
-    if (reason === 'foreign_install_root' && record.reason_detail) clause = String(record.reason_detail);
-    else if (taskStoppedWithSummary(evt)) clause = '';
+    let clause = '', firstAttempt = '', priority = 0, source;  // firstAttempt is a separate fact, never the primary cause
+    if (reason === 'foreign_install_root' && record.reason_detail) {
+        clause = String(record.reason_detail);
+        priority = 2;
+    } else if (taskStoppedWithSummary(evt)) clause = '';
     else if ((severity === "cancelled" || ownerStopEnding(record)[1] === 'stop') && origin && typeof origin === "object"
         && !Array.isArray(origin) && Object.keys(origin).length) {
         clause = joinCauseClauses(cancelCauseClauses(origin, record));
     } else if (held) {
-        clause = phrase(String(objective.reason || ''));
+        const key = String(objective.reason || '');
+        clause = phrase(key);
+        if (Object.hasOwn(TASK_CAUSE_PHRASES, key)) {
+            priority = 2;
+            source = { kind: 'code', value: key };
+        }
     } else if (!reason || reason === 'final_message' || (severity === 'cancelled' && reason === 'cancelled')
         || (authorStop && reason === 'plan_review_advisory')) {
         // A stop is the primary cause; the plan clause its exit stamped stands among the limitations below.
@@ -424,22 +451,41 @@ export function taskReasonDetail(evt, codes = []) {
         const firstTerminal = execution?.actor_first_terminal;
         if (firstTerminal?.reason === 'initial_execution_display_only') firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     } else {
-        const receiptVeto = objective?.receipt_veto;
-        const incident = severity === 'error' && reason === 'provider_unavailable' && record.completion_notice?.provider_incident;
-        clause = receiptVeto?.reason === reason && receiptVeto.detail
-            ? String(receiptVeto.detail).split(/\s+/).filter(Boolean).join(' ')
-            : incident ? tx(incident)
-                : phrase(configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason) : deliveredAnswerCause(record, reason) || resourceRefusalCause(record, reason), execution));
+        const veto = objective?.receipt_veto;
+        const receipt = veto?.reason === reason && typeof veto.detail === 'string' && veto.detail.trim().replace(/\s+/g, ' ');
+        const candidate = record.completion_notice?.provider_incident;
+        const incident = severity === 'error' && ['provider_unavailable', 'context_capacity'].includes(reason)
+            && typeof candidate === 'string' && candidate.trim();
+        const key = configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason)
+            : deliveredAnswerCause(record, reason) || resourceRefusalCause(record, reason), execution);
+        // A late reader can enrich the same attempt; a thinner copy cannot replace a more specific cause.
+        if (receipt) {
+            clause = receipt;
+            priority = 4;
+        } else if (incident) {
+            // provider_incident_line supplies just the host's short sentence, never the provider's raw diagnostics.
+            source = { kind: 'incident', value: candidate };
+            clause = childFailureText(source);
+            priority = 3;
+        } else {
+            clause = phrase(key);
+            if (Object.hasOwn(TASK_CAUSE_PHRASES, key)) {
+                source = { kind: 'code', value: key };
+                priority = 2;
+            }
+        }
         firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     }
     if (reviewCause && (reason === reviewCause || bypass[reason] === reviewCause)) clause = '';
-    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted', ...FINISH_DELIVERY];
+    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted',
+        ...FINISH_DELIVERY, ...(includeDetails ? [] : DETAIL_ONLY_WARNINGS)];
     const warnings = [...(Array.isArray(objective?.warnings) ? objective.warnings : []), objective?.warning || ''];
     // The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     const named = { residual_tool_errors_without_review: residualToolErrorsPhrase(execution), verification_red_unreconciled: redCheckPhrase(objective) };
     const warningClauses = warnings.filter(w => !excluded.includes(w)).map(w => (Object.hasOwn(named, w) && named[w]) || taskReasonPhrase(w));
     const artifacts = record.artifact_bundle?.status || record.artifact_status || record.outcome_axes?.artifacts?.status;
-    if (['failed', 'missing'].includes(artifacts)) warningClauses.push(taskReasonPhrase('artifacts_unavailable'));
+    const artifactCause = outcome === ARTIFACT_FAILURE_CAUSE ? taskReasonPhrase(outcome) : '';
+    if (artifactCause || ['failed', 'missing'].includes(artifacts)) warningClauses.push(artifactCause || taskReasonPhrase(ARTIFACT_FAILURE_CAUSE));
     if (decision?.open_obligations?.length) warningClauses.push(taskReasonPhrase('open_obligations'));
     if (objective?.status === 'best_effort' && !clause && !objective.deferred_count && !taskStoppedWithSummary(evt)
         && ['', 'previous_revision_accepted'].includes(reviewCause)) warningClauses.push(taskReasonPhrase('partial_result'));
@@ -455,12 +501,18 @@ export function taskReasonDetail(evt, codes = []) {
     if (severity === 'cancelled' && execution?.cancel_policy_reason === 'evolution_disabled_in_light_mode') {
         context.unshift(phrase('evolution_disabled_in_light_mode'));
     }
-    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(reviewCause, canonicalReview?.author_finish_over)),
+    const shownReviewCause = !includeDetails && reviewCause === 'previous_revision_accepted' ? '' : reviewCause;
+    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(shownReviewCause, canonicalReview?.author_finish_over)),
         ...FINISH_DELIVERY.filter((code) => warnings.includes(code)).map((code) => taskReasonPhrase(code)), rationale, remainderClause, cleanupClause,
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
         terminalDeliveryClause(record.terminal_delivery)]);  // the host twin appends the delivery clause last too
-    return (severity === 'cancelled' || remainderClause || cleanupClause) && line && !/[.!?…)\u2026]$/.test(line) ? `${line}.` : line;
+    const detail = (severity === 'cancelled' || remainderClause || cleanupClause) && line && !/[.!?…)\u2026]$/.test(line) ? `${line}.` : line;
+    const primary = clause && priority ? { text: clause, priority, source: source ?? { kind: 'literal', value: clause } }
+        // An artifact-only ending can be red even when the authored answer succeeded. Do not replace a more specific cause.
+        : artifactCause && !clause && !reviewCause && !shortText(record.error)
+            ? { text: artifactCause, priority: 1, source: { kind: 'code', value: ARTIFACT_FAILURE_CAUSE } } : null;
+    return { detail, primary };
 }
 
 // S3 (HQ1): the ONE shared projection of a typed owner_hurry event for the
@@ -480,7 +532,10 @@ export function ownerHurryProjection(evt) {
 }
 
 export function taskOutcomeSeverity(evt) {
-    const record = normalizeTaskTerminalRecord(evt);
+    return severityOf(taskOutcome(evt));
+}
+
+function taskOutcome(evt, record = normalizeTaskTerminalRecord(evt)) {
     const lifecycle = String(record.outcome_axes?.lifecycle?.status || record.status || '').toLowerCase();
     // v6.82 (P5): cancellation is Stopped, neither Done nor Failed. Checked first:
     // forced teardown's failure-shaped side facts (e.g. missing workspace artifacts)
@@ -500,18 +555,17 @@ export function taskOutcomeSeverity(evt) {
     const authorFinished = objective === 'pass' && record.outcome_axes?.objective?.source === 'author_acceptance';
     const authorStopped = record.outcome_axes?.objective?.source === 'task_completion'
         && record.outcome_axes?.objective?.reason === 'author_stop';
-    const artifacts = String(record.outcome_axes?.artifacts?.status || record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
-    const artifactStatus = String(record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
     if (
         ((lifecycle === 'failed' && !deliveredAnswerCause(record) || execution === 'failed') && !unanswered)
         || (execution === 'infra_failed' && !deliveredAnswerCause(record))
         || (objective === 'fail' && !authorStopped)
         || (review === 'fail' && !authorFinished)
-        || ['failed', 'missing'].includes(artifacts)
-        || artifactStatus === 'failed'
     ) {
         return 'error';
     }
+    const artifactStatus = String(record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
+    const artifacts = String(record.outcome_axes?.artifacts?.status || artifactStatus).toLowerCase();
+    if (['failed', 'missing'].includes(artifacts) || artifactStatus === 'failed') return ARTIFACT_FAILURE_CAUSE;
     if (unanswered || authorStopped) return 'cancelled';
     // A Wrap up's answer is a best_effort SUCCESS, not "Done with warnings".
     if (taskStoppedWithSummary(evt)) {
@@ -571,7 +625,7 @@ export function taskPresentation(phase = 'working', quietEffective = false) {
                     : 'working';
     const english = { done: 'Done', warn: 'Done with warnings', cancelled: 'Stopped', error: 'Failed', working: 'Working' }[word];
     // The English twin of project_dialogue.OUTCOME_PHASE_HEADLINE; an install language reads it by code.
-    return { phase: normalizedPhase, headline: quietEffective === true
+    return { phase: normalizedPhase, headline: quietEffective === true && word === 'done'
         ? tr('task.headline.quiet', 'Done · no message') : tr(`task.headline.${word}`, english) };
 }
 
@@ -996,12 +1050,13 @@ export function taskTerminalSummary(evt = {}) {
     const record = normalizeTaskTerminalRecord(evt);
     const knownStatus = String(record?.status || record?.outcome_axes?.lifecycle?.status || '').toLowerCase();
     const observedOutcome = OBSERVED_OUTCOME_STATUSES.has(knownStatus) ? outcome : '';
-    const quiet = terminal && evt.quiet_effective === true;
+    const quiet = terminal && evt.quiet_effective === true && outcome === 'done';  // a quiet run that ended otherwise keeps its cause
     const presentation = taskPresentation(terminal ? outcome : 'working', quiet);
     const body = quiet ? '' : [taskStoppedWithSummary(evt) ? OWNER_STOP_DETAIL_MARKER : '', taskReasonDetail(evt),
         reasonCodesNote(taskReasonCodes(evt)), heldCallsLine(record?.outcome_axes?.execution),  // here alone (owner 11.11, A)
         terminal ? savedTerminalRowNote(evt) : ''].filter(Boolean).join('\n');
     const cause = terminal && !quiet ? taskReasonDetail(evt) : '';
+    const materialCause = terminal ? Boolean(taskReasonDetail(evt, [], { includeDetails: false })) : false;
     return {
         ...chatView({
             phase: presentation.phase, headline: presentation.headline, body,
@@ -1010,6 +1065,7 @@ export function taskTerminalSummary(evt = {}) {
             // A task that ends with a cause states it on the collapsed line (DESIGN, activity block).
             ...(cause ? { activityPreview: cause } : {}),
         }),
+        ...(terminal ? { materialCause } : {}),
         ...(observedOutcome ? { observedOutcome } : {}),
         ...(cause && outcome === 'error' && record.completion_notice?.provider_incident ? { providerIncident: true } : {}),
         ...(terminal && evt.schedule_report_only === true && evt.task_id && { fullRef: String(evt.task_id), truncated: true, fullField: 'schedule_report' }),
@@ -1141,7 +1197,7 @@ function summarizeChatLiveEventView(evt, known) {
         const resultText = describeText(evt.result || '', 320, { markdown: true });
         const traceText = describeText(evt.trace_summary || '', 320);
         const errorText = describeText(evt.error || '', 220);
-        const { detail, lead } = childLineCause(evt);
+        const { detail, lead, failure } = childLineCause(evt);
         // Completed frames take label and phase from their authoritative outcome axes.
         const completionSeverity = rawEvent === 'completed' ? taskOutcomeSeverity(evt) : 'done';
         const event = rawEvent === 'completed'
@@ -1199,7 +1255,8 @@ function summarizeChatLiveEventView(evt, known) {
             chip: executorChip(evt, known),
             model: evt.model,
             dedupeKey: `subagent:${sid}:${label}:${status}:${progressText.full || resultText.full || errorText.full || ''}`,
-        }), { fullOutput, outputPreview: activity.preview || '', childCause: terminal ? childCauseFacts(evt) : undefined });
+        }), { fullOutput, outputPreview: activity.preview || '', childCause: terminal ? childCauseFacts(evt) : undefined,
+            childFailure: terminal && phase === 'error' ? failure : null });
     }
 
     if (evt.is_progress || t === 'send_message') {

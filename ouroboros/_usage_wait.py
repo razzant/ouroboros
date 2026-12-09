@@ -155,9 +155,15 @@ async def retry_presend_async(function, *, check=True):
         episode.close()
 
 
-def _check() -> None:
+def caller_left() -> bool:
+    """The caller a worker thread serves stopped awaiting it: ``_CANCEL``, set on that caller's cancellation by
+    ``presend_off_loop`` and by ``LLMClient.chat_async``'s built-in model worker."""
     cancel = _CANCEL.get()
-    if cancel is not None and cancel.is_set():
+    return cancel is not None and cancel.is_set()
+
+
+def _check() -> None:
+    if caller_left():
         raise asyncio.CancelledError()
     from ouroboros.llm_attempt import require_physical_dispatch_window
 
@@ -300,24 +306,34 @@ async def presend_off_loop(function, *args, on_cancel=None, **kwargs):
 
 
 class PresendReadCancelled(asyncio.CancelledError):
-    """Cancellation at a read-only gate, before the bound generation sender can run."""
+    """Cancellation before the bound generation sender can run: at a read-only gate, or while its send waits in line
+    for its slot (``presend_gate``); its ledger reason keeps this one name for both."""
 
     def __init__(self, attempt_id: str, *args):
         super().__init__(*args)
         self.attempt_id = attempt_id
 
 
-async def presend_read_off_loop(read):
-    """Join a preparatory read; only this gate can prove its next sender was never called."""
+@contextlib.contextmanager
+def presend_gate():
+    """Around an await that precedes the bound generation sender (a preparatory read, a wait in line for its slot):
+    a cancellation there proves that sender was never called, so it rises as ``PresendReadCancelled`` naming the
+    dispatched attempt, still a cancellation for its caller."""
     from ouroboros.usage_accounting import last_physical_attempt_capture
 
     capture = last_physical_attempt_capture()
     try:
-        return await presend_off_loop(read)
+        yield
     except asyncio.CancelledError as exc:
-        if capture is None or capture.state != "dispatched":
+        if isinstance(exc, PresendReadCancelled) or capture is None or capture.state != "dispatched":
             raise
         raise PresendReadCancelled(capture.attempt_id, *exc.args) from exc
+
+
+async def presend_read_off_loop(read):
+    """Join a preparatory read; only such a gate can prove its next sender was never called."""
+    with presend_gate():
+        return await presend_off_loop(read)
 
 
 async def postresponse_off_loop(function, *args, retain_on_cancel):

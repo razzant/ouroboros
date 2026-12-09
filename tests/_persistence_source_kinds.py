@@ -34,6 +34,7 @@ _PRICE_ONLY = {
     "ouroboros.context_source_view._emergency_host_copies",
     "ouroboros.context_source_view.fresh_room_rows",
     "ouroboros.context_review_menu.bounded_review_menu",
+    "ouroboros.mermaid_repair._shown",  # reads its done words by their key
     "ouroboros.section_floor.predicted_section",
     "ouroboros.tools.process_facts.check_output_views",
     "ouroboros.tools.review_brief_coupling._diff_page_preview",
@@ -64,8 +65,13 @@ _RELAYS = {
 _SINKS = {_WRITE, _STREAM, _ADDRESS}
 _CALLS = _RELAYS | _SINKS
 _WORDS = re.compile(r"\b(?:" + "|".join(sorted({key.rsplit(".", 1)[1] for key in _CALLS | {_SESSION_CALL}})) + r")\b")
-_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.review_ledger.new_record_id"}
-_COPY_ONLY = {"ouroboros.source_retention.RetentionWalk._source", "ouroboros.review_source_closure.promote_source_payload"}
+_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.mermaid_repair._source",
+                  "ouroboros.review_ledger.new_record_id"}
+_COPY_ONLY = {
+    "ouroboros.owner_mailbox.promote_owner_attachments",
+    "ouroboros.review_source_closure.promote_source_payload",
+    "ouroboros.source_retention.RetentionWalk._source",
+}
 _FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 _HOLE = "\x01"
 _PARAM = re.compile(r"\x00(\w+)\x00")

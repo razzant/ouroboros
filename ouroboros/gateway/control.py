@@ -325,10 +325,11 @@ def _body_refusal() -> dict:
     return {"error": refusal, "code": MANAGED_BY_DEPLOYMENT} if refusal else {}
 
 
-def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool]) -> tuple[int, dict]:
-    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer
-    the store switch until restart exit. Index lock refusal (409 ``restore_not_applied``)
-    does not restart; the aborted-update path decides task readmission."""
+def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool],
+                          label: str = "") -> tuple[int, dict]:
+    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer the store switch until
+    restart exit, named by ``label`` (what the person or the mind chose; ``target`` is the commit it previewed). Index
+    lock refusal (409 ``restore_not_applied``) does not restart; the aborted-update path decides task readmission."""
     from supervisor.git_ops import DRIVE_ROOT, REPO_DIR, git_capture, rollback_to_version
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
     from ouroboros.store_switch import HistoryHandoff, reset_profile_refusal, switch_or_reset
@@ -355,8 +356,8 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         handoff = HistoryHandoff()
         try:
             ok, msg, deferred = switch_or_reset(
-                DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=target, reason=reason, door=door,
-                reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
+                DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=label or target, reason=reason,
+                door=door, reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
         except IndexLockRefusal as exc:
             if not exc.before_tree_effects:
                 raise
@@ -381,25 +382,19 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         _release_repo_mutation_lock(lock_fh)
 
 
-def _git_rollback_fenced(request: Request, target: str) -> JSONResponse:
-    """Run the complete restore transaction off the gateway event loop."""
+async def api_git_rollback(request: Request) -> JSONResponse:
+    """Roll back to a commit or tag, then restart: the complete restore transaction runs off the gateway event loop
+    on ``target``, named by ``label`` (what the person chose, the release a row shows)."""
     try:
-        status, payload = rollback_through_door(target, door="ui_rollback", request_restart=lambda: _request_restart(request))
+        body = await request.json()
+        target, label = body.get("target", "").strip(), str(body.get("label") or "").strip()
+        if not target:
+            return json_error("missing target", 400)
+        status, payload = await asyncio.to_thread(rollback_through_door, target, door="ui_rollback", label=label,
+                                                  request_restart=lambda: _request_restart(request))
         return JSONResponse(payload, status_code=status)
     except Exception as exc:
         return json_exception(exc)
-
-
-async def api_git_rollback(request: Request) -> JSONResponse:
-    """Roll back to a specific commit or tag, then restart."""
-    try:
-        body = await request.json()
-        target = body.get("target", "").strip()
-    except Exception as exc:
-        return json_exception(exc)
-    if not target:
-        return json_error("missing target", 400)
-    return await asyncio.to_thread(_git_rollback_fenced, request, target)
 
 
 async def api_git_promote(request: Request) -> JSONResponse:
@@ -971,22 +966,26 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
     return note
 
 
-def _assisted_update_pays() -> bool:
-    """Whether an assisted update needs paid admission, all a reached global limit refuses: its resolver
-    (a root task, opening on Main) or a seat of the commit-review wave it asks for. The API rows of the
-    review pool are answered at the global axis by ``review_wave_admission`` (the reservation's own rule);
-    session rows ride subscriptions. An unknown answer pays; every send still meets its reservation."""
+def _assisted_update_pays() -> bool | None:
+    """Whether the reached global limit refuses an assisted update: True when an actor it starts pays, None when its
+    ledger cannot be read (no spent budget). Each asks the one question (``usage_admission``) on this request's thread:
+    the resolver (a root task opening on Main), then each API seat of its commit-review wave, which has no packet yet:
+    its route's size-free zero tariff and its model's cash decide (the wave's numeric estimate only discloses); session
+    rows ride subscriptions. An unknown price pays; a roster that cannot be read is no money answer: it raises."""
     from ouroboros.tools.review_admission import managed_update_wave_inputs
-    from ouroboros.usage_admission import review_wave_admission
+    from ouroboros.usage_accounting import UsageAccountingError
+    from ouroboros.usage_admission import global_limit_refusals, needs_paid_admission
     from supervisor import state
-    from supervisor.worker_assignment import needs_paid_admission
 
-    if needs_paid_admission({"metadata": {}}):
-        return True
-    wave = managed_update_wave_inputs()
-    return bool(wave["models"]) and review_wave_admission(
-        **wave, drive_root=state.DRIVE_ROOT,
-        global_limit_usd=float(state.TOTAL_BUDGET_LIMIT or 0.0)).get("fits") is not True
+    try:
+        if needs_paid_admission({"metadata": {}}, root=state.DRIVE_ROOT):
+            return True
+        wave = managed_update_wave_inputs()
+        seats = {slot: (model, local, tier, False) for slot, model, local, tier in zip(
+            wave["slot_ids"], wave["models"], wave["use_local"], wave["processing_preferences"])}
+        return bool(seats) and any(global_limit_refusals(seats, root=state.DRIVE_ROOT, read="fetch").values())
+    except UsageAccountingError:
+        return None
 
 
 def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
@@ -1023,21 +1022,17 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
              **({"stash_note": note} if note else {})},
             status_code=409,
         )
-    try:
+    try:  # Main's money read; one that fails, as an actor's unreadable ledger (None), is no spent budget
         remaining = budget_remaining(load_state() or {}, strict=True)
     except Exception:
+        remaining = None
+    pays = None if remaining is None else remaining <= 0 and _assisted_update_pays()  # a roster error raises
+    if pays is not False:  # True: an actor pays at the reached limit; None: the budget authority is unavailable
         note = _unwind_stashed_update(tx, "assisted_admission_failed")
         _respawn_workers_after_failed_update()
         return JSONResponse(
-            {"error": "Assisted update cannot start because model budget authority is unavailable.",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
-    if remaining <= 0 and _assisted_update_pays():
-        note = _unwind_stashed_update(tx, "assisted_admission_failed")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "Assisted update needs model budget to review local changes; nothing was changed.",
+            {"error": "Assisted update needs model budget to review local changes; nothing was changed." if pays
+             else "Assisted update cannot start because model budget authority is unavailable.",
              **({"stash_note": note} if note else {})},
             status_code=409,
         )

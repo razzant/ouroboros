@@ -154,11 +154,18 @@ _BRANCHES = {
              ("PASS", "pass", False, "")),
     "fail_change": ([_seat("s1", "openai/a", _two_part()), _seat("s2", "anthropic/b", json.dumps([_CRITICAL])),
                      _seat("s3", "google/c", "[]")], ("FAIL", "critical_findings", True, "critical_findings")),
+    # A countable critical FAIL whose reason happens to say "Could not parse" is still a verdict.
+    "fail_change_parse_words": ([_seat("s1", "openai/a", _two_part()), _seat("s2", "anthropic/b", json.dumps([
+                                     {**_CRITICAL, "reason": "Could not parse the config the loader now reads"}])),
+                                 _seat("s3", "google/c", "[]")], ("FAIL", "critical_findings", True, "critical_findings")),
     "fail_coupling": ([_seat("s1", "openai/a", _two_part(coupling=[{**_COUPLING_PASS[1], "verdict": "FAIL", "severity": "critical",
                                                                       "reason": "docs/ARCHITECTURE.md still names the old module"},
                                                                      *_COUPLING_PASS[:1], *_COUPLING_PASS[2:]])),
                        _seat("s2", "anthropic/b", "[]"), _seat("s3", "google/c", "[]")],
                       ("FAIL", "critical_findings", True, "critical_findings")),
+    # An unparseable seat beside two answering ones is advisory: quorum met, no block reason.
+    "pass_beside_unparseable": ([_seat("s1", "openai/a", _two_part()), _seat("s2", "anthropic/b", "[]"),
+                                 _seat("s3", "google/c", "not valid json")], ("PASS", "pass", True, "")),
     "quorum_failed": ([_seat("s1", "openai/a", "", verdict="ERROR"), _seat("s2", "anthropic/b", json.dumps([_CRITICAL])),
                        _seat("s3", "google/c", "", verdict="ERROR")], ("QUORUM_FAILED", "review_quorum", True, "review_quorum")),
     "coupling_not_performed": ([_seat("s1", "openai/a", "[]"), _seat("s2", "anthropic/b", "[]"), _seat("s3", "google/c", "[]")],
@@ -192,6 +199,10 @@ def test_the_gate_decides_each_aggregate_branch_once(candidate, monkeypatch, bra
     signal = json.dumps(ctx._review_advisory, ensure_ascii=False)
     assert bool(ctx._review_advisory) is blocked, signal
     assert ctx._last_review_block_reason == block_reason
+    if block_reason == "critical_findings":
+        from ouroboros.tools.commit_gate import classify_review_block
+
+        assert classify_review_block(triad_blocked=True, triad_block_reason=block_reason, scope_blocked=False) == "verdict"
     coupling = ctx._last_coupling_result
     if branch == "fail_coupling":
         assert not coupling.blocked and coupling.verdict == "FAIL" and coupling.critical_findings

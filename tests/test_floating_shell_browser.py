@@ -27,6 +27,17 @@ def shell_ui(request, monkeypatch):
     return ui
 
 
+@pytest.fixture
+def chromium_ui(request, monkeypatch):
+    # Only Chromium's protocol drives a real file drag (WebKit has no such door), so those cases are collected there
+    # alone: a case skipped in the other engine is a red one in the lane.
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = "chromium"
+    ui["engine_version"] = ui["page"].context.browser.version
+    return ui
+
+
 def _gap_history(page, transport):
     reads = []
 
@@ -793,7 +804,7 @@ EXIT_DROP = """async ([leave, follow]) => {
 @pytest.mark.parametrize("follow", [False, True], ids=["to-main", "to-another-project"])
 def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown(shell_ui, follow):
     """While a Project room leaves for Main (Close), it is inert but not yet hidden as the panel slides away, and its bar
-    still takes the pointer (so a repeated press at its × stays its own, below): a file released over the bar then is
+    still takes the pointer (its drop strip alone: a leaving bar's controls take no press): a file released over the bar then is
     refused, the drop cancelled so the browser never opens it, and nobody stages it, so no draft is left where nobody can
     reach it. A Project that replaces it in the panel takes the file (the room it replaces is hidden at once). A settled
     Project takes its drop (the case above)."""
@@ -823,6 +834,563 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
     assert not any(each["armed"] for each in drop["rooms"].values()) or follow, ("no room shows a drop state", facts)
 
 
+# A file (or, with "words", plain words) dragged to a point of the window and held there, dispatched at what lies under
+# the point as a desktop's drag reaches it, then let go (or, with "leave", taken out of the window). While it is held and
+# after: the rooms whose field is lit and what the field says, which room the root names, how much of itself each part
+# shows (its own opacity times every box it lies in: 1 is untouched), the field's colour beside the soft crimson, the
+# ring round the composer, the Project's scrim, where the words stand against the field, the draft's visible box, a
+# staged reply and Send, the composer's own box and where the feed is scrolled to, whether the words are said small and
+# stand whole in their box, and, with `name`, where those words of theirs are drawn (the room's name: an ellipsis or a
+# clamp leaves them outside the words' box).
+WINDOW_DRAG = """async ([x, y, how, name]) => {
+    const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    if (how === 'words') transfer.setData('text/plain', 'notes');
+    else transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
+    const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
+        clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
+    const rooms = () => [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
+    const shows = (el) => { let seen = 1; for (let n = el; n instanceof Element; n = n.parentElement) seen *= Number(getComputedStyle(n).opacity);
+        return Math.round(seen * 100) / 100; };
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.background = 'var(--tone-crimson-soft)';
+    const soft = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, top: b.top, bottom: b.bottom, right: b.right, height: b.height }; };
+    const drawn = (hint, words) => { const text = hint.firstChild, from = words ? hint.textContent.indexOf(words) : -1;
+        if (!text || from < 0) return null;
+        const range = document.createRange();
+        range.setStart(text, from);
+        range.setEnd(text, from + words.length);
+        return box(range); };
+    const picture = () => { const lit = rooms().filter((r) => r.querySelector('.drag-active'));
+        const room = lit[0] || rooms().find((r) => r.getClientRects().length && !r.closest('[inert]'));
+        const field = room?.querySelector('.chat-field'), input = room?.querySelector('textarea'), hint = lit[0]?.querySelector('.chat-drop-hint');
+        const words = input && getComputedStyle(input), quote = room?.querySelector('.chat-quote--composer');
+        return { lit: lit.map((r) => r.id), receives: document.documentElement.dataset.fileDrop || null,
+            words: hint && getComputedStyle(hint).visibility === 'visible' ? hint.textContent : '', hint: hint ? box(hint) : null,
+            named: hint ? drawn(hint, name) : null,
+            fit: hint ? { small: hint.hasAttribute('data-wraps'), whole: hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight } : null,
+            field: field ? { shows: shows(field), lit: getComputedStyle(field).backgroundColor === soft, ...box(field) } : null,
+            draft: input ? { value: input.value, shows: shows(input), scrolled: input.scrollTop,
+                top: input.getBoundingClientRect().top + (input.scrollTop ? 0 : parseFloat(words.paddingTop)),
+                line: input.getBoundingClientRect().top + parseFloat(words.paddingTop) + parseFloat(words.lineHeight) / 2 } : null,
+            quote: quote ? quote.getBoundingClientRect().bottom : null,
+            send: room ? room.querySelector('.chat-send-group').getBoundingClientRect().left : null,
+            sendEnd: room ? room.querySelector('.chat-send-group').getBoundingClientRect().right : null,
+            composer: room ? room.querySelector('#chat-input-area, .chat-input-area').getBoundingClientRect().height : null,
+            scrolled: room ? room.querySelector('#chat-messages, .chat-messages').scrollTop : null,
+            ring: room ? getComputedStyle(room.querySelector('.chat-input-wrap')).boxShadow : null,
+            sidebar: shows(document.querySelector('#primary-sidebar')),
+            feed: room ? shows(room.querySelector('#chat-messages, .chat-messages')) : null,
+            scrim: getComputedStyle(document.querySelector('#project-panel-backdrop')).opacity }; };
+    // The fade and the field's colour have run: 400 ms on a machine that draws on time. A slow one draws them late, so
+    // the transitions themselves are waited for (a few seconds at most), and the picture is of where they end.
+    const settled = async () => { await new Promise((resolve) => setTimeout(resolve, 400));
+        for (const until = performance.now() + 5000; performance.now() < until && document.getAnimations().some(
+            (motion) => motion instanceof CSSTransition && motion.playState !== 'finished');) await new Promise(requestAnimationFrame); };
+    const taken = [fire('dragenter'), fire('dragover')];
+    await settled();
+    const held = picture();
+    if (how === 'leave') fire('dragleave'); else taken.push(fire('drop'));
+    await settled();
+    return { at: at.id || String(at.className), taken, held, after: picture(),
+        staged: Object.fromEntries(rooms().map((r) => [r.id, r.querySelectorAll('.attach-badge').length])) };
+}"""
+# The middle of what a selector shows.
+MIDDLE = """(selector) => { const b = [...document.querySelectorAll(selector)].find((el) => el.getClientRects().length).getBoundingClientRect();
+    return [b.left + b.width / 2, b.top + b.height / 2]; }"""
+# Main's strip beside a docked Project: its middle, where the room starts, and the panel's edge.
+STRIP = """() => { const room = document.querySelector('#content').getBoundingClientRect();
+    const panel = document.querySelector('#project-panel').getBoundingClientRect();
+    return { at: [(room.left + panel.left) / 2, room.top + room.height / 2], left: room.left, edge: panel.left }; }"""
+SOFTENED, ANYWHERE = 0.55, "Drop files anywhere to attach to "
+
+
+def _window_drag(page, selector, how="drop", name=None):
+    return page.evaluate(WINDOW_DRAG, [*(selector if isinstance(selector, list) else page.evaluate(MIDDLE, selector)), how, name])
+
+
+def _desk(shell_ui, *, width=1440, height=844, touch=False, sidebar=None, dictionary=None, **transport):
+    """Main on screen in a window of this size; `sidebar` is a sidebar width the owner saved (a wide one leaves a
+    narrow room). `dictionary` is another interface language as the gateway answers it: the page reads it at boot and
+    again at every socket open (app.js), so words laid over the page afterwards would be taken back by a later read."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
+    Transport(page, history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")}, **transport)
+    if dictionary:
+        page.route(lambda url: urlparse(url).path == "/api/ui/i18n", lambda route: route.fulfill(json=dictionary))
+    page.goto(shell_ui["url"])
+    page.wait_for_selector("#chat-messages .chat-message-reply")
+    if dictionary:
+        page.wait_for_function("language => document.documentElement.lang === language", arg=dictionary["language"])
+    if sidebar:
+        page.evaluate("width => document.documentElement.style.setProperty('--sidebar-width', width)", sidebar)
+    return page
+
+
+def _dock_project(page, width):
+    page.evaluate("width => document.documentElement.style.setProperty('--project-panel-width', width)", width)
+    page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
+    page.wait_for_selector("#project-panel.open .chat-message-reply")
+    page.wait_for_timeout(600)
+    # A slow machine draws the panel's slide and its scrim's fade late: both are measured where they end.
+    page.wait_for_function("""() => ['#project-panel', '#project-panel-backdrop'].every((selector) =>
+        !document.querySelector(selector).getAnimations().some((motion) => motion.playState !== 'finished'))""")
+    return page.evaluate("() => document.querySelector('#project-panel .chat-instance-panel:not([hidden])').id")
+
+
+def test_a_file_dragged_over_the_window_lights_only_the_one_rooms_field(shell_ui):
+    """While one room is on screen a file can be let go anywhere in the window. Held over the sidebar, the room's bar or
+    its feed, Main's field alone lights (nothing it lies in is softened) and says where the file goes, with "anywhere";
+    the sidebar and the feed soften, no ring stands round the composer, and the words end before Send. Taken out of the
+    window, the light and the softening leave; let go over the sidebar, the file is staged in Main. Words dragged over
+    the same place stay the browser's: nothing is taken, lit or softened."""
+    page = _desk(shell_ui)
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        facts["words"] = _window_drag(page, "#primary-sidebar", "words")
+        for place in ("#page-chat .chat-page-header", "#chat-messages"):
+            facts[place] = _window_drag(page, place, "leave")
+        facts["sidebar"] = _window_drag(page, "#primary-sidebar")
+    finally:
+        record(f"window-drop-one-room-{shell_ui['engine']}", facts)
+        page.close()
+    rest = {"lit": [], "receives": None, "sidebar": 1, "feed": 1}
+    words = facts.pop("words")
+    assert words["taken"] == [False, False, False] and words["staged"] == {"page-chat": 0}, ("words stay the browser's", words)
+    assert {key: words["held"][key] for key in rest} == rest, ("nothing lights or softens for words", words)
+    for place in ("#page-chat .chat-page-header", "#chat-messages", "sidebar"):
+        seen, held = facts[place], facts[place]["held"]
+        assert all(seen["taken"]), ("the drag is the page's own, never the browser's", place, seen)
+        assert held["lit"] == ["page-chat"] and held["receives"] == "main" and held["words"] == ANYWHERE + "Main", (place, held)
+        assert held["field"]["lit"] and held["field"]["shows"] == 1, ("only the field lights, in no softened box", place, held)
+        assert held["sidebar"] == SOFTENED and held["feed"] == SOFTENED and held["ring"] == "none", (place, held)
+        assert held["hint"]["right"] <= held["send"] + 0.5, ("the words end before Send", place, held)
+        assert {key: seen["after"][key] for key in rest} == rest, ("the end of the drag returns everything", place, seen)
+    assert facts["#chat-messages"]["staged"] == {"page-chat": 0}, ("a drag that left the window stages nothing", facts)
+    assert facts["sidebar"]["staged"] == {"page-chat": 1}, ("let go over the sidebar, the file is Main's", facts)
+
+
+def test_with_two_rooms_on_screen_the_file_goes_to_the_room_under_the_pointer(shell_ui):
+    """Main with a Project docked beside it: the room under the pointer receives and its field alone lights, without
+    "anywhere" in its words. Main's dimmed strip is the Project's scrim: there Main receives and the scrim lifts, so its
+    field lies under no veil. Over the sidebar the Project receives, the room whose row the sidebar shows as chosen."""
+    page = _desk(shell_ui, projects=[PROJECT])
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        project = facts["project"] = _dock_project(page, "600px")
+        facts["chosen"] = page.evaluate("() => [...document.querySelectorAll('#primary-sidebar [aria-current]')].map((row) => row.dataset.projectId || row.dataset.navPage)")
+        strip = page.evaluate(STRIP)["at"]
+        facts["panel"] = _window_drag(page, "#project-panel .chat-messages", "leave")
+        facts["strip"] = _window_drag(page, strip)
+        facts["sidebar"] = _window_drag(page, "#primary-sidebar")
+    finally:
+        record(f"window-drop-two-rooms-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["chosen"] == [PROJECT["id"]], ("the case: the sidebar shows the open Project as chosen", facts)
+    panel, strip, sidebar = (facts[key] for key in ("panel", "strip", "sidebar"))
+    assert strip["at"] == "project-panel-backdrop", ("the case: Main's strip is the Project's scrim", strip)
+    for seen, room, receives, name in ((panel, project, "project", "this project"), (strip, "page-chat", "main", "Main"),
+                                       (sidebar, project, "project", "this project")):
+        held = seen["held"]
+        assert all(seen["taken"]) and held["lit"] == [room] and held["receives"] == receives, (seen["at"], seen)
+        assert held["words"] == f"Drop files to attach to {name}", ("with two rooms the words say no anywhere", seen)
+        assert held["field"]["lit"] and held["field"]["shows"] == 1, ("the receiving field lies in no softened box", seen)
+        assert seen["after"]["lit"] == [] and seen["after"]["scrim"] == "1", ("the end of the drag returns everything", seen)
+    assert strip["held"]["scrim"] == "0" and panel["held"]["scrim"] == "1", ("the scrim lifts only while Main receives", facts)
+    assert sidebar["staged"] == {"page-chat": 1, project: 1}, ("each drop is staged in the room that was lit", facts)
+
+
+@pytest.mark.parametrize("panel,small", [("600px", False), ("900px", True)], ids=["wide-strip", "narrow-strip"])
+def test_mains_words_stand_whole_in_the_part_of_its_field_a_docked_project_leaves(shell_ui, panel, small):
+    """Main's field runs under a docked Project's panel. While Main receives, its words keep to the part of the field
+    that shows and are read whole there: on one line at the placeholder's size where that fits (a wide strip), and in
+    small lines where it does not (a narrow strip), or in the compact words where the fonts leave no room for those
+    either; never cut by the panel or by an ellipsis."""
+    page = _desk(shell_ui, projects=[PROJECT])
+    facts = {"engine": shell_ui["engine"], "panel": panel}
+    try:
+        _dock_project(page, panel)
+        strip = page.evaluate(STRIP)
+        facts["edge"] = strip["edge"]
+        facts["strip"] = _window_drag(page, strip["at"], "leave", "Main")
+    finally:
+        record(f"window-drop-shown-part-{panel}-{shell_ui['engine']}", facts)
+        page.close()
+    held = facts["strip"]["held"]
+    # In the narrow strip the fonts decide whether the sentence still fits in small lines; where it does not (the Linux
+    # runner's faces are wider), the field says its compact words there, as it does beside a draft. Either way whole.
+    sentence, compact = "Drop files to attach to Main", "Attach to Main"
+    assert held["lit"] == ["page-chat"] and held["words"] in ((sentence, compact) if small else (sentence,)), ("the case: Main receives", facts)
+    assert held["field"]["right"] > facts["edge"], ("the case: the field runs under the panel", facts)
+    assert held["hint"]["right"] <= facts["edge"] + 0.5, ("the words keep to the part that shows", facts)
+    assert held["fit"]["whole"] and (held["fit"]["small"] == small or held["words"] == compact), (
+        "whole: one line where it fits, small lines where not, compact words where even those do not", facts)
+    assert _names(held, facts["edge"]), ("the room's name is drawn in the part that shows", facts)
+    assert held["field"]["height"] == facts["strip"]["after"]["field"]["height"], ("no height moves", facts)
+
+
+def _names(held, edge=None):
+    """Whether the room's name is drawn whole inside the words' box (and left of `edge`, a docked panel's): an
+    ellipsis or a clamped line leaves it outside."""
+    named, hint = held["named"], held["hint"]
+    return bool(named) and hint["left"] - 0.5 <= named["left"] and named["right"] <= min(hint["right"], edge or hint["right"]) + 0.5 \
+        and hint["top"] - 0.5 <= named["top"] and named["bottom"] <= hint["bottom"] + 0.5
+
+
+# Another interface language, as the gateway's dictionary brings it (the real i18n module takes the payload): a
+# sentence much longer than the English one, and compact words that name Main.
+GERMAN = {"sentence": "Dateien an einer beliebigen Stelle im Fenster ablegen, um sie dem Hauptchat anzuhängen",
+          "compact": "An Hauptchat anhängen", "name": "Hauptchat"}
+GERMAN_DICTIONARY = {"language": "de", "english": False, "entries": {
+    "code:chat.file_drop_main_anywhere": {"text": GERMAN["sentence"]}, "code:chat.file_drop_main_compact": {"text": GERMAN["compact"]}}}
+SNAPSHOT_SIDEBAR, SNAPSHOT_PANEL = "426px", "559px"  # widths an owner saved: a wide sidebar, a Project wider than Main's strip
+
+
+@pytest.mark.parametrize("scene", ["tablet-draft", "two-rooms-draft", "two-rooms-draft-rtl", "translated"])
+def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scene):
+    """Where the sentence does not fit what shows of the field, the field says compact words that still name the
+    room, drawn whole: beside a typed draft on a tablet whose owner keeps a wide sidebar (one small line); in Main's
+    strip beside a docked Project, with a draft in Main, in either writing direction (the panel covers the same side
+    of Main's field in both); and in an empty narrow field in a language whose sentence is long. Where the sentence
+    fits (a wide room, the same draft, the same language) the field says the sentence."""
+    facts = {"engine": shell_ui["engine"], "scene": scene}
+    translated, docked = scene == "translated", scene.startswith("two-rooms-draft")
+    says, name = (GERMAN["compact"], GERMAN["name"]) if translated else ("Attach to Main", "Main")
+    sentence = GERMAN["sentence"] if translated else "Drop files to attach to Main" if docked else ANYWHERE + "Main"
+    narrow = dict(width=1230, height=838, sidebar=SNAPSHOT_SIDEBAR) if docked else dict(width=820, height=1180, touch=True,
+                                                                                    sidebar=SNAPSHOT_SIDEBAR)
+    pages = []
+    try:
+        for room, window, panel in (("narrow", narrow, SNAPSHOT_PANEL), ("wide", {}, "600px")):
+            page = _desk(shell_ui, projects=[PROJECT] if docked else (), dictionary=GERMAN_DICTIONARY if translated else None, **window)
+            pages.append(page)
+            if scene.endswith("-rtl"):
+                page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
+            if not translated:
+                page.fill("#chat-input", "A draft")
+            place = "#chat-messages"
+            if docked:
+                _dock_project(page, panel)
+                strip = page.evaluate(STRIP)
+                place, facts[f"{room}-edge"] = strip["at"], strip["edge"]
+            facts[room] = _window_drag(page, place, "leave", name)
+    finally:
+        record(f"window-drop-names-room-{scene}-{shell_ui['engine']}", facts)
+        for page in pages:
+            page.close()
+    narrow, wide = facts["narrow"]["held"], facts["wide"]["held"]
+    assert narrow["lit"] == ["page-chat"] and wide["lit"] == ["page-chat"], ("the case: Main receives", facts)
+    assert wide["words"] == sentence and wide["fit"]["whole"] and _names(wide, facts.get("wide-edge")), (
+        "where the sentence fits, the field says it", facts)
+    assert narrow["hint"]["right"] - narrow["hint"]["left"] < wide["hint"]["right"] - wide["hint"]["left"], (
+        "the case: less of the field shows", facts)
+    assert narrow["words"] == says and narrow["fit"]["whole"], ("compact words where the sentence does not fit", facts)
+    assert _names(narrow, facts.get("narrow-edge")), ("the room's name is drawn whole in what shows of the field", facts)
+    assert narrow["hint"]["right"] <= narrow["send"] + 0.5 or narrow["hint"]["left"] >= narrow["sendEnd"] - 0.5, (
+        "the words keep clear of Send, on whichever side it stands", facts)
+
+
+def test_a_main_whose_field_cannot_show_its_words_gives_the_file_to_the_docked_project(shell_ui):
+    """Main beside a docked Project, at the widths an owner saved, in a window that is then made narrower. While what
+    the panel leaves of Main's field still shows words that name Main, Main takes a file over its strip. Narrower, the
+    panel covers those words: the strip's file goes to the Project, whose lit field says so with "anywhere", and is
+    staged there. Narrower still, the panel covers Main whole: over the sidebar the Project says "anywhere" too."""
+    page = _desk(shell_ui, width=1230, height=838, sidebar=SNAPSHOT_SIDEBAR, projects=[PROJECT])
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        project = facts["project"] = _dock_project(page, SNAPSHOT_PANEL)
+        for width in (1230, 1070, 1010):
+            page.set_viewport_size({"width": width, "height": 838})
+            page.wait_for_timeout(400)
+            strip = page.evaluate(STRIP)
+            strip["words"] = page.evaluate("() => document.querySelector('#page-chat .chat-text-box').getBoundingClientRect().left")
+            place = strip["at"] if strip["edge"] - strip["left"] > 1 else "#primary-sidebar"
+            facts[str(width)] = {**strip, "over": place, **_window_drag(page, place, "drop", "Main")}
+    finally:
+        record(f"window-drop-covered-main-{shell_ui['engine']}", facts)
+        page.close()
+    shown, covered, gone = (facts[width] for width in ("1230", "1070", "1010"))
+    assert shown["left"] < shown["words"] < shown["edge"], ("the case: part of Main's words' box shows", facts)
+    held = shown["held"]
+    assert shown["at"] == "project-panel-backdrop" and held["lit"] == ["page-chat"] and held["receives"] == "main", facts
+    assert _names(held, shown["edge"]), ("a Main whose field shows its words takes the strip's file", facts)
+    assert shown["staged"] == {"page-chat": 1, project: 0}, facts
+    assert covered["left"] < covered["edge"] <= covered["words"] and covered["at"] == "project-panel-backdrop", (
+        "the case: a strip of Main still shows, its words' box under the panel", facts)
+    assert gone["edge"] <= gone["left"] + 1 and gone["over"] == "#primary-sidebar", ("the case: nothing of Main shows", facts)
+    for seen in (covered, gone):
+        held = seen["held"]
+        assert all(seen["taken"]) and held["lit"] == [project] and held["receives"] == "project", ("the Project takes it", seen)
+        assert held["words"] == ANYWHERE + "this project" and held["fit"]["whole"], ("and says so, from anywhere", seen)
+    assert gone["staged"] == {"page-chat": 1, project: 2}, ("each file is staged in the room that was lit", facts)
+
+
+def test_where_nobody_receives_a_file_the_window_still_keeps_it_from_the_browser(shell_ui):
+    """With no room on screen (Settings) or a dialog over the room, a file dragged anywhere in the window, the sidebar
+    included, lights and softens nothing and is staged nowhere, and every event is still the page's own, so the browser
+    never opens the file. The dialog gone, the room receives again; a room's own work list, which is no dialog, leaves
+    its room receiving while it is open, as before."""
+    page = _desk(shell_ui, projects=[PROJECT])
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        page.locator('[data-nav-page="settings"]').first.click()
+        page.wait_for_selector("#page-settings.active")
+        facts["settings"] = [_window_drag(page, place) for place in ("#page-settings", "#primary-sidebar")]
+        page.locator('[data-nav-page="chat"]').first.click()
+        page.wait_for_selector("#page-chat.active")
+        page.evaluate("""() => import('/static/modules/confirm_dialog.js').then((dialogs) => {
+            dialogs.openConfirmDialog({ title: 'A question', body: 'Over the room.' }); })""")
+        page.wait_for_selector('[role="dialog"][aria-modal="true"]')
+        facts["dialog"] = [_window_drag(page, place) for place in ('[role="dialog"][aria-modal="true"]', "#primary-sidebar")]
+        page.keyboard.press("Escape")
+        page.wait_for_selector('[role="dialog"][aria-modal="true"]', state="detached")
+        facts["closed"] = _window_drag(page, "#chat-messages", "leave")
+        project = facts["project"] = _dock_project(page, "600px")
+        page.locator("#project-panel .rw-trigger:not([hidden])").click()
+        page.wait_for_selector("[data-rw-open]")
+        facts["list"] = page.evaluate("""() => { const host = document.querySelector('[data-rw-open]');
+            const list = document.getElementById(host.getAttribute('data-rw-open')), b = list.getBoundingClientRect();
+            return { modal: document.querySelectorAll('dialog[open], [aria-modal="true"]').length,
+                at: [b.left + b.width / 2, b.top + b.height / 2] }; }""")
+        facts["sheet"] = _window_drag(page, facts["list"]["at"])
+    finally:
+        record(f"window-drop-nobody-{shell_ui['engine']}", facts)
+        page.close()
+    for seen in facts["settings"] + facts["dialog"]:
+        held = seen["held"]
+        assert seen["taken"] == [True, True, True], ("the browser is never left the file", seen)
+        assert held["lit"] == [] and held["receives"] is None and held["sidebar"] == 1, ("nothing lights or softens", seen)
+        assert not any(seen["staged"].values()), ("nobody stages it", seen)
+    assert facts["closed"]["held"]["lit"] == ["page-chat"], ("the dialog gone, the room receives again", facts["closed"])
+    assert facts["list"]["modal"] == 0, ("the case: an open work list is no dialog", facts["list"])
+    assert facts["sheet"]["held"]["lit"] == [project] and facts["sheet"]["staged"][project] == 1, (
+        "a room under its own open work list still receives", facts["sheet"])
+
+
+def test_a_typed_draft_stays_whole_under_the_words_of_a_file_drag(shell_ui):
+    """In an empty field the words stand where the placeholder stands, on its line, and no height moves. Beside a typed
+    draft they have a line of their own inside the field, above the top of the draft's visible box: one line of tall
+    letters and marks, a draft that scrolls at the field's cap (its box starts at its edge), and under a staged reply's
+    quote. The draft stays whole, shown and scrolled as it was, and it, Send and the field's lower edge keep their
+    places while the drag runs. The field grows upward by that line into the air above the capsule row: the composer's
+    own box keeps its height, so the transcript is not moved."""
+    page = _desk(shell_ui)
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        facts["empty"] = _window_drag(page, "#chat-messages", "leave")
+        page.fill("#chat-input", "ЙЁÉÅ tall letters and marks")
+        facts["line"] = _window_drag(page, "#chat-messages", "leave")
+        page.fill("#chat-input", "\n".join(f"Line {row} of a draft that scrolls at the cap" for row in range(1, 13)))
+        page.evaluate("() => { const input = document.querySelector('#chat-input'); input.scrollTop = input.scrollHeight; }")
+        facts["scrolled"] = _window_drag(page, "#chat-messages", "leave")
+        page.fill("#chat-input", "A draft under a reply")
+        page.locator("#chat-messages .chat-message-reply").last.click()
+        # The strip opens by its fold (chat_reply.js marks the motion): measure where it rests.
+        page.wait_for_function("""() => { const strip = document.querySelector('#page-chat .chat-quote--composer');
+            return strip && !strip.hasAttribute('data-motion') && !strip.hasAttribute('data-hold'); }""")
+        page.wait_for_timeout(300)
+        facts["reply"] = _window_drag(page, "#chat-messages", "leave")
+    finally:
+        record(f"window-drop-draft-{shell_ui['engine']}", facts)
+        page.close()
+    empty = facts["empty"]
+    words = empty["held"]["hint"]
+    assert empty["held"]["words"] == ANYWHERE + "Main", empty
+    assert abs((words["top"] + words["bottom"]) / 2 - empty["held"]["draft"]["line"]) <= 1.5, ("on the placeholder's line", empty)
+    assert empty["held"]["field"]["height"] == empty["after"]["field"]["height"], ("an empty field moves nothing", empty)
+    for case in ("line", "scrolled", "reply"):
+        seen = facts[case]
+        held, rest = seen["held"], seen["after"]
+        assert held["words"] == ANYWHERE + "Main", (case, seen)
+        assert held["field"]["top"] < rest["field"]["top"], ("the case: the words' line is the field's own room", case, seen)
+        assert held["composer"] == rest["composer"] and held["scrolled"] == rest["scrolled"], (
+            "the composer's box and the transcript keep their places", case, seen)
+        assert held["hint"]["top"] >= held["field"]["top"] and held["hint"]["bottom"] <= held["field"]["bottom"], (
+            "the words stand inside the field", case, seen)
+        assert held["hint"]["bottom"] <= held["draft"]["top"] + 0.5, ("above the top of the draft's visible box", case, seen)
+        assert held["draft"] == {**rest["draft"], "shows": 1} and held["draft"]["value"], (
+            "the draft stays whole, in its place, scrolled as it was", case, seen)
+        assert abs(held["field"]["bottom"] - rest["field"]["bottom"]) <= 0.5 and held["send"] == rest["send"], (
+            "the field's lower edge and Send keep their places", case, seen)
+    assert facts["scrolled"]["held"]["draft"]["scrolled"] > 0, ("the case: a draft scrolled at the cap", facts["scrolled"])
+    reply = facts["reply"]["held"]
+    assert reply["quote"] and facts["line"]["held"]["quote"] is None, ("the case: a staged reply", facts)
+    assert reply["hint"]["top"] >= reply["quote"] - 0.5, ("with a staged reply the words are below its quote", reply)
+
+
+def test_a_real_file_drag_ends_at_a_frame_and_at_the_windows_edge(chromium_ui, tmp_path):
+    """The synthetic drags above send the events the tests choose; this one lets the engine send its own for a file its
+    protocol drags (Chromium only: WebKit has no such door). Held over the sidebar, Main's field lights. A skill's frame
+    is another document the page cannot see into: at its boundary the light leaves, and comes back when the file returns
+    over the page; past the window's edge it leaves again. Let go over the sidebar, the file is staged in Main; let go
+    over Settings, nobody takes it and the page stays where it was."""
+    dropped = tmp_path / "dropped.txt"
+    dropped.write_text("a real file", encoding="utf-8")
+    page = _desk(chromium_ui)
+    facts = {"engine": chromium_ui["engine"]}
+    drag = page.context.new_cdp_session(page)
+
+    def send(kind, point):
+        drag.send("Input.dispatchDragEvent", {"type": kind, "x": point[0], "y": point[1],
+                                              "data": {"items": [], "files": [str(dropped)], "dragOperationsMask": 1}})
+
+    def receives(expected):
+        page.wait_for_function("room => (document.documentElement.dataset.fileDrop || null) === room", arg=expected, timeout=5_000)
+        return page.evaluate("() => [...document.querySelectorAll('.drag-active')].map((area) => area.id)")
+
+    try:
+        sidebar = page.evaluate(MIDDLE, "#primary-sidebar")
+        # A framed document over the middle of the feed, as a skill's card stands in a room: its own middle.
+        feed = page.evaluate(MIDDLE, "#chat-messages")
+        frame = page.evaluate("""([x, y]) => { const frame = document.createElement('iframe');
+            frame.setAttribute('sandbox', 'allow-scripts'); frame.srcdoc = '<p>a framed card</p>';
+            frame.style.cssText = `position: fixed; left: ${x - 150}px; top: ${y - 100}px; width: 300px; height: 200px; z-index: 1;`;
+            document.querySelector('#page-chat').append(frame);
+            return document.elementFromPoint(x, y) === frame && [x, y]; }""", feed)
+        assert frame, ("the case: the frame is what lies at the point", feed)
+        for kind in ("dragEnter", "dragOver"):
+            send(kind, sidebar)
+        facts["sidebar"] = receives("main")
+        send("dragOver", frame)
+        facts["frame"] = receives(None)
+        send("dragOver", sidebar)
+        facts["back"] = receives("main")
+        send("dragOver", [page.viewport_size["width"] + 400, sidebar[1]])
+        facts["edge"] = receives(None)
+        for kind in ("dragEnter", "dragOver", "drop"):
+            send(kind, sidebar)
+        page.wait_for_selector("#page-chat .attach-badge")
+        facts["dropped"] = receives(None)
+        page.locator('[data-nav-page="settings"]').first.click()
+        page.wait_for_selector("#page-settings.active")
+        url, settings = page.url, page.evaluate(MIDDLE, "#page-settings")
+        for kind in ("dragEnter", "dragOver", "drop"):
+            send(kind, settings)
+        page.wait_for_timeout(500)  # a drop taken somewhere, or a file opened in the tab, would show by now
+        facts["settings"] = {"lit": receives(None), "stayed": page.url == url and page.locator("#page-settings.active").count() == 1,
+                             "staged": page.locator(".attach-badge").count()}
+    finally:
+        record(f"window-drop-real-{chromium_ui['engine']}", facts)
+        page.close()
+    assert facts["sidebar"] == ["chat-input-area"] and facts["back"] == ["chat-input-area"], ("over the page Main's field lights", facts)
+    assert facts["frame"] == [] and facts["edge"] == [] and facts["dropped"] == [], ("a frame, the edge and the drop end it", facts)
+    assert facts["settings"] == {"lit": [], "stayed": True, "staged": 1}, ("over Settings nobody takes it, the page stays", facts)
+
+
+def test_a_real_file_drag_that_ends_without_a_word_leaves_nothing_softened(chromium_ui, tmp_path):
+    """What the engine itself sends for a file its protocol drags (Chromium only). Held over a row of the feed that is
+    then taken out of the document (a row redrawn, a notice gone) and carried past the window's edge: the leave no
+    longer reaches the window, and the light and the softening still leave with it. A drag cancelled without a word to
+    the page (Escape, the file let go elsewhere): the pointer coming back with no button down ends what it left, and
+    so does a key, so the keyboard's way to Settings finds nothing softened."""
+    dropped = tmp_path / "dropped.txt"
+    dropped.write_text("a real file", encoding="utf-8")
+    page = _desk(chromium_ui)
+    facts = {"engine": chromium_ui["engine"]}
+    drag = page.context.new_cdp_session(page)
+
+    def send(kind, point):
+        drag.send("Input.dispatchDragEvent", {"type": kind, "x": point[0], "y": point[1],
+                                              "data": {"items": [], "files": [str(dropped)], "dragOperationsMask": 1}})
+
+    def state(expected):
+        """What is lit and how much of itself the sidebar shows, once the root names `expected` as the receiver (or,
+        where it never does, as it stands after a wait) and the fade has run."""
+        return page.evaluate("""async (room) => { const until = performance.now() + 3000;
+            while ((document.documentElement.dataset.fileDrop || null) !== room && performance.now() < until) await new Promise((next) => setTimeout(next, 50));
+            await new Promise((next) => setTimeout(next, 400));
+            return { lit: [...document.querySelectorAll('.drag-active')].map((area) => area.id),
+                sidebar: getComputedStyle(document.querySelector('#primary-sidebar')).opacity }; }""", expected)
+
+    lit, rest = {"lit": ["chat-input-area"], "sidebar": str(SOFTENED)}, {"lit": [], "sidebar": "1"}
+    try:
+        sidebar, feed = page.evaluate(MIDDLE, "#primary-sidebar"), page.evaluate(MIDDLE, "#chat-messages")
+        outside = [page.viewport_size["width"] + 400, feed[1]]
+        # A row of the feed under the file, as a streamed answer's row stands there until it is redrawn.
+        assert page.evaluate("""([x, y]) => { const row = document.createElement('div');
+            row.id = 'redrawn-row';
+            row.style.cssText = `position: fixed; left: ${x - 120}px; top: ${y - 60}px; width: 240px; height: 120px; z-index: 1;`;
+            document.querySelector('#chat-messages').append(row);
+            return document.elementFromPoint(x, y) === row; }""", feed), ("the case: the row is what lies at the point", feed)
+        for kind in ("dragEnter", "dragOver", "dragOver"):
+            send(kind, feed)
+        facts["held"] = state("main")
+        page.evaluate("() => document.querySelector('#redrawn-row').remove()")
+        send("dragOver", outside)
+        facts["row gone, then past the edge"] = state(None)
+        for kind in ("dragEnter", "dragOver"):
+            send(kind, sidebar)
+        facts["again"] = state("main")
+        send("dragCancel", sidebar)
+        page.mouse.move(feed[0], feed[1], steps=4)  # a pointer travelling: it is seen at more than one place
+        facts["cancelled, the pointer back with no press"] = state(None)
+        for kind in ("dragEnter", "dragOver"):
+            send(kind, sidebar)
+        state("main")
+        send("dragCancel", sidebar)
+        settings = page.locator('[data-nav-page="settings"]').first
+        settings.focus()
+        settings.press("Enter")
+        page.wait_for_selector("#page-settings.active")
+        facts["cancelled, the keyboard to Settings"] = state(None)
+    finally:
+        record(f"window-drop-silent-end-{chromium_ui['engine']}", facts)
+        page.close()
+    assert facts["held"] == lit and facts["again"] == lit, ("the case: the drag lights Main's field and softens the window", facts)
+    for end in ("row gone, then past the edge", "cancelled, the pointer back with no press", "cancelled, the keyboard to Settings"):
+        assert facts[end] == rest, (end, facts)
+
+
+# A room's open sheet during a file drag: how much of itself the sheet's surface shows and how much each thing it holds
+# shows (its own opacity times every box it lies in), and whether it is still there.
+SHEET = """(selector) => { const sheet = document.querySelector(selector);
+    const shows = (el) => { let seen = 1; for (let n = el; n instanceof Element; n = n.parentElement) seen *= Number(getComputedStyle(n).opacity);
+        return Math.round(seen * 100) / 100; };
+    return sheet && { surface: shows(sheet), holds: [...new Set([...sheet.children].filter((part) => part.getClientRects().length).map(shows))] }; }"""
+
+
+def test_a_rooms_open_sheets_soften_with_the_rest_and_the_room_still_takes_the_file(shell_ui):
+    """A room's own sheets are no dialogs: with the desktop Model sheet or the "+" menu open, a file dragged over the
+    window still lights the room's field, and what the sheet holds softens with the rest of the window; its surface
+    stays whole, so the rows under it do not show through. Let go, the file is staged in the room. At rest the sheet
+    is at full strength."""
+    page = _desk(shell_ui)
+    facts = {"engine": shell_ui["engine"]}
+    held = """async ([x, y, sheet]) => { const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+        transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
+        const fire = (type) => at.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer, clientX: x, clientY: y }));
+        const rest = (%s)(sheet);
+        fire('dragenter'); fire('dragover');
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const during = (%s)(sheet), lit = [...document.querySelectorAll('.drag-active')].map((area) => area.id);
+        fire('drop');
+        return { rest, during, lit, receives_after: document.documentElement.dataset.fileDrop || null,
+            staged: document.querySelectorAll('#page-chat .attach-badge').length }; }""" % (SHEET, SHEET)
+    try:
+        sidebar = page.evaluate(MIDDLE, "#primary-sidebar")
+        # Open, its fade run.
+        opened = "selector => { const sheet = document.querySelector(selector); return Boolean(sheet) && getComputedStyle(sheet).opacity === '1'; }"
+        page.click("#chat-model-mode .chat-model-head")
+        page.wait_for_function(opened, arg=".ui-popup.model-sheet")
+        facts["modal"] = page.evaluate("() => document.querySelectorAll('dialog[open], [aria-modal=\"true\"]').length")
+        facts["model"] = page.evaluate(held, [*sidebar, ".ui-popup.model-sheet"])
+        page.keyboard.press("Escape")
+        page.wait_for_selector(".ui-popup.model-sheet", state="detached")
+        page.click("#page-chat #chat-plus")
+        page.wait_for_function(opened, arg=".chat-plus-menu")
+        facts["plus"] = page.evaluate(held, [*sidebar, ".chat-plus-menu"])
+    finally:
+        record(f"window-drop-open-sheets-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["modal"] == 0, ("the case: the desktop Model sheet is no dialog", facts)
+    for name, staged in (("model", 1), ("plus", 2)):
+        seen = facts[name]
+        assert seen["rest"] == {"surface": 1, "holds": [1]}, ("the case: the sheet is open, at full strength", name, seen)
+        assert seen["lit"] == ["chat-input-area"], ("the room under its own sheet still takes the file", name, seen)
+        assert seen["during"] == {"surface": 1, "holds": [SOFTENED]}, ("what it holds softens, its surface stays whole", name, seen)
+        assert seen["receives_after"] is None and seen["staged"] == staged, ("let go, the file is the room's", name, seen)
+
+
 # Presses that land in Main while a Project leaves it: the room and the control each click reached, and the socket's
 # command frames.
 CLICKS = """() => { window.__clicks = []; addEventListener('click', (event) => { const button = event.target.closest?.('button');
@@ -834,8 +1402,8 @@ CLICKS = """() => { window.__clicks = []; addEventListener('click', (event) => {
 @pytest.mark.parametrize("width,height,touch", [(390, 844, True), (844, 722, False)], ids=["phone", "docked-844"])
 def test_a_press_at_a_leaving_projects_close_never_reaches_mains_panic(shell_ui, how, width, height, touch):
     """Main's Panic (or another control of its bar) stands under a Project's × once the Project is gone. While the room
-    leaves its bar keeps its presses, so a second press at × as the Project fades, or one press there right after the
-    Project was removed elsewhere, ends on the leaving Close: no command is sent and nothing of Main is pressed. Main's
+    leaves its place takes no press, so a second press at × as the Project fades, or one press there right after the
+    Project was removed elsewhere, reaches nothing: no command is sent and nothing of Main is pressed. Main's
     settled Panic still sends its command, once (the fixture's socket)."""
     page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
     transport = Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"),

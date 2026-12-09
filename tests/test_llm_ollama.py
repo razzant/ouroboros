@@ -5,7 +5,7 @@ import httpx
 import pytest
 from tests._ollama import (
     TARGET, MESSAGES, completed, overflow_reply, OllamaHTTP,
-    LlamaCppHTTP, chat, install_http as install_http,
+    GatewayHTTP, LlamaCppHTTP, chat, install_http as install_http,
 )
 
 
@@ -153,6 +153,67 @@ def test_configured_window_is_sent_but_unknown_window_is_not_invented(install_ht
     monkeypatch.setattr(policy, "configured_window", lambda target: 0)
     chat()
     assert "num_ctx" not in server.posts[-1]["options"]
+
+
+def _one_connection(monkeypatch, named, **fields):
+    """Runtime settings with one compatible connection, the built-in or a named one, that stores ``fields``."""
+    from ouroboros import config, llm_routing
+    from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
+
+    fields = {"base_url": TARGET["base_url"], "api_key": "test-only", **fields}
+    flat_key = PROVIDER_KINDS["openai-compatible"].flat_key
+    settings = {"OUROBOROS_MODEL": f"openai-compatible{'@lab' if named else ''}::mock-model",
+                **({CONNECTIONS_KEY: [{"kind": "openai-compatible", "name": "lab", **fields}]} if named
+                   else {flat_key(field): value for field, value in fields.items()})}
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    monkeypatch.setattr(llm_routing, "runtime_setting", settings.get)
+    return settings
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["built-in", "named"])
+@pytest.mark.parametrize("stored,sent", [("", None), ("15m", "15m"), ("30m", "30m"), ("45m", None)],
+                         ids=["not-chosen", "15-minutes", "30-minutes", "unknown-word"])
+def test_a_connections_keep_alive_goes_with_every_native_generation(install_http, monkeypatch, named, stored, sent):
+    """Ollama starts its unload timer anew with each request, so the connection's choice goes with every request of
+    ours that uses the model: a chat on either client, the copy a strict template has the host send again, and the
+    Test of Settings and setup. Nothing chosen, or a stored word that is no choice, sends no field: the server's own
+    setting decides."""
+    from ouroboros.gateway.models import _run_provider_test_with_settings
+    from ouroboros.llm import LLMClient
+
+    settings = _one_connection(monkeypatch, named, ollama_keep_alive=stored)
+    server = install_http(OllamaHTTP(lambda body: completed() if len(server.posts) > 1 else httpx.Response(
+        500, json={"error": "conversation roles must alternate"}), template_source="gguf_chat_template"))
+    client, turns = LLMClient(), [*MESSAGES, {"role": "user", "content": "And 18 × 23?"}]
+    client.chat(turns, model=settings["OUROBOROS_MODEL"], no_proxy=True)
+    asyncio.run(client.chat_async(turns, model=settings["OUROBOROS_MODEL"], no_proxy=True))
+    assert _run_provider_test_with_settings("openai-compatible", dict(settings), *(["lab"] if named else [])) == {"ok": True}
+    assert len(server.posts) == 4, "the refused chat, its second copy, the async chat and the Test"
+    assert [body.get("keep_alive", "absent") for body in server.posts] == [sent or "absent"] * 4
+
+
+@pytest.mark.parametrize("base_url,program", [("http://127.0.0.1:8080/v1", LlamaCppHTTP), ("https://ollama.example/v1", GatewayHTTP)],
+                         ids=["another-program", "ollama-by-its-compatible-api"])
+def test_a_keep_alive_choice_is_never_sent_to_v1(install_http, monkeypatch, base_url, program):
+    """The same stored choice on a connection whose requests go to ``/v1``, another program's or an Ollama's at a public
+    address (its compatible API ignores the field), leaves the request as it is without one."""
+    import json
+    from ouroboros.llm import LLMClient
+
+    bodies, answer = [], program()
+
+    def recorded(request):
+        if request.url.path.endswith("/chat/completions"):
+            bodies.append(json.loads(request.content))
+        return answer(request)
+
+    install_http(recorded)
+    for stored in ("", "30m"):
+        settings = _one_connection(monkeypatch, True, base_url=base_url, ollama_keep_alive=stored)
+        client = LLMClient()
+        client.chat(MESSAGES, model=settings["OUROBOROS_MODEL"], no_proxy=True)
+        asyncio.run(client.chat_async(MESSAGES, model=settings["OUROBOROS_MODEL"], no_proxy=True))
+    assert len(bodies) == 4 and bodies[:2] == bodies[2:] and not any("keep_alive" in body for body in bodies)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -793,3 +854,22 @@ def test_old_version_on_an_address_without_ps_needs_program_evidence(install_htt
         assert not any(path.endswith("completions") for _, path in compatible.paths)
     else:
         assert client.chat(MESSAGES, model=target["capability_route"]["model"])[0]["content"] == "from llama.cpp"
+
+
+def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatch):
+    """``_client_options``: at a loopback address, with ``no_proxy`` or with no proxy configured, every request opens its
+    own connection, recorded where it opens (``net_transport.cuttable_transport``), sync and async; a private address
+    behind a configured proxy keeps the default transport, whose environment mounts reach it."""
+    from ouroboros import llm_ollama, net_transport
+
+    loopback, lan = dict(TARGET), {**TARGET, "base_url": "http://192.168.1.30:11434"}
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: False)
+    for target in (loopback, lan):
+        for asynchronous, backend in ((False, net_transport._RecordingBackend), (True, net_transport._RecordingAsyncBackend)):
+            options = llm_ollama._client_options(target, False, 5.0, async_client=asynchronous)
+            assert type(options["transport"]._pool._network_backend) is backend
+            assert options["follow_redirects"] is False and options["trust_env"] is True
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: True)
+    assert "transport" in llm_ollama._client_options(loopback, False, 5.0)
+    assert "transport" not in llm_ollama._client_options(lan, False, 5.0)
+    assert "transport" in llm_ollama._client_options(lan, True, 5.0)  # a forked worker's own no-proxy read

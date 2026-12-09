@@ -1312,7 +1312,6 @@ def test_a_seed_reads_the_real_usage_ledger_of_its_own_task(tmp_path, monkeypatc
 
 def test_a_returned_seed_at_an_exhausted_budget_is_paused_before_dispatch_not_failed(tmp_path, monkeypatch):
     """Its given-back attempt never put: a spent budget pauses it before dispatch, and one Resume launches it."""
-    from supervisor import worker_assignment
     from supervisor.restart_retention import prepare_restart_returns
     from tests.test_restart_saved_work import _ack
 
@@ -1324,7 +1323,7 @@ def test_a_returned_seed_at_an_exhausted_budget_is_paused_before_dispatch_not_fa
     _boot_after_stop(system, monkeypatch, tmp_path)
     with monkeypatch.context() as spent:
         spent.setattr(system.state, "budget_remaining", lambda *_a, **_k: 0.0)
-        spent.setattr(worker_assignment, "needs_paid_admission", lambda _task: True)
+        spent.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))
         system.workers.assign_tasks()
     [row] = [row for row in system.workers.PENDING if row["id"] == turn.id]
     assert row["_budget_pause"]["replay_safe"] is True and load_task_result(tmp_path, turn.id)["status"] != "failed"
@@ -1418,14 +1417,23 @@ def test_a_returned_owner_turn_takes_the_lanes_carrier_beside_a_full_project_poo
     assert not _carried(system) and not _launched(system) and not system.workers.PENDING
 
 
+def _room_lane(root, project_id) -> tuple:
+    """The lane of a room's recorded folder, spelled as admission resolves it."""
+    from ouroboros.projects_registry import get_project
+
+    return ("folder", str(Path(get_project(root, project_id)["working_dir"]).resolve()))
+
+
 def _project_work(system, root, project_id, task_id="bg"):
-    """Background work in a Project room as the host runs it: admitted with the room's basis, launched on a project
-    slot (its dispatch marks), its body's start record and a saved working state: the room's lease holder."""
+    """Background work in a Project room as the host runs it: admitted with the room's basis and its folder, launched
+    on a project slot (its dispatch marks), its body's start record and a saved working state: the folder's lane
+    holder."""
     from ouroboros.projects_registry import get_project, project_scope_admission
 
     admitted = system.queue.enqueue_task(
         {"id": task_id, "type": "task", "chat_id": get_project(root, project_id)["chat_id"], "text": "background",
-         "root_task_id": task_id, "project_id": project_id},
+         "root_task_id": task_id, "project_id": project_id, "workspace_root": _room_lane(root, project_id)[1],
+         "workspace_mode": "external"},
         project_admission=project_scope_admission(root, project_id=project_id))
     assert not admitted.get("_admission_blocked") and "_project_scope_none" not in admitted, admitted
     _project_slot(system)
@@ -1458,9 +1466,9 @@ def _registered_room(root, project_id="room"):
 
 
 def test_a_returned_room_turn_takes_a_carrier_while_its_rooms_lease_is_held(tmp_path, monkeypatch):
-    """#2870: background work in the room holds the room's one-writer lease; my human's returned room turn holds
-    none and continues on its lane in the same pass, the background work on its project slot."""
-    from ouroboros.project_lease import running_project_ids
+    """#2870: background work in the room's folder holds that folder's one-writer lane; my human's returned room turn
+    holds none and continues on its lane in the same pass, the background work on its project slot."""
+    from ouroboros.project_lease import lane_holders
     from supervisor.restart_retention import prepare_restart_returns
     from tests.test_restart_saved_work import _ack
 
@@ -1470,7 +1478,9 @@ def test_a_returned_room_turn_takes_a_carrier_while_its_rooms_lease_is_held(tmp_
     _project_work(system, tmp_path, "room")
     basis = system.workers.RUNNING[turn.id]["task"]["_project_admission"]
     _save_work(tmp_path, turn)
-    assert running_project_ids(system.workers.RUNNING.values()) == {"room"}, "the lane turn holds no lease"
+    lane = _room_lane(tmp_path, "room")
+    held = {lane: {"bg"}, lane + ("acting",): {"bg"}}
+    assert lane_holders(system.workers.RUNNING.values(), []) == held, "the lane turn holds no lease"
     assert prepare_restart_returns(tmp_path, system.workers.RUNNING, system.workers.PENDING,
                                    transaction_id="tx-lease") == {"bg", turn.id}
     _ack(tmp_path, "tx-lease")
@@ -1481,7 +1491,7 @@ def test_a_returned_room_turn_takes_a_carrier_while_its_rooms_lease_is_held(tmp_
     assert sent["_project_admission"] == basis and "_project_scope_none" not in sent
     _on_lane(system, tmp_path, turn.id, 2)
     assert [row["id"] for row in _launched(system)] == ["bg"]
-    assert running_project_ids(system.workers.RUNNING.values()) == {"room"}
+    assert lane_holders(system.workers.RUNNING.values(), []) == held
 
 
 def test_a_fenced_project_pool_never_holds_or_fails_a_returned_owner_turn(tmp_path, monkeypatch):
@@ -1884,7 +1894,7 @@ def test_a_saved_turn_moved_into_a_busy_room_continues_there_on_its_lane_and_poo
     background work runs (the room's one-writer lease) and Resumed, it is readmitted with the room's basis and folder
     and continues on its lane beside that work. The turn the mind sent to the pool waits for the lease, as pooled
     work does."""
-    from ouroboros.project_lease import running_project_ids
+    from ouroboros.project_lease import lane_holders
     from ouroboros.projects_registry import create_project
 
     system = _system(tmp_path, monkeypatch)
@@ -1900,7 +1910,8 @@ def test_a_saved_turn_moved_into_a_busy_room_continues_there_on_its_lane_and_poo
     _move_mid_run(system, tmp_path, monkeypatch, turn.id, pid="busy-room")
     assert system.queue.resume_budget_paused_task(turn.id)["ok"]
     system.workers.assign_tasks()
-    assert running_project_ids(system.workers.RUNNING.values()) == {"busy-room"}, "the background work runs on"
+    lane = _room_lane(tmp_path, "busy-room")
+    assert lane_holders(system.workers.RUNNING.values(), [])[lane] == {"bg"}, "the background work runs on"
     if work == "detached":
         assert not _carried(system) and not _launched(system)
         assert [row["id"] for row in system.workers.PENDING] == [turn.id]
@@ -1980,8 +1991,8 @@ def test_a_returned_turn_continues_beside_a_cold_room_writer_and_pooled_work_wai
     [writer] = [row for row in system.workers.PENDING if row["id"] == "bg"]
     assert carrier_receipt(writer)["retains_project_lane"]
     assert not [row for row in _launched(system) if "id" in row], "no work on a project slot (a probe is no launch)"
-    assert lane_holders(system.workers.RUNNING.values(), system.workers.PENDING) == {"cold-room": {"bg"}}, (
-        "the writer keeps its room's lane")
+    assert lane_holders(system.workers.RUNNING.values(), system.workers.PENDING) == {
+        _room_lane(tmp_path, "cold-room"): {"bg"}}, "the writer keeps its folder's lane"
     if work == "detached":
         assert not _carried(system) and sorted(row["id"] for row in system.workers.PENDING) == sorted(["bg", turn.id])
         return
@@ -2082,7 +2093,6 @@ def test_a_turn_given_back_before_its_first_save_restarts_from_its_input_on_its_
 def test_a_returned_owner_turn_still_meets_the_money_gate_before_its_lane(tmp_path, monkeypatch):
     """The lane's carrier buys no exception from money: at a reached limit the returned turn is held before dispatch
     with its saved work, the budget's return alone sends nothing, my human's Resume sends it to its lane."""
-    from supervisor import worker_assignment
     from supervisor.restart_retention import prepare_restart_returns
     from tests.test_restart_saved_work import _ack
 
@@ -2094,7 +2104,7 @@ def test_a_returned_owner_turn_still_meets_the_money_gate_before_its_lane(tmp_pa
     _boot_after_stop(system, monkeypatch, tmp_path)
     with monkeypatch.context() as spent:
         spent.setattr(system.state, "budget_remaining", lambda *_a, **_k: 0.0)
-        spent.setattr(worker_assignment, "needs_paid_admission", lambda _task: True)
+        spent.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))
         system.workers.assign_tasks()
     [row] = system.workers.PENDING
     assert row["_budget_pause"]["continuation"] == "working" and not _carried(system) and not _launched(system)

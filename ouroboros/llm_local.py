@@ -12,11 +12,10 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import OrderedDict, deque
-from itertools import chain
+from collections import OrderedDict
 from contextlib import nullcontext
 from threading import Lock
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
@@ -24,8 +23,8 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
-    project_local_system_prefix, strip_empty_sdk_fields,
+    ALTERNATING_TURNS_KEY, DISPLAY_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    normalize_replayed_tool_call_arguments, project_local_system_prefix, strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.local_role_order import (
     COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
@@ -33,7 +32,7 @@ from ouroboros.local_role_order import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_model_server import TEMPLATE_REFUSED
-from ouroboros.local_reply_grammar import LINE_END, code_indent, named_tool_choice, read_gemma4_reply
+from ouroboros.local_reply_grammar import inline_code, named_tool_choice, read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
@@ -41,6 +40,7 @@ from ouroboros.llm_attempt import (
     _execute_candidate,
     _finalized_physical_candidate,
     is_size_refusal,
+    pages_fit,
 )
 from ouroboros.usage_accounting import UsageAccountingError
 from ouroboros.transport_custody import outcome_unknown_on_chain
@@ -115,6 +115,19 @@ def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
         return urlparse(str(base_url or "")).port
     except Exception:
         return None
+
+
+def _serving_evidence(base_url: Optional[str]) -> Dict[str, Any]:
+    """The built-in server's serving evidence as a send to ``base_url`` meets it: bound to the port that URL names (a
+    window confirmed on another port describes another server: none here); with no URL, the manager's own."""
+    from ouroboros.local_model import get_manager
+
+    manager = get_manager()
+    if not base_url:
+        return manager.serving_context_evidence() or {}
+    evidence = manager.serving_context_evidence(bind_endpoint=True) or {}
+    port = _endpoint_port(base_url)
+    return evidence if port is not None and evidence.get("port") == port else {}
 
 
 #: Per served file and serving process: whether adding a request's tools left the built-in model's rendered prompt
@@ -250,126 +263,10 @@ def split_message_reasoning(message: Dict[str, Any]) -> None:
             message["reasoning"] = reasoning
 
 
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")  # a fence's marker: up to three spaces before it, never a tab (CommonMark)
-_BACKTICKS = re.compile(r"`+")
-_THINK_TAG = re.compile(r"<(/?)think>", re.IGNORECASE)
-
-
-def _inline_code(text: str, start: int, end: int, ranges: List[Tuple[int, int]]) -> None:
-    """Add to ``ranges`` the inline code of the paragraph ``text[start:end]``: each run of backticks to the next run of
-    the same length, across its lines, as the chat shows it (``web/modules/chat_markdown.js`` ``INLINE_CODE``); a run
-    with no such partner is literal text. Linear, as ``_code_spans`` pairs a line's."""
-    runs = list(_BACKTICKS.finditer(text, start, end))
-    later: Dict[int, deque] = {}
-    for index, run in enumerate(runs):
-        later.setdefault(run.end() - run.start(), deque()).append(index)
-    index = 0
-    while index < len(runs):
-        partners = later[runs[index].end() - runs[index].start()]
-        while partners and partners[0] <= index:
-            partners.popleft()
-        if partners:
-            close = partners.popleft()
-            ranges.append((runs[index].start(), runs[close].end()))
-            index = close + 1
-        else:
-            index += 1
-
-
-def code_ranges(text: str) -> List[Tuple[int, int]]:
-    """``(start, end)`` of the Markdown code in a reply, in order and in linear time: the one model the call reader's
-    scans share (where the thought ends, which think tags are the model's, where a call opens a line).
-
-    A fenced block runs from its marker line, three or more backticks (no backtick after them on that line) or tildes
-    behind at most three spaces, to a closing line of at least as many of the same behind at most three spaces, or to
-    the end of ``text`` where none closes it. Outside fences, a line indented four spaces or by a tab is a code line
-    (``local_reply_grammar.code_indent``). The other lines up to a blank one form a paragraph, whose inline code runs
-    between matching backtick runs, across its lines (``_inline_code``). Lines end as the chat's do
-    (``local_reply_grammar.LINE_END``). ``_code_spans`` stays the plain answer's."""
-    ranges: List[Tuple[int, int]] = []
-    fence, fence_start, offset, paragraph = "", 0, 0, -1
-    for line_end in chain(LINE_END.finditer(text), (None,)):
-        end = line_end.start() if line_end else len(text)
-        line = text[offset:end]
-        marker = _FENCE.match(line)
-        if fence:
-            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) \
-                    and not line[marker.end():].strip():
-                ranges.append((fence_start, end))
-                fence = ""
-        else:
-            opens = marker is not None and not (marker.group(1)[0] == "`" and "`" in line[marker.end():])
-            code_line = bool(line.strip()) and code_indent(line)
-            if opens or code_line or not line.strip():
-                if paragraph >= 0:
-                    _inline_code(text, paragraph, offset, ranges)
-                    paragraph = -1
-                if opens:
-                    fence, fence_start = marker.group(1), offset
-                elif code_line:
-                    ranges.append((offset, end))
-            elif paragraph < 0:
-                paragraph = offset
-        offset = line_end.end() if line_end else end
-    if paragraph >= 0:
-        _inline_code(text, paragraph, len(text), ranges)
-    if fence:
-        ranges.append((fence_start, len(text)))
-    return ranges
-
-
-def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator[Tuple["re.Match[str]", int, int]]:
-    """``(match, first, last)`` for the matches of ``pattern`` in ``text`` that start outside its Markdown code
-    (``code_ranges``), in order: ``first`` and ``last`` bound the visible characters of the line the match starts on
-    (``local_reply_grammar.LINE_END`` ends a line), found once per line, so one pass serves any number of matches on a
-    line."""
-    ranges: Optional[List[Tuple[int, int]]] = None
-    at, line_start, line_end, following, first, last = 0, 0, -1, 0, 0, 0
-    for match in pattern.finditer(text):
-        if ranges is None:
-            ranges = code_ranges(text)
-        while at < len(ranges) and ranges[at][1] <= match.start():
-            at += 1
-        if at < len(ranges) and ranges[at][0] <= match.start():
-            continue
-        if line_end < match.start():
-            while line_end < match.start():
-                line_start, ending = following, LINE_END.search(text, following)
-                line_end, following = (ending.start(), ending.end()) if ending else (len(text), len(text))
-            line = text[line_start:line_end]
-            first, last = line_start + len(line) - len(line.lstrip()), line_start + len(line.rstrip())
-        yield match, first, last
-
-
-def leading_thought(text: str) -> Optional[Tuple[str, int]]:
-    """``(reasoning, start)`` of a reply whose thought comes first and is closed, the visible reply being
-    ``text[start:]`` as written, or None where no thought closes; for the reader of a reply's calls.
-
-    The two shapes of ``_split_leading_reasoning``, found on the raw text with every tag in Markdown code stepped over
-    (``code_ranges``). A reply whose first visible character opens ``<think>`` outside code wrote its own thought: the
-    first ``</think>`` closes it. Any other thought is one the template opened: a ``</think>`` alone on its line closes
-    it, and only if no opening tag comes first. So a closing tag in a fence the thought never closed, in inline code or
-    on a code-indented line closes nothing, an opening tag indented as code opens nothing, and a thought may start
-    with any words, ``<tool_call>`` among them."""
-    lead, own = len(text) - len(text.lstrip()), None
-    for tag, first, last in outside_code(text, _THINK_TAG):
-        if own is not None:
-            if tag.group(1):
-                return text[own.end():tag.start()].strip(), tag.end()
-        elif not tag.group(1):
-            if tag.start() != lead:
-                return None
-            own = tag
-        elif first == tag.start() and last == tag.end():
-            return text[:first].strip(), tag.end()
-    return None
-
-
 def _code_spans(text: str) -> List[Tuple[int, int]]:
-    """``(start, end)`` of closed fenced blocks and one-line inline code spans, in order and in linear time.
+    """``(start, end)`` of closed fenced blocks and one-line inline code spans, in order.
 
-    An inline span opens at a backtick run and closes at the next run of the same length on its line; a run without
-    such a partner is literal text."""
+    Inline code is ``local_reply_grammar.inline_code``'s, line by line."""
     spans: List[Tuple[int, int]] = []
     fence, fence_start, offset = "", 0, 0
     for line in text.splitlines(keepends=True):
@@ -382,23 +279,12 @@ def _code_spans(text: str) -> List[Tuple[int, int]]:
         elif opener:
             fence, fence_start = opener.group(1), offset
         else:
-            runs = list(re.finditer(r"`+", line))
-            later: Dict[int, deque] = {}
-            for index, run in enumerate(runs):
-                later.setdefault(len(run.group(0)), deque()).append(index)
-            index = 0
-            while index < len(runs):
-                partners = later[len(runs[index].group(0))]
-                while partners and partners[0] <= index:
-                    partners.popleft()
-                if partners:
-                    close = partners.popleft()
-                    spans.append((offset + runs[index].start(), offset + runs[close].end()))
-                    index = close + 1
-                else:
-                    index += 1
+            spans.extend(inline_code(text, offset, offset + len(line)))
         offset += len(line)
     return spans
+
+
+_PART_JOIN = "\n\n"  # the blank line a message's text parts are joined with for the built-in model
 
 
 class _LocalLaneMixin:
@@ -408,7 +294,7 @@ class _LocalLaneMixin:
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],
         max_tokens: int, tool_choice: str, timeout: Optional[float] = None,
         processing_preference: Optional[str] = None,
-        base_url: Optional[str] = None, alternating: Optional[bool] = None,
+        base_url: Optional[str] = None, alternating: Optional[bool] = None, paged: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Prepare the complete local payload for sizing and actual dispatch.
 
@@ -416,53 +302,17 @@ class _LocalLaneMixin:
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server.
         ``alternating``: the folded copy whose turns a strict template accepts
-        (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``)."""
-        messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
-        clean_messages = normalize_replayed_tool_call_arguments(
-            self._strip_openrouter_roundtrip_metadata(
-                self._copy_messages_with_cache_policy(
-                    messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
-                )
-            )
-        )
-        # Our llama.cpp lane is launched without a vision handler: keep base64 out
-        # of the text prompt and name the lane, never the model.
-        clean_messages = self._replace_image_blocks_with_placeholder(clean_messages, "local llama.cpp")
-        from ouroboros.local_model import get_manager
-        from ouroboros.local_model_server import LOCAL_WIRE_MODEL
-
-        manager = get_manager()
-        expected_port = _endpoint_port(base_url)
-        if base_url:
-            evidence = manager.serving_context_evidence(bind_endpoint=True) or {}
-            if expected_port is None or evidence.get("port") != expected_port:
-                evidence = {}
-        else:
-            evidence = manager.serving_context_evidence() or {}
-        _ctx_len, local_max = local_context_limits(max_tokens, evidence)
-        for index, msg in enumerate(clean_messages):
-            content = msg.get("content")
-            if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
-                strip_empty_sdk_fields(msg)
-                if content is None:
-                    msg["content"] = ""
-            if isinstance(content, list):
-                texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-                if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
-                        and len(texts[0]) == notice["chars"] + 2):
-                    texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
-                msg["content"] = "\n\n".join(texts)
-        clean_tools = None
-        if tools:
-            clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools]
-        kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
-        if clean_tools:
-            kwargs["tools"] = clean_tools
-            kwargs["tool_choice"] = tool_choice
-        if timeout and timeout > 0:
-            kwargs["timeout"] = float(timeout)
-
+        (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``).
+        ``paged``: a send's (or its lookahead's) paged form (``local_request_pages``) where the send may take it
+        (``pages_allowed``) and the admission's own check passes it (``pages_fit``); its sender names the last
+        message to the server (``TURN_START_FIELD``), whose start the model's next turn shares
+        (``local_model_checkpoints``). Every count and fit prices the one notice."""
+        from ouroboros.local_model_server import LOCAL_WIRE_MODEL, TURN_START_FIELD
+        from ouroboros.local_request_pages import pages_allowed
         from ouroboros.model_slots import resolve_processing_preference
+
+        evidence = _serving_evidence(base_url)
+        _ctx_len, local_max = local_context_limits(max_tokens, evidence)
         preference = resolve_processing_preference(override=processing_preference)
         target = {"provider": "local", "resolved_model": LOCAL_WIRE_MODEL, "usage_model": LOCAL_WIRE_MODEL,
                   "processing_preference": preference, "context_window_tokens": evidence.get("context_window"),
@@ -470,8 +320,55 @@ class _LocalLaneMixin:
                   "window_instance_id": str(evidence.get("process_id") or "")}
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
+        strict = alternating_route(target, "local") if alternating is None else alternating
+        clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools] if tools else None
+
+        def projected(layered: bool):
+            projected, moved, notice = project_local_system_prefix(normalized, layered=layered)  # before the count
+            # Ranges before the copy strips the roles, only for the shape the join below takes whole: every block typed text.
+            head = projected[0].get("content") if projected and isinstance(projected[0], dict) else None
+            whole = isinstance(head, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in head)
+            spans = system_spans(projected[0], _PART_JOIN) if whole else []
+            clean = normalize_replayed_tool_call_arguments(self._strip_openrouter_roundtrip_metadata(
+                self._copy_messages_with_cache_policy(
+                    projected, allow_message_cache_control=False, flatten_tool_content_blocks=True)))
+            # Our llama.cpp lane is launched without a vision handler: keep base64 out
+            # of the text prompt and name the lane, never the model.
+            clean = self._replace_image_blocks_with_placeholder(clean, "local llama.cpp")
+            for index, msg in enumerate(clean):
+                content = msg.get("content")
+                if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
+                    strip_empty_sdk_fields(msg)
+                    if content is None:
+                        msg["content"] = ""
+                if isinstance(content, list):
+                    texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                    if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
+                            and len(texts[0]) == notice["chars"] + 2):
+                        texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
+                    msg["content"] = _PART_JOIN.join(texts)
+            return clean, moved, notice, spans
+
+        normalized = self._normalize_system_message_placement(messages)
+        declared = (normalized[0] if normalized and isinstance(normalized[0], dict) else {}).get(STABLE_PREFIX_BLOCKS_KEY)
+        clean_messages, moved, notice, spans = projected(paged and pages_allowed(strict))
+        if "pieces" in (notice or {}) and not pages_fit(  # the whole ceiling beside it: its exact count has no slack
+                target, {"messages": clean_messages, "tools": clean_tools or [], "max_tokens": local_max}, whole=True):
+            clean_messages, moved, notice, spans = projected(False)
+        kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
+        if clean_tools:
+            kwargs["tools"] = clean_tools
+            kwargs["tool_choice"] = tool_choice
+        if timeout and timeout > 0:
+            kwargs["timeout"] = float(timeout)
+        if "pieces" in (notice or {}):
+            kwargs.setdefault("extra_body", {})[TURN_START_FIELD] = notice["message"]
         layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
-        if alternating_route(target, "local") if alternating is None else alternating:
+        if spans:  # where the join put each system block; C's head, if any, the range after the stable ones
+            layout["system_spans"] = spans
+            if notice is not None:
+                notice["stable_blocks"] = int(declared)
+        if strict:
             kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
         if layout:
             target["wire_layout"] = layout
@@ -487,8 +384,9 @@ class _LocalLaneMixin:
         with this candidate's own facts (``llm_attempt.bound_reply_allowance``).
 
         A caller decides ``measure`` from ``model_concurrency.measurement_slot``, which admits this count
-        before its connection opens: ``False`` is the once-only form's busy slot, where the count is advice
-        and the provider-clean candidate keeps its estimate with no connection at all.
+        before its connection opens: ``False`` is the once-only form's busy slot, where the count is advice,
+        or a server with no window confirmed at the send's endpoint, which is sent no count
+        (``_prepared_local_candidate``); the provider-clean candidate keeps its estimate with no connection at all.
         """
         from ouroboros.local_model import get_manager
 
@@ -520,7 +418,8 @@ class _LocalLaneMixin:
         return _finalized_physical_candidate(target, payload, "chat.completions")
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                                  *, queued=False, base_url=None, held=False, alternating=None, model_role=""):
+                                  *, queued=False, base_url=None, held=False, alternating=None, model_role="",
+                                  paged=False):
         """The measured, sealed request shared by the built-in sender and its budget lookahead.
 
         ``queued`` is the sender's own preparation: its count is a request to the built-in server that waits on
@@ -533,8 +432,9 @@ class _LocalLaneMixin:
         no send names its copy (False: the ordinary one an estimate prices) and gets that copy's count alone, the
         record neither read nor written. The template switch is counted and sent alike (``carry_template_effort``;
         ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of Main's own
-        work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise."""
-        from ouroboros.send_clock import alternating_layout, stamp_clock_note
+        work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise. ``paged``: the send and
+        its lookahead take the paged form where it goes (``_build_local_candidate``); a count prices the one notice."""
+        from ouroboros.send_clock import alternating_layout, joined_tail_layout, stamp_clock_note
 
         if base_url is None and not queued:
             # The lookahead owns no SDK client: snapshot the built-in route URL from one port read, so the
@@ -544,10 +444,10 @@ class _LocalLaneMixin:
 
             base_url = built_in_route(local_dispatch_port())["base_url"]
 
-        def prepared(alternating=None):
+        def prepared(alternating=None, paged=paged):
             target, payload = self._build_local_candidate(messages, tools, max_tokens, tool_choice,
                                                           processing_preference=processing_preference,
-                                                          base_url=base_url, alternating=alternating)
+                                                          base_url=base_url, alternating=alternating, paged=paged)
             target["requested_reasoning_effort"] = reasoning_effort
             carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
             return target, payload
@@ -555,12 +455,40 @@ class _LocalLaneMixin:
         def counted_by(counted):
             return counted.get("local_count_process_id") or counted.get("window_instance_id")
 
-        target, payload = prepared(alternating)
-        # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
-        with nullcontext(True) if held else measurement_slot(target, wait=queued) as admitted:
-            candidate = self._finalize_local_candidate(
-                target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True),
-                measure=admitted)
+        def stamped(target, payload):  # the line where this copy's form puts it (``send_clock.stamp_clock_note``)
+            return stamp_clock_note(payload, alternating=alternating_layout(target), joined=joined_tail_layout(target),
+                                    fresh_source=True)
+
+        def finalized(alternating, measure=True, built=None):
+            target, payload = built or prepared(alternating)
+            try:
+                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
+            except LocalContextTooLargeError:
+                if "pieces" not in ((target.get("wire_layout") or {}).get("notice") or {}):
+                    raise
+                # The exact count left the paged copy's frames no room beside the whole reply ceiling, or the reply
+                # none at all: the one notice, counted again in the same slot, so no frame takes reply room and a
+                # refusal's facts carry none, before any memory is changed (``local_request_pages``).
+                target, payload = prepared(alternating, paged=False)
+                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
+
+        def unconfirmed():  # no window confirmed now on the endpoint this send names (``_serving_evidence``)
+            return _serving_evidence(base_url).get("confirmed") is not True
+
+        built = prepared(alternating)
+        # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection. A
+        # server with no confirmed window at that endpoint is sent no count (``measure_prepared_input``), so none takes
+        # the slot: one left with no request lets a waiting background call take the engine before this send. A server
+        # start can cross the build's read and the sealing too (a count reads the window after its sealing), so an
+        # unconfirmed window is read again at the admission and, after a sealing with no count, once more: confirmed
+        # then, the request takes the slot and is sealed again with its count.
+        if not held and built[0].get("context_window_confirmed") is not True and unconfirmed():
+            estimated = finalized(alternating, False, built)
+            if unconfirmed():
+                return estimated
+        slot = nullcontext(True) if held else measurement_slot(built[0], wait=queued)
+        with slot as admitted:
+            target, candidate = finalized(alternating, admitted, built)
             if alternating is not None:  # the copy its caller named, counted alone: no other copy, no record
                 return target, candidate
             # A formatter that refused the counted copy, whose turns a strict template refuses side by side: the
@@ -573,9 +501,7 @@ class _LocalLaneMixin:
                 if counted_by(strict_target) != counted_by(target):
                     # Another process answered the second count: both counts and the record bind to one
                     # instance, so its own ordinary copy is counted before the choice.
-                    target, payload = prepared(alternating=False)
-                    candidate = self._finalize_local_candidate(
-                        target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True))
+                    target, candidate = finalized(False)
                     if counted_by(strict_target) != counted_by(target) or not str(
                             target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed"):
                         return target, candidate
@@ -604,7 +530,7 @@ class _LocalLaneMixin:
         client_base_url = getattr(client, "base_url", None)
         local_target, candidate = self._prepared_local_candidate(
             messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-            queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role)
+            queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role, paged=True)
         # The SDK timeout is transport-only and is narrowed again after the slot wait.
         transport_timeout = float(timeout) if timeout and timeout > 0 else getattr(client, "timeout", None)
         clean_tools = candidate.get("tools")

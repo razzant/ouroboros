@@ -73,7 +73,9 @@ def init(repo_dir: pathlib.Path, drive_root: pathlib.Path,
     BRANCH_DEV = branch_dev
     BRANCH_STABLE = branch_stable
 
+    from ouroboros.project_lease import note_serving_body
     from supervisor import queue
+    note_serving_body(repo_dir)  # once, outside Q: whether body work edits this checkout in place (its folder lane)
     queue.init(drive_root)
     queue.init_queue_refs(PENDING, RUNNING, QUEUE_SEQ_COUNTER_REF)
 
@@ -1133,8 +1135,9 @@ def _settle_terminalization_task(
         _audit_delegate_terminal_custody(
             task_id, trigger, enabled=reconcile_delegate_custody,
         )
-        persisted = _write_failure_result(  # the call shape without a stop door is unchanged
+        persisted = _write_failure_result(  # the call shape without a stop door or a direct turn is unchanged
             task_id, reason=reason, status=requested_status, **({"stop_source": stop_source} if stop_source else {}),
+            **({"task": task} if task.get("_is_direct_chat") is True else {}),  # its opening ref, if never placed
         )
     except Exception:
         log.warning(
@@ -1154,13 +1157,12 @@ def _settle_terminalization_task(
     if event_already_published:
         return True
     try:
-        if not _emit_task_done_terminal(task, task_id, str(persisted).strip()):
-            log.warning("Failed to emit terminal task_done for %s", task_id)
-            return False
+        if _emit_task_done_terminal(task, task_id, str(persisted).strip()):
+            return True
+        log.warning("Failed to emit terminal task_done for %s", task_id)
     except Exception:
         log.warning("Failed to emit terminal task_done for %s", task_id, exc_info=True)
-        return False
-    return True
+    return False
 
 
 def _settle_terminalization_retry_task(

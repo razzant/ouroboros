@@ -21,7 +21,7 @@ from tests.worker_pool_support import affirm_ready
 import pytest
 
 from ouroboros import delegate_recovery, owner_wait, server_restart
-from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.utils import atomic_write_json
 from supervisor import queue, workers
@@ -372,8 +372,10 @@ def test_old_snapshot_never_revives_unproven_or_spent_wait(restart_case, monkeyp
         name = "panic_stop.flag" if refusal == "panic" else "owner_restart_no_resume.flag"
         (case.root / "state" / name).write_text(refusal)
     elif refusal == "bad_source":
-        path = task_artifact_dir_path(case.root, case.task_id) / case.wait["source_ref"]["path"]
-        path.write_bytes(b"broken source")
+        from ouroboros import task_source_store as tss
+        rel = str(case.wait["source_ref"]["path"])
+        tss.delete_source(case.root, case.task_id, rel)
+        tss.put_source(case.root, case.task_id, rel, b"broken source", category="context_checkpoints", source_id="bad")
     restored = restore_stale_snapshot(case)
     if refusal == "spent_wait":
         assert restored == 0 and not workers.PENDING
@@ -383,7 +385,7 @@ def test_old_snapshot_never_revives_unproven_or_spent_wait(restart_case, monkeyp
         from ouroboros.work_stop import continuation_refusal
         assert restored == 1 and continuation_refusal(row) and not row.get("_resume_selection")
         assert row["_owner_wait_resume"]["source_ref"] == case.wait["source_ref"]
-        assert path.read_bytes() == b"broken source", "holding must not rewrite the original"
+        assert tss.get_source_bytes(case.root, case.task_id, rel) == b"broken source", "holding must not rewrite the original"
         commands = stdqueue.Queue()
         workers.WORKERS[0] = affirm_ready(workers.Worker(0, InertProcess(), commands))
         monkeypatch.setattr(workers, "load_state", lambda: {})
@@ -479,6 +481,8 @@ def test_child_budget_fence_allows_only_restored_owner_continuation(restart_case
     monkeypatch.setattr(workers, "load_state", lambda: {})
     monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda task: True)
     monkeypatch.setattr(state, "budget_remaining", lambda *args, **kwargs: remaining)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: ordinary work pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     workers.assign_tasks()
     assert set(workers.RUNNING) == {case.task_id}
     sent = commands.get_nowait()
@@ -568,11 +572,16 @@ def test_project_wait_unreadable_authority_stays_same_id_then_recovers(restart_c
     signature = result_signature(case.root, case.task_id)
     if fault == "result":
         unreadable = unreadable_result(monkeypatch, case.task_id)  # the store refuses the row
-    else:
-        path = (delegate_recovery._restart_transaction_path(case.root, case.transaction_id) if fault == "transaction"
-                else task_artifact_dir_path(case.root, case.task_id) / case.wait["source_ref"]["path"])
+    elif fault == "transaction":
+        path = delegate_recovery._restart_transaction_path(case.root, case.transaction_id)
         original = path.read_bytes()
         path.write_bytes(b"{torn")
+    else:
+        from ouroboros import task_source_store as tss
+        rel = str(case.wait["source_ref"]["path"])
+        original = tss.get_source_bytes(case.root, case.task_id, rel)
+        tss.delete_source(case.root, case.task_id, rel)
+        tss.put_source(case.root, case.task_id, rel, b"{torn", category="context_checkpoints", source_id="torn")
     sent = worker(SimpleNamespace(root=case.root), monkeypatch)
     workers.assign_tasks()
     workers.assign_tasks()
@@ -581,8 +590,11 @@ def test_project_wait_unreadable_authority_stays_same_id_then_recovers(restart_c
     assert restored["admitted_dispatch"] == "possible"
     if fault == "result":
         unreadable["on"] = False
-    else:
+    elif fault == "transaction":
         path.write_bytes(original)
+    else:
+        tss.delete_source(case.root, case.task_id, rel)
+        tss.put_source(case.root, case.task_id, rel, original, category="context_checkpoints", source_id="restored")
     assert result_signature(case.root, case.task_id) == signature  # the hold wrote nothing over the authority
     workers.assign_tasks()
     workers.assign_tasks()
@@ -657,17 +669,21 @@ def _expired_project_wait(case, monkeypatch):
 def test_project_wait_deadline_keeps_custody_while_its_authority_is_unreadable(restart_case, monkeypatch, unknown):
     """#939: the deadline settles only the exact continuation it can still read; unknown authority
     keeps the hold (no marker, start or deletion) until it reads again, then the deadline binds."""
+    from ouroboros import task_source_store as tss
     from supervisor import queue_timeouts
     from tests.test_project_hold_recovery import worker
 
     case = restart_case
     restored, jobs = _expired_project_wait(case, monkeypatch)
     transaction = delegate_recovery._restart_transaction_path(case.root, case.transaction_id)
-    source = task_artifact_dir_path(case.root, case.task_id) / case.wait["source_ref"]["path"]
-    saved = {"transaction": transaction.read_bytes(), "source": source.read_bytes()}
+    rel = str(case.wait["source_ref"]["path"])
+    saved = {"transaction": transaction.read_bytes(), "source": tss.get_source_bytes(case.root, case.task_id, rel)}
     unreadable = unreadable_result(monkeypatch, case.task_id) if unknown == "store" else None
-    if unknown != "store":
-        (transaction if unknown == "transaction" else source).write_bytes(b"{torn")
+    if unknown == "transaction":
+        transaction.write_bytes(b"{torn")
+    elif unknown == "source":
+        tss.delete_source(case.root, case.task_id, rel)
+        tss.put_source(case.root, case.task_id, rel, b"{torn", category="context_checkpoints", source_id="torn")
     sent = worker(SimpleNamespace(root=case.root), monkeypatch)
     for _ in range(2):
         queue.enforce_task_timeouts()
@@ -676,8 +692,11 @@ def test_project_wait_deadline_keeps_custody_while_its_authority_is_unreadable(r
     assert restored["_project_admission_restore_hold"] and not restored.get("_terminalization_retry")
     if unreadable:
         unreadable["on"] = False
+    elif unknown == "transaction":
+        transaction.write_bytes(saved["transaction"])
     else:
-        (transaction if unknown == "transaction" else source).write_bytes(saved[unknown])
+        tss.delete_source(case.root, case.task_id, rel)
+        tss.put_source(case.root, case.task_id, rel, saved["source"], category="context_checkpoints", source_id="restored")
     assert load_task_result(case.root, case.task_id)["status"] == "running"
     workers.assign_tasks()
     workers.assign_tasks()

@@ -216,9 +216,11 @@ def test_the_carrier_binds_the_observation_before_the_turn_runs_and_keeps_the_co
     assert bound["accepted_boundary"]["task_id"] == task_id  # the clock reads it from the terminal (consciousness._settle_wake)
     # The source outlives the wake and is readable by the published digest; a later wake
     # uses the runtime_data handle (``consolidator.retain_memory_source``), no new root.
+    from tests._source_store_helpers import read_retained_source_bytes
+
     raw = read_actor_source_bytes(tmp_path, task_id, {**bound["source"], "root": "artifact_store"})
     assert bound["source"]["read"]["arguments"]["root"] == "runtime_data"
-    assert (tmp_path / bound["source"]["read"]["arguments"]["path"]).read_bytes() == raw
+    assert read_retained_source_bytes(tmp_path, task_id, bound["source"]) == raw
     rows = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
     assert rows[0]["kind"] == "wake_observation" and rows[1]["kind"] == "owner_message"
     assert rows[1]["chat_offset"] == 0 and "owner words" in rows[1]["line"]
@@ -264,8 +266,10 @@ def test_the_bound_source_survives_handoff_and_cleanup_for_a_read_file_consumer(
     settled: list = []
     _settle(task_id, SimpleNamespace(_wake_finished=lambda tid, ok, **kw: settled.append(ok)))
     assert settled == [True] and task_id not in workers.RUNNING and spare.busy_task_id is None  # the turn's row is gone
+    from tests._source_store_helpers import read_retained_source_bytes
+
     bound = seen["task"]["metadata"][wake.WAKE_OBSERVATION_KEY]
-    event_line = (tmp_path / bound["source"]["read"]["arguments"]["path"]).read_text(encoding="utf-8").splitlines()[1]
+    event_line = read_retained_source_bytes(tmp_path, task_id, bound["source"]).decode("utf-8").splitlines()[1]
     assert event_line in seen["during"]
     assert seen["parked"]["metadata"][wake.WAKE_OBSERVATION_KEY] == bound  # a parked wake resumes with it
     durable = load_task_result(tmp_path, task_id)["metadata"][wake.WAKE_OBSERVATION_KEY]
@@ -320,8 +324,12 @@ def test_wake_refusals_are_typed_and_start_nothing(monkeypatch, tmp_path):
     assert workers.handle_wake_direct(1, "wake", dict(WAKE_META))["reason"] == "consciousness_disabled_or_unknown"
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 0)
+    answers = iter([True, None])  # the one question's answers: refused, then its tariff still being read
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refuses", lambda *_a, **_k: next(answers))
     assert workers.handle_wake_direct(1, "wake", dict(WAKE_META)) == {
         "admitted": False, "task_id": "", "reason": "budget_exhausted"}
+    assert workers.handle_wake_direct(1, "wake", dict(WAKE_META)) == {
+        "admitted": False, "task_id": "", "reason": "tariff_reading"}
 
     def unavailable(*a, **kw):
         raise RuntimeError("ledger down")
@@ -349,8 +357,31 @@ def test_a_wake_on_a_subscription_route_is_admitted_at_the_reached_global_limit(
     _lane(monkeypatch, tmp_path)
     monkeypatch.setenv("OUROBOROS_MODEL_CONSCIOUSNESS", "claudexor::codex=gpt-6-astra")
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     receipt = workers.handle_wake_direct(1, "wake", dict(WAKE_META))
     assert receipt["admitted"] is True and receipt["task_id"]
+
+
+def test_the_own_wake_reads_no_tariff_on_the_loop_and_waits_a_tick_while_one_is_read(monkeypatch, tmp_path):
+    """The own wake is a supervisor-loop door: at the reached limit a cold OpenRouter tariff is read on a short-lived
+    thread and the wake answers ``tariff_reading`` (asked again next tick); once read, a $0 tariff admits it."""
+    import threading
+    from supervisor import state
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    _lane(monkeypatch, tmp_path)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    monkeypatch.setenv("OUROBOROS_MODEL_CONSCIOUSNESS", "vendor/free-model")
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+    tariffs.gate.clear()
+    assert workers.handle_wake_direct(1, "wake", dict(WAKE_META))["reason"] == "tariff_reading"
+    tariffs.gate.set()
+    assert tariffs.settled()
+    receipt = workers.handle_wake_direct(1, "wake", dict(WAKE_META))
+    assert receipt["admitted"] is True and receipt["task_id"]
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == [("vendor/free-model", "pricing-warm")]
+    assert threading.current_thread().name != "pricing-warm"
 
 
 def test_wake_runner_failure_is_the_turns_own_terminal_and_reaches_the_clock_as_ok_false(monkeypatch, tmp_path):

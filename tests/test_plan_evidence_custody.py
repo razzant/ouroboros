@@ -274,7 +274,7 @@ def test_packet_council_can_pack_before_a_late_producer_publishes(harness, monke
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_reply_after_last_unlink_is_read_from_the_second_generation(harness, monkeypatch, legacy):
-    from ouroboros import evidence_packer as packer, evidence_packs as packs, store
+    from ouroboros import evidence_packer as packer, evidence_packs as packs, store, task_source_store as tss
     from ouroboros.review_ledger import read_source
     from ouroboros.review_records import ReviewActorRecord
     from ouroboros.task_results import write_task_result
@@ -322,13 +322,13 @@ def test_reply_after_last_unlink_is_read_from_the_second_generation(harness, mon
     assert settled["status"] == "answered" and settled["operation_id"] == one["operation_id"]
     assert still_pending["status"] == "pending" and still_pending["operation_id"] == two["operation_id"]
     ref = settled["reply_ref"]["ref"]
-    assert (artifact / ref["path"]).read_bytes() == answer.encode()
+    assert tss.get_source_bytes(root, task, ref["path"]) == answer.encode()
     assert packer.run_pass(root, since=position)["packed"] == 1
     gen1, gen2 = packs.published_generations(root, task)
     assert [gen1["generation"], gen2["generation"]] == [1, 2]
     assert ref["path"] not in {m.get("path") for m in gen1["members"]}
     assert ref["path"] in {m.get("path") for m in gen2["members"]}
-    assert not (artifact / ref["path"]).exists()
+    assert tss.get_source_bytes(root, task, ref["path"]) is None and not (artifact / ref["path"]).exists()
     assert read_source(root, task, settled["reply_ref"]) == answer.encode()
     assert read_actor_source_bytes(root, task, attached) == raw
 
@@ -337,7 +337,7 @@ def test_the_last_reply_stored_after_the_row_that_settles_it_is_packed_by_the_ne
     """``record_reply`` writes the settled row (the last pending seat: the selector leaves 1 for 0), then the reply's
     own source, then the reference (0 stays 0). A pass between the first two has no reader proof to tell the late file
     by: the file itself keeps the task owed, whatever its selector, and both versions stay exact."""
-    from ouroboros import evidence_packer as packer, evidence_packs as packs, store
+    from ouroboros import evidence_packer as packer, evidence_packs as packs, store, task_source_store as tss
     from ouroboros.review_ledger import read_source
     from ouroboros.review_records import ReviewActorRecord
     from ouroboros.task_results import write_task_result
@@ -382,12 +382,12 @@ def test_the_last_reply_stored_after_the_row_that_settles_it_is_packed_by_the_ne
     assert report["packed"] == 1 and report["unfinished"] == [task]
     [settled] = _record(harness)["asks"][0]["participants"]
     ref = settled["reply_ref"]["ref"]
-    assert settled["status"] == "answered" and (artifact / ref["path"]).read_bytes() == answer.encode()
+    assert settled["status"] == "answered" and tss.get_source_bytes(root, task, ref["path"]) == answer.encode()
     position = packer.terminal_revision(root)  # nothing is written for the task after its reference
     assert packer.run_pass(root, since=position, owed=report["unfinished"])["packed"] == 1
     gen1, gen2 = packs.published_generations(root, task)
     assert ref["path"] not in {m.get("path") for m in gen1["members"]} and ref["path"] in {m.get("path") for m in gen2["members"]}
-    assert not (artifact / ref["path"]).exists()
+    assert tss.get_source_bytes(root, task, ref["path"]) is None and not (artifact / ref["path"]).exists()
     assert read_source(root, task, settled["reply_ref"]) == answer.encode()
     assert read_actor_source_bytes(root, task, attached) == raw
     assert packer.run_pass(root, since=position, owed=[task])["unfinished"] == []  # nothing is left owed
@@ -410,7 +410,7 @@ def test_plan_reader_projection_reads_only_pending_bodies_and_keeps_unknown_ones
     files = []
     for task, seat in all_pending:
         ref = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="legacy-plan",
-                                       data=b"original evidence", extension="txt")
+                                       data=b"original evidence", extension="txt", loose=True)
         files.append(task_artifact_dir_path(root, task) / ref["path"])
         plan_record.append_ask(root, task, {"ask_id": "old", "revision": None, "participants": [seat]})
         write_task_result(root, task, "failed")
@@ -440,7 +440,7 @@ def test_changed_packet_row_cannot_unlink_after_the_census(harness, monkeypatch)
 
     root, task = harness.drive, "task-1"
     ref = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="plan",
-                                   data=b"held evidence", extension="txt")
+                                   data=b"held evidence", extension="txt", loose=True)
     file = task_artifact_dir_path(root, task) / ref["path"]
     seat = {"seat_id": "s1", "status": "pending", "route": "api_chat", "retrieves": False,
             "slot": {"slot_id": "s1", "route": "api_chat", "delivery": "packet"}}
@@ -522,7 +522,7 @@ def test_an_earlier_schema_wave_still_owing_a_seat_keeps_its_names_whatever_the_
         if actors is not None:
             state["waves"][0].update(custody_pending=True, actors=actors)
         ref = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="old-wave",
-                                       data=f"evidence of {task}".encode(), extension="txt")
+                                       data=f"evidence of {task}".encode(), extension="txt", loose=True)
         files[task] = task_artifact_dir_path(root, task) / ref["path"]
         seed_result(root, task, {"status": "completed", "plan_review_state": state})
     with store.open_store(root, write=False) as txn:
@@ -567,7 +567,7 @@ def _legacy_wave_task(root, task, operation="op-a", route="agent_session", **fie
         "operation_id": operation, "operation_state": "in_flight", "late_result_pending": True, "ok": False,
         "recovery_binding": {**binding, "pending_invocation_id": "inv-a"}}])
     ref = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="old-wave",
-                                   data=f"evidence of {task}".encode(), extension="txt")
+                                   data=f"evidence of {task}".encode(), extension="txt", loose=True)
     seed_result(root, task, {"status": "completed", "plan_review_state": state, **fields})
     return binding, task_artifact_dir_path(root, task) / ref["path"]
 

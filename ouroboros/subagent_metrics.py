@@ -22,7 +22,6 @@ log = logging.getLogger(__name__)
 EVENT = "subagent_measurement"
 CURSOR = "subagent_metrics_cursor"
 PRODUCERS = "subagent_metric_producers"
-CALLS = "subagent_metric_call_sources"
 COUNTS = ("dispatched", "terminal", "answer_received", "usable_verdict", "no_answer", "pending", "interrupted")
 
 
@@ -97,6 +96,20 @@ OWED = "state/subagent_metrics.owed"
 TAKEN = "state/subagent_metrics.taken"
 
 
+def keep_measured(event, previous):
+    """A model call's measured facts outlive a later look that does not know them: a re-offer, a replay, or a ledger
+    read after a late price receipt FILLS what this observation lacks (its attempts, dispatch, duration and its
+    basis, queue) from the stored producer of the same call; a known new value still replaces."""
+    if (event.get("actor") or {}).get("kind") != "api_call" or not previous:
+        return event
+    if (previous.get("actor") or {}).get("usage_ref"):
+        event["actor"].setdefault("usage_ref", copy.deepcopy(previous["actor"]["usage_ref"]))
+    for key in ("dispatched", "duration_sec", "duration_basis", "queue"):
+        if event.get(key) is None and previous.get(key) is not None:
+            event[key] = copy.deepcopy(previous[key])
+    return event
+
+
 def _projection(root, events):
     """Capture addressed inputs, then fold with no store transaction held."""
     addresses = set()
@@ -105,8 +118,6 @@ def _projection(root, events):
             addresses.add((PRODUCERS, str(event["producer_id"])))
             if event.get("row_id"):
                 addresses.add(_group(event))
-            if (event.get("actor") or {}).get("kind") == "api_call":
-                addresses.add((CALLS, event["producer_id"].removeprefix("call:")))
     with store.open_store(root, write=False) as txn:
         values = {address: txn.get_row(*address) for address in addresses}
     updates, observed, tasks = {}, set(), set()
@@ -115,25 +126,17 @@ def _projection(root, events):
         values[address] = updates[address] = value
 
     for event in events:
-        if event.get("type") in {"llm_round", "llm_api_error"} and event.get("llm_call_id"):
-            put((CALLS, str(event["llm_call_id"])), {key: event[key] for key in
-                ("llm_call_id", "task_id", "ledger_attempt_ids", "physical_attempt_id") if key in event})
-            continue
         if event.get("type") != EVENT:
             continue
         event = copy.deepcopy(event)
-        actor = event.get("actor") or {}
-        if actor.get("kind") == "api_call":
-            from ouroboros.subagent_metric_events import _call_evidence
-            call_id = event["producer_id"].removeprefix("call:")
-            call = values.get((CALLS, call_id)) or {}
-            if call.get("ledger_attempt_ids"):
-                actor["usage_ref"] = {"ledger_attempt_ids": call["ledger_attempt_ids"],
-                                      "observed_attempt_id": call.get("physical_attempt_id")}
-                event.update(_call_evidence(root, call_id, refs=call))
         producer = str(event["producer_id"])
         observed.add(producer)
         previous = values.get((PRODUCERS, producer))
+        if (event.get("actor") or {}).get("kind") == "api_call":
+            # A call names its own ledger attempts; an older line without them keeps the stored row's (as ``publish``).
+            from ouroboros.subagent_metric_events import _call_evidence
+            keep_measured(event, previous)
+            event.update(_call_evidence(root, event["actor"].get("usage_ref")))
         if previous == event or previous and previous.get("terminal") is True and event.get("terminal") is False:
             continue
         if previous and _group(previous) != _group(event):
@@ -141,10 +144,9 @@ def _projection(root, events):
         if event.get("row_id"):
             address = _group(event)
             put(address, fold(values.get(address), event, previous))
-        put((PRODUCERS, producer), event)
+        put((PRODUCERS, producer), event)  # the one home: the tree receipt reads it by task
         if event.get("task_id"):
             tasks.add(event["task_id"])
-            put((set_name("swarm_actors", event["task_id"]), producer), event)
     return updates, observed, tasks
 
 
@@ -364,22 +366,59 @@ def _source_stamp(root):
     return stamps
 
 
+# Families of rows nothing reads: the per-call join rows and the per-task copies of a measurement (the producer row is
+# its one home). ``WHERE`` over the primary key, with its arguments; the job removes what any body left. This code
+# can be deleted once no body a rollback can reach writes either family.
+RETIRED = (("set_name=?", ("subagent_metric_call_sources",)),
+           ("set_name>=? AND set_name<?", ("swarm_actors-", "swarm_actors.")))
+RETIRE_BATCH = 250  # a transport bound: how long one delete holds the store, nothing else
+
+
+def _retired_family(root):
+    """The first retired family that still holds a row, or ``None``: one read transaction, an indexed ``LIMIT 1``."""
+    with store.open_store(root, write=False) as txn:
+        return next(((where, args) for where, args in RETIRED
+                     if txn.conn.execute(f"SELECT 1 FROM obligations WHERE {where} LIMIT 1", args).fetchone()), None)
+
+
+def retire_rows(root):
+    """One primary-key batch of a retired family that still holds a row, taken without waiting for the store: a held
+    store, or one that refuses the write, removes nothing this run and never fails the job. No loop and no cursor:
+    ``job_due`` probes for what is left, so the child's next run takes the next batch; nothing left takes no write
+    transaction. The number removed."""
+    try:
+        with store.acquisition_budget(0):
+            family = _retired_family(root)
+            if family is None:
+                return 0
+            where, args = family
+            with store.open_store(root, write=True) as txn:
+                return txn.conn.execute(f"DELETE FROM obligations WHERE rowid IN (SELECT rowid FROM obligations "
+                                        f"WHERE {where} ORDER BY set_name, id LIMIT ?)", (*args, RETIRE_BATCH)).rowcount
+    except store.StoreError:
+        log.debug("Retired measurement rows wait for the next run", exc_info=True)
+        return 0
+
+
 def job_due(root, row, facts, child):
+    # Retired rows are the child's question only: the server's look reads no store for them, and they alone never
+    # start a child; the removal rides the children that run for another reason.
     if row.get("state") in {"pending", "running"}:
         return True
     if row.get("state") == "failed":
         # A changed failed source, including a repaired torn tail. A mark wakes no failed row:
         # a torn tail would then wake the child at every look.
-        return row.get("source") != _source_stamp(root)
+        return row.get("source") != _source_stamp(root) or child and _retired_family(root) is not None
     # A mark keeps a done row due: the held store took no wake for an event the journal holds.
     return (bool(row.get("publication_owed")) or not row.get("state") and any(_source_stamp(root))
-            or bool(_marked(root)))
+            or bool(_marked(root)) or child and _retired_family(root) is not None)
 
 
 def run_job(root, should_stop):
     from ouroboros import maintenance_jobs
     from ouroboros.jsonl_tail import JsonlChainSnapshot
 
+    removed = retire_rows(root)  # before the fold: a fold that keeps failing never holds them back
     _take(root)  # before ``catch_up`` reads the journal's end: the event of a mark taken here is inside that fold
     # The recorded job request is fenced too: a publisher racing the last fold
     # keeps the job pending. A torn line rests until a publication requests it.
@@ -412,7 +451,7 @@ def run_job(root, should_stop):
                                        publication_owed=None if state == "done" else (request or {}).get("publication_owed"))
     if state != "pending":
         _drop_taken(root)
-    return {"state": state, "items": 0}
+    return {"state": state, "items": removed}
 
 
 @store.acquisition_budget(0)
@@ -430,8 +469,7 @@ def publish(root, event):
                 previous = txn.get_row(PRODUCERS, str(event["producer_id"])) or {}
         except Exception:
             pass  # Duplicate suppression cannot prevent the canonical append.
-        if (event.get("actor") or {}).get("kind") == "api_call" and (previous.get("actor") or {}).get("usage_ref"):
-            event["actor"].setdefault("usage_ref", copy.deepcopy(previous["actor"]["usage_ref"]))
+        keep_measured(event, previous)
         if {key: value for key, value in event.items() if key != "ts"} != {
                 key: value for key, value in previous.items() if key != "ts"}:
             event["ts"] = event.get("ts") or previous.get("ts") or utc_now_iso()

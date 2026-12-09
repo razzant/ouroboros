@@ -86,12 +86,15 @@ def _peer(request: Request) -> dict | None:
     return caller if isinstance(caller, dict) and caller.get("kind") == "peer" else None
 
 
-def _known_budget_exhausted() -> bool:
-    """A known exhausted global budget refuses; an unreadable ledger is unknown, left to the queue's own admission."""
-    from supervisor.state import budget_remaining
+def _known_budget_exhausted(root: Any) -> bool:
+    """A total budget known to be spent refuses new work that needs paid admission: owner 2A's one question
+    (``usage_admission.global_limit_refuses``) asked of the route a new task opens on, read on this request's thread,
+    so work whose next call can still run free is admitted at the limit. An unreadable ledger is unknown, left to
+    the queue's own admission."""
+    from ouroboros.usage_admission import global_limit_refuses
 
     try:
-        return budget_remaining({}, strict=True) <= 0
+        return bool(global_limit_refuses({"metadata": {}}, root=root, read="fetch"))
     except Exception:
         return False
 
@@ -263,7 +266,7 @@ def _accept_new(request: Request, caller: dict, letter: dict, sha: str, facts: d
         refusal, place = _admission(root, caller, new_work=True)
         if refusal is not None:
             return _refuse(root, *refusal, **facts)
-        if _known_budget_exhausted():
+        if _known_budget_exhausted(root):
             return _refuse(root, "no_budget", "this installation's budget is exhausted", **facts)
         ceiling = letter_ceiling(letter.get("cost_ceiling_usd"))
         metadata = {

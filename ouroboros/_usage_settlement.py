@@ -10,12 +10,16 @@ a text call when the whole interval from the row's dispatch to this settlement (
 taken after the answer arrived, so never shorter than the call) lies in the entry's
 published off-peak windows; a search answered HTTP 200 with results, one request.
 Anything else, including incomplete usage, stays unknown; provider cash wins.
+
+It also names the failures that settle with no usage: the exact free OpenRouter rejections, and a send the
+host cut to give a local engine to a turn the owner awaits (``yielded_settlement``).
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import pathlib
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
@@ -188,6 +192,57 @@ def attempt_money_fact(drive_root: Any, attempt_id: Any) -> Dict[str, Any]:
             **{key: row.get(key) for key in counts}}
 
 
+def _provider_rejection(exc: BaseException, phrase: str, code: int) -> bool:
+    """Match one existing OpenRouter rejection signature."""
+    text = str(exc or "").lower()
+    if phrase not in text:
+        return False
+    status = getattr(exc, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    return status == code or f"error code: {code}" in text or f'"code": {code}' in text or f"'code': {code}" in text
+
+
+def _is_pre_routing_rejection(exc: BaseException) -> bool:
+    """True for the exact free OpenRouter router-side 404 signature."""
+    return _provider_rejection(exc, "no endpoints found", 404)
+
+
+def _is_tos_rejection(exc: BaseException) -> bool:
+    """True for the exact free OpenRouter ToS-policy 403 signature."""
+    return _provider_rejection(exc, "prohibited due to a violation of provider terms of service", 403)
+
+
+def yielded_settlement(reservation, exc) -> Dict[str, Any]:
+    """The settled fields of an attempt whose send the host cut to give a local engine to a turn the owner awaits
+    (``transport_custody.YieldedToOwnerTurn``): a known end with no answer and no usage, its request sent again. The
+    built-in model costs nothing; another server's price stays unknown (it may meter what it computed)."""
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    local = str(reservation.provider or "").strip().lower() == "local"
+    return dict(cost_usd=0.0 if local else None, cost_final=local, settle_reason=YieldedToOwnerTurn.code,
+                **physical_timing_fields(exc, reservation.attempt_id))
+
+
+def log_yielded(reservation, exc, request=None) -> None:
+    """The ``llm_call_yielded`` row of ``logs/events.jsonl`` for such an attempt, after its settlement; best effort:
+    the ledger row is the record. ``cut_error``: the type of the error the cut connection raised."""
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+    from ouroboros.utils import append_jsonl, utc_now_iso
+
+    try:
+        append_jsonl(pathlib.Path(reservation.drive_root) / "logs" / "events.jsonl", {
+            "ts": utc_now_iso(), "type": "llm_call_yielded", "task_id": getattr(reservation.scope, "task_id", "") or "",
+            "round_id": getattr(getattr(request, "physical_context", None), "round_id", "") or "",
+            "physical_attempt_id": reservation.attempt_id, "model": reservation.model, "provider": reservation.provider,
+            "reason": YieldedToOwnerTurn.code, "cut_error": getattr(exc, "cut_error", ""),
+            **physical_timing_fields(exc, reservation.attempt_id)})
+    except Exception:
+        pass
+
+
 def frame_estimate_ttl(reservation, request, exc) -> Optional[str]:
     """An OpenRouter failure frame may use its own measured send's tier for an estimate. Empty means unbound."""
     if reservation.provider != "openrouter":
@@ -281,6 +336,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                          "cache_write_tokens_by_ttl": split, "prompt_cache_ttl": pricing_ttl},
             allow_live_fetch=False,
             provider=reservation.provider,
+            has_nontext_input=bool(getattr(reservation, "has_nontext_input", False)),
             **({"processing_mode": pricing_mode} if pricing_mode else {}),
         )
         cost_final = False

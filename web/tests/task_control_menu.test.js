@@ -30,6 +30,7 @@ import {
     taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
 import { ownerHurryProjection, summarizeChatLiveEvent, taskSoftStopPending } from '../modules/log_events.js';
+import { applyPayload, currentPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
 
 const chat = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
 const activity = readFileSync(new URL('../modules/activity.js', import.meta.url), 'utf8');
@@ -336,7 +337,7 @@ test('a single offered action is the trigger itself: it names the action and a s
     assert.deepEqual(done, [ACTION_STOP_NOW], 'nothing runs before an item is chosen');
 });
 
-test('the Stop confirmation of an accepted unbound start says the request, never an immediate end (#3428)', async (t) => {
+test('the Stop confirmation of a work holding an accepted unbound start says Stop cannot reach it (#3428)', async (t) => {
     const { closeTaskControlMenu, openTaskControlMenu } = await import('../modules/task_control_menu.js');
     const { installDomDouble } = await import('./dom_double.js');
     const env = installDomDouble();
@@ -358,8 +359,8 @@ test('the Stop confirmation of an accepted unbound start says the request, never
     assert.equal(asked[0].body, 'It stops at once, with the subagents it started.', 'a bound run keeps its words');
 
     // The same trigger on a work the server marks with an accepted unbound start (activity.js renders the fact):
-    // no engine run answers it yet, so the confirmation says the recorded request, not an immediate end
-    // (tests/test_settled_tree_run_stop.py: HTTP 202 pending, zero engine cancels while the start is unbound).
+    // no engine run answers it yet, so the confirmation says the Stop cannot reach it and where a Stop still needed
+    // later is pressed (tests/test_settled_tree_run_stop.py: such a start admits no Stop until the sweep binds it).
     anchor.dataset.unboundStart = '1';
     open();
     await settle();
@@ -367,8 +368,9 @@ test('the Stop confirmation of an accepted unbound start says the request, never
     assert.equal(asked[1].title, 'Stop this work now?');
     assert.equal(asked[1].danger, true);
     assert.equal(asked[1].confirmLabel, TASK_CONTROL_LABELS[ACTION_STOP_NOW]);
-    assert.equal(asked[1].body, 'Stop is requested at once. A subagent whose start was never confirmed may keep '
-        + 'working until it is identified and its stop is confirmed.');
+    assert.equal(asked[1].body, 'Stop is requested at once. It cannot reach a subagent whose start was never '
+        + 'confirmed: if that subagent is found running later and still needs stopping, use Stop on its work in '
+        + 'Activity.');
 });
 
 test('the dropdown replaced the old cancel confirm dialogs (dismiss = continue)', () => {
@@ -496,6 +498,50 @@ test('held-work facts say what is known, and an unknown start is never called ru
         'delegated run run-0 is running; delegated run run-1 is running; delegated run run-2 is running; and 19 more');
     assert.ok(heldWorkFacts(census, 22).endsWith('; a model request has no recorded result'));
     assert.equal(heldWorkFacts(null), '');
+});
+
+test('held-work facts stay English by default and read the dictionary only where a surface opts in', async () => {
+    const load = (payload) => {  // the dictionary alone, never walking a page
+        const doc = globalThis.document;
+        if (!doc?.body) return applyPayload(payload);
+        const { body } = doc;
+        doc.body = null;
+        try { return applyPayload(payload); } finally { doc.body = body; }
+    };
+    const prior = currentPayload();
+    const reported = [];
+    setMissTransport(({ items }) => { reported.push(...items); return Promise.resolve(null); });
+    try {
+        load({ language: 'fr', english: false, revision: 4, entries: {
+            'a delegated start has an unknown outcome (no run was recorded)': { text: 'un démarrage délégué à issue inconnue', provenance: 'generated' },
+            'delegated run {id} is running': { text: 'exécution déléguée {id} en cours', provenance: 'generated' },
+            '{facts}; and {n} more': { text: '{facts} ; et {n} de plus', provenance: 'generated' },
+            'the {tool} call of task {id} returned; its {effects} are not confirmed': { text: '{tool} ({id}) : {effects} à confirmer', provenance: 'generated' },
+            'the {tool} call of task {id} returned; its {effects} is not confirmed': { text: '{tool} ({id}) : {effects} à confirmer', provenance: 'generated' },
+            '{left} and {right}': { text: '{right} et {left}', provenance: 'generated' },
+            'MCP request': { text: 'requête MCP', provenance: 'generated' },
+            'literal_effect_91': { text: 'ne pas traduire', provenance: 'generated' },
+            'tool_id_92': { text: 'ne pas traduire', provenance: 'generated' },
+            'tool': { text: 'outil', provenance: 'generated' },
+            'outside effect': { text: 'effet externe', provenance: 'generated' } } });
+        const blockers = [RUNNING, UNBOUND, { kind: 'running_member', task_id: 'c-1' }, { kind: 'some_future_kind' }];
+        assert.equal(heldWorkFacts(blockers), 'delegated run run-leaf is running; a delegated start has an unknown '
+            + 'outcome (no run was recorded); task c-1 is still running; and 1 more');
+        assert.deepEqual(pendingMisses(), [], 'default wording makes no translation request');
+        assert.equal(heldWorkFacts(blockers, 3, { localized: true }), 'exécution déléguée run-leaf en cours; '
+            + 'un démarrage délégué à issue inconnue; task c-1 is still running ; et 1 de plus');
+        assert.equal(heldWorkFacts([{ kind: 'some_future_kind' }], 3, { localized: true }), 'some_future_kind');
+        const effect = { kind: 'tool_handoff', task_id: 'child-93', tool: 'tool_id_92', reason: 'returned_effect_unconfirmed',
+            effects: ['MCP request', 'literal_effect_91'] };
+        assert.equal(heldWorkFacts([effect]), 'the tool_id_92 call of task child-93 returned; its MCP request and literal_effect_91 are not confirmed');
+        assert.equal(heldWorkFacts([effect], 3, { localized: true }), 'tool_id_92 (child-93) : literal_effect_91 et requête MCP à confirmer');
+        assert.equal(heldWorkFacts([{ ...effect, effects: [], tool: '' }], 3, { localized: true }), 'outil (child-93) : effet externe à confirmer');
+        await flushMisses();
+        assert.deepEqual(reported.map((item) => item.key), ['task {id} is still running']);
+        assert.doesNotMatch(JSON.stringify(reported), /run-leaf|c-1/);
+    } finally {
+        load(prior);
+    }
 });
 
 test('a held tool call is worded by what is known, never as a call that has not returned', () => {

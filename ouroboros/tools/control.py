@@ -119,32 +119,31 @@ _OWNER_WORDS_PARAM = (
     "message must come directly from their confirmed account. A verified choice starts their work. A missing cite "
     "leaves work from a place turn or wake your own. In Main the work is already your human's.")
 _START_TASK_DESCRIPTION = (
-    "Start a NEW, separate independent work with its own task id and card. "
-    "The work reading the current request already exists and can do that request itself. "
-    "move_to_project places THIS work in a room with the same id. "
-    "For an EXISTING artifact, ground-truth its existence with one cheap probe "
-    "(list_skills/list_files): memory of past work is not evidence it still exists. "
-    "Give the separate work a short title and objective. project_name creates a named room; "
-    "project_id selects an existing room. workspace_root selects its folder; "
-    "workspace='none' opts out of the room's default folder. "
-    "A named model is this work's. With model_scope omitted or '' a room this start creates begins on it too, but not as "
-    "your human's choice, even when you cite them; 'work' keeps it to this work; 'new_room' says the words you cite are "
-    "about that room, which keeps it as their choice. An existing room keeps its own: switch_model(scope='room') "
-    "changes it. "
-    "From a Presence conversation or work acting for a place, name where each new work belongs with destination; "
-    "without one nothing starts. Elsewhere omit it. "
-    "Set context_requires_development=true only when the task itself needs the whole development handbook in every "
-    "mode, never for its subject; a route too small for it refuses the task. "
-    "A durable pending intent is recorded but not yet confirmed; inspect its recorded "
-    "outcome before explicitly retrying."
+    (
+        'Start separate independent work with its own task id, card, short title and objective. This '
+        "request's work already exists. move_to_project places it with the same id. For an existing "
+        'artifact, ground-truth its existence with one cheap probe (list_skills/list_files); memory of past '
+        'work is not evidence it still exists. project_name creates a named room; project_id selects an '
+        "existing room. workspace_root selects its folder; workspace='none' opts out of the room's default "
+        "folder. A named model is this work's. With model_scope omitted or '' a room this start creates "
+        "begins on it too, but not as your human's choice, even when you cite them; 'work' keeps it to this "
+        "work; 'new_room' says the words you cite are about that room, which keeps it as their choice. An "
+        "existing room keeps its own: switch_model(scope='room') changes it. From a Presence conversation or "
+        'work acting for a place, name where each new work belongs with destination; without one nothing '
+        'starts. Elsewhere omit it. Set context_requires_development=true only when the task itself needs '
+        'the whole development handbook in every mode, never for its subject; a route too small for it '
+        'refuses the task. A durable pending intent is recorded but not yet confirmed; inspect its recorded '
+        'outcome before explicitly retrying.'
+    )
 )
 
 
 _MESSAGE_DESTINATION_DESCRIPTION = (
-    "'current' (default): this work's room; a wake or scheduled root already in Main omits destination or "
-    "uses 'current', which reaches the owner there. 'main': also the "
-    "owner's main chat while this work lives in an owner-visible Project "
-    "room. Correct a statement where you made it. If the owner relies on it beyond that room "
+    "'current' (default): this work's room (routine work updates belong here); a wake or scheduled root already in Main omits destination or "
+    "uses 'current', which reaches the owner there. 'main': also interrupts the "
+    "owner's Main chat while this work lives in a Project or Presence room — "
+    "weigh what waiting would cost them against the live Main room facts. "
+    "Correct a statement where you made it. If the owner relies on it beyond that room "
     "and would miss the correction there, reach them promptly in Main. One "
     "message: the Project shows it too, and it is read once; it is not "
     "this task's answer (if it is your latest live message and you finish cleanly with "
@@ -295,11 +294,27 @@ _UPDATE_WORLD_DESCRIPTION = (
 
 def _finish_task_entry() -> ToolEntry:
     return ToolEntry("finish_task", {"name": "finish_task",
-        "description": GIST_RULE + "\n\n" + "Select the complete answer after considering the work. Use finish when nothing of this work is left for you. If you end while a step of it is still yours (a deadline, a budget or a round limit can end a turn first), use stop, with a rationale naming what remains and why you end. "
-            "A full window is not such a limit: after a real size refusal the host can renew this same task's view from its exact record, keeping its custody and budget; an irreducible or non-shrinking view, or an excess a directly required handbook alone causes, can still refuse. "
-            "A root's stop records unfinished work for explicit Continue under the same limits (a reached deadline or money limit refuses it): your human's Continue or a later focus's continue_task starts a new root that reads this one, with a root's work room, also when this is a chat turn; continue_in_background keeps this same turn and its work room. Continue does not reopen an ordinary finish or a final reply without this tool, even when its text calls it partial. "
-            "Ending closes this task's browser, task-session connections and services not kept alive, and any link they serve; when your work can go on only after your human's act or choice, a live root asks with escalate (wait_for_answer=true) before ending. "
-            "Select exactly one of answer or a host-offered answer_sha256. Successful page, note, mark and addressed-message writes may ride with the finish; read other results first. Where this finish owes no one words (a wake, a schedule-born root without a place, a turn answering its place or a program's note, a letter's own root, a root whose live message already answered its human), silent=true sends no message (any answer stays your internal note). No answer is needed; a host notice may still be owed. Silence is refused while your human awaits a reply and changes no result, review or control.",
+        "description": GIST_RULE + "\n\n" + (
+            'Select the complete answer after considering the work. Use finish when nothing of this work is left '
+            'for you. If a step is yours when you end (a deadline, a budget or a round limit), use stop and '
+            'explain what remains and why. A full window is not such a limit: after a real size refusal the host '
+            "can renew this same task's view from its exact record, keeping its custody and budget; an "
+            'irreducible or non-shrinking view, or an excess a directly required handbook alone causes, can '
+            "still refuse. A root's stop records unfinished work for explicit Continue under the same limits (a "
+            "reached deadline or money limit refuses it): your human's Continue or a later focus's continue_task "
+            "starts a new root that reads this one, with a root's work room, also when this is a chat turn; "
+            'continue_in_background keeps this same turn and its work room. Continue does not reopen an ordinary '
+            'finish or a final reply without this tool, even when its text calls it partial. Ending closes this '
+            "task's browser, task-session connections and services not kept alive, and any link they serve; when "
+            "your work can go on only after your human's act or choice, a live root asks with escalate "
+            '(wait_for_answer=true) before ending. Select exactly one of answer or a host-offered answer_sha256. '
+            'Successful page, note, mark and addressed-message writes may ride with the finish; read other '
+            'results first. Where this finish owes no one words (a wake, a schedule-born root without a place, a '
+            "turn answering its place or a program's note, a letter's own root, a root whose live message "
+            'already answered its human), silent=true sends no message (any answer stays your internal note). No '
+            'answer is needed; a host notice may still be owed. Silence is refused while your human awaits a '
+            'reply and changes no result, review or control.'
+        ),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["finish", "stop"]}, "answer": {"type": "string", "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words."},
             "answer_sha256": {"type": "string", "description": "Exact offered retained or whole held response hash."},
@@ -309,7 +324,7 @@ def _finish_task_entry() -> ToolEntry:
             "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": "For a finish while your result's review still runs: wait (the default) for its verdict, or, where offered, finish now with a rationale saying why; the result then shows Done with warnings and the reviewers' late verdict is kept for you. A stop waits for nothing and this has no effect on it: to wait for a review of yours that still runs, do not end; collect it with its review_reference, a $0 call that waits for seats still running in this process; after a restart it returns what is recorded, possibly still pending."},
             "swarm_comparison": {"type": "string", "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts."},
             "silent": {"type": "boolean", "default": False, "description": "Finish without a message where allowed above and no human reply is owed; any answer stays internal (wake_silent)."},
-            "summary": {"type": "string", "default": "", "description": "The gist, as this tool's description says; a held cause takes precedence. An unnamed self-started run, including a schedule-born root without a Presence binding, may take its first sentence as its title; an authored title and an ordinary task's name stay. It also appears in the schedule's last-run line or Consciousness row; the next scheduled run or wake reads it, and my other foci read it beside this room until a page seals its rows. Your full answer stays as written. A child's sentence is dropped and named in its result (ignored: summary)."},
+            "summary": {"type": "string", "default": "", "description": "The gist, as this tool's description says; a held cause takes precedence. Its lead may title unnamed self-started runs, including schedule-born roots without Presence. Authored titles and ordinary task names stay. The gist appears on the schedule last-run or Consciousness row, reaches the next run/wake and other foci beside this room until a page seals its rows. Full answer stays as written. A child's sentence is dropped and disclosed (ignored: summary)."},
             "about_work": {"type": "string", "description": "For a final confirming handoff to a task this owner turn successfully started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff."},
             "fold_read": {"type": "boolean", "default": False, "description": "With summary, when this run read words here and owes nothing: my other conversations read the words this run was shown whole here as this gist with their address, until a page seals them. My human's words stay whole; nothing is sealed."},
         }, "required": ["action"]}}, _finish_task)
@@ -388,7 +403,7 @@ def get_tools() -> List[ToolEntry]:
                     "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
-                    "source": {"type": "string", "description": "Attach an existing folder or clone a git URL (https://... or git@host:path) server-side into the projects root; private auth failures are typed auth_required. Registers the folder with provenance + trusted_at as the Project/task workspace. Use for work on a supplied repo/folder.", "default": ""},
+                    "source": {"type": "string", "description": 'Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at.', "default": ""},
                     **_START_CHOICE_PARAMS,
                     "model": {"type": "string", "description": "Model for this new work. Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
@@ -603,13 +618,13 @@ def get_tools() -> List[ToolEntry]:
             "description": "Wait for MULTIPLE subtasks at once: the right tool to ABSORB a batch of independent children you scheduled in one burst. With mode=any_terminal it returns as soon as the FIRST child finishes (handle it, then call again for the rest) instead of blocking serially. Each child gets a compact structural projection, its cost as accounted_upper_bound_usd with cost_final; the full per-child envelope stays in the task store (child_result_sha256 pins the exact result you saw; get_task_result returns the full result text plus trace/outcome summaries). The wait may early_return (before all terminal) on a child tree_note blocker/question/interface_contract/review_requested/delegation_constraint beacon so you can steer, review, or override mid-flight, or on unread mailbox messages (reason=owner_mailbox_pending); host-marked context-only place arrivals stay unread until a genuine wake. The ordinary loop handles delivery and acknowledgement. Held by a stop or a lasting Project hold, a child unseen by you returns once (reason=dependency_held); waiting again keeps waiting. An id no surface of this tree ever minted (no task result, queue row or tree-ledger row) is flagged unknown_task_id ('not yet registered or never scheduled'), with unknown_task_ids and a compact children_roster of your ACTUAL direct children so you can repair the wait set instead of re-polling phantoms. Omitting sleep_mode sleeps even with timeout_sec (the wake time); unminted ids are then refused. Saved state/obligations release your process unless named live custody keeps it warm; the result reaches your first request after wake. Explicit in_slot keeps the process and same-call result while yielding acting capacity; warm/cold choose the sleep mode.",
             "parameters": {"type": "object", "required": ["task_ids"], "properties": {
                 "task_ids": {"type": "array", "items": {"type": "string"}, "description": "Task IDs returned by schedule_subagent."},
-                "known_result_sha256_by_task": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional task_id to previously obtained child_result_sha256 map. Matching children omit only result/trace and return result_unchanged plus a full-read reference. Missing or different hashes return the usual complete body/trace. Current status/cost/outcome/capability facts remain; wait timing is unchanged."},
+                "known_result_sha256_by_task": {"type": "object", "additionalProperties": {"type": "string"}, "description": 'Map task_id to a previously seen child_result_sha256. A match replaces only result/trace with result_unchanged and a full-read ref. Missing/different hashes return normal body/trace. Status, cost, outcome, capabilities and wait timing remain current.'},
                 "timeout_sec": {"type": "integer", "description":
                                 "With no sleep_mode: the sleep's wake time, in seconds. With sleep_mode=in_slot: maximum seconds to wait (default 600); a larger value is clamped to "
                                 f"{_WAIT_TASKS_CLAMP_SEC}. Size the window to the children's expected life; "
                                 "an expired wait returns the still-live ids and this ceiling; a deadline narrows it (window_bound)."},
                 "mode": {"type": "string", "enum": ["all_terminal", "any_terminal"], "default": "all_terminal"},
-                "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Optional: each settled child in this get_task_result view instead of the compact projection; unsettled children stay compact. Omitted keeps the compact batch."},
+                "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": 'Optional get_task_result view for settled children. Unsettled children always keep the compact projection. Omit for a compact batch.'},
                 **SLEEP_PARAMS,
             }},
         }, _wait_for_tasks, timeout_sec=_WAIT_TASKS_CLAMP_SEC + NESTED_SETTLEMENT_MARGIN_SEC),

@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import held_note_relay, task_pacing
 from ouroboros.context import build_incoming_user_content
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WHOLE_CATEGORY
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QUOTE_HANDLES_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
@@ -482,8 +482,8 @@ def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> 
             getattr(owner_ctx, "task_metadata", None) or {}).get("delegation_role") != "subagent":
         handles = list(owner_ctx._held_owner_messages)  # a helper has no verb that takes a handle: no list for it
         if handles != getattr(owner_ctx, "_quote_handles_shown", None):
-            _loop()._append_or_merge_user_message(messages,
-                "[Host fact: owner_quote_handles held by this turn]\n" + json.dumps(handles), slot=owner_ctx)
+            _loop()._append_or_merge_user_message(messages, "[Host fact: owner_quote_handles held by this turn]\n"
+                                                  + json.dumps(handles), slot=owner_ctx, bound=QUOTE_HANDLES_KIND)
             owner_ctx._quote_handles_shown = handles
 
 
@@ -931,6 +931,10 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
     _loop()._finalize_forced_services(ctx, llm_trace)
     ctx.accumulated_usage["execution_status"] = "failed"
     ctx.accumulated_usage["reason_code"] = REASON_OWNER_REQUESTED_FINALIZATION
+    from supervisor.owner_stop import host_stop_origin
+    # The accepted frame names the host (``owner_stop.host_stop_source``); an open Stop still wins at the terminal.
+    if host := host_stop_origin(getattr(tool_ctx, "_host_stop_source", "")):
+        ctx.accumulated_usage["cancel_origin"] = host
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         return _loop()._forced_fallback_result(
@@ -939,7 +943,7 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
         )
     return _loop()._forced_fallback_result(
         ctx, llm_trace,
-        "⏹ The owner stopped this chat turn; no further work was done.",
+        f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.",
         REASON_OWNER_REQUESTED_FINALIZATION, source="owner_stopped_direct_turn",
     )
 
@@ -979,23 +983,29 @@ def _handle_provider_unavailable(
     output is ``host_salvage``, the host's own notice ``host_notice``, model
     candidates ``model_final``). Read the recognized control here so ordinary
     and delegated-hold terminal paths share the same cause."""
+    owner_ctx = getattr(ctx.tools, "_ctx", None)
     if control_reason is None:
-        owner_ctx = getattr(ctx.tools, "_ctx", None)
         control_reason = str(getattr(owner_ctx, "_transport_repeat_control_reason", "") or "")
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, host_stop_origin, owner_stop_origin
+    if host := host_stop_origin(getattr(owner_ctx, "_host_stop_source", "")):  # the accepted frame's alone
+        ctx.accumulated_usage["cancel_origin"] = host  # the host's teardown ended the wait; its notice says so
     result = _loop()._provider_unavailable_result(
         ctx, error_kind=error_kind, wait_cause=wait_cause, waited_sec=waited_sec,
         interactive=interactive, control_reason=control_reason,
     )
-    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_origin
-
+    if host:
+        result[1].setdefault("cancel_origin", host)
     if control_reason == REASON_OWNER_STOPPED_DIRECT_TURN and result[1].get("reason_code") == "provider_unavailable":
         # This accepted Stop ended the wait. Keep the provider failure/UNKNOWN
         # facts, carrying the control beside them on the existing stop origin.
-        owner_ctx = getattr(ctx.tools, "_ctx", None)
         root = getattr(owner_ctx, "budget_drive_root", None) or ctx.drive_root
         origin = owner_stop_origin(root, ctx.task_id) if root else {}
         if origin.get("stop_policy") == "immediate":
             result[1]["cancel_origin"] = {**origin, "control_reason": control_reason}
+    elif control_reason == REASON_OWNER_REQUESTED_FINALIZATION:
+        # An accepted Wrap up ended the wait: the forced rail's record (``trace_refs``) keeps it beside the provider's
+        # facts, as a model wait's control (``_handle_model_wait_control``); cause and stop origin stay as composed.
+        result[2].setdefault("forced_finalization", {})["control_reason"] = control_reason
     return result
 
 

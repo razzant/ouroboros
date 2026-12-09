@@ -6,6 +6,8 @@ import test from 'node:test';
 
 import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
+import { isLivePage } from '../modules/live_pages.js';
+import { isDoorId } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
@@ -261,13 +263,15 @@ test('the model concurrency row refuses a fraction and accepts zero, negative an
         assert.deepEqual(server.posts.at(-1), { [row.id]: value });
         assert.match(view.line(row), /^Saved/);
     }
-    // Not set is a value of this row (no limit for API models, 1 for the built-in server): a blank is sent, never refused,
+    // Not set is a value of this row (1 for a local engine, no limit for API models): a blank is sent, never refused,
     // and the field says so where it is empty. Money beside it still refuses a blank.
     await view.type(row, '');
     assert.deepEqual(server.posts.at(-1), { [row.id]: '' });
     assert.match(view.line(row), /^Saved.*was 7/);
     assert.equal(view.field(row).getAttribute('placeholder'), 'Not set');
-    assert.match(view.meta(row), /Not set: no limit for API models, 1 for the built-in local model\. 0 or less: no limit for either\./);
+    assert.match(view.meta(row), /Not set: 1 for the built-in model and for your own server once it has said it is a local engine \(llama\.cpp, vLLM, LM Studio, Ollama\) and the app reaches it directly, no limit for API models\. 0 or less: no limit for any\./);
+    // A background request gives the model up only when every slot is taken (model_concurrency.must_yield).
+    assert.match(row.more, /On a local engine the app reaches directly, your own turn goes first: when every slot is taken \(always, with Not set\), a background request already running gives the model up and runs again after it\./);
     // Room for its own word goes to this row alone: a row with a "No limit" button keeps its fixed width.
     assert.match(settingsRow(row, {}), / size="8"/);
     assert.doesNotMatch(settingsRow(rowById('OUROBOROS_MAX_WORKERS'), {}), / size="/);
@@ -285,8 +289,22 @@ test('"No limit" is its own choice beside the number', async (t) => {
     await view.press(none);
     assert.deepEqual(server.posts, [{ OUROBOROS_MAX_ROUNDS: 'unlimited' }]);
     assert.equal(none.getAttribute('aria-pressed'), 'true');
-    assert.equal(view.field(ROUNDS).value, '', 'the field is empty under its "No limit" placeholder');
+    assert.equal(view.field(ROUNDS).value, '', 'the field clears when No limit is active');
+    assert.equal(view.field(ROUNDS).hasAttribute('placeholder'), false, 'noLimit input carries no duplicate placeholder beside the No limit button');
     assert.equal(view.line(ROUNDS), 'Saved · applies to new tasks · was 40 · Undo');
+    for (const [id, title] of [['OUROBOROS_MAX_WORKERS', 'Tasks at once'], ['OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT', 'At once, for one task']]) {
+        const setting = rowById(id);
+        const sub = await start(t, [setting], { values: { [id]: 4 } });
+        const field = sub.view.field(setting);
+        const btn = sub.view.container.querySelector('[data-setting-no-limit]');
+        assert.equal(sub.view.container.querySelector(`label[for="${field.id}"]`).textContent, title);
+        assert.equal(field.hasAttribute('placeholder'), false);
+        assert.equal(btn.getAttribute('aria-pressed'), 'false');
+        await sub.view.press(btn);
+        assert.deepEqual(sub.server.posts, [{ [id]: 'unlimited' }]);
+        assert.equal(btn.getAttribute('aria-pressed'), 'true');
+        assert.equal(field.value, '');
+    }
 });
 
 test('an unknown outcome says "Not confirmed yet", reads again before anything else is sent, then says what happened', async (t) => {
@@ -541,14 +559,18 @@ test('the rows are data: they survive JSON, ids are unique, and every key has ex
         assert.ok(row.name && row.page && row.control?.kind, row.id);
         assert.ok(Array.isArray(row.aliases), row.id);
     }
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: false }).map((row) => row.id),
+    assert.deepEqual(rowsOf('costs', { fold: false }).map((row) => row.id),
         ['TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD']);
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(rowsOf('costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(ROWS.filter((row) => isDoorId(row.page)).map((row) => row.id), [], 'a row\'s home is a page Settings opens, never a door out of it');
     assert.equal(rowById('TOTAL_BUDGET').control.from, 'setup:totalBudget', 'the setup contract describes the budget fields');
     assert.equal(rowById('nope'), null);
-    assert.deepEqual(HOME_ROWS.filter((row) => ['dashboard:consciousness', 'dashboard:evolution', 'page:circles', 'dashboard:costs',
-        'page:skills', 'dashboard:updates', 'dashboard:storage'].includes(row.to)).map((row) => row.reads),
-    [undefined, undefined, undefined, undefined, undefined, undefined, undefined], 'doors leave Settings before their pages are shown');
+    assert.deepEqual(HOME_ROWS.filter((row) => isDoorId(row.to)).map((row) => [row.to, row.reads]), [['page:circles', undefined], ['page:skills', undefined]],
+        'doors leave Settings before their pages are shown');
+    // The pages both lists show open here: their answers are read again when their page is left or saved, as any row's.
+    // Updates reads none of its own: the home takes the status every reader shares (update_status.js shareStatusRead).
+    assert.deepEqual(HOME_ROWS.filter((row) => isLivePage(row.to)).map((row) => [row.to, row.reads]),
+        [['consciousness', ['state']], ['evolution', ['state']], ['costs', ['state']], ['updates', []], ['storage', ['storage']]]);
 });
 
 test('a choices row is a radio group of options with their lines; a restart that waits marks the one in force and the chosen one', async (t) => {

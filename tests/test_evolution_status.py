@@ -79,6 +79,10 @@ def test_evolution_status_names_no_count_stop_or_reserve(monkeypatch, enabled, f
         },
     )
     monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: remaining)
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # no cached tariff answers Main's: unknown pays
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
 
     snapshot = queue_module.get_evolution_status_snapshot()
 
@@ -170,7 +174,35 @@ def test_a_subscription_main_is_not_budget_blocked_at_the_reached_limit(monkeypa
     monkeypatch.setattr(queue_module, "load_state", lambda: {
         "evolution_mode_enabled": True, "owner_chat_id": 7, "evolution_cycle": 6})
     monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     assert queue_module.get_evolution_status_snapshot()["status"] == "idle_ready"
+
+
+@pytest.mark.parametrize("readable, status", [(True, "budget_blocked"), (False, "accounting_unavailable")])
+def test_a_reached_limit_whose_money_read_fails_is_unavailable_not_blocked(tmp_path, monkeypatch, readable, status):
+    """F3 (#5062): on a paid Main at the reached limit the status shows a budget block from money it read; when its
+    read of the ledger fails it shows unavailable accounting, never a confirmed block."""
+    from ouroboros import usage_store
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from supervisor import queue as queue_module
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # a direct API route no catalog prices: it pays
+    monkeypatch.setattr(queue_module, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(queue_module, "PENDING", [])
+    monkeypatch.setattr(queue_module, "RUNNING", {})
+    monkeypatch.setattr(queue_module, "load_state", lambda: {
+        "evolution_mode_enabled": True, "owner_chat_id": 7, "evolution_cycle": 6})
+    monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    fresh_tariff_reads(monkeypatch)
+    if not readable:
+        def held(_root, *, allow_stale=False):
+            raise UsageLockUnavailable("display wait elapsed", reason="contention")
+        monkeypatch.setattr(usage_store, "read", held)
+    snapshot = queue_module.get_evolution_status_snapshot()
+    assert (snapshot["status"], snapshot["cost_accounting_status"]) == (
+        status, "available" if readable else "unavailable")
 
 
 @pytest.mark.parametrize("case,settled,status,shown,admitted", [
@@ -191,8 +223,11 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
     from supervisor import queue, state
     from tests.test_evolution_redesign import _owner_campaign, _settle
 
+    from tests._usage_store_testing import fresh_tariff_reads
+
     pending, notices, _ctx = _owner_campaign(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 5.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads
+    tariffs = fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff
     _settle(tmp_path, "earlier-work", settled)
     if case == "disabled":
         state.update_state(lambda live: live.update(evolution_mode_enabled=False))
@@ -209,6 +244,7 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
 
     assert [row["type"] for row in pending] == (["evolution"] if admitted else [])
     assert (evolution["status"], evolution["budget_remaining_usd"]) == (status, shown)
+    assert tariffs.settled() and all(thread == "pricing-warm" for _model, thread, _q in tariffs.reads)  # never the GET
     assert notices == []
     events_path = tmp_path / "logs" / "events.jsonl"
     events = events_path.read_text(encoding="utf-8") if events_path.exists() else ""
@@ -318,7 +354,7 @@ def test_budget_remaining_uses_valid_projection_and_self_computes_on_limit_misma
     from ouroboros import usage_accounting as ua
     from supervisor import state
 
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 10.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     calls = {"projection": 0}
 
     def _projection(_root, **_kwargs):
@@ -353,7 +389,7 @@ def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_rerea
     from tests.test_evolution_redesign import _owner_campaign, _settle
 
     _owner_campaign(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 100 * (100 / 30))
+    monkeypatch.setenv("TOTAL_BUDGET", repr(100 * (100 / 30)))  # repr round-trips the exact float
     _settle(tmp_path, "earlier-work", 0.5)
     real, reads, handed = ua.usage_projection, [], []
     monkeypatch.setattr(ua, "usage_projection", lambda *a, **k: reads.append(k) or real(*a, **k))
@@ -374,6 +410,6 @@ def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_rerea
 
     own = remaining(None)
     assert own[0] > 0 and remaining(handed[0]) == (own[0], 0)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.5)  # a settings reload after the poll rendered
+    monkeypatch.setenv("TOTAL_BUDGET", "0.5")  # a settings reload after the poll rendered
     closer = real(tmp_path, global_limit_usd=0.5000001, include_roots=False, allow_stale=True)
     assert closer["remaining_known_usd"] > 0 and remaining(closer) == remaining(None) == (0.0, 2)

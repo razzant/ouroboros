@@ -210,8 +210,10 @@ def _error_facts(exc: BaseException) -> tuple[Optional[int], str, str]:
     return status, code, error_type
 
 
-def controlled_probe_error(exc: BaseException) -> dict[str, Any]:
-    """Map typed transport facts to one bounded, provider-neutral reason."""
+def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    """Map typed transport facts to one bounded, provider-neutral reason (a QwenCloud key's codes by its reference)."""
+    from ouroboros.qwencloud import qwencloud_test_reason
+
     status, code, error_type = _error_facts(exc)
     credit_codes = {
         # Z.ai answers plan exhaustion as HTTP 429 code 1113 "Insufficient
@@ -232,6 +234,8 @@ def controlled_probe_error(exc: BaseException) -> dict[str, Any]:
         reason = exc.probe_reason
     elif getattr(exc, "code", "") == "ollama_window_unavailable" or str(getattr(exc, "code", "")).startswith("ollama_guard_"):
         reason = str(exc)  # an old Ollama, a held address or a missing consent: the owner's own next step
+    elif vendor := qwencloud_test_reason(target, status, code, error_type):
+        reason = vendor
     elif status == 402 or code in credit_codes or error_type in credit_codes:
         reason = "No credits"
     elif status == 401:
@@ -368,10 +372,15 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
         # projection at every effort but none (``openai_chat_custom``; the recorded gpt-5.6-terra wire in
         # tests/fixtures/llm_wire): the probe asks in that form first, never plain functions before it.
         return _chat_rung_form(model, _chat_rungs()[0])
+    from ouroboros.qwencloud import qwencloud_completion_tokens
+
+    # QwenCloud's thinking models take the budget of reasoning and answer together in its documented field; an answer
+    # that spends it all on reasoning is still the completion envelope the Test reads (``_valid_completion_envelope``).
+    carrier = "max_completion_tokens" if qwencloud_completion_tokens(target, model) else "max_tokens"
     candidate: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": PROVIDER_TEST_PROMPT}],
-        "max_tokens": PROVIDER_TEST_MAX_TOKENS,
+        carrier: PROVIDER_TEST_MAX_TOKENS,
     }
     if provider == "openrouter":
         candidate["extra_body"] = {"provider": {"allow_fallbacks": False}}
@@ -399,7 +408,11 @@ def probe_provider_readiness(
     timeout: float = 20.0,
 ) -> dict[str, Any]:
     """Send the short test request (direct OpenAI Chat: its runtime's rungs, ``_send_probe``) through one request-local
-    provider target; a tool test's result names its requested and applied API, dialect and effort."""
+    provider target; a tool test's result names its requested and applied API, dialect and effort. The owner pressed
+    Test and waits for it: its sends are the owner's own action (``model_concurrency.owner_action_calls``), so on their
+    own server's engine a background call gives way to it, as to the built-in model's Test."""
+    from ouroboros.model_concurrency import owner_action_calls
+
     target: dict[str, Any] = {}
     remote_client = None
     sent: list[dict[str, str]] = []
@@ -432,7 +445,7 @@ def probe_provider_readiness(
             no_proxy = transport_no_proxy()
             if is_ollama(target, no_proxy=no_proxy, before_send=True):
                 try:
-                    with _probe_scope("provider_test"):
+                    with _probe_scope("provider_test"), owner_action_calls():
                         chat_ollama(target, candidate["messages"], None, "none", PROVIDER_TEST_MAX_TOKENS, "auto",
                                     no_proxy=no_proxy, timeout=timeout,
                                     window=client.configured_window(target, settings))
@@ -490,7 +503,8 @@ def probe_provider_readiness(
         else:
             raise ValueError("unsupported provider route")
 
-        response, candidate = _send_probe(target, candidate, dispatch, sent)
+        with owner_action_calls():
+            response, candidate = _send_probe(target, candidate, dispatch, sent)
         responses = "input" in candidate
         if not _valid_completion_envelope(response, provider, responses=responses):
             raise ProbeEnvelopeError("provider returned no completion envelope")
@@ -504,7 +518,7 @@ def probe_provider_readiness(
             **_route_facts(target),
         }
     except Exception as exc:
-        return {**controlled_probe_error(exc), **_modes(sent), **_route_facts(target, exc)}
+        return {**controlled_probe_error(exc, target), **_modes(sent), **_route_facts(target, exc)}
     finally:
         close = getattr(remote_client, "close", None)
         if callable(close):

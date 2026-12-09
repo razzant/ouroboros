@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { setup, NodeStub } from './dashboard_dom_fixture.js';
+import { setup, NodeStub, orderedText } from './dashboard_dom_fixture.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { clock, observe } from './state_read_fixture.js';
 import * as api from '../modules/api_client.js';
@@ -9,11 +9,11 @@ import * as api from '../modules/api_client.js';
 import { normalizeConsciousness, normalizePlacesResponse, normalizeWake } from '../modules/consciousness_api.js';
 import { createContributionsStore } from '../modules/contributions.js';
 import {
-    countedRootsText, headlineView, initConsciousnessDashboard, liveWake,
+    countedRootsText, coverageText, headlineView, initConsciousnessDashboard, liveWake,
     paintWakeRows, spendDetails, summaryDetailsHtml, summaryHtml, wakeRowHtml, wakesCardHtml,
 } from '../modules/consciousness_dashboard.js';
 import { consciousnessMark, wakeCheckChip, wakeCheckText, wakeCostText } from '../modules/consciousness_words.js';
-import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
 const STATE_LIFETIME = api.STATE_READ_LIFETIME_MS ?? 60_000;  // a namespace read keeps base trees loadable
@@ -40,6 +40,9 @@ test('Dashboard keeps two titled wake lists and their separate empty sentences',
 
 test('Dashboard keeps the host headline as its only clock', (t) => {
     t.mock.method(Date, 'now', () => Date.parse('2027-01-15T12:00:00Z'));
+    // A clock in any script's digits (`١١:٣٠` in Arabic), and the device's own clock for each moment the facts carry.
+    const anyClock = /\p{Nd}{2}:\p{Nd}{2}|[Dd]ue|since|[Nn]ext wake/u;
+    const deviceClock = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
     for (const [status, detail, next_wake_at] of [
         ['due', 'Due since 11:00; the wake-up has not started yet.', '2027-01-15T11:30:00Z'],
         ['sleeping', 'Sleeping until 13:00.', '2027-01-15T13:00:00Z'],
@@ -49,7 +52,11 @@ test('Dashboard keeps the host headline as its only clock', (t) => {
             appointment_at: '2027-01-15T11:00:00Z' });
         const text = strip(summaryHtml(snapshot));
         assert.equal(text.split(detail).length - 1, 1);
-        assert.doesNotMatch(text.replace(detail, ''), /\d\d:\d\d|[Dd]ue|since|[Nn]ext wake/);
+        const rest = text.replace(detail, '');
+        assert.doesNotMatch(rest, anyClock);
+        for (const iso of [next_wake_at, '2027-01-15T11:00:00Z']) {
+            assert.equal(rest.includes(deviceClock(iso)), false, `no second clock for ${iso}`);
+        }
         assert.deepEqual(headlineView(snapshot), { text: detail, position: '', moving: false });
     }
 });
@@ -94,9 +101,46 @@ test('server status alone owns the headline even with finished or active rows in
         ['wake_failed', 'The last wake-up failed.'], ['wake_rejected', 'The last wake-up was refused.'],
         ['wake_paused', 'The last wake-up returned while paused.'], ['disabled', '2 places are heard, not answered.'],
         ['owner_chat_unknown', 'The owner chat could not be read (runtime state unavailable); retry at 14:20.']]) {
-        assert.deepEqual(headlineView({ ...full(), status, detail, position: '' }), { text: detail, position: '', moving: false });
+        const composed = ['wake_failed', 'wake_rejected', 'owner_chat_unknown'].includes(status) ? { composed: true } : {};
+        assert.deepEqual(headlineView({ ...full(), status, detail, position: '' }),
+            { text: detail, position: '', moving: false, ...composed });
     }
     assert.equal(headlineView({ ...full(), status: 'thinking' }).moving, true);
+});
+
+test('wake outcomes and coverage translate templates and keep inert values out of the dictionary', (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, entries: {
+        'Read {count} wakes.': { text: 'Прочитано: {count}.' },
+        'Wake failed ({reason}); retry {time}.': { text: 'Сбой ({reason}); снова в {time}.' },
+        'Wake refused ({reason}); retry {time}.': { text: 'Отказ ({reason}); снова в {time}.' },
+        'The owner chat could not be read ({reason}); retry at {time}.': { text: 'Чат владельца не прочитан ({reason}); снова в {time}.' },
+        'The usage ledger could not be read ({reason}); retry at {time}.': { text: 'Журнал расходов не прочитан ({reason}); снова в {time}.' },
+    } });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const reason = 'E_DEMO "paper" & <literal>', time = '14:27';
+    const coverage = normalizeConsciousness({ recent_wakes: [], recent_wakes_coverage: 'Read 37 wakes.',
+        recent_wakes_coverage_notice: { code: 'demo_coverage', template: 'Read {count} wakes.', values: { count: '37' } } });
+    assert.equal(coverageText(coverage), 'Прочитано: 37.');
+    for (const [status, word, translated] of [['wake_failed', 'failed', 'Сбой'], ['wake_rejected', 'refused', 'Отказ']]) {
+        const detail = `Wake ${word} (${reason}); retry ${time}.`;
+        const detail_notice = { code: status, template: `Wake ${word} ({reason}); retry {time}.`, values: { reason, time } };
+        assert.equal(headlineView(normalizeConsciousness({ status, detail, detail_notice })).text,
+            `${translated} (${reason}); снова в ${time}.`);
+        assert.equal(headlineView(normalizeConsciousness({ status, detail })).text, detail,
+            'without proof of a template, display the exact fallback');
+    }
+    // An unread owner chat or usage ledger: the reader's own error is a value too, its fallback shown, never offered.
+    for (const [status, template, translated] of [
+        ['owner_chat_unknown', 'The owner chat could not be read ({reason}); retry at {time}.', 'Чат владельца не прочитан'],
+        ['allowance_unknown', 'The usage ledger could not be read ({reason}); retry at {time}.', 'Журнал расходов не прочитан']]) {
+        const detail = template.replace('{reason}', reason).replace('{time}', time);
+        const detail_notice = { code: status, template, values: { reason, time } };
+        assert.deepEqual(headlineView(normalizeConsciousness({ status, detail, detail_notice })),
+            { text: `${translated} (${reason}); снова в ${time}.`, composed: true, position: '', moving: false });
+        assert.equal(headlineView(normalizeConsciousness({ status, detail })).text, detail);
+    }
+    assert.ok(pendingMisses().every((key) => !/E_DEMO|14:27|<literal>|Read 37 wakes/.test(key)));
 });
 
 test('the headline card says the money of the last 24 hours alone; where it went is the card\'s Details', () => {
@@ -295,11 +339,36 @@ test('the Dashboard lists no places: no card and no place read at mount, show, p
     controller.destroy();
 });
 
+test('returned to, the page reads once in a window in view and nothing behind a hidden one; its tab chosen reads either way', (t) => {
+    const { window, document } = setup(t);
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'consciousness' };
+    let reads = 0;
+    const controller = initConsciousnessDashboard({ mount: fakeMount(), state, read: () => { reads += 1; return new Promise(() => {}); } });
+    const place = (page) => { state.activePage = page; window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const asked = () => { const count = reads; reads = 0; return count; };
+    assert.equal(asked(), 0, 'another place is on screen');
+    place('dashboard');
+    assert.equal(asked(), 1, 'the Dashboard returned to on this page, the window in view: one read');
+    place('chat');
+    document.hidden = true;
+    place('dashboard');
+    assert.equal(asked(), 0, 'the same return behind a hidden window: nothing is read');
+    // The page named (its tab, its Settings row) reads whatever the window, as it did before it had two lists.
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'consciousness' } }));
+    assert.equal(asked(), 1, 'its tab chosen: one read');
+    document.hidden = false;
+    controller.destroy();
+});
+
+// The panel and, in it, the page's one body, which takes the page's presses (live_pages.js moves it between two lists).
 function fakeMount() {
     const regions = new Map();
-    return {
+    const body = { scrollTop: 0, addEventListener() {}, removeEventListener() {}, dispatchEvent() {}, getClientRects: () => [{}],
+        contains: () => false, closest: () => null };
+    const mount = {
         innerHTML: '',
         regions,
+        firstElementChild: body,
         querySelector(selector) {
             if (!regions.has(selector)) regions.set(selector, { innerHTML: '', textContent: '', dataset: {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
                 children: [], addEventListener() {}, removeEventListener() {} });
@@ -307,6 +376,8 @@ function fakeMount() {
         },
         addEventListener() {}, removeEventListener() {},
     };
+    body.parentElement = mount;
+    return mount;
 }
 
 test('while the full snapshot is not served, /api/state still gives the status; no place list is painted', async () => {
@@ -476,7 +547,7 @@ for (const rich of [true, false]) test(`opened ${rich ? 'fenced code' : 'plain'}
     assert.equal(mounted.length, 0, 'closed notes do not acquire Markdown resources');
     const row = mount.querySelector('[data-wake]'), details = row.querySelector('details'), note = row.querySelector('.consciousness-wake-note');
     details.open = true;
-    await mount.fire('toggle', { target: details });
+    await mount.firstElementChild.fire('toggle', { target: details });
     assert.equal(mounted[0][0], note, 'mount into the actual note element');
     assert.equal(mounted[0][1], next.recentWakes[0].note);
     assert.equal(enhanced.length, rich ? 1 : 0);
@@ -486,24 +557,24 @@ for (const rich of [true, false]) test(`opened ${rich ? 'fenced code' : 'plain'}
     assert.equal(row.querySelector('.consciousness-wake-note'), note);
     assert.equal(mounted.length, 1);
     details.open = false;
-    await mount.fire('toggle', { target: details });
+    await mount.firstElementChild.fire('toggle', { target: details });
     assert.equal(destroyed[0], note);
     const reopened = row.querySelector('details');
     reopened.open = true;
-    await mount.fire('toggle', { target: reopened });
+    await mount.firstElementChild.fire('toggle', { target: reopened });
     assert.equal(mounted.length, 2);
     // A queued close can race a refresh removing its row; cleanup belongs to removal too.
     reopened.open = false;
     next = { ...next, recentWakes: [] };
     await controller.refresh();
-    await mount.fire('toggle', { target: reopened });
+    await mount.firstElementChild.fire('toggle', { target: reopened });
     assert.equal(destroyed.length, 2);
     assert.equal(mount.querySelector('[data-wake]'), null);
     next = { ...next, recentWakes: [wake('214a31b6')] };
     await controller.refresh();
     const last = mount.querySelector('[data-wake]').querySelector('details');
     last.open = true;
-    await mount.fire('toggle', { target: last });
+    await mount.firstElementChild.fire('toggle', { target: last });
     controller.destroy(); controller = null;
     assert.equal(destroyed.length, 3, 'teardown releases an open note too');
 });
@@ -537,10 +608,10 @@ test('a focus row door opens the place sheet on that conversation; an unknown ro
         openSheet: (place, options) => opened.push([place.id, options.openRoomChatId]) });
     await controller.refresh();
     const [known, later] = mount.querySelectorAll('[data-cx-open-room]');
-    await mount.fire('click', { target: known });
+    await mount.firstElementChild.fire('click', { target: known });
     assert.deepEqual(opened, [[slack.id, 1099511627777]], 'the sheet opens on the row\'s conversation');
     assert.equal(reads, 1, 'nothing is read before a press; one read for it');
-    await mount.fire('click', { target: later });
+    await mount.firstElementChild.fire('click', { target: later });
     assert.equal(reads, 2, 'each press reads the places as they stand');
     assert.deepEqual(opened[1], [slack.id, 1099511627778], 'a room captured after an earlier press opens');
     assert.equal(later.disabled, false);
@@ -548,7 +619,7 @@ test('a focus row door opens the place sheet on that conversation; an unknown ro
     snapshot.recentWakes = [...snapshot.recentWakes, orphan];
     await controller.refresh();
     const lost = mount.querySelectorAll('[data-cx-open-room]')[2];
-    await mount.fire('click', { target: lost });
+    await mount.firstElementChild.fire('click', { target: lost });
     assert.equal(reads, 3);
     assert.equal(opened.length, 2, 'a room no place owns even after a fresh read opens nothing');
     assert.equal(lost.disabled, true);
@@ -608,16 +679,16 @@ test('a second press during the door\'s read is ignored; a failed read leaves th
         openSheet: (place, options) => opened.push([place.id, options.openRoomChatId]) });
     await controller.refresh();
     const [late, lost] = mount.querySelectorAll('[data-cx-open-room]');
-    const first = mount.fire('click', { target: late });
+    const first = mount.firstElementChild.fire('click', { target: late });
     await new Promise((resolve) => setImmediate(resolve));
-    await mount.fire('click', { target: late });
+    await mount.firstElementChild.fire('click', { target: late });
     assert.equal(reads, 1, 'the second press starts no second read');
     settle({ places: [slack], connectors: [], migrationProblems: [] });
     await first;
     assert.deepEqual(opened, [[slack.id, 1099511627778]], 'one sheet for two presses');
     assert.equal(late.disabled, false);
     fail = true;
-    await mount.fire('click', { target: lost });
+    await mount.firstElementChild.fire('click', { target: lost });
     assert.equal(opened.length, 1);
     assert.equal(lost.disabled, false, 'a failed read is not absence: the door stays');
     assert.match(mount.querySelector('[data-cx-status]').textContent, /Places could not be read: HTTP 503/, 'the tab names the failed read');
@@ -662,7 +733,7 @@ test('a read that never reached Ouroboros says so in owner words; a server answe
     controller = initConsciousnessDashboard({ mount, state: { activePage: 'chat' }, read: async () => snapshot,
         readPlacesFn: async () => { throw new TypeError('Load failed'); } });
     await controller.refresh();
-    await mount.fire('click', { target: mount.querySelector('[data-cx-open-room]') });
+    await mount.firstElementChild.fire('click', { target: mount.querySelector('[data-cx-open-room]') });
     const door = mount.querySelector('[data-cx-status]').textContent;
     assert.match(door, /Places could not be read: Couldn(?:'|&#39;)t reach Ouroboros\./);
     assert.doesNotMatch(door, /Load failed/);
@@ -730,7 +801,10 @@ test('a held own wake is its own block under the headline, its controls those of
     const held = normalizeConsciousness({ enabled: true, status: 'wake_paused', position: 'Also on its own and in places',
         live_wake_task_id: 'e629aa8e', live_wake_held: true, detail: 'Its own wake-up is paused: the total budget was spent.',
         detail_note: 'Raising Total budget in Costs alone resumes nothing: raise it, then Resume.',
-        live_wake_hold: { cause: 'total_budget', ceiling_usd: null, started_at: '2026-11-27T17:20:16+00:00' } });
+        live_wake_hold: { cause: 'total_budget', ceiling_usd: null, started_at: new Date(2026, 10, 27, 20, 20, 16).toISOString() } });
+    // Its start on the viewer's clock, in the device locale's digits (`20:20` in English).
+    const started = new Date(Date.UTC(2026, 10, 27, 20, 20))
+        .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
     let snapshot = held;
     const controller = initConsciousnessDashboard({ mount, ws: { send() {}, isConnected: () => true },
         state: { activePage: 'chat' }, stateSnapshots, read: async () => snapshot,
@@ -739,7 +813,7 @@ test('a held own wake is its own block under the headline, its controls those of
         await controller.refresh();
         const block = holder.querySelector('.cx-held');
         assert.equal(block.hidden, false);
-        assert.match(block.querySelector('.cx-held-name').textContent, /^Own time · \d\d:\d\d$/);
+        assert.equal(block.querySelector('.cx-held-name').textContent, `Own time · ${started}`);
         assert.equal(block.querySelector('.cx-held-text').textContent, held.detail);
         const summary = mount.regions.get('[data-cx-summary]').innerHTML;
         assert.doesNotMatch(summary, /total budget|consciousness-headline-(state|note)/, 'the head says the hold no second time');
@@ -868,4 +942,323 @@ test('a held wake the page\'s older state does not name yet asks for a fresh sta
             restoreDom(env.prior);
         }
     }
+});
+
+test('a language change says the headline, coverage and list names again in place: no read, the same controls, rows and Details', async (t) => {
+    const cleanups = [];
+    const { mount, window, document } = setup({ after: (fn) => cleanups.push(fn) });
+    let controller;
+    t.after(() => { controller?.destroy(); setMissTransport(() => Promise.resolve(null)); cleanups.forEach((fn) => fn());
+        applyPayload({ language: '', english: true, revision: 0, entries: {} }); });
+    Object.defineProperty(NodeStub.prototype, 'content', { configurable: true, get() { return this; } });
+    t.after(() => { delete NodeStub.prototype.content; });
+    NodeStub.prototype.getBoundingClientRect = () => ({ top: 0 });
+    t.after(() => { delete NodeStub.prototype.getBoundingClientRect; });
+    document.documentElement = new NodeStub('html');
+    document.createTreeWalker = () => ({ nextNode: () => null });
+    setMissTransport(() => Promise.resolve(null));
+    const snapshot = { ...full(), enabled: true, status: 'wake_failed', detail: 'Wake failed (E_DEMO_17); retry 14:27.',
+        detailNotice: { code: 'wake_failed', template: 'Wake failed ({reason}); retry {time}.', values: { reason: 'E_DEMO_17', time: '14:27' } },
+        coverage: 'Read 37 wakes.', coverageNotice: { code: 'demo', template: 'Read {count} wakes.', values: { count: '37' } },
+        spendByCause: [{ cause: 'own', usd: 0.42, unmeteredCalls: 0 }],
+        recentWakes: [{ ...wake('214a31b6'), cause: 'own', summary: 'Ports swept; one token to renew.' }] };
+    let reads = 0, places = 0;
+    controller = initConsciousnessDashboard({ mount, ws: { send() {}, isConnected: () => true }, state: { activePage: 'chat' },
+        read: async () => { reads += 1; return snapshot; }, readPlacesFn: async () => { places += 1; return { places: [] }; } });
+    await controller.refresh();
+    const toggle = mount.querySelector('[data-cx-act="toggle"]');
+    const details = mount.querySelector('.consciousness-details');
+    details.open = true;
+    await mount.firstElementChild.fire('toggle', { target: details });
+    const row = mount.querySelector('[data-wake]'), line = row.querySelector('.consciousness-wake-summary');
+    const more = row.querySelector('.consciousness-wake-more');
+    more.open = true;
+    await mount.firstElementChild.fire('toggle', { target: more });
+    const heading = mount.querySelector('.consciousness-headline');
+    toggle.focus();
+    applyPayload({ language: 'ru', english: false, revision: 2, entries: {
+        'Wake failed ({reason}); retry {time}.': { text: 'Сбой ({reason}); снова в {time}.' }, 'E_DEMO_17': { text: 'НЕЛЬЗЯ' },
+        'Read {count} wakes.': { text: 'Прочитано: {count}.' }, 'code:task.title.own_time': { text: 'Своё время' },
+        'code:consciousness.place_wakes': { text: 'Пробуждения в местах' },
+        'code:consciousness.switch.off': { text: 'Выключить' },
+        'code:consciousness.no_place_wakes': { text: 'В местах пробуждений нет.' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    const summary = mount.querySelector('[data-cx-summary]').textContent;
+    assert.ok(summary.includes('Сбой (E_DEMO_17); снова в 14:27') && !summary.includes('НЕЛЬЗЯ'), 'template translated, values as written');
+    assert.match(mount.querySelector('[data-cx-wakes]').textContent, /Прочитано: 37\./);
+    const placesGroup = mount.querySelector('[data-cx-wake-group="places"]');
+    assert.equal(placesGroup.getAttribute('aria-label'), 'Пробуждения в местах');
+    assert.match(placesGroup.textContent, /В местах пробуждений нет\./);
+    assert.ok(mount.querySelector('[data-cx-act="toggle"]') === toggle, 'the switch is the same node');
+    assert.ok(mount.querySelector('.consciousness-details') === details);
+    assert.equal(details.open, true);
+    assert.ok(document.activeElement === toggle, 'the focused control stays focused');
+    assert.equal(toggle.textContent, 'Выключить', 'the original switch gets the new words');
+    assert.ok(mount.querySelector('.consciousness-headline') === heading, 'a neighboring unchanged paragraph stays mounted');
+    assert.ok(row.querySelector('.consciousness-wake-more') === more);
+    assert.equal(more.open, true);
+    assert.ok(mount.querySelector('[data-wake]') === row);
+    assert.ok(row.querySelector('.consciousness-wake-summary') === line, 'the host\'s own line is not drawn again');
+    assert.deepEqual([reads, places], [1, 0], 'no read');
+    controller.destroy();
+    assert.deepEqual(window.events.get('ouro:language-changed'), [], 'the tab owns the listener');
+});
+
+// A tab mounted on the bookkeeping DOM for a language change, its words in text nodes (`orderedText`). The overlay's walk
+// finds nothing here, so whatever is said in the new words was said by the tab's producers; `sent` collects every key
+// reported for translation.
+async function languageTab(t, options) {
+    orderedText(t);
+    const cleanups = [];
+    const env = setup({ after: (fn) => cleanups.push(fn) });
+    const sent = [];
+    let controller;
+    t.after(() => { controller?.destroy(); setMissTransport(() => Promise.resolve(null)); cleanups.forEach((fn) => fn());
+        applyPayload({ language: '', english: true, revision: 0, entries: {} }); });
+    Object.defineProperty(NodeStub.prototype, 'content', { configurable: true, get() { return this; } });
+    t.after(() => { delete NodeStub.prototype.content; });
+    NodeStub.prototype.getBoundingClientRect = () => ({ top: 0 });
+    t.after(() => { delete NodeStub.prototype.getBoundingClientRect; });
+    env.document.documentElement = new NodeStub('html');
+    env.document.createTreeWalker = () => ({ nextNode: () => null });
+    setMissTransport((payload) => { sent.push(...payload.items.map((item) => item.key)); return Promise.resolve(null); });
+    controller = initConsciousnessDashboard({ mount: env.mount, state: { activePage: 'chat' },
+        readPlacesFn: async () => ({ places: [] }), ...options });
+    await controller.refresh();
+    const speak = (revision, entries) => {
+        applyPayload({ language: revision ? 'ru' : '', english: !revision, revision,
+            entries: Object.fromEntries(Object.entries(entries).map(([key, text]) => [key, { text }])) });
+        env.window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    return { ...env, controller, speak, keys: () => [...sent, ...pendingMisses()] };
+}
+
+test('the Dashboard headline keeps a selected literal reason when the wording changes', async (t) => {
+    const reason = 'E_DEMO "paper" & <literal>', key = 'Wake failed ({reason}); retry later.', picked = 'pape';
+    let snapshot = { ...full(), status: 'wake_failed', detailNotice: { template: key, values: { reason } } };
+    let reads = 0;
+    const { mount, document, controller, speak, keys } = await languageTab(t,
+        { read: async () => { reads += 1; return snapshot; } });
+    for (const withPosition of [true, false]) {
+        snapshot = { ...snapshot, position: withPosition ? 'Also on its own' : '' };
+        await controller.refresh();
+        const at = withPosition ? '.consciousness-headline-state' : '.consciousness-headline';
+        const paragraph = mount.querySelector(at), leaf = paragraph.firstChild;
+        const from = leaf.data.indexOf(picked), to = from + picked.length;
+        const selection = { rangeCount: 1, anchorNode: leaf, anchorOffset: to, focusNode: leaf, focusOffset: from,
+            setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+                Object.assign(selection, { anchorNode, anchorOffset, focusNode, focusOffset });
+            } };
+        document.getSelection = () => selection;
+        speak(12, { [key]: 'Сбой из-за {reason}; попробуем позже.', [reason]: 'НЕЛЬЗЯ' });
+        assert.ok(mount.querySelector(at) === paragraph && paragraph.firstChild === leaf, 'paragraph and Text survive');
+        assert.equal(leaf.data, `Сбой из-за ${reason}; попробуем позже.`);
+        assert.deepEqual([selection.anchorNode === leaf, selection.focusNode === leaf,
+            selection.anchorOffset > selection.focusOffset, leaf.data.slice(selection.focusOffset, selection.anchorOffset)],
+        [true, true, true, picked]);
+        speak(0, {});
+    }
+    assert.equal(reads, 3, 'changing the dictionary does not read again');
+    assert.ok(!keys().some((key) => key.includes(reason)), 'only the template is offered for translation');
+});
+
+test('a language change says populated wake rows again in place, from the facts each row shows', async (t) => {
+    // A place whose name reads like host words keeps its name: a row's words are the host's by its cause.
+    const place = { ...wake('w-focus-bot'), chatId: 1099511627777, placeLabel: 'Own time' };
+    let next = { ...full(), recentWakes: [wake('214a31b6'), wake('w-summary'), place] };
+    let reads = 0;
+    const markdown = { mount: (node, text) => { node.innerHTML = `<p>${text}</p>`; }, enhance() {}, destroy() {} };
+    const { mount, document, controller, speak, keys } = await languageTab(t, { markdown,
+        read: async () => { reads += 1; return next; } });
+    const row = (id) => mount.querySelector(`[data-wake="${id}"]`);
+    const [closed, open, focus] = ['214a31b6', 'w-summary', 'w-focus-bot'].map(row);
+    const more = open.querySelector('.consciousness-wake-more');
+    more.open = true;
+    await mount.firstElementChild.fire('toggle', { target: more });
+    const label = more.querySelector('summary'), note = open.querySelector('.consciousness-wake-note');
+    const line = open.querySelector('.consciousness-wake-summary');
+    label.focus();
+    // A newer read changes the open row's facts: its reader keeps reading the ones shown until the row is closed.
+    next = { ...next, recentWakes: [wake('214a31b6'), { ...wake('w-summary'), toolCalls: 20, rounds: 12 }, place] };
+    await controller.refresh();
+    speak(5, {
+        'code:task.title.own_time': 'Своё время', 'code:task.headline.quiet': 'Готово · без сообщения',
+        'code:consciousness.details': 'Подробности', 'code:consciousness.own_note': 'Её заметка',
+        '{n} tool calls': '{n} вызовов', '{n} rounds': '{n} раундов', '{n} min': '{n} мин', 'as {label}': 'как {label}',
+        'Safety Supervisor checked {tool}': 'Надзор проверил {tool}', 'code:consciousness.cost_unknown': 'Цена неизвестна',
+        'code:consciousness.open_room': 'Открыть разговор', 'code:consciousness.open_main': 'Открыть в Main',
+        'Own time': 'НЕЛЬЗЯ', 'Ouroboros bot': 'НЕЛЬЗЯ', [wake('w-summary').summary]: 'НЕЛЬЗЯ',
+    });
+    const facts = (node) => node.querySelectorAll('.consciousness-wake-facts').map((part) => part.textContent);
+    assert.equal(label.textContent, 'Подробности', 'the open row\'s fold label is said in the new words');
+    assert.ok(facts(open).includes('16 вызовов · 9 раундов'), 'the facts the open row shows, in the new words');
+    assert.ok(facts(open).includes('Надзор проверил run_command'), 'a raw tool id stays as written');
+    assert.ok([closed, open, focus].every((node) => row(node.dataset.wake) === node), 'the same rows');
+    assert.ok(open.querySelector('.consciousness-wake-more') === more);
+    assert.equal(more.open, true);
+    assert.ok(more.querySelector('summary') === label);
+    assert.ok(document.activeElement === label, 'the focused label stays focused');
+    assert.ok(open.querySelector('.consciousness-wake-note') === note);
+    assert.ok(note.querySelector('p'), 'the note stays shown as Markdown');
+    assert.ok(open.querySelector('.consciousness-wake-summary') === line);
+    assert.equal(line.textContent, wake('w-summary').summary, 'authored words as written');
+    const head = closed.querySelector('.consciousness-wake-head').textContent;
+    assert.ok(['Своё время', 'Готово · без сообщения', '5 мин'].every((words) => head.includes(words)), head);
+    assert.equal(closed.querySelector('summary').textContent, 'Подробности');
+    assert.ok(facts(closed).includes('Цена неизвестна'));
+    assert.equal(closed.querySelector('.consciousness-wake-note-label').textContent, 'Её заметка');
+    assert.equal(closed.querySelector('[data-open-task]').textContent, 'Открыть в Main ↗');
+    assert.equal(focus.querySelector('.consciousness-wake-where').textContent, 'Own time', 'a place keeps its name');
+    assert.ok(focus.querySelector('.consciousness-wake-head').textContent.includes('как '));
+    assert.equal(focus.querySelector('[data-cx-open-room]').textContent, 'Открыть разговор ↗');
+    assert.equal(reads, 2, 'a language change reads nothing');
+    // An identical read after the dictionary changed leaves rows said in the new words alone.
+    const [said, saidLabel] = [closed.querySelector('.consciousness-wake-head'), closed.querySelector('summary')];
+    await controller.refresh();
+    assert.ok(closed.querySelector('.consciousness-wake-head') === said);
+    assert.ok(closed.querySelector('summary') === saidLabel);
+    // Closed, the row takes in the newer read, in the new words.
+    more.open = false;
+    await mount.firstElementChild.fire('toggle', { target: more });
+    assert.match(row('w-summary').textContent, /20 вызовов · 12 раундов/);
+    // The overlay never walks a row; neither an authored name nor a filled sentence is offered for translation.
+    assert.equal(closed.hasAttribute('data-i18n-skip'), true);
+    assert.ok(!keys().some((key) => /НЕЛЬЗЯ|Ouroboros bot|run_command|\d+ (?:tool calls|rounds|вызовов)/.test(key)
+        || key === 'Own time' || key.includes(wake('w-summary').summary)), keys().join('\n'));
+});
+
+test('a refused full read with a standing state says its sentences again on a language change, the reason as written', async (t) => {
+    let fail = true, reads = 0;
+    const { mount, controller, speak, keys } = await languageTab(t, { readFallback: async () => fromState(),
+        read: async () => { reads += 1; if (fail) throw Object.assign(new Error('HTTP 500'), { status: 500 }); return full(); } });
+    const status = mount.querySelector('[data-cx-status]');
+    const notice = () => mount.querySelector('[data-cx-wake-notice]').textContent.trim();
+    assert.equal(status.textContent, 'Could not read consciousness: HTTP 500.');
+    assert.equal(notice(), 'Recent wakes could not be read: HTTP 500');
+    speak(7, {
+        'Could not read consciousness: {reason}': 'Сознание не прочитано: {reason}',
+        'Could not read consciousness: {reason} Earlier values are shown.': 'Сознание не прочитано: {reason} Показаны прежние значения.',
+        'Recent wakes could not be read: {error}': 'Недавние пробуждения не прочитаны: {error}',
+        'HTTP 500': 'НЕЛЬЗЯ', 'HTTP 500.': 'НЕЛЬЗЯ',
+    });
+    assert.equal(status.textContent, 'Сознание не прочитано: HTTP 500.', 'the template in the new words, the reason as written');
+    assert.equal(notice(), 'Недавние пробуждения не прочитаны: HTTP 500');
+    assert.equal(status.dataset.i18nFmt, 'Could not read consciousness: {reason}', 'the overlay leaves the sentence to its producer');
+    assert.equal(reads, 1, 'a language change reads nothing');
+    // A good read clears the sentence; a later failure keeps that read's rows and scope and says they are earlier.
+    fail = false;
+    await controller.refresh();
+    assert.equal(status.textContent, '');
+    assert.equal(status.dataset.i18nFmt, undefined, '"Reading…" and the empty line are the overlay\'s again');
+    const rows = mount.querySelectorAll('[data-wake]').length;
+    fail = true;
+    await controller.refresh();
+    assert.equal(status.textContent, 'Сознание не прочитано: HTTP 500. Показаны прежние значения.');
+    assert.equal(mount.querySelectorAll('[data-wake]').length, rows);
+    assert.equal(notice(), '');
+    assert.equal(mount.querySelector('[data-cx-wake-coverage]').textContent.trim(), full().coverage);
+    speak(0, {});
+    assert.equal(status.textContent, 'Could not read consciousness: HTTP 500. Earlier values are shown.');
+    assert.ok(!keys().some((key) => key.includes('HTTP 500') || key.includes('НЕЛЬЗЯ')), keys().join('\n'));
+});
+
+test('the open spending Details say the host\'s causes again in place; a place keeps its name, by its cause', async (t) => {
+    const snapshot = { ...full(), spendByCause: [{ cause: 'own', label: 'own thoughts', usd: 0.62, unmeteredCalls: 0 },
+        { cause: 'place:own-time', label: 'Own time', usd: 0.88, unmeteredCalls: 0 },
+        { cause: 'started', label: 'started work', usd: 0.48, unmeteredCalls: 3 }] };
+    const { mount, document, controller, speak } = await languageTab(t, { read: async () => snapshot });
+    const details = mount.querySelector('.consciousness-details');
+    details.open = true;
+    await mount.firstElementChild.fire('toggle', { target: details });
+    const label = details.querySelector('summary');
+    label.focus();
+    const causes = details.querySelectorAll('dt'), [unpriced, names] = details.querySelectorAll('.consciousness-foot');
+    speak(9, { 'code:task.title.own_time': 'Своё время', 'code:consciousness.started_work': 'Начатая работа',
+        'code:consciousness.unpriced': 'У части вызовов нет цены', 'Own time': 'НЕЛЬЗЯ' });
+    assert.deepEqual(details.querySelectorAll('dt').map((node) => node.textContent), ['Своё время', 'Own time', 'Начатая работа']);
+    assert.equal(unpriced.textContent, 'У части вызовов нет цены.');
+    assert.equal(names.textContent, 'Release notes draft (Slack · Acme)', 'task names as written');
+    assert.ok(mount.querySelector('.consciousness-details') === details);
+    assert.equal(details.open, true);
+    const same = (now, was) => now.length === was.length && now.every((node, at) => node === was[at]);
+    assert.ok(same(details.querySelectorAll('dt'), causes), 'the same terms');
+    assert.ok(same(details.querySelectorAll('.consciousness-foot'), [unpriced, names]));
+    assert.ok(details.querySelector('summary') === label);
+    assert.equal(label.textContent, 'Details', 'the fold\'s label is the overlay\'s');
+    assert.ok(document.activeElement === label);
+    await controller.refresh();
+    assert.ok(mount.querySelector('.consciousness-details') === details, 'an identical read keeps the Details as said');
+    assert.ok(same(details.querySelectorAll('dt'), causes));
+    assert.deepEqual(causes.map((node) => node.hasAttribute('data-i18n-skip')), [true, false, true]);
+    assert.equal(causes[1].hasAttribute('data-i18n-authored'), true);
+    assert.equal(unpriced.hasAttribute('data-i18n-skip'), true);
+});
+
+test('a language change says an open focus wake\'s head again around its place and sender: the same nodes, whichever side the name stands', async (t) => {
+    const focus = { ...wake('w-focus-bot'), chatId: 1099511627777, phase: 'working' };
+    const { mount, document, speak, keys } = await languageTab(t, { read: async () => ({ ...full(), recentWakes: [focus] }) });
+    const row = mount.querySelector('[data-wake="w-focus-bot"]'), head = row.querySelector('.consciousness-wake-head');
+    const more = row.querySelector('.consciousness-wake-more');
+    more.open = true;
+    await mount.firstElementChild.fire('toggle', { target: more });
+    const door = more.querySelector('[data-cx-open-room]');
+    door.focus();
+    const nodes = [...head.childNodes], [where, , name] = nodes;
+    // A text node written again loses a selection in it, even with the same words: the place's, the sender's and each
+    // run of words between the parts count their writes.
+    const writes = [where.firstChild, name.firstChild, ...nodes.filter((node) => node.nodeType === 3)].map((text) => {
+        let data = text.data;
+        const count = { n: 0 };
+        Object.defineProperty(text, 'data', { configurable: true, get: () => data, set: (value) => { count.n += 1; data = value; } });
+        return count;
+    });
+    const said = () => [...head.childNodes].map((node) => node.textContent);
+    const dot = '\u00a0· ', english = ['mail', `${dot}as `, 'Ouroboros bot', `${dot}Working`, '', `${dot}5 min`];
+    assert.deepEqual(said(), english);
+    const kept = (counts) => {
+        assert.ok(row.querySelector('.consciousness-wake-head') === head, 'the same head');
+        assert.ok(head.childNodes.length === nodes.length && nodes.every((node, at) => head.childNodes[at] === node),
+            'the place, the sender, the mark and the words between them keep their nodes');
+        assert.deepEqual(writes.map((count) => count.n), counts, 'writes: place, sender, then each run of words');
+        assert.ok(row.querySelector('.consciousness-wake-more') === more && more.open, 'the same fold, open');
+        assert.ok(document.activeElement === door, 'the focused door stays focused');
+    };
+    const ru = { 'code:task.headline.working': 'Работает', '{n} min': '{n} мин',
+        'code:consciousness.open_room': 'Открыть разговор', mail: 'НЕЛЬЗЯ', 'Ouroboros bot': 'НЕЛЬЗЯ' };
+    speak(5, { ...ru, 'as {label}': 'как {label}' });
+    kept([0, 0, 1, 1, 1]);
+    assert.deepEqual(said(), ['mail', `${dot}как `, 'Ouroboros bot', `${dot}Работает`, '', `${dot}5 мин`]);
+    assert.equal(door.textContent, 'Открыть разговор ↗');
+    // A template that puts the name first: the words on both sides of it change, the duration's stay unwritten.
+    speak(6, { ...ru, 'as {label}': '{label} пишет' });
+    kept([0, 0, 2, 2, 1]);
+    assert.deepEqual(said(), ['mail', dot, 'Ouroboros bot', ` пишет${dot}Работает`, '', `${dot}5 мин`]);
+    speak(0, {});
+    kept([0, 0, 3, 3, 2]);
+    assert.deepEqual(said(), english);
+    assert.ok(!keys().some((key) => key === 'mail' || key.includes('Ouroboros bot') || key.includes('НЕЛЬЗЯ')), keys().join('\n'));
+});
+
+test('a language change that leaves the fallback sentences as they were writes neither again', async (t) => {
+    const { mount, speak } = await languageTab(t, { readFallback: async () => fromState(),
+        read: async () => { throw Object.assign(new Error('HTTP 500'), { status: 500 }); } });
+    const status = mount.querySelector('[data-cx-status]'), notice = mount.querySelector('[data-cx-wake-notice]');
+    const sentence = notice.firstElementChild, words = sentence.firstChild, said = status.firstChild;
+    assert.equal(status.textContent, 'Could not read consciousness: HTTP 500.');
+    let writes = 0;
+    const { get, set } = Object.getOwnPropertyDescriptor(NodeStub.prototype, 'textContent');
+    Object.defineProperty(status, 'textContent', { configurable: true, get, set(text) { writes += 1; set.call(this, text); } });
+    // The same language again, then a dictionary that does not name either sentence.
+    for (const [revision, entries] of [[0, {}], [3, { 'code:consciousness.details': 'Подробности' }]]) {
+        speak(revision, entries);
+        assert.equal(writes, 0, 'a sentence the status already says is not written again');
+        assert.ok(status.firstChild === said, 'the status keeps its text node');
+        assert.equal(status.textContent, 'Could not read consciousness: HTTP 500.');
+        assert.ok(notice.firstElementChild === sentence, 'the notice stays mounted');
+        assert.ok(sentence.firstChild === words, 'the notice keeps its text node');
+        assert.equal(words.data, 'Recent wakes could not be read: HTTP 500');
+    }
+    speak(4, { 'Could not read consciousness: {reason}': 'Сознание не прочитано: {reason}' });
+    assert.equal(status.textContent, 'Сознание не прочитано: HTTP 500.');
+    assert.equal(writes, 1, 'a sentence that changed is written once');
 });

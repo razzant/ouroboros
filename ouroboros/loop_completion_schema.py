@@ -333,8 +333,10 @@ def offer_refused_answer(ctx: Any, request: dict, text: str | None, error: str, 
         return ""
     if not (code := _draft_hold_cause(ctx, request, error, source_moved=source_moved, subject_refused=subject_refused)):
         return ""
+    from ouroboros.mermaid_repair import authoring_route
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code}
+    # ``author``: the send that wrote it, alone able to repair it once chosen (``mermaid_repair.authoring_route``)
+    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code, "author": authoring_route(ctx)}
     return ("; the whole answer this call offered is kept unselected as answer_sha256=" + sha256
             + ": after reading the new input, select it by that hash with the fresh owner-source selector, "
               "or supply complete bytes")

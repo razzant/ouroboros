@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, currentPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW,
     TASK_CONTROL_LABELS, requestStopAll, taskControlTriggerLabel,
@@ -284,7 +284,7 @@ test('a sleep whose chosen helper still awaits its own Resume says so beside Wai
     const state = stateOf('sleeping_on_paused_helper');
     const row = workRowView(state.works[0]);
     assert.deepEqual(row, { word: 'Waiting', tone: 'held', mark: 'still', owner: false, outcome: '', focus: '',
-        secondary: 'Sleeping until the task it chose finishes or a message arrives · 1 subagent it waits for is paused until Ouroboros resumes it' });
+        secondary: 'Sleeping until the task it chose writes or finishes · 1 subagent it waits for is paused until Ouroboros resumes it' });
     // The sleeping root keeps exactly its own controls; the helper's Resume stays Ouroboros's selection.
     const grouped = workControls(state.works[0]);
     assert.deepEqual(grouped, { stop: ['sw'], stopEarlier: [], pause: 'sw', resume: '', hurry: 'sw', wrapUp: 'sw', model: '' });
@@ -548,16 +548,21 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     assert.equal(reasonText(SERVER_SLEEPS.unrecorded), 'Sleeping until it is woken', 'a record without a selection');
     const at = '2026-10-17T18:05:00+00:00';
     assert.equal(reasonText(SERVER_SLEEPS.every_kind), 'Sleeping until all 2 tasks it chose finish or its external run '
-        + `finishes or a service it started stops or a reviewer answers or ${NOTES} writes or ${clock(at)}`);
-    // A time alone also wakes on any message; the task it names, chosen as its sender too, finishes or writes.
+        + `finishes or a service it started stops or a reviewer answers or a message arrives or ${clock(at)}`);
+    // A time alone also wakes on any message; a sleep's named task writes or finishes, a task wait's finishes; a sleep
+    // saved before one list reads its senders as named tasks.
     assert.equal(reasonText(SERVER_SLEEPS.time), `Sleeping until a message arrives or ${clock(at)}`);
     assert.equal(reasonText(SERVER_SLEEPS.time_only), `Sleeping until ${clock(at)}`);
-    assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Sleeping until ${NOTES} finishes or writes`);
+    assert.equal(reasonText(SERVER_SLEEPS.task), `Sleeping until ${NOTES} writes or finishes`);
+    assert.equal(reasonText(SERVER_SLEEPS.waited_task), `Sleeping until ${NOTES} finishes or a message arrives`);
+    assert.equal(reasonText(SERVER_SLEEPS.tasks), 'Sleeping until one of 3 tasks writes or finishes');
+    assert.equal(reasonText(SERVER_SLEEPS.sender), `Sleeping until ${NOTES} writes or finishes`);
+    assert.equal(reasonText(SERVER_SLEEPS.task_and_other_sender), 'Sleeping until one of 2 tasks writes or finishes');
     assert.equal(reasonText(SERVER_SLEEPS.task_and_sender_and_time),
-        `Sleeping until ${NOTES} finishes or writes or ${clock(at)}`);
+        `Sleeping until ${NOTES} writes or finishes or ${clock(at)}`);
     // The chosen helper by its census name, never its id; what still runs beside it stays its own fact.
     assert.equal(workLine(work('sleeping_on_named_helper')),
-        `Sleeping until ${NOTES} finishes or writes · 1 subagent still working`);
+        `Sleeping until ${NOTES} writes or finishes · 1 subagent still working`);
     assert.equal(workLine(work('sleeping_until_time')), `Sleeping until a message arrives or ${clock(at)}`);
     assert.ok(!workLine(work('sleeping_on_named_helper')).includes('sn-c'));
     // A clause this client does not know, or a time it cannot read, keeps the server's sentence whole.
@@ -568,22 +573,22 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     try {
         applyPayload({ language: 'ru', english: false, entries: {
             'Sleeping until {what}': { text: 'Спит, пока {what}' },
-            '“{name}” finishes': { text: 'не закончится «{name}»' },
+            '“{name}” writes or finishes': { text: '«{name}» не напишет и не закончит' },
             '{a} or {b}': { text: '{a} или {b}' },
             [CODE_PREFIX + 'work.sleep.reviewer']: { text: 'не ответит ревьюер' } } });
         // A translation keeps the name as written and its own quotes; a clause it lacks stays the server's English.
-        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока не закончится «\u2068Draft the release notes\u2069»');
+        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока «\u2068Draft the release notes\u2069» не напишет и не закончит');
         assert.equal(reasonText(SERVER_SLEEPS.reviewer), 'Спит, пока не ответит ревьюер');
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока не закончится «\u2068Draft the release notes\u2069» или ${clock(at)}`);
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Спит, пока ${NOTES} finishes or writes`);
+        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока «\u2068Draft the release notes\u2069» не напишет и не закончит или ${clock(at)}`);
+        assert.equal(reasonText(SERVER_SLEEPS.waited_task), `Спит, пока ${NOTES} finishes или a message arrives`);
     } finally { applyPayload(prior); }
 });
 
 test('a work named inside a waiting sentence stands in the product\'s quotes and in its own direction, whatever its script', () => {
     // Owner 27.11.2026: a title in another language never breaks the sentence around it (gateway/work_status.py, the twin).
     for (const name of ['Подготовить релиз', 'إعداد ملاحظات الإصدار', 'Release «7.12» notes']) {
-        const said = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'task', name }, { kind: 'sender', name }] });
-        assert.equal(said, `Sleeping until ${quoted(name)} finishes or ${quoted(name)} writes`, name);
+        const said = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'task_or_writes', name }, { kind: 'task', name }] });
+        assert.equal(said, `Sleeping until ${quoted(name)} writes or finishes or ${quoted(name)} finishes`, name);
         assert.equal(reasonText({ code: 'queued', text: 'x', behind: { task_id: 'h', name } }), `behind ${quoted(name)}`, name);
     }
     const counted = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'tasks', count: 3 }] });
@@ -592,33 +597,29 @@ test('a work named inside a waiting sentence stands in the product\'s quotes and
 
 test('a queued work says the work it stands behind by its name; its details give that id and the lane', () => {
     // Owner 21.11.2026 («5A»): the queue stays as it is; beside Queued a quiet line says behind which work it stands.
-    const project = work('queued_behind_project', 1);
     const folder = work('queued_behind_folder', 1);
-    for (const queued of [project, folder]) {
-        assert.equal(queued.activity, 'queued');
-        assert.equal(workRowView(queued).secondary, `behind ${quoted('Add Ollama support')}`);
-        assert.ok(!workRowView(queued).secondary.includes('qh'), 'never by its id');
-    }
-    assert.equal(behindWords(project), 'qh keeps its Project');
+    assert.equal(folder.activity, 'queued');
+    assert.equal(workRowView(folder).secondary, `behind ${quoted('Add Ollama support')}`);
+    assert.ok(!workRowView(folder).secondary.includes('qh'), 'never by its id');
     assert.equal(behindWords(folder), 'qh keeps the folder /work/shared');
     // A retried holder and one whose queue row named nothing are named as their work reads in the list.
     assert.equal(workRowView(work('queued_behind_retry', 1)).secondary, `behind ${quoted('Add Ollama support')}`);
     assert.equal(workRowView(work('queued_behind_derived_name', 1)).secondary, `behind ${quoted('Add Ollama support')}`);
     // The message card's chip says the same line; its details give the id and the lane (no new control or style).
-    assert.deepEqual([cardWorkView(project)?.secondary, cardWorkView(project)?.note],
-        [`behind ${quoted('Add Ollama support')}`, 'qh keeps its Project']);
+    assert.deepEqual([cardWorkView(folder)?.secondary, cardWorkView(folder)?.note],
+        [`behind ${quoted('Add Ollama support')}`, 'qh keeps the folder /work/shared']);
     assert.equal(cardWorkView(work('queued_behind_unlisted'))?.note, undefined, 'no holder, no details line');
     // A holder the census does not list, an older payload, a non-queued work: no claim, no details line.
     const unlisted = work('queued_behind_unlisted');
     assert.deepEqual([workRowView(unlisted).secondary, behindWords(unlisted)], ['', '']);
-    assert.equal(behindWords({ ...project, activity: 'waiting' }), '');
+    assert.equal(behindWords({ ...folder, activity: 'waiting' }), '');
     assert.equal(behindWords(null), '');
     assert.equal(reasonText({ code: 'queued', text: '' }), '');
     const prior = currentPayload();
     try {
         applyPayload({ language: 'ru', english: false, entries: {
             'behind “{name}”': { text: 'за «{name}»' } } });
-        assert.equal(workRowView(project).secondary, 'за «\u2068Add Ollama support\u2069»', 'a translation keeps the name as written');
+        assert.equal(workRowView(folder).secondary, 'за «\u2068Add Ollama support\u2069»', 'a translation keeps the name as written');
     } finally { applyPayload(prior); }
 });
 
@@ -1236,4 +1237,52 @@ test('a silent work says since when in its line; without a date it keeps the hos
     assert.ok(!dated.includes('undefined'));
     assert.equal(reasonText({ code: 'no_progress', text: 'No recorded progress' }), 'No recorded progress');
     assert.equal(workLine({ activity: 'working', because: [{ code: 'no_progress', text: 'No recorded progress', since: at }] }), dated);
+});
+
+test('A Project hold\'s other labels read the shared code as Telegram does and ask by their text; the code\'s own sentences keep their code', async () => {
+    const hold = 'Waiting for Project verification', scope = 'Waiting for task scope verification',
+        unconfirmed = 'Waiting: previous run unconfirmed', peer = "Waiting for the linked Ouroboros's answer";
+    const unproven = 'Held: original Project not recorded', ending = 'Ending: its outcome is being recorded';
+    const named = "Waiting for Mira Okafor's answer", room = 'Waiting for the room Atlas Nine';
+    const shared = CODE_PREFIX + 'work.because.project_admission', peerCode = CODE_PREFIX + 'work.because.peer_answer';
+    const held = (text) => reasonText({ code: 'project_admission', text });
+    const three = () => [hold, scope, unconfirmed].map(held);
+    const memory = (revision, entries) => applyPayload({ language: 'fr', english: false, revision, entries });
+    const sent = [];
+    const prior = currentPayload();
+    setMissTransport((payload) => { sent.push(...payload.items); return Promise.resolve(null); });
+    const asked = async () => { await flushMisses(); return sent.splice(0).map((item) => [item.key, item.context.source ?? '']).sort(); };
+    try {
+        memory(3, {});
+        assert.deepEqual([...three(), reasonText({ code: 'peer_answer', text: peer })], [hold, scope, unconfirmed, peer]);
+        assert.deepEqual([reasonText({ code: 'peer_answer', text: named }), held(room)], [named, room]);
+        assert.deepEqual([held(unproven), held(ending)], [unproven, ending]);
+        assert.deepEqual(await asked(), [[shared, hold], [peerCode, peer], [scope, ''], [unconfirmed, ''], [unproven, ''],
+            [ending, '']].sort(),
+            'the shared code only for its own sentence; never a code earlier clients invented, a name or a room');
+        memory(4, { [shared]: { text: 'Vérification du Projet', provenance: 'generated', source: hold },
+            [scope]: { text: 'Vérification de la portée', provenance: 'generated' } });
+        assert.deepEqual(three(), ['Vérification du Projet', 'Vérification de la portée', unconfirmed],
+            'a generated code translated another English: stale for these two');
+        memory(5, { [shared]: { text: 'portée', provenance: 'generated', source: scope } });
+        assert.deepEqual(three().slice(1), ['portée', unconfirmed], 'it answers exactly the English it translated');
+        memory(6, { [shared]: { text: 'sans source', provenance: 'generated' } });
+        assert.deepEqual(three().slice(1), [scope, unconfirmed], 'one without its source is no one\'s');
+        memory(7, { [shared]: { text: '', provenance: 'imported' }, [unconfirmed]: { text: 'Lancement non confirmé', provenance: 'owner' } });
+        assert.deepEqual(three(), ['', '', 'Lancement non confirmé'], 'an import\'s empty pin answers; the owner\'s exact words outrank it');
+        memory(8, { [shared]: { text: 'En attente du Projet', provenance: 'owner' },
+            [scope]: { text: 'Portée', provenance: 'owner' }, [unconfirmed]: { text: 'Non confirmé', provenance: 'generated' } });
+        assert.equal(reasonText({ code: 'peer_answer', text: hold }), hold, 'another code does not make the same literal a label');
+        assert.deepEqual(three(), ['En attente du Projet', 'En attente du Projet', 'En attente du Projet'], 'an equal or weaker hand leaves the code');
+        assert.deepEqual((await asked()).filter(([key]) => key !== peerCode), []);
+        memory(9, { [shared]: { text: 'Import commun', provenance: 'imported' }, [scope]: { text: '', provenance: 'owner' } });
+        assert.equal(held(scope), '', 'a stronger empty exact pin wins');
+        memory(10, { [CODE_PREFIX + 'work.because.project_admission_scope']: { text: 'ancienne', provenance: 'owner' } });
+        assert.equal(held(scope), scope, 'an entry under a code no server defines is not read');
+        applyPayload({ language: 'en', english: true, revision: 11, entries: {} });
+        assert.deepEqual(three(), [hold, scope, unconfirmed]);
+    } finally {
+        setMissTransport(() => Promise.resolve(null));
+        applyPayload(prior);
+    }
 });

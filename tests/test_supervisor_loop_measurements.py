@@ -362,7 +362,7 @@ def test_failed_init_is_not_ready_on_the_state_api_while_boot_waiters_still_sett
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
     migrate(root)  # the store the refused boot never created, so the state API reads money
     monkeypatch.setattr(config, "REPO_DIR", repo)
-    monkeypatch.setattr(state_mod, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(state_mod, "load_state", lambda: {"current_branch": None, "current_sha": None})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])

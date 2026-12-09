@@ -22,7 +22,7 @@ import pytest
 
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
-from ouroboros import remote_engines, remote_workspace
+from ouroboros import remote_engines, remote_retirement, remote_workspace
 from ouroboros import review_checking as rc
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._remote_engine_stand import STORE
@@ -46,7 +46,7 @@ def _author(tmp_path) -> pathlib.Path:
     repo.mkdir()
     for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
         _git(repo, *args)
-    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n")
+    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n.cache/\n")
     (repo / "f.txt").write_text("v0\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "init")
@@ -111,6 +111,36 @@ def test_the_pools_remote_seat_keeps_its_engine_through_the_vectors_to_its_gatew
             run_delegated_review_session(prompt="review", root=str(tmp_path), custody_drive=tmp_path / "custody",
                                          invocation=invocation)
     assert asked == ["vps", ""]  # the remote seat is never started on the owned engine in its place
+
+
+def test_a_result_brief_tells_only_a_remote_seat_that_the_exact_copies_stay_on_the_host(tmp_path, monkeypatch):
+    """K14 A2: the exact copies a result subject names are on the Ouroboros host, and nothing a text merely mentions
+    travels (``remote_workspace``). A session seat on another engine is told that as a fact, naming that host as its
+    other host facts do, and is not sent to the subject's host path (the subject is inline in its brief); a seat on
+    the owned engine is sent there and not told it runs elsewhere; both briefs keep the copy-in-place words, both
+    variants are contract words, and each seat's own brief digest carries its own."""
+    from ouroboros.tools import review_result as rr
+    from ouroboros.tools.registry import ToolContext
+
+    set_review_pool(monkeypatch, pool_roster(_remote_row(), pool_seat("local-reviewer", "codex=gpt-6",
+                                                                      kind="agent_session")))
+    (tmp_path / "data").mkdir()
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "data", task_id="t-result")
+    subject = SimpleNamespace(diff_text=rr._SUBJECT_HEAD + "asked\n", spec=SimpleNamespace(root=str(tmp_path)))
+    prepared, refusal, _blocked = rr.prepare_result_review(ctx, subject)
+    assert refusal is None, refusal
+    plan = prepared["row_plan"]
+    briefs = dict(zip(plan["slot_ids"], plan["session_tasks"]))
+    assert plan["engines"] == ["vps", ""]
+    assert rr._REMOTE_COPIES in briefs["remote-reviewer"] and rr._REMOTE_COPIES not in briefs["local-reviewer"]
+    assert "the subject names are on the Ouroboros host" in briefs["remote-reviewer"]
+    host_path = rr._READ_SUBJECT.split("{source}")[0]
+    assert host_path in briefs["local-reviewer"] and host_path not in briefs["remote-reviewer"], briefs
+    assert all(rr._READ_IN_PLACE in brief and rr._SUBJECT_HEAD in brief for brief in briefs.values())
+    words = rr.result_contract_words()[2]
+    assert any(rr._REMOTE_COPIES in text and host_path not in text for text in words)
+    assert any(host_path in text and rr._REMOTE_COPIES not in text for text in words)
+    assert len(set(plan["brief_shas"])) == 2
 
 
 def test_a_remote_deep_review_row_is_asked_and_run_on_its_engine(tmp_path, monkeypatch):
@@ -216,8 +246,8 @@ def _review_on_host(work, name="report.md", text="what I checked on the host"):
     """What a reviewer leaves in its host copy: a changed and a new file, an ignored output and its evidence."""
     (work / "f.txt").write_text("v2 by the reviewer\n")
     (work / "new.txt").write_text("a reproduction\n")
-    (work / "build").mkdir(exist_ok=True)
-    (work / "build" / "cache.bin").write_bytes(b"\0" * 64)  # Git-ignored on the host: named, never sent
+    (work / ".cache").mkdir(exist_ok=True)
+    (work / ".cache" / "cache.bin").write_bytes(b"\0" * 64)  # Git-ignored on the host: named, never sent
     (work / ".review-evidence").mkdir(exist_ok=True)
     (work / ".review-evidence" / name).write_text(text)
 
@@ -266,7 +296,7 @@ def test_a_remote_seats_work_comes_home_through_its_capture_before_either_copy_g
     _started(seat, seat.run_id)
     host.state["run_states"] = {seat.run_id: "succeeded"}
     monkeypatch.setattr(delegate_continuation, "still_continuable", lambda *_a, **_k: False)
-    assert remote_workspace.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == "review_capture_owed"
+    assert remote_retirement.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == "review_capture_owed"
     reconcile_orphaned_runs(seat.data, running_task_ids=set(), gateway_factory=_owned_gateway)
     assert seat.work.is_dir()  # the host copy waits for the seat's receipt
 
@@ -274,15 +304,15 @@ def test_a_remote_seats_work_comes_home_through_its_capture_before_either_copy_g
     assert done["status"] == "retained", done
     returned = done["remote_result"]
     assert (returned["run_id"], returned["state"], returned["evidence"]["state"]) == (seat.run_id, "applied", "returned")
-    assert {"M\tf.txt", "A\tnew.txt"} <= set(done["changed"]) and done["ignored_not_retained"] == ["build/"]
+    assert {"M\tf.txt", "A\tnew.txt"} <= set(done["changed"]) and done["ignored_not_retained"] == [".cache/"]
     kept = pathlib.Path(done["evidence_dir"])
     assert (kept / "files" / ".review-evidence" / "report.md").read_text() == "what I checked on the host"
-    assert not [path for path in kept.rglob("*") if "build" in path.relative_to(kept).parts]  # bytes never sent
+    assert not [path for path in kept.rglob("*") if ".cache" in path.relative_to(kept).parts]  # bytes never sent
     patch = (kept / "remote" / remote_workspace.RESULT_PATCH_NAME).read_bytes()
     assert hashlib.sha256(patch).hexdigest() == returned["sha256"] and b".review-evidence" not in patch
     assert b"cache.bin" not in patch and not seat.area.exists()  # the receipt came first, then the copy went
     assert (seat.author / "f.txt").read_text() == "v1 subject\n" and not (seat.author / "new.txt").exists()
-    assert remote_workspace.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == ""
+    assert remote_retirement.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == ""
     reconcile_orphaned_runs(seat.data, running_task_ids=set(), gateway_factory=_owned_gateway)
     assert not seat.work.parent.exists() and current.run(seat.data, seat.run_id).remote_copy_retired
 
@@ -316,12 +346,12 @@ def test_a_remote_seat_whose_work_cannot_come_home_keeps_both_copies(host, tmp_p
     assert unlisted["status"] == "capture_failed" and "unlisted" in unlisted["error"] and seat.area.is_dir()
     assert "ignored_not_retained" not in unlisted or unlisted["ignored_not_retained"] == []
     # the names listed before the evidence failed wait as debts, so the host copy is held for them
-    assert remote_workspace.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == "files_not_returned"
+    assert remote_retirement.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == "files_not_returned"
     locked.rmdir()
     done = rc.capture_seat_evidence(seat.data, "t-seat", "op-remote")
     assert done["status"] == "retained" and done["remote_result"]["state"] in ("applied", "already_applied")
-    assert done["ignored_not_retained"] == ["build/"] and not seat.area.exists()
-    assert remote_workspace.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == ""
+    assert done["ignored_not_retained"] == [".cache/"] and not seat.area.exists()
+    assert remote_retirement.copy_hold(seat.data, current.run(seat.data, seat.run_id)) == ""
 
 
 def test_an_explicit_successor_holds_the_copy_and_brings_its_own_work_home(host, tmp_path, monkeypatch):
@@ -350,14 +380,14 @@ def test_an_explicit_successor_holds_the_copy_and_brings_its_own_work_home(host,
     (following / ".review-evidence" / "second.md").write_text("the second turn")
     _started(seat, handle["runId"], invocation="inv-next", continuation_of=seat.run_id)
     for run_id in (seat.run_id, handle["runId"]):  # the copy's current holder owes its receipt
-        assert remote_workspace.copy_hold(seat.data, current.run(seat.data, run_id)) == "review_capture_owed"
+        assert remote_retirement.copy_hold(seat.data, current.run(seat.data, run_id)) == "review_capture_owed"
     done = rc.terminal_seat_evidence(seat.data, "t-seat", "op-next", {"summary": {"state": "succeeded"}})
     assert done["status"] == "retained" and done["remote_result"]["run_id"] == handle["runId"], done
     assert {"A\tnext.txt", "A\tnew.txt", "M\tf.txt"} <= set(done["changed"]) and not seat.area.exists()
     kept = pathlib.Path(done["evidence_dir"]) / "files" / ".review-evidence"
     assert (kept / "first.md").read_text() == "the first turn" and (kept / "second.md").read_text() == "the second turn"
     for run_id in (seat.run_id, handle["runId"]):
-        assert remote_workspace.copy_hold(seat.data, current.run(seat.data, run_id)) == ""
+        assert remote_retirement.copy_hold(seat.data, current.run(seat.data, run_id)) == ""
 
 
 def _local_seat(tmp_path, monkeypatch):

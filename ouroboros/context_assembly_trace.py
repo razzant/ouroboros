@@ -330,6 +330,9 @@ def _local_carriers(messages, key, row, notice, spans=None):
     notice: one in text is quoted."""
     from ouroboros.llm_messages import local_notice_body
 
+    if isinstance(notice, dict) and 'pieces' in notice:
+        yield from _paged_carriers(messages, key, row, notice, spans)
+        return
     index = notice.get('message') if isinstance(notice, dict) else None
     opened = messages[index] if type(index) is int and 0 < index < len(messages) else None
     if not row['changing'] or not isinstance(opened, dict) or opened.get('role') != 'user':
@@ -356,6 +359,53 @@ def _local_carriers(messages, key, row, notice, spans=None):
                 yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end, _HEAD_JOIN)
 
 
+def _paged_carriers(messages, key, row, notice, spans):
+    """C in a local server's paged send (``local_request_pages``): its head ending the system item's last text, or the
+    range after the stable blocks of a joined string, and its rest in the pieces the insertion fact names, each
+    checked against its message's frame (``notice_pieces``), never found in text; one newline joins two pieces."""
+    from ouroboros.local_request_pages import notice_pieces
+
+    found = notice_pieces(messages, notice) if row['changing'] else None
+    if found is None:
+        return
+    pieces = []
+    for index, start, stop in found['pieces']:
+        held = next(_text_block(messages[index].get('content'), 0, f'$.{key}[{index}].content'), None)
+        if held is None:
+            return
+        pieces.append((*held, start, stop))
+    rest = ('pieces', tuple(pieces))
+    head_chars = row['carrier_chars'] - len(_rest_tail(rest))
+    content, stable = messages[0].get('content'), notice.get('stable_blocks')
+    if isinstance(content, str) and spans is not None:
+        head = _span(spans, stable, content) if _in_own_role(row, notice, spans, stable) else None
+        if head is not None and head[1] == len(content) and 0 < head_chars == head[1] - head[0]:
+            yield f'$.{key}[0].content', content, *head, rest
+        return
+    last = len(content) - 1 if isinstance(content, list) else 0
+    for path, text in _text_block(content, last, f'$.{key}[0].content'):
+        if 0 < head_chars <= len(text):
+            yield path, text, len(text) - head_chars, len(text), rest
+
+
+def _rest_tail(rest):
+    """What a carrier's ``rest`` adds after its range: one piece after its join, or a paged send's pieces of C after
+    the blank line that joins C's head (one newline between them)."""
+    if rest is None:
+        return ''
+    if rest[0] == 'pieces':
+        return _HEAD_JOIN + '\n'.join(text[start:end] for _path, text, start, end in rest[1])
+    return rest[4] + rest[1][rest[2]:rest[3]]
+
+
+def _rest_ranges(rest):
+    """``(path, start, end)`` of each piece a carrier's ``rest`` reads, in order."""
+    if rest is None:
+        return ()
+    return tuple((path, start, end) for path, _text, start, end in rest[1]) if rest[0] == 'pieces' else (
+        (rest[0], rest[2], rest[3]),)
+
+
 def verified_layout(candidate, witnesses, *, notice=None, spans=None, parts=None):
     """Report every selected logical block, including an ambiguous/changed layout. ``notice``: the send's local
     insertion fact (``llm_messages.project_local_system_prefix``), the one witness of a notice the host put in.
@@ -371,28 +421,55 @@ def verified_layout(candidate, witnesses, *, notice=None, spans=None, parts=None
             continue
         matches = set()
         for path, text, start, end, rest in _layout_carriers(candidate, row, notice, spans, parts):
-            tail = '' if rest is None else rest[4] + rest[1][rest[2]:rest[3]]
+            tail = _rest_tail(rest)
             if end - start + len(tail) != row['carrier_chars']:
                 continue
-            key = id(text), start, end, None if rest is None else (id(rest[1]), rest[2], rest[3])
+            key = id(text), start, end, _rest_ranges(rest)
             if key not in measured:
                 measured[key] = digest(text[start:end] + tail)
             if measured[key] == row['carrier_sha256']:
-                matches.add((path, start, end, None if rest is None else (rest[0], rest[2], rest[3])))
-        path, start, end, rest = next(iter(matches)) if len(matches) == 1 else (None, 0, 0, None)
+                matches.add((path, start, end, _rest_ranges(rest)))
+        path, start, end, rest = next(iter(matches)) if len(matches) == 1 else (None, 0, 0, ())
         block = {key: row[key] for key in ('block', 'groups', 'groups_omitted')}
         block['chars'] = row['carrier_chars']
-        ranges = () if path is None else ((path, start, end), *(() if rest is None else (rest,)))
+        ranges = () if path is None else ((path, start, end), *rest)
         if ranges and not any(p == q and a < f and e < b for p, a, b in ranges for q, e, f in bound):
             bound.update(ranges)
             block.update(status='located', carrier_sha256=row['carrier_sha256'],
                          prepared_text={'path': path, 'start_char': start, 'end_char': end})
-            if rest is not None:  # C's rest inside the local notice, or a cut block's second part
-                block['continued_text'] = {'path': rest[0], 'start_char': rest[1], 'end_char': rest[2]}
+            if len(rest) == 1:  # C's rest inside the local notice, or a cut block's second part
+                block['continued_text'] = {'path': rest[0][0], 'start_char': rest[0][1], 'end_char': rest[0][2]}
+            elif rest:  # C's rest in a paged send's messages, one newline between them
+                block['continued_pieces'] = [{'path': p, 'start_char': a, 'end_char': b} for p, a, b in rest]
         else:
             block['status'] = 'position_unverified'
         blocks.append(block)
     return blocks
+
+
+def located_text(candidate, block):
+    """A located block's (``verified_layout``) own text in ``candidate``: its range, then its rest after what joined
+    them, checked against its digest; None for a block not located or not read back whole."""
+    if not isinstance(block, dict) or block.get('status') != 'located':
+        return None
+    pieces, paged = [], 'continued_pieces' in block
+    for span in (block.get('prepared_text'), *((block['continued_text'],) if 'continued_text' in block else ()),
+                 *block.get('continued_pieces', ())):
+        value = candidate
+        path = span.get('path') if isinstance(span, dict) else None
+        if not isinstance(path, str) or not re.fullmatch(r'\$(?:\.\w+|\[\d+\])+', path):
+            return None
+        for name, index in re.findall(r'\.(\w+)|\[(\d+)\]', path):
+            value = value.get(name) if name and isinstance(value, dict) else (
+                value[int(index)] if index and isinstance(value, list) and int(index) < len(value) else None)
+        if not isinstance(value, str) or not all(type(span.get(edge)) is int for edge in ('start_char', 'end_char')):
+            return None
+        pieces.append(value[span['start_char']:span['end_char']])
+    joins = {0: '', len(_HEAD_JOIN): _HEAD_JOIN} if len(pieces) == 2 else {0: ''}
+    join = None if paged else joins.get(block.get('chars', -1) - sum(map(len, pieces)))
+    text = (pieces[0] + _HEAD_JOIN + '\n'.join(pieces[1:])) if paged and len(pieces) > 1 else (
+        None if join is None else join.join(pieces))
+    return text if text is not None and digest(text) == block.get('carrier_sha256') else None
 
 
 def prepared_inventory(candidate, layout, contributions=(), *, verified_ranges=()):
@@ -405,6 +482,7 @@ def prepared_inventory(candidate, layout, contributions=(), *, verified_ranges=(
     roles = ('system', 'developer', 'user', 'assistant', 'tool', 'function')
     paths = [block['prepared_text']['path'] for block in layout if block['status'] == 'located']
     paths.extend(block['continued_text']['path'] for block in layout if 'continued_text' in block)
+    paths.extend(piece['path'] for block in layout for piece in block.get('continued_pieces', ()))
     paths.extend(row['prepared_text']['path'] for row in verified_ranges if 'prepared_text' in row)
     paths.extend(row['path'] for row in contributions if row.get('status') == 'located')
     result = {'other_fields': sum(key not in fields for key in candidate), 'fields': []}
@@ -455,7 +533,8 @@ def bind_contribution_input(context, kwargs, canonical, slot=None):
     origins = tuple(schema_notes.get(id(schema), (None, None))[1] for schema in tools[:_CONTRIBUTION_ROWS])
     projected = getattr(slot, '_context_image_projections', {})
     image_forms = tuple(_image_forms(row, projected) for row in tail)
-    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms))
+    from ouroboros.chronicle_lead import lead_fact_rows  # anywhere in the request, not the tail alone: the seal reads them back
+    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms, lead_fact_rows(rows)))
 
 
 def _noted_rows(slot, bound, observations):
@@ -672,17 +751,23 @@ def _indexed_contributions(candidate, notice=None, joined=()):
     names holds that notice, ``(index, key, path)`` of the task's own part after it. That item is host text: its bytes
     locate no row, and its rest only the row the host opened (``verified_contributions``), never one reading alike.
     An item at a place a strict template's copy made (``joined``: a joined turn, a bridge, its clock line's) carries
-    no row whole, whatever its bytes read like."""
+    no row whole, whatever its bytes read like. In a paged send (``local_request_pages``) ``opened`` maps each row the
+    turn's last message carries, the person's words and the host rows glued after them, by its index among the
+    request's rows, to ``(key, path)`` of that message, read at the spans the insertion fact names."""
     from collections import defaultdict
 
     field = 'messages' if 'messages' in candidate else 'input'
     rows = candidate.get(field)
     index, opened = defaultdict(list), None
-    if not isinstance(rows, list) or len(rows) > _CONTRIBUTION_ROWS + 8:
+    paged = _paged_rows(rows, notice, joined, field) if isinstance(rows, list) else None
+    if not isinstance(rows, list) or len(rows) - (paged[0] - 1 if paged else 0) > _CONTRIBUTION_ROWS + 8:  # pages: no rows
         return index, False, len(rows) if isinstance(rows, list) else None, opened
     omitted_parts = 0
+    skip = range(1, paged[0] + 1) if paged is not None else range(0)  # a paged send's host messages carry no row whole
+    if paged is not None:
+        opened = paged[1]
     for i, row in enumerate(rows):
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or i in skip:
             continue
         if isinstance(notice, dict) and i == notice.get('message') and _holds_local_notice(row, notice):
             if i not in joined and (after := _after_local_notice(row, notice)) is not None and (key := _carry(after)):
@@ -691,12 +776,27 @@ def _indexed_contributions(candidate, notice=None, joined=()):
             index[key].append(f'$.{field}[{i}]')
         content = row.get('content')
         if isinstance(content, list):  # the host's own notice part takes none of the task's parts (Astra r7)
-            own = int(opened is not None and opened[0] == i and notice.get('part') == 'own')
+            own = int(isinstance(opened, tuple) and opened[0] == i and notice.get('part') == 'own')
             omitted_parts += max(0, len(content) - own - _CONTRIBUTION_PARTS)
             for j, part in enumerate(content[own:own + _CONTRIBUTION_PARTS], start=own):
                 if isinstance(part, dict) and part.get('type') == 'tool_result' and (key := _carry(part)):
                     index[key].append(f'$.{field}[{i}].content[{j}]')
     return index, omitted_parts == 0, omitted_parts, opened
+
+
+def _paged_rows(rows, notice, joined, field):
+    """``(index, {row index: (key, path)})`` of a paged send's last message and the rows it carries at the insertion
+    fact's spans (the words that opened the turn are the request's row 1, each glued row the next), else None."""
+    from ouroboros.local_request_pages import notice_pieces
+
+    found = notice_pieces(rows, notice) if isinstance(notice, dict) and 'pieces' in notice else None
+    if found is None or found['task'] is None or found['task'][0] in joined:
+        return None
+    at = found['task'][0]
+    text = _opening_text(rows[at])
+    carried = {1 + n: (key, f'$.{field}[{at}]') for n, (start, end) in enumerate(found['glued'])
+               if (key := _carry({'role': 'user', 'content': text[start:end]}))}
+    return at, carried
 
 
 def _row_contributions(row, image_forms):
@@ -752,7 +852,7 @@ def verified_contributions(candidate, captured, *, notice=None, joined=None):
     template's copy made (``AttemptRequest.sealed_layout["joined_turns"]``), where no row is located even when the bytes match."""
     from collections import Counter
 
-    rows, tools, total, notes, origins, image_forms = captured
+    rows, tools, total, notes, origins, image_forms = captured[:6]
     physical, inspected, omitted, opened = _indexed_contributions(candidate, notice, frozenset(joined or ()))
     keys = [_carry(row) if isinstance(row, dict) else None for row in rows]
     counts = Counter(key for key in keys if key is not None)
@@ -770,7 +870,9 @@ def verified_contributions(candidate, captured, *, notice=None, joined=None):
                 superseded.add('protected_input')
             facts = [*row_notes, *(fact for fact in facts if fact['family'] not in superseded)]
         matches = physical.get(key, ()) if key and inspected and len(rows) == total else ()
-        if opened and inspected and len(rows) == total and (i, key) == opened[:2]:
+        if isinstance(opened, dict) and inspected and len(rows) == total and key and (opened.get(i) or (None,))[0] == key:
+            matches = (opened[i][1], *matches)  # a paged send's last message carries this row
+        elif opened and not isinstance(opened, dict) and inspected and len(rows) == total and (i, key) == opened[:2]:
             matches = (opened[2], *matches)  # the opened item carries its row too: another carrier leaves both unverified
         path = matches[0] if len(matches) == 1 and counts[key] == 1 else None
         entries.extend({**fact, **({'path': path} if path else {}), 'status': 'carrier_located' if path else 'position_unverified'}

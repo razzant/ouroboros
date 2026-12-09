@@ -153,23 +153,32 @@ async def api_engine_connection_ssh_hosts(_request: Request) -> JSONResponse:
     return JSONResponse({"hosts": await asyncio.to_thread(ssh_config_hosts)})
 
 
-def _remote_impact(target: str) -> Dict[str, Any]:
+def _remote_impact(target: str, *, engine: bool = False) -> Dict[str, Any]:
     """The report every code-changing door says in Main, for a dialog before it is confirmed: ``supported`` when the
     target tree knows connected computers (nothing changes for them), else the report's lines. An unresolvable or
-    absent target is not known to support them."""
+    absent target is not known to support them. ``engine``, asked only by Restore's dialog (Update and Replace say the
+    engine from their own preflight and pay no second handshake), adds the same target's effect on this computer's
+    own engine (``update_impact.engine_impact``), computed apart from that report: ``supported`` and ``lines`` speak
+    of connected computers alone, and a target that knows them all skips the report
+    (``store_switch._prepare_remote_switch``). A named target that does not resolve is said there as such."""
     from ouroboros import config, remote_engines
+    from ouroboros.update_impact import engine_impact
     from supervisor.git_ops import git_capture
 
-    sha = ""
+    sha = unresolved = ""
     if target:
-        rc, out, _error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
+        rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         sha = out.strip() if rc == 0 else ""
+        unresolved = "" if sha else f"{target} did not resolve to a commit: {error.strip() or f'git exited {rc}'}"
     lines = remote_engines.downgrade_report(remote_engines.target_kinds(config.REPO_DIR, sha) if sha else None)["lines"]
-    return {"target": sha, "supported": not lines, "lines": lines}
+    answer = {"target": sha, "supported": not lines, "lines": lines}
+    return {**answer, "engine": engine_impact(config.REPO_DIR, sha, unresolved=unresolved)} if engine else answer
 
 
 async def api_update_remote_impact(request: Request) -> JSONResponse:
-    return JSONResponse(await asyncio.to_thread(_remote_impact, str(request.query_params.get("target") or "")))
+    query = request.query_params
+    return JSONResponse(await asyncio.to_thread(_remote_impact, str(query.get("target") or ""),
+                                                engine=query.get("engine") == "1"))
 
 
 TEST_PROMPT = "Reply with the single word READY."
@@ -190,7 +199,7 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     answer is lost stays pending, watched on its store; one accepted whose end is not read here stays an open run
     there, read, settled and, after Panic, stopped by that sweep; its permission ends only once its end is known. Its
     one-file copy goes, here and, once the session ended there, on the host the way every staged copy is retired
-    (``remote_workspace.retire_staged``); ``host_copy`` says which (``removed``, ``kept`` with where, or ``none``)."""
+    (``remote_retirement.retire_staged``); ``host_copy`` says which (``removed``, ``kept`` with where, or ``none``)."""
     import pathlib
     import shutil
     import subprocess
@@ -320,7 +329,8 @@ def _host_copy(client: Any, invocation: str, handle: Any, *, ended: bool) -> Dic
     run in it then), else kept where it is, named (its deadline still stops the session); ``none`` when no POST left."""
     from ouroboros import remote_deadline
     from ouroboros.remote_engines import remote_ref
-    from ouroboros.remote_workspace import retire_staged, run_folder
+    from ouroboros.remote_retirement import retire_staged
+    from ouroboros.remote_workspace import run_folder
 
     record = remote_deadline.read(invocation) or {}
     ref = remote_ref(client.tunnel)

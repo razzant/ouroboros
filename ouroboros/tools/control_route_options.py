@@ -69,7 +69,7 @@ def _consciousness_autonomy_is_full(ctx: Any) -> bool:
 
 
 def _active_processing_mode(ctx: Any, target: Mapping[str, Any]) -> str:
-    """Resolve active processing tier from target, task metadata, or owner Settings (OUROBOROS_PROCESSING_PREFERENCE)."""
+    """Resolve active processing tier from target, task metadata, or role Settings (OUROBOROS_MODEL_PROCESSING_PREFERENCES)."""
     raw = str(target.get("processing_preference") or "").strip()
     if raw:
         return raw
@@ -504,11 +504,9 @@ def validate_subagent_route_options(
     from ouroboros.pricing import read_openrouter_endpoint_catalog
     from ouroboros.tools.control_models import cyber_pro as is_cyber_pro
 
-    lane_refusal = _serving_lane_refusal(route_spec)
-    if lane_refusal:
-        return None, "", {}, lane_refusal
     target_id = str(route_spec.get("target_id") or "").strip()
     try:
+        _require_serving_lane(route_spec)
         validated = _parse_route_options_arg(raw_options)
     except RouteOptionsError as exc:
         return None, "", {}, f"⚠️ {exc.code}: {exc.message}"
@@ -541,20 +539,20 @@ def validate_subagent_route_options(
     return validated, canonical, quant_summary, ""
 
 
-def _serving_lane_refusal(route_spec: Mapping[str, Any]) -> str:
-    """The typed refusal for a child lane without OpenRouter serving options, or "" for an OpenRouter API child."""
+def _require_serving_lane(route_spec: Mapping[str, Any]) -> None:
+    """Raise ``RouteOptionsError("no_serving_choice_on_lane")`` for a child lane without OpenRouter serving options."""
     if route_spec.get("kind") != "api_model":
-        return ("⚠️ no_serving_choice_on_lane: route_options applies only to OpenRouter API-model subagents "
-                "(agent_session / subscription rows have no OpenRouter serving options).")
+        raise RouteOptionsError("no_serving_choice_on_lane", (
+            "route_options applies only to OpenRouter API-model subagents "
+            "(agent_session / subscription rows have no OpenRouter serving options)."))
     from ouroboros.subagent_runtime import configured_actor_route
 
     target_id = str(route_spec.get("target_id") or "").strip()
     model, local = configured_actor_route({"route": route_spec}, {})  # the lane dispatch runs, `` (local)`` included
     parsed = parse_model_route(model, use_local=local)
     if parsed.local or not parsed.valid or parsed.kind != "openrouter":
-        return (f"⚠️ no_serving_choice_on_lane: subagent route '{target_id}' ({parsed.kind or 'unknown'}) "
-                "has no OpenRouter serving options.")
-    return ""
+        raise RouteOptionsError("no_serving_choice_on_lane", (
+            f"subagent route '{target_id}' ({parsed.kind or 'unknown'}) has no OpenRouter serving options."))
 
 
 def _asks_nothing(raw: Any) -> bool:
@@ -599,9 +597,10 @@ def attach_subagent_route_options(
     raw = fields.get("route_options")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return configured_subagent, ""
-    lane_refusal = _serving_lane_refusal(route_spec)
-    if lane_refusal:
-        return configured_subagent, ("" if _asks_nothing(raw) else lane_refusal)
+    try:
+        _require_serving_lane(route_spec)
+    except RouteOptionsError as exc:
+        return configured_subagent, ("" if _asks_nothing(raw) else f"⚠️ {exc.code}: {exc.message}")
     from ouroboros.subagent_runtime import run_processing
 
     validated_ro, ro_route, quant_summary, ro_err = validate_subagent_route_options(

@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.6
+version: 1.6.7
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -337,9 +337,12 @@ The Mini App exposes the Ouroboros SPA through the owner-authenticated sidecar
 and a pinned Cloudflare Quick Tunnel. The sidecar relays WebSocket failure codes
 without private exception text, within its 8 MiB message limit. Every answer is
 `no-store` except a builtin `/static` file fetched by GET in the owner's session, which
-keeps the core's `private, no-cache` revalidation (ETag, 304), so reopening the
-app downloads only what changed; bodies, gzip included, pass raw. Requests wait
-for an upstream socket with no pool timeout (32 connections, 8 kept alive). An
+keeps the core's own value exactly: `private, no-cache` revalidation (ETag, 304), or
+`private, max-age=31536000, immutable` at the address the index names by the file's
+content version, reused without asking. Every request says the sidecar keeps both
+(`X-Ouroboros-Telegram-Static-Versions`), and the core versions the Mini App's index
+only then, so reopening the app downloads only what changed; bodies, gzip included,
+pass raw. Requests wait for an upstream socket with no pool timeout (32 connections, 8 kept alive). An
 upstream response closes however delivery ends; a stream stops
 once its phone leaves, which uvicorn tells only `receive()`. A request whose phone
 left while waiting still reaches the core when a socket frees, and reading its body ends

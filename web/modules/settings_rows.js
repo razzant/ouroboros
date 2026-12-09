@@ -1,33 +1,33 @@
 /* Every settings row, as data: no functions, no layout, no imports (it survives JSON.parse(JSON.stringify(ROWS))).
-   A row has one home (`page`: a Settings path or a door id such as 'dashboard:costs') and is drawn and written by
+   A row has one home (`page`: a Settings path, a page both lists show among them: 'costs') and is drawn and written by
    settings_controls.js (settingsRow, commitSetting); `writer`, `codec`, `confirm` and `hiddenWhen` name entries of
    its registries. A row that needs a function is hand-written in its page and listed in HAND_WRITTEN by id and keys.
    Append a page's rows as one block under its own comment. */
 
 export const ROWS = [
     // Dashboard › Costs: the limits card, then its fold.
-    { id: 'TOTAL_BUDGET', keys: ['TOTAL_BUDGET'], page: 'dashboard:costs', fold: false,
+    { id: 'TOTAL_BUDGET', keys: ['TOTAL_BUDGET'], page: 'costs', fold: false,
         name: 'Total budget', meta: 'Paid work stops when known spend reaches it.', more: '',
         control: { kind: 'number', unit: '$', from: 'setup:totalBudget' },
         aliases: ['Total Budget (USD)', 'Total budget ($)', 'spending limit'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_PER_TASK_COST_USD', keys: ['OUROBOROS_PER_TASK_COST_USD'], page: 'dashboard:costs', fold: false,
+    { id: 'OUROBOROS_PER_TASK_COST_USD', keys: ['OUROBOROS_PER_TASK_COST_USD'], page: 'costs', fold: false,
         name: 'One task', meta: 'A task and its subagents stop when their known spend reaches it.', more: '',
         control: { kind: 'number', unit: '$', from: 'setup:perTaskCostUsd' },
         aliases: ['Per-task cost cap', 'Per-Task Cost Cap (USD)', 'Per-task cost cap ($)', 'Budget for one task'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD', keys: ['OUROBOROS_CONSCIOUSNESS_DAILY_USD'], page: 'dashboard:costs', fold: false,
+    { id: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD', keys: ['OUROBOROS_CONSCIOUSNESS_DAILY_USD'], page: 'costs', fold: false,
         name: 'Consciousness per 24 hours',
         meta: 'Its wake-ups, replies in places and the work they start, over a rolling 24 hours.', more: '',
         control: { kind: 'number', unit: '$', min: 0 },
         aliases: ['Consciousness per 24 hours ($)', 'Spending limit over 24 hours', 'Daily allowance'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_MAX_ROUNDS', keys: ['OUROBOROS_MAX_ROUNDS'], page: 'dashboard:costs', fold: true,
+    { id: 'OUROBOROS_MAX_ROUNDS', keys: ['OUROBOROS_MAX_ROUNDS'], page: 'costs', fold: true,
         name: 'Max rounds per task', meta: 'Model rounds one task may take.', more: '',
         control: { kind: 'number', noLimit: true },
         aliases: ['Max Rounds per Task', 'round limit'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_TASK_ABS_CEILING_SEC', keys: ['OUROBOROS_TASK_ABS_CEILING_SEC'], page: 'dashboard:costs', fold: true,
+    { id: 'OUROBOROS_TASK_ABS_CEILING_SEC', keys: ['OUROBOROS_TASK_ABS_CEILING_SEC'], page: 'costs', fold: true,
         name: 'Task lifetime limit', meta: 'Seconds one task may run.', more: '',
         control: { kind: 'number', unit: 's', noLimit: true },
         aliases: ['Task Lifetime Limit (s)', 'longest task'],
@@ -215,13 +215,13 @@ export const ROWS = [
     // Dashboard › Consciousness: the card "On its own" (the first four, then its fold), then the four doors of "Around it".
     // The strip's labels are AUTONOMY_LEVELS (consciousness_autonomy.js); a test keeps the two equal. A row without a
     // meta says its value in its own words on the tab (the chosen level, the range in minutes or hours).
-    { id: 'OUROBOROS_CONSCIOUSNESS_AUTONOMY', keys: ['OUROBOROS_CONSCIOUSNESS_AUTONOMY'], page: 'dashboard:consciousness', fold: false,
+    { id: 'OUROBOROS_CONSCIOUSNESS_AUTONOMY', keys: ['OUROBOROS_CONSCIOUSNESS_AUTONOMY'], page: 'consciousness', fold: false,
         name: 'How far it goes', meta: '', more: '',
         control: { kind: 'strip', options: [{ value: 'observe', label: 'Advises' }, { value: 'act', label: 'Acts' },
             { value: 'full', label: 'Changes itself' }] },
         aliases: ['Autonomy', 'Consciousness autonomy', 'Changes itself', 'Evolves'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_BG_WAKEUP', keys: ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], page: 'dashboard:consciousness', fold: false,
+    { id: 'OUROBOROS_BG_WAKEUP', keys: ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], page: 'consciousness', fold: false,
         name: 'Wakes every', meta: '', more: '',
         // Read and typed in minutes while both bounds are whole minutes, else in seconds as stored (owner 27.11.2026); a
         // minute may have decimals, so every second stays reachable. The value, its write, receipt and Undo are seconds.
@@ -230,37 +230,37 @@ export const ROWS = [
             { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
         aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],
         writer: 'wakeRange', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', keys: ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS'], page: 'dashboard:consciousness', fold: false,
+    { id: 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', keys: ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS'], page: 'consciousness', fold: false,
         name: 'Own tasks at once', meta: 'Zero: it thinks and writes, and starts no tasks.', more: '',
         control: { kind: 'number', min: 0, max: 32 },
         aliases: ['Max concurrent tasks', 'its own tasks'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'consciousness-allowance', keys: [], page: 'dashboard:consciousness', fold: false,
+    { id: 'consciousness-allowance', keys: [], page: 'consciousness', fold: false,
         name: 'Consciousness per 24 hours', meta: 'With the other limits, in Costs.', more: '',
         control: { kind: 'door' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_PRESENCE_MAX_ACTIVE', keys: ['OUROBOROS_PRESENCE_MAX_ACTIVE'], page: 'dashboard:consciousness', fold: true,
+    { id: 'OUROBOROS_PRESENCE_MAX_ACTIVE', keys: ['OUROBOROS_PRESENCE_MAX_ACTIVE'], page: 'consciousness', fold: true,
         name: 'Concurrent conversations', meta: 'Places it talks in at the same time. Others wait their turn.', more: '',
         control: { kind: 'number', min: 1, max: 20 },
         aliases: ['conversations at once'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'consciousness-model', keys: [], page: 'dashboard:consciousness', fold: false,
+    { id: 'consciousness-model', keys: [], page: 'consciousness', fold: false,
         name: 'Model', meta: '', more: '',
         control: { kind: 'door' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'consciousness-safety', keys: [], page: 'dashboard:consciousness', fold: false,
+    { id: 'consciousness-safety', keys: [], page: 'consciousness', fold: false,
         name: 'Safety checks', meta: '', more: '',
         control: { kind: 'door' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'consciousness-places', keys: [], page: 'dashboard:consciousness', fold: false,
+    { id: 'consciousness-places', keys: [], page: 'consciousness', fold: false,
         name: 'Where it lives', meta: 'Its places, their words and their circles.', more: '',
         control: { kind: 'door', to: 'page:circles' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'consciousness-evolution', keys: [], page: 'dashboard:consciousness', fold: false,
+    { id: 'consciousness-evolution', keys: [], page: 'consciousness', fold: false,
         name: 'Improving itself', meta: '', more: '',
         control: { kind: 'door' },
         aliases: [],
@@ -269,18 +269,18 @@ export const ROWS = [
     // Dashboard › Evolution: whether a cycle may follow your tasks (one choice over two keys, said in its own words on
     // the tab), its floor, and its standing direction (a card of its own).
     { id: 'OUROBOROS_POST_TASK_EVOLUTION', keys: ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'],
-        page: 'dashboard:evolution', fold: false,
+        page: 'evolution', fold: false,
         name: 'After finishing your tasks', meta: '', more: '',
         control: { kind: 'custom', options: [{ value: 'off', label: 'Never' }, { value: 'llm', label: 'After each task' },
             { value: 'every_n', label: 'Every N tasks' }] },
         aliases: ['Post-Task Self-Evolution', 'Every N Tasks', 'evolution cadence'],
         writer: 'evolutionWhen', codec: 'evolutionWhen', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD', keys: ['OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD'], page: 'dashboard:evolution', fold: false,
+    { id: 'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD', keys: ['OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD'], page: 'evolution', fold: false,
         name: 'Start only above', meta: 'Budget that must be left before a cycle starts. 0 sets no floor.', more: '',
         control: { kind: 'number', unit: '$', min: 0 },
         aliases: ['Post-task Start Floor (USD)', 'start floor'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE', keys: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'], page: 'dashboard:evolution', fold: false,
+    { id: 'OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE', keys: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'], page: 'evolution', fold: false,
         name: 'What to work on', meta: 'A standing direction added to every cycle. Empty leaves the choice to Ouroboros.', more: '',
         control: { kind: 'text' },
         aliases: ['Standing Objective (optional)', 'standing objective'],
@@ -289,7 +289,7 @@ export const ROWS = [
     // Dashboard › Updates: which official branch Update follows, each choice with its sentence. Its line of its own
     // is where "Reading…" and "Could not be read" stand, so the choices under it never move when a read lands. A
     // deployment that updates the installation itself leaves the row out.
-    { id: 'OUROBOROS_UPDATE_CHANNEL', keys: ['OUROBOROS_UPDATE_CHANNEL'], page: 'dashboard:updates', fold: false,
+    { id: 'OUROBOROS_UPDATE_CHANNEL', keys: ['OUROBOROS_UPDATE_CHANNEL'], page: 'updates', fold: false,
         name: 'Which updates', meta: 'What Update installs.', more: '',
         control: { kind: 'custom', options: [
             { value: 'stable', label: 'Stable', note: 'Released versions. The main branch.' },
@@ -299,7 +299,7 @@ export const ROWS = [
         writer: 'generic', codec: '', confirm: '', hiddenWhen: 'managedDeployment' },
 
     // Dashboard › Storage: how long finished work is kept, the first row of its Cleanup card.
-    { id: 'OUROBOROS_GC_RETENTION_DAYS', keys: ['OUROBOROS_GC_RETENTION_DAYS'], page: 'dashboard:storage', fold: false,
+    { id: 'OUROBOROS_GC_RETENTION_DAYS', keys: ['OUROBOROS_GC_RETENTION_DAYS'], page: 'storage', fold: false,
         name: 'Keep finished work for', meta: 'Older worktrees and task files are removed. Project folders stay.', more: '',
         control: { kind: 'number', unit: 'days', min: 1, max: 365 },
         aliases: ['GC Retention (days)', 'retention'],
@@ -371,13 +371,6 @@ export const ROWS = [
         control: { kind: 'custom', label: 'Read again' },
         aliases: ['Refresh model catalog', 'Model catalogue'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_PROCESSING_PREFERENCE', keys: ['OUROBOROS_PROCESSING_PREFERENCE'], page: 'models', fold: true,
-        name: 'Processing', meta: 'Fast costs more where a provider offers it. The model and its effort stay.',
-        more: 'Fast permits accelerated paid service within existing limits. Flex may fall back to the ordinary rate. Route defaults keeps what each route already chose; a role’s own choice comes first, and the mode asked for is not proof of the mode served.',
-        control: { kind: 'select', options: [{ value: '', label: 'Route defaults' }, { value: 'standard', label: 'Standard' },
-            { value: 'fast', label: 'Fast' }, { value: 'economy', label: 'Flex' }] },
-        aliases: ['Global processing', 'Fast', 'Flex', 'Economy', 'Priority'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PROMPT_CACHE_TTL', keys: ['OUROBOROS_PROMPT_CACHE_TTL'], page: 'models', fold: true,
         name: 'Prompt cache kept for', meta: 'On Anthropic routes, between calls.',
         more: 'One hour keeps the large stable part of a request cached across long waits and review cycles; a cache write then bills at twice the base input price, not 1.25 times. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
@@ -385,8 +378,8 @@ export const ROWS = [
         aliases: ['Prompt Cache TTL', 'cache'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_MODEL_MAX_CONCURRENCY', keys: ['OUROBOROS_MODEL_MAX_CONCURRENCY'], page: 'models', fold: true,
-        name: 'Requests at once per model', meta: 'Direct API and local-model requests, counted per model, key and server. Not set: no limit for API models, 1 for the built-in local model. 0 or less: no limit for either.',
-        more: 'A request over the limit waits in line until a slot frees, the work is stopped, or its own deadline passes; it is never sent elsewhere for waiting. Routes your subscriptions serve are not limited here.',
+        name: 'Requests at once per model', meta: 'Direct API and local-model requests, counted per model, key and server; on a local engine, per server. Not set: 1 for the built-in model and for your own server once it has said it is a local engine (llama.cpp, vLLM, LM Studio, Ollama) and the app reaches it directly, no limit for API models. 0 or less: no limit for any.',
+        more: 'A request over the limit waits in line until a slot frees, the work is stopped, or its own deadline passes; it is never sent elsewhere for waiting. On a local engine the app reaches directly, your own turn goes first: when every slot is taken (always, with Not set), a background request already running gives the model up and runs again after it. Routes your subscriptions serve are not limited here.',
         control: { kind: 'number', integer: true, empty: 'not set' },
         aliases: ['Concurrent Requests per Model', 'concurrency'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
@@ -497,7 +490,7 @@ export const HAND_WRITTEN = [
     { id: 'accounts:key:openai', keys: ['OPENAI_API_KEY', 'OPENAI_API_SURFACE'], page: 'accounts/key/openai', name: 'OpenAI key',
         aliases: ['OpenAI', 'Responses API', 'Chat Completions API'] },
     { id: 'accounts:key:anthropic', keys: ['ANTHROPIC_API_KEY'], page: 'accounts/key/anthropic', name: 'Anthropic key', aliases: ['Anthropic'] },
-    { id: 'accounts:key:openai-compatible', keys: ['OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'],
+    { id: 'accounts:key:openai-compatible', keys: ['OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED', 'OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'],
         page: 'accounts/key/openai-compatible', name: 'OpenAI Compatible key', aliases: ['OpenAI Compatible', 'Custom OpenAI-style endpoint', 'Base URL'] },
     { id: 'accounts:key:cloudru', keys: ['CLOUDRU_FOUNDATION_MODELS_API_KEY', 'CLOUDRU_FOUNDATION_MODELS_BASE_URL'], page: 'accounts/key/cloudru',
         name: 'Cloud.ru key', aliases: ['Cloud.ru Foundation Models', 'More providers'] },
@@ -540,23 +533,25 @@ export const HAND_WRITTEN = [
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
         meta: 'Where the built-in web search runs. Auto picks a source you have a key for; DeepSeek runs only when you choose it.', aliases: ['Search source', 'Search model'], writer: 'generic' },
     { id: 'models:role-choices', keys: ['OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'],
-        page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing'], writer: 'checker' },
+        page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing', 'Processing', 'Fast', 'Flex', 'Economy', 'Priority'], writer: 'checker' },
 ];
 
 // The home of Settings (settings_home.js): its six groups in this order, each row a door to a Settings page or out of
-// Settings (`to`: a path or a door id). `glyph` names its picture; the tabs Settings had are aliases, so search still
+// Settings (`to`: a path or a door id). Consciousness, Evolution, Costs, Updates and Storage are the pages both lists show
+// (live_pages.js): their paths open them here. `glyph` names its picture; the tabs Settings had are aliases, so search still
 // finds them, and a title its page had is `was`, which the rows on that page answer to as well. `reads` names the
 // sources its answer comes from, read again when its page is left or saved (the home's READS; a row of this device's
-// choices reads none, the device is asked at every repaint).
+// choices reads none, the device is asked at every repaint, and Updates reads none: the home takes the update status
+// each reader shares, a save of the channel included, with no read of its own then).
 export const HOME_ROWS = [
     { id: 'home:models', group: 'Mind', name: 'Models', to: 'models', glyph: 'cube', aliases: ['Model', 'Main model'], reads: ['settings'] },
     { id: 'home:agents', group: 'Mind', name: 'Agents', to: 'agents', glyph: 'agents', aliases: ['Subagents', 'Helpers'], reads: ['settings'] },
-    { id: 'home:consciousness', group: 'Life', name: 'Consciousness', to: 'dashboard:consciousness', glyph: 'brain', aliases: ['Background consciousness'] },
-    { id: 'home:evolution', group: 'Life', name: 'Evolution', to: 'dashboard:evolution', glyph: 'growth', aliases: ['Self-evolution', 'Post-Task Self-Evolution'] },
+    { id: 'home:consciousness', group: 'Life', name: 'Consciousness', to: 'consciousness', glyph: 'brain', aliases: ['Background consciousness'], reads: ['state'] },
+    { id: 'home:evolution', group: 'Life', name: 'Evolution', to: 'evolution', glyph: 'growth', aliases: ['Self-evolution', 'Post-Task Self-Evolution'], reads: ['state'] },
     { id: 'home:circles', group: 'Life', name: 'Circles', to: 'page:circles', glyph: 'circles', aliases: ['Places'] },
     { id: 'home:rules', group: 'Limits', name: 'Your rules', to: 'rules', glyph: 'rules', aliases: ['Rules', 'Safety rules'], reads: ['settings'] },
     { id: 'home:permissions', group: 'Limits', name: 'Permissions and checks', to: 'permissions', glyph: 'shield', aliases: ['Behavior', 'Access', 'Safety', 'Review'], reads: ['settings'] },
-    { id: 'home:costs', group: 'Limits', name: 'Costs', to: 'dashboard:costs', glyph: 'wallet', aliases: ['Budget', 'Spending'] },
+    { id: 'home:costs', group: 'Limits', name: 'Costs', to: 'costs', glyph: 'wallet', aliases: ['Budget', 'Spending'], reads: ['state'] },
     { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'], reads: ['settings'] },
     // Claudexor engines (settings_computers.js): where Claude Code, Codex, Cursor and subscription models run.
     { id: 'home:engines', group: 'Connections', name: 'Claudexor engines', to: 'engines', glyph: 'server', aliases: ['Engines', 'Remote engines'], reads: ['settings'] },
@@ -567,8 +562,8 @@ export const HOME_ROWS = [
     { id: 'home:appearance', group: 'Interface', name: 'Appearance', to: 'appearance', glyph: 'moon', aliases: ['Theme', 'Language', 'Interface size'], reads: [] },
     { id: 'home:notifications', group: 'Interface', name: 'Notifications', to: 'notifications', glyph: 'bell', aliases: ['Sound'], reads: [] },
     { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'], reads: [] },
-    { id: 'home:updates', group: 'System', name: 'Updates', to: 'dashboard:updates', glyph: 'refresh', aliases: ['Update channel'] },
-    { id: 'home:storage', group: 'System', name: 'Storage', to: 'dashboard:storage', glyph: 'drive', aliases: ['Cleanup', 'GC Retention'] },
+    { id: 'home:updates', group: 'System', name: 'Updates', to: 'updates', glyph: 'refresh', aliases: ['Update channel'], reads: [] },
+    { id: 'home:storage', group: 'System', name: 'Storage', to: 'storage', glyph: 'drive', aliases: ['Cleanup', 'GC Retention'], reads: ['storage'] },
     { id: 'home:computer', group: 'System', name: 'Host computer', was: ['This computer'], to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
 ];
 

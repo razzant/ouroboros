@@ -4,11 +4,18 @@ import { mountVersionList } from './update_versions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 import { apiClient, apiFetch } from './api_client.js';
-import { RECOVERY_RETRY, UPDATE_STAGE_LABELS, afterUpdateRows, assistedUpdatePhase, attemptOutcome, attemptTime, checkFailureReason, failureWords, preflightDescription, preflightEvidenceRows, unfinishedRecovery, updateAttemptView, updateOverReview, updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan } from './update_status.js';
+import { fmt, isEnglish, lookupString } from './i18n.js';
+import {
+    RECOVERY_RETRY, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows, assistedUpdatePhase, attemptOutcome, attemptTime, dashboardInstallFacts,
+    checkFailureReason, checkedSince, failureWords, preflightDescription, preflightEvidenceRows, unfinishedRecovery, updateAttemptView, updateReadTicket,
+    updateOverReview, updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan, relativeAge, progressVerdict,
+    bindUpdateRefreshEvents, heldStatusOutranks, newerStamp, sameHead, shareLocalRestart, shareStatusRead, statusReadFailed,
+} from './update_status.js';
 import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
 import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
-import { mountTabSettings } from './dashboard.js';
+import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
+import { livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { bindScrollFade, restoreFocusWithoutReveal, syncFoldStops } from './scroll_fade.js';
 
 // Known non-state warnings are folded into their verdict states; everything
@@ -17,26 +24,6 @@ const STATE_WARNINGS = new Set(['official_status_requires_check', 'managed_updat
 // The headline's one mark per tone (status_mark.js), and the facts said beside it; the rest is the card's Details.
 const TONE_MARKS = { ok: 'ok', warn: 'owner', error: 'failed' };
 const HEADLINE_FACTS = new Set(['App', 'Official repo', 'Channel']);
-
-// ONE relative-time vocabulary for this panel: the same four buckets carry the
-// "checked …" age on the action row and the "written …" age on the letter, so
-// two ages on one card can never disagree about what "3 h ago" means.
-function relativeAge(iso) {
-    if (!iso) return '';
-    const then = Date.parse(iso);
-    if (Number.isNaN(then)) return '';
-    const minutes = Math.max(0, Math.round((Date.now() - then) / 60000));
-    if (minutes < 2) return 'just now';
-    if (minutes < 90) return `${minutes} min ago`;
-    const hours = Math.round(minutes / 60);
-    if (hours < 36) return `${hours} h ago`;
-    return new Date(then).toISOString().slice(0, 10);
-}
-
-function humanizeCheckedAt(iso) {
-    const age = relativeAge(iso);
-    return age ? `checked ${age}` : '';
-}
 
 function repoSlug(url) {
     const match = /github\.com[/:]([^/]+\/[^/.]+)/.exec(String(url || ''));
@@ -63,38 +50,7 @@ function unsafeUpdateHint(data) {
     return parts.join(' ');
 }
 
-function statusReadFailed(data) {
-    return Array.isArray(data?.warnings)
-        && data.warnings.some((warning) => String(warning).startsWith('status_error:'));
-}
-
-
-function progressVerdict(data, base) {
-    const progress = data.update_progress;
-    if (!progress?.operation_id || progress.current_generation === false) return null;
-    if (progress.active || progress.result === 'restart_requested') {
-        return {
-            ...base, state: progress.result === 'restart_requested' ? 'restarting' : 'updating',
-            tone: 'neutral',
-            headline: UPDATE_STAGE_LABELS[progress.stage] || 'Updating…',
-            hint: progress.stage_started_at ? `Stage started ${relativeAge(progress.stage_started_at)}.` : '',
-            action: { id: 'update', label: 'Updating…', disabled: true },
-        };
-    }
-    if (progress.result === 'restart_required') {
-        return { ...base, state: 'restart_required', tone: 'warn',
-            headline: 'The update needs a restart that could not be requested automatically.',
-            hint: progress.error || 'Restart Ouroboros to finish.',
-            action: { id: 'restart', label: 'Restart now' } };
-    }
-    if (progress.result === 'failed' && progress.restart_required) {
-        return { ...base, state: 'restart_needed', tone: 'error',
-            headline: 'The update did not complete.', hint: progress.error || 'Restart Ouroboros before trying again.',
-            action: { id: 'restart', label: 'Restart now' } };
-    }
-    return null; // Retained conclusions do not hide the next explicitly requested action.
-}
-
+export { statusReadFailed };
 export function applyFailureText(err) {
     const body = err?.body || {};
     const parts = [failureWords(err)];
@@ -113,15 +69,30 @@ export function applyFailureText(err) {
     return parts.join(' · ');
 }
 
-// Verdict function: durable server state × transient client phase → one
-// presentation descriptor (deterministic given status, phase, and the clock —
-// humanizeCheckedAt reads Date.now for the "checked N ago" age). The button is always a real next action; facts
-// travel as status line, hint, and chips (ARCHITECTURE §3: unavailable,
-// divergent, dirty, unsafe, failed-check, rollback, and restart-required
-// states stay visible — they are just not buttons). `appVersion` is the stamp of the app that launched the server,
-// '' when none did: the headline names the code an update changes, the App chip the app a new download changes.
-export function updateVerdict(data = {}, phase = '', appVersion = '') {
-    const checkedAgo = humanizeCheckedAt(data.checked_at);
+const waitsForUpdate = (v) => !v.managed && ['available', 'available_unsafe'].includes(v.state);
+const shortUpdate = (v) => v.managed ? v.headline : ({ unchecked: 'Not checked', check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' })[v.state]
+    || String((waitsForUpdate(v) ? v.target : v.headline) || '').replace(/\.$/, '');
+function sayUpdate(v, brief, element = null) {
+    const source = brief ? shortUpdate(v) : v.headline;
+    const exact = !isEnglish() && lookupString(source, element); // Honor existing (including scoped) chrome translations, without reporting data as misses.
+    if (exact?.found) return exact.text;
+    if (!v.managed && v.state === 'current') return fmt('Up to date · {version}', { version: v.version });
+    if (!waitsForUpdate(v)) return fmt(source);  // all other headlines are closed client sentences, never the reported error
+    const target = v.changes ? fmt(v.changes === 1 ? '{n} new change' : '{n} new changes', { n: v.changes }) : v.target;
+    return brief ? String(target).replace(/\.$/, '') : fmt('Update available: {target}', { target });
+}
+export const updateRowAnswer = (v) => ({ text: sayUpdate(v, true), owner: waitsForUpdate(v) });
+export const updateReadingForDashboard = (status, v = updateVerdict(status), phase = '', ticket = 0, channel = '') => ({
+    key: shortUpdate(v), state: v.state, say: (node) => sayUpdate(v, true, node), owner: waitsForUpdate(v), checkedAt: String(status.checked_at || ''),
+    head: { current_sha: status.current_sha, current_version: status.current_version, update_progress: status.update_progress }, ticket,
+    channel: String(status.update_channel || channel), ...dashboardInstallFacts(status, v, phase, ticket),
+});
+
+// Durable status × local phase × clock → headline, facts and a real next action (ARCHITECTURE §3).
+// The App chip stamps the launching app, while the headline names the running code.
+function channelVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
+    const checkedAge = relativeAge(data.checked_at);
+    const checkedAgo = checkedAge ? `checked ${checkedAge}` : '';
     const chips = appVersion ? [{ label: 'App', value: appVersion }] : [];
     if (data.official_repo_url) chips.push({ label: 'Official repo', value: repoSlug(data.official_repo_url) });
     if (data.target_ref) chips.push({ label: 'Target', value: data.target_ref });
@@ -166,16 +137,19 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
     if (phase === 'preflighting') return { ...base, state: 'preflighting', tone: 'neutral', headline: 'Preparing the update…', hint: '', action: { id: 'update', label: 'Preparing…', disabled: true } };
     if (phase === 'updating') return { ...base, state: 'updating', tone: 'neutral', headline: 'Applying the update…', hint: '', action: { id: 'update', label: 'Updating…', disabled: true } };
     if (phase === 'restarting') return { ...base, state: 'restarting', tone: 'ok', headline: 'Restarting the server…', hint: 'This page updates itself when the server is back.', action: { id: 'restart', label: 'Restarting…', disabled: true } };
-    if (data.lastObservedAttempt?.guidance) {
-        return { ...base, state: 'status_unavailable', tone: 'neutral', codes: warnings, warnings: [],
-            headline: 'Could not refresh update status.', hint: '',
-            action: { id: 'check', label: 'Check again' } };
-    }
     if (phase === 'restart_required') return { ...base, state: 'restart_required', tone: 'warn', headline: 'The update needs a restart that could not be requested automatically.', hint: 'Restart Ouroboros to finish.', action: { id: 'restart', label: 'Restart now' } };
     // Distinct from restart_required (the update is applied, or recorded for the restart exit when its target lacks the
     // store, and only its restart is missing): here the operation did NOT complete — the runtime just cannot continue
     // without a restart (failed writer fence, failed rollback, rollback landed without its restart).
     if (phase === 'restart_needed') return { ...base, state: 'restart_needed', tone: 'warn', headline: 'Ouroboros needs a restart before updates can continue.', hint: 'The last operation could not complete cleanly; restart, then retry.', action: { id: 'restart', label: 'Restart now' } };
+    // A read that failed after one that did says so, under a restart the install is known to need; the channel's last
+    // confirmed reading is only what was seen then.
+    if (data.lastObservedAttempt?.guidance || data.lastConfirmed) {
+        const seen = data.lastConfirmed, ago = relativeAge(seen?.checkedAt);
+        return { ...base, state: 'status_unavailable', tone: 'neutral', codes: warnings, warnings: [],
+            headline: 'Could not refresh update status.', hint: seen ? `Last confirmed${ago ? ` ${ago}` : ''}: ${seen.words}` : '',
+            action: { id: 'check', label: 'Check again' } };
+    }
 
     const unmanaged = data.managed === false
         || (Array.isArray(data.warnings) && data.warnings.includes('managed_updates_unavailable'));
@@ -267,7 +241,7 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
         };
     }
     const requiresCheck = !data.from_cache && Array.isArray(data.warnings) && data.warnings.includes('official_status_requires_check');
-    if (requiresCheck && !data.checked_at) {
+    if (requiresCheck && !data.checked_at && !checkFailed) {
         return {
             ...base,
             state: 'unchecked', tone: 'neutral',
@@ -276,8 +250,8 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
             action: { id: 'check', label: 'Check for updates' },
         };
     }
-    // A failure says so in words, its codes are the record's (Details); the button keeps the name it had.
-    if (data.check_ok === false) {
+    // A failure says so in words (a first check known here to have failed too, `checkFailed`), its codes are the record's.
+    if (data.check_ok === false || (checkFailed && !data.checked_at)) {
         const lastGood = relativeAge(data.checked_at);
         return {
             ...base, checkedAgo: '', codes: warnings,
@@ -294,13 +268,14 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
     if (data.available) {
         const latestVersion = data.latest_version || 'unknown';
         const unsafe = !data.safe_to_apply;
+        const target = updateTarget(data);
         if (data.latest_short_sha) chips.push({ label: 'Update commit', value: data.latest_short_sha });
         if (data.latest_message) chips.push({ label: 'Latest', value: data.latest_message });
         return {
             ...base,
             state: unsafe ? 'available_unsafe' : 'available',
             tone: unsafe ? 'warn' : 'ok',
-            headline: `Update available: ${updateTarget(data)}`,
+            target, changes: currentVersion === latestVersion ? data.behind : 0, headline: `Update available: ${target}`,
             hint: unsafe ? unsafeUpdateHint(data) : '',
             action: { id: 'update', label: `Update to ${latestVersion}` },
         };
@@ -311,7 +286,7 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
         return {
             ...base,
             state: 'current', tone: 'ok',
-            headline: `Up to date · ${currentVersion}`,
+            version: currentVersion, headline: `Up to date · ${currentVersion}`,
             hint: '',
             action: { id: 'check', label: 'Check again' },
         };
@@ -324,6 +299,16 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
         warnings: [],
         action: { id: 'check', label: 'Check for updates' },
     };
+}
+
+/** The verdict every Updates surface paints (its page, the Dashboard's row, Settings): the channel's own, except that a
+ *  managed deployment's administrator replaces the serving program (deployment_policy), whatever was checked: no check
+ *  or update is offered there (`managed`), only a restart of the same program. */
+export function updateVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
+    const verdict = channelVerdict(data, phase, appVersion, checkFailed);
+    const managed = String(data.managed_by_deployment || '');
+    return !managed ? verdict : { ...verdict, managed: true, headline: 'Managed by your organization', hint: managed,
+        action: verdict.action?.id === 'restart' ? verdict.action : null };
 }
 
 // The description arrives with status as `letter`. Main can write it independently or at the owner's
@@ -390,7 +375,7 @@ export function retainUnreadLetter(status, previous, receipt = null) {
 export function lastObservedAttempt(status) {
     if (status?.lastObservedAttempt) return status.lastObservedAttempt;
     if (!status?.update_tx?.active && !status?.update_progress?.operation_id) return null;
-    const verdict = updateVerdict(status);
+    const verdict = channelVerdict(status);
     const held = ['resolving', 'updating', 'restarting', 'restart_needed', 'restart_required'].includes(verdict.state);
     const view = updateAttemptView(status.update_progress, status.update_tx,
         { showRecoveryInstruction: !verdict.recoveryInstruction });
@@ -439,8 +424,8 @@ export function requestFailureText(err) {
 }
 
 // The transient record of an explicit check that did not complete: what failed, when, and the last good check it left
-// in place. The headline says it over that check's own answer; once a newer read replaced that answer, the hint keeps
-// saying it until a later check or a newer recorded one (render).
+// in place. The headline says it over that check's own answer; once a newer read replaced that answer, the hint and
+// the description's Details keep saying it, until a later check of this panel or a read of a check recorded since (render).
 export function checkFailure(answer, previous, error = null) {
     return { at: new Date().toISOString(), checkedAt: String(previous?.checked_at || ''),
         text: checkFailureReason(answer, error) };
@@ -619,84 +604,6 @@ export function restartStatusCanSettle(data, { afterBootNotice = false } = {}) {
     return afterBootNotice || data.boot_deferred === true || !RESTART_BOOT_PHASES.has(txPhase);
 }
 
-// The live `log` frames of a task's own lifecycle: its start (agent.py), its end and a pause after it parked
-// (events_task_done.py, events_budget.py), a Pause requested, settled, released or resumed (supervisor/owner_pause_control.py,
-// budget_resume.py) and a Stop requested (cancel_intents.py), from any window, before dispatch included.
-const REQUEST_CUES = new Set(['task_started', 'task_done', 'budget_scope_paused', 'owner_pause_requested',
-    'owner_pause_settled', 'owner_pause_released', 'owner_pause_resumed', 'cancel_intent']);
-
-// Updates is mounted for the SPA lifetime. update_status_ready is transient and can come from the old generation: it
-// counts only after the socket reopened, for the answers applied while that socket stays open (a new one may be another
-// boot). A read that proved nothing (reconcileRestart resolves true) is read again, status only, with ws.js's growing
-// post-open pause, until one answers or the phase or restart episode ends; a cue's read replaces the pending one.
-export function bindUpdateRefreshEvents({ ws, getPhase, reconcileRestart, loadStatus, getRequestTaskIds = () => [] }) {
-    let restartReconnected = false, bootNoticed = false, reread = null, rereadDelay = 2000;
-    let continuedTaskId = ''; // Event correlation only; the status response owns liveness.
-    const disposers = [() => clearTimeout(reread)];
-    const listen = (event, handler) => {
-        const dispose = ws?.on?.(event, handler);
-        if (typeof dispose === 'function') disposers.push(dispose);
-    };
-    const reconcile = (afterBootNotice) => {
-        clearTimeout(reread);
-        bootNoticed ||= afterBootNotice;
-        Promise.resolve(reconcileRestart({ afterBootNotice: bootNoticed })).then((unread) => {
-            if (unread !== true) return void (rereadDelay = 2000);
-            if (!restartReconnected || getPhase() !== 'restarting') return;
-            clearTimeout(reread);
-            reread = setTimeout(() => getPhase() === 'restarting' && reconcile(false), rereadDelay);
-            rereadDelay = Math.min(Math.round(rereadDelay * 1.5), 30000);
-        }, () => {});
-    };
-
-    listen('open', (event = {}) => {
-        if (event.previouslyConnected !== true) return;
-        if (getPhase() === 'restarting') {
-            restartReconnected = true;
-            bootNoticed = false;
-            reconcile(false);
-        } else {
-            loadStatus({ fetchRemote: false, preservePhase: ['preflighting', 'updating'].includes(getPhase()) });
-        }
-    });
-    listen('update_progress_changed', () => {
-        if (getPhase() === 'restarting') {
-            if (restartReconnected) reconcile(false);
-        } else {
-            loadStatus({ fetchRemote: false, preservePhase: true });
-        }
-    });
-    // The description task's own lifecycle frames cue one coalesced passive status read (its save sends
-    // update_progress_changed); a host retry's run under its own id with the request as root. The words follow that
-    // read, so a running task reads as running until it actually parks, and a Pause or Stop shows as the host has it.
-    listen('log', (msg) => {
-        const evt = msg?.data;
-        const ids = getRequestTaskIds();
-        // Continue may be pressed in another window or through another owner interface.
-        // Its existing host log reaches every socket; the status reader resolves the new author.
-        if (!evt || evt._historical || !ids.length || getPhase() === 'restarting') return;
-        const matches = (id) => Boolean(id && (ids.includes(id) || id === continuedTaskId));
-        const continued = evt.type === 'owner_continue_admitted' && matches(evt.predecessor_task_id);
-        const lifecycle = REQUEST_CUES.has(evt.type)
-            && (matches(evt.task_id) || (matches(evt.root_task_id) && !evt.parent_task_id));
-        if (continued && typeof evt.task_id === 'string') continuedTaskId = evt.task_id;
-        if (continued || lifecycle) loadStatus({ fetchRemote: false, preservePhase: true });
-    });
-    listen('update_status_ready', () => {
-        const phase = getPhase();
-        if (phase === 'restarting') {
-            if (restartReconnected) reconcile(true);
-            return;
-        }
-        if (phase === '' || phase === 'loading') loadStatus({ fetchRemote: false });
-    });
-
-    return {
-        beginRestarting() { clearTimeout(reread); restartReconnected = bootNoticed = false; rereadDelay = 2000; },
-        dispose() { restartReconnected = false; disposers.splice(0).forEach((dispose) => dispose()); },
-    };
-}
-
 // The App chip follows the health read About uses: one that lands after a status rendered re-renders the panel;
 // a panel still loading keeps its loading line until its own status render. Returns the disposer.
 export function bindAppVersionRender({ getStatus, render }) {
@@ -714,7 +621,7 @@ export function factValueHtml(value) {
     }).join('');
 }
 
-export function initUpdates({ mount, state, ws }) {
+export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the state of the channel leads as the
     // tab's headline with its facts and one next action; the last attempt, the record's facts, the description and
     // Recovery follow, each behind its own disclosure. The channel itself is chosen in the card below.
@@ -785,11 +692,14 @@ export function initUpdates({ mount, state, ws }) {
             <div class="dashboard-settings-cards" data-updates-settings></div>
     `;
     mount.appendChild(page);
+    mountLivePage('updates', { state, body: page });  // the one body both lists show (live_pages.js)
     // The channel: a card of choices drawn once, out of every repaint below. Each settings read marks the chosen one.
     const channelCard = page.querySelector('[data-updates-settings]');
-    mountTabSettings(channelCard, 'updates', { state, cards: [{ label: 'Which updates', solo: true }], onSaved: () => loadStatus({ fetchRemote: false }),
-        onPaint: (settings, chosen = String(settings?.OUROBOROS_UPDATE_CHANNEL ?? '')) => channelCard.querySelectorAll('[data-setting-value]')
-            .forEach((choice) => choice.setAttribute('aria-pressed', String(choice.dataset.settingValue === chosen))),
+    mountTabSettings(channelCard, 'updates', { state, cards: [{ label: 'Which updates', solo: true }], onSaved: () => channelSaved(),
+        onPaint: (settings, chosen = String(settings?.OUROBOROS_UPDATE_CHANNEL ?? '')) => channelCard.querySelectorAll('[data-setting-value]').forEach((choice) => {
+            if (choice.dataset.settingValue === chosen && choice.getAttribute('aria-pressed') !== 'true') queueMicrotask(() => { if (channelSaved(chosen)) render(); }); // the mark moves: this read names the channel, once the page is set up
+            choice.setAttribute('aria-pressed', String(choice.dataset.settingValue === chosen));
+        }),
         custom: (row) => `<div class="settings-choices" role="group" aria-labelledby="setting-${row.id}-name">${row.control.options.map((option) =>
             `<button type="button" class="settings-choice dashboard-choice" data-setting-value="${option.value}" aria-pressed="false"><span class="settings-choice-name"><span class="settings-choice-label">${option.label}</span></span>`
             + `<span class="settings-choice-note">${option.note}</span></button>`).join('')}</div>` });
@@ -847,7 +757,7 @@ export function initUpdates({ mount, state, ws }) {
     let letterMeasureFrame = null;
     const letterSizes = typeof ResizeObserver === 'function' ? new ResizeObserver(() => scheduleLetterMeasure()) : null;
     let letterDoor = '';
-    let latestStatus = null;
+    let latestStatus = null, latestTicket = 0; // the issue order of the read whose attempt facts it holds
     let phase = 'loading';
     let restartReconcileInFlight = false;
     let restartReconcileQueued = false;
@@ -1080,32 +990,34 @@ export function initUpdates({ mount, state, ws }) {
     async function describeUpdate() {
         letterRefreshError = null;
         letterRequestNotice = null;
-        const statusAtPress = latestStatus;
+        const statusAtPress = latestStatus, saves = selectionSaves, ticket = updateReadTicket();
         pendingRefreshRevision = letterView().partialFor && statusAtPress?.letter?.target_in_offer === true ? statusAtPress.letter.revision : undefined;
         pendingDescription = 'latest';
         render();
-        let reply = null;
+        const reply = await apiClient.updateDescribeLatest().catch((err) => {
+            if (saves !== selectionSaves) return;
+            recordDescriptionFailure(err, saves); // with no answer saying what became of it, the press is a failed check
+            if (err?.status !== 400 && !err?.body?.reason) letterRefreshError = checkFailure(null, statusAtPress, err);
+        });
+        pendingRefreshRevision = undefined; // From here only the receipt or writer can replace the partial text.
         try {
-            reply = await apiClient.updateDescribeLatest();
-            if (reply?.update) versions.renderReleases(reply.update.official_tags || []); // the explicit check's own read
-        } catch (err) {
-            recordDescriptionFailure(err);
-        }
-        pendingRefreshRevision = undefined; // The press has answered; only its receipt or the actual writer can replace the text now.
-        try {
+            if (saves !== selectionSaves) return; // The server's request stands, but its reply is not this selection's.
+            if (reply?.update?.update_channel && channelSaved(reply.update.update_channel)) return; // nor one naming another channel than this page read: only a read says which is held
+            if (reply?.update) versions.renderReleases(reply.update.official_tags || []);
             if (reply?.status === 'check_failed') letterRefreshError = checkFailure(reply.update, statusAtPress);
+            if (reply?.update?.check_ok === true) tookRead(reply.update, ticket); // the check this press completed is the channel's reading, whatever the read after it does
             // This press's answer may precede a status already read through WS. Only fill an unchanged view;
             // a failed check is an attempt fact, never a replacement for durable text or another window's writer.
             const newerRead = latestStatus !== statusAtPress;
             if (reply?.update && !newerRead && !LETTER_BUSY_PHASES.has(phase)) {
-                latestStatus = retainUnreadLetter(reply.update, latestStatus, unrefreshedReceipt);
+                latestStatus = retainUnreadLetter(reply.update, latestStatus, unrefreshedReceipt); latestTicket = ticket;
             }
-            await reconcileDescriptionReply(reply, newerRead ? statusAtPress : latestStatus);
+            await reconcileDescriptionReply(reply, newerRead ? statusAtPress : latestStatus, saves);
         } finally {
             pendingDescription = '';
             render();
         }
-        // Where no description section shows, the press's own outcome is said once here.
+        if (saves !== selectionSaves) return; // The selection may have changed during the refresh.
         if (letterRequestNotice && letterSection.hidden) showToast(letterRequestNotice, 'error');
         if (unrefreshedReceipt?.text) {
             if (letterSection.hidden) showToast(unrefreshedReceipt.text, 'info');
@@ -1152,22 +1064,22 @@ export function initUpdates({ mount, state, ws }) {
         }
     }
 
-    function recordDescriptionFailure(err) {
+    function recordDescriptionFailure(err, selection) {
         letterRequestNotice = requestFailureText(err);
         if (err?.status === 503 && err.body?.reason === 'task_status_unknown' && err.body.task_id) {
-            unrefreshedReceipt = { taskId: err.body.task_id };
+            unrefreshedReceipt = { taskId: err.body.task_id, selection };
         }
     }
 
     // Keep a confirmed receipt across unread status, not over a later observation of another live writer
     // or this writer's end. The receipt identifies its task and replacement revision, never its liveness.
-    async function reconcileDescriptionReply(reply, shown) {
+    async function reconcileDescriptionReply(reply, shown, selection) {
         const text = { queued: 'Description requested', writing: 'The request found an existing description task',
             current: 'This check found a saved description for its range', no_update: 'This check found no update to describe' }[reply?.status];
         const seen = latestStatus !== shown && !latestStatus?.letter_unavailable && requestView(latestStatus?.letter);
         const sameWriter = seen && [seen.taskId, latestStatus.letter.request.task_id].includes(reply?.task_id);
         if (text && !(reply.task_id && seen && (sameWriter ? !seen.held : seen.held))) unrefreshedReceipt = {
-            taskId: ['queued', 'writing'].includes(reply.status) ? reply.task_id : '', replacesRevision: reply.replaces_revision,
+            taskId: ['queued', 'writing'].includes(reply.status) ? reply.task_id : '', replacesRevision: reply.replaces_revision, selection,
             text: `${text}${reply.task_id ? ` (task ${reply.task_id})` : ''}.` };
         await loadStatus({ fetchRemote: false, preservePhase: true });
     }
@@ -1203,31 +1115,28 @@ export function initUpdates({ mount, state, ws }) {
         // Rewritten only when the record changes, so a refresh keeps the owner's selection in it.
         const raw = observed ? JSON.stringify(observed, null, 2) : '';
         if (attemptRawText.textContent !== raw) attemptRawText.textContent = raw;
-        attemptRestore.hidden = !view.restoreTarget || Boolean(latestStatus?.managed_by_deployment);
+        attemptRestore.hidden = !view.restoreTarget || Boolean(latestStatus?.managed_by_deployment) || statusReadFailed(latestStatus); // unread, the attempt offers no Restore
         attemptRestore.dataset.target = view.restoreTarget || '';
         attemptRestore.disabled = replaceInFlight || Boolean(latestStatus?.update_tx?.active)
             || ['preflighting', 'updating', 'restarting'].includes(phase);
     }
 
+    const paintSummary = (verdict) => setDashboardAnswerText(summary, sayUpdate(verdict, false, summary));
     function render() {
-        const verdict = updateVerdict(latestStatus || {}, phase, lastAppVersion());
-        // A managed deployment's administrator replaces the serving program (deployment_policy): no update, replace,
-        // restore or recovery point is offered here; a restart of the same program stays.
-        const managed = String(latestStatus?.managed_by_deployment || '');
-        if (managed) Object.assign(verdict, { headline: 'Managed by your organization', hint: managed,
-            action: verdict.action?.id === 'restart' ? verdict.action : null });
-        page.querySelector('.updates-recovery').hidden = Boolean(managed);
+        if (letterRefreshError && checkedSince(latestStatus?.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null; // a check recorded since ends it for every later read (checkFailure)
+        const verdict = updateVerdict(latestStatus || {}, phase, lastAppVersion(), Boolean(letterRefreshError));
+        // Its replace, restore and recovery point leave with the update a managed deployment does not offer.
+        const managed = Boolean(verdict.managed);
+        page.querySelector('.updates-recovery').hidden = managed;
         paintStatusMark(dot, { shape: TONE_MARKS[verdict.tone] ? 'dot' : 'none', hue: TONE_MARKS[verdict.tone] || 'ink' });
-        summary.textContent = verdict.headline;
-        // An explicit check that failed stays said: by the headline over that check's own answer, else here, until a
-        // later check of this panel or a newer recorded check (the transient letterRefreshError).
-        const failedCheck = letterRefreshError && verdict.state !== 'check_failed'
-            && (statusReadFailed(latestStatus) || String(latestStatus?.checked_at || '') === letterRefreshError.checkedAt)
-            ? `The last check failed: ${letterRefreshError.text}` : '';
+        // Before the first read the ordinary overlay still owns the loading words.
+        if (latestStatus && onTabAnswer) { summary.setAttribute('data-i18n-skip', ''); paintSummary(verdict); }
+        else setDashboardAnswerText(summary, verdict.headline);
+        if (latestStatus) onTabAnswer?.({ ...updateReadingForDashboard(latestStatus, verdict, phase, latestTicket, verdict.state === 'check_failed' ? readChannel : ''), repaint: () => paintSummary(verdict) });
+        shareLocalRestart(verdict, phase); // the version row's capsule says this page's own restart too, with no read of its own
         const lastGuidance = !managed && latestStatus?.lastObservedAttempt?.guidance;
-        const hintText = [verdict.hint, lastGuidance && `Last reported · ${lastGuidance}`, failedCheck,
-            ...(verdict.warnings || []).map((w) => `Warning: ${w}`)]
-            .filter(Boolean).join(' · ');
+        const hintText = [verdict.hint, lastGuidance && `Last reported · ${lastGuidance}`, letterRefreshError && verdict.state !== 'check_failed' && `The last check failed: ${letterRefreshError.text}`,
+            ...(verdict.warnings || []).map((w) => `Warning: ${w}`)].filter(Boolean).join(' · ');
         hint.textContent = hintText;
         hint.hidden = !hintText;
         const chips = verdict.chips || [];
@@ -1239,16 +1148,13 @@ export function initUpdates({ mount, state, ws }) {
         actionNote.textContent = verdict.checkedAgo || '';
         actionNote.hidden = !verdict.checkedAgo;
         const action = headlineAction(verdict, latestStatus?.letter, descriptionOperation());
+        primaryBtn.hidden = !action;
+        primaryBtn.dataset.action = action?.id || '';
         if (action) {
             // The crimson is this place's own action, an update; a check or a restart is a neutral capsule.
             primaryBtn.className = `btn ${action.id === 'update' ? 'btn-primary' : 'btn-default'}`;
-            primaryBtn.hidden = false;
             primaryBtn.disabled = Boolean(action.disabled);
             primaryBtn.textContent = action.label;
-            primaryBtn.dataset.action = action.id;
-        } else {
-            primaryBtn.hidden = true;
-            primaryBtn.dataset.action = '';
         }
         // Replace gating fails CLOSED: a status read that failed (synthesized
         // status_error) proves nothing about the durable transaction, so the
@@ -1285,7 +1191,7 @@ export function initUpdates({ mount, state, ws }) {
             do {
                 const noticed = restartReconcileAfterBootNotice;
                 restartReconcileQueued = false;
-                let data;
+                let data, ticket = updateReadTicket();
                 try {
                     data = await apiClient.updateStatus();
                 } catch {
@@ -1295,7 +1201,8 @@ export function initUpdates({ mount, state, ws }) {
                 if (phase !== 'restarting') return;
                 if (restartReconcileQueued) continue; // A newer call owns the next read: this answer may predate its socket.
                 unread = statusReadFailed(data);
-                latestStatus = retainUnreadLetter(data, latestStatus, unrefreshedReceipt);
+                latestStatus = retainUnreadLetter(data, latestStatus, unrefreshedReceipt); latestTicket = ticket;
+                tookRead(data, ticket); // the restarted install's read, the page's last confirmed and the other surfaces' news like any other
                 if (!data.letter_unavailable) unrefreshedReceipt = null;
                 if (restartStatusCanSettle(data, { afterBootNotice: noticed && ws?.isConnected?.() !== false })) { // now, as it applies
                     restartNeeded = false;
@@ -1312,7 +1219,24 @@ export function initUpdates({ mount, state, ws }) {
 
     let statusRefreshPromise = null;
     let statusRefreshNext = null;
-    function loadStatus({ fetchRemote = false, preservePhase = !fetchRemote && ['preflighting', 'updating'].includes(phase) } = {}) {
+    // An accepted save of the channel (this tab's one row) leaves the selection this page read: a read or check begun
+    // before it answers for that selection, so neither its facts, its failure nor its words are this page's (its request
+    // runs on). The save queues the new selection's first read without clearing the install's current local phase.
+    // Another window's save shows as another channel named by a read, the header's and the settings' too, or a describe reply: the same leave.
+    let selectionSaves = 0, readChannel = '', confirmed = null;
+    function channelSaved(readNew = '') {
+        if (readNew && (!readChannel || readNew === readChannel)) return void (readChannel = readNew); // the first naming, or the same again, leaves nothing
+        selectionSaves += 1;
+        readChannel = readNew;
+        letterRefreshError = letterRequestNotice = confirmed = null;
+        if (unrefreshedReceipt?.selection !== undefined) unrefreshedReceipt = null;
+        if (pendingDescription === 'latest') { pendingDescription = 'previous-selection'; pendingRefreshRevision = undefined; }
+        latestStatus &&= afterChannelSave(latestStatus);
+        (readNew ? readInView : loadStatus)({ preservePhase: ['preflighting', 'updating', 'restarting', 'restart_required', 'restart_needed'].includes(phase) });
+        if (readNew) return true; // named: only the page in view reads, where no read of its own is out, and its caller repaints
+        if (phase === '' || phase === 'checking') setPhase('loading'); else render();
+    }
+    function loadStatus({ fetchRemote = false, preservePhase = !fetchRemote && ['preflighting', 'updating', 'restarting', 'restart_required', 'restart_needed'].includes(phase) } = {}) {
         statusRefreshNext = {
             fetchRemote: fetchRemote || Boolean(statusRefreshNext?.fetchRemote),
             preservePhase: preservePhase && (statusRefreshNext?.preservePhase ?? true),
@@ -1322,42 +1246,54 @@ export function initUpdates({ mount, state, ws }) {
             while (statusRefreshNext) {
                 const options = statusRefreshNext;
                 statusRefreshNext = null;
-                if (!options.preservePhase) setPhase(options.fetchRemote ? 'checking' : 'loading');
+                // A read queued before a restart was answered starts under it, as one asked since does (preservePhase's default).
+                if (!options.preservePhase && !['restarting', 'restart_required', 'restart_needed'].includes(phase)) setPhase(options.fetchRemote ? 'checking' : 'loading');
+                const saves = selectionSaves, ticket = updateReadTicket(), asked = phase;
                 try {
                     const status = await (options.fetchRemote
                         ? apiClient.updateCheck(latestStatus?.update_channel) : apiClient.updateStatus());
+                    if (saves !== selectionSaves && status?.update_channel !== readChannel) { // it read a selection left meanwhile (channelSaved): one more read says the one held
+                        statusRefreshNext ||= { fetchRemote: false, preservePhase: options.preservePhase };
+                        continue;
+                    }
+                    if (status?.update_channel) channelSaved(status.update_channel);
                     // A check that fetched nothing records no facts: the description keeps what it last showed.
-                    const data = retainUnreadLetter(status, latestStatus, unrefreshedReceipt);
+                    const read = retainUnreadLetter(status, latestStatus, unrefreshedReceipt);
+                    // A passive 200 whose server could not read its checkout (`status_error`) read the attempt, the version and the
+                    // letter, and of the channel's check nothing: it says so beside what was last confirmed there (channelVerdict),
+                    // unless what it did read stands for the install itself (a live attempt, a checkout that is not managed).
+                    const data = !options.fetchRemote && statusReadFailed(status) && !status.update_tx?.active && status.managed !== false
+                        ? { ...read, lastConfirmed: confirmed?.words && sameHead(confirmed, status) ? confirmed : null } : read;
                     // The explicit check's own outcome: its failure outlives a newer read queued meanwhile (render).
                     if (options.fetchRemote) letterRefreshError = data?.check_ok === false ? checkFailure(data, latestStatus) : null;
-                    // The explicit check owns release discovery. A queued progress
-                    // refresh has no tags and must not erase that successful read.
+                    // The explicit check owns release discovery: a queued progress refresh has no tags and must not erase it.
                     if (options.fetchRemote || officialTagsDiv.childElementCount === 0) {
                         versions.renderReleases(data.official_tags || []);
                     }
                     // A newer notice owns the next read; an explicit check's own answer is shown before it.
                     if (statusRefreshNext && !options.fetchRemote) continue;
                     if (!statusRefreshNext && !data.letter_unavailable) unrefreshedReceipt = null;
-                    latestStatus = data;
-                    // Keep an outstanding apply/restart await. Server progress refines
-                    // its label; a fresh page starts with no old local phase.
-                    if (!options.preservePhase || !['updating', 'restarting', 'preflighting'].includes(phase)) {
-                        setPhase(restartNeeded && !data?.update_tx?.active ? 'restart_needed' : '');
-                    } else render();
+                    // A passive answer is ordered like another surface's (the ouro:update-status-read listener): the reading held keeps the page where it outranks it.
+                    if (options.fetchRemote || !heldStatusOutranks(latestStatus, latestTicket, data, ticket)) { latestStatus = data; latestTicket = ticket; tookRead(status, ticket); }
+                    // Keep an outstanding apply/restart await (server progress refines its label), and a restart answered while
+                    // this read was out: asked in another phase, it cannot say what became of that answer. A fresh page has no old phase.
+                    // Restarting is left only by its own reconciliation (reconcileRestartStatus), whatever a late read says.
+                    const kept = ['restart_required', 'restart_needed'].includes(phase) ? asked !== phase : phase === 'restarting' || (options.preservePhase && ['updating', 'preflighting'].includes(phase));
+                    if (kept) render(); else setPhase(restartNeeded && !data?.update_tx?.active ? 'restart_needed' : '');
                 } catch (err) {
-                    if (options.fetchRemote) letterRefreshError = checkFailure(null, latestStatus, err);
+                    const failedCheck = options.fetchRemote && saves === selectionSaves; // a check of the selection still held
+                    if (failedCheck) letterRefreshError = checkFailure(null, latestStatus, err);
                     if (statusRefreshNext) continue;
                     latestStatus = retainUnreadLetter({
-                        managed: latestStatus?.managed, managed_by_deployment: latestStatus?.managed_by_deployment,
-                        lastObservedAttempt: lastObservedAttempt(latestStatus),
-                        warnings: [`status_error:${err.message || err}`], letter_unavailable: true,
-                        check_ok: options.fetchRemote ? false : null,
-                        checked_at: options.fetchRemote ? latestStatus?.checked_at : null,
+                        managed: latestStatus?.managed, managed_by_deployment: latestStatus?.managed_by_deployment, lastObservedAttempt: lastObservedAttempt(latestStatus),
+                        warnings: [`status_error:${err.message || err}`], letter_unavailable: true, lastConfirmed: failedCheck || !confirmed?.words ? null : confirmed,
+                        check_ok: failedCheck ? false : null, checked_at: failedCheck ? latestStatus?.checked_at : null,
                     }, latestStatus, unrefreshedReceipt);
-                    // A queued notice may preserve an installation phase, but never a read that has now finished.
-                    if (!options.preservePhase || phase === 'loading' || phase === 'checking') {
-                        setPhase(restartNeeded ? 'restart_needed' : '');
-                    } else render();
+                    latestTicket = Math.max(latestTicket, ticket);  // a reading asked after this failure replaces it
+                    // A queued notice may preserve an installation phase, but never a read that has now finished; restarting is reconciled,
+                    // and a restart answered while this read was out stands over its failure as over its answer (above).
+                    if (!['restarting', 'restart_required', 'restart_needed'].includes(phase) && (!options.preservePhase || phase === 'loading' || phase === 'checking')) setPhase(restartNeeded ? 'restart_needed' : '');
+                    else render();
                 }
             }
         })().finally(() => { statusRefreshPromise = null; });
@@ -1370,10 +1306,10 @@ export function initUpdates({ mount, state, ws }) {
 
     // The owner decides by a version's name and date; the exact commit is the confirmation's Details.
     async function rollback({ target, label = target, when = '' }) {
-        const remote = await remoteImpactText(apiClient, target);  // sessions on connected computers, said before the press
+        const remote = await remoteImpactText(apiClient, target, { engine: true });  // this engine and connected computers, said before the press
         const confirmed = await openConfirmDialog({
             title: 'Restore an earlier version',
-            body: `Go back to ${label}${when ? ` from ${when}` : ''}?\n\nRunning work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed. Engine data cannot be downgraded.${remote}`,
+            body: `Go back to ${label}${when ? ` from ${when}` : ''}?\n\nRunning work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed.${remote}`,
             details: { summary: 'Details', rows: [{ label: 'Exact target', value: target }] },
             confirmLabel: 'Restore',
             danger: true,
@@ -1383,7 +1319,7 @@ export function initUpdates({ mount, state, ws }) {
             const resp = await apiFetch('/api/git/rollback', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target }),
+                body: JSON.stringify({ target, label }),  // the commit shown in Details, named by what was chosen
             });
             const data = await resp.json();
             if (data.status === 'ok') {
@@ -1592,9 +1528,44 @@ export function initUpdates({ mount, state, ws }) {
             unrefreshedReceipt?.taskId].filter(Boolean),
     });
     bindAppVersionRender({ getStatus: () => latestStatus, render });  // same lifetime as the panel
-    window.addEventListener('ouro:dashboard-subtab-shown', (event) => {
-        if (event.detail?.tab !== 'updates' || state.activePage !== 'dashboard') return;
+    // A whole read taken here: the held channel's last confirmed reading if it is one, which a read that fails afterwards
+    // shows as seen then (channelVerdict); this page's own (`ticket`) is the other surfaces' news too (`own`). `confirmed`
+    // keeps the installed revision of the latest read asked, confirming or not (`words` only where a check confirmed it):
+    // the stamp orders the checks of that revision (sameHead), a read of another revision speaks only if asked later, and
+    // one that confirms nothing leaves no words: the earlier revision's words are not this one's, however late they come.
+    function tookRead(status, ticket = 0, own = true) {
+        const v = channelVerdict(status);
+        const head = sameHead(confirmed, status), asked = !(confirmed?.ticket > ticket);
+        const read = { ticket: asked ? ticket : confirmed.ticket, current_sha: status.current_sha, current_version: status.current_version, update_progress: status.update_progress };
+        if (['available', 'available_unsafe', 'current'].includes(v.state) && (head ? !newerStamp(confirmed?.checkedAt, status.checked_at) : asked)) {
+            confirmed = { ...read, words: shortUpdate(v), checkedAt: String(status.checked_at || '') };
+        } else if (asked) confirmed = head && confirmed?.words ? { ...confirmed, ticket } : read;
+        if (own && ticket) shareStatusRead(status, ticket, 'page');
+    }
+    // Another surface's whole read (update_status.js shareStatusRead). A channel it names first is a save this page leaves
+    // (channelSaved), unless it was asked before the reading held. Of the channel held it is the last confirmed reading (a
+    // channel's first one too), ends a failed check recorded before it, and replaces what an idle or loading page shows
+    // unless that outranks it, an own read out or not: its answer is ordered against this one, and its failure says itself.
+    window.addEventListener('ouro:update-status-read', ({ detail: { status, ticket, source } }) => {
+        if (source === 'page' || !status.update_channel) return;
+        const left = ticket > latestTicket && channelSaved(status.update_channel);
+        if (status.update_channel !== readChannel) return;
+        tookRead(status, ticket, false);
+        if (left) return void render();
+        if (['', 'loading'].includes(phase) && !heldStatusOutranks(latestStatus, latestTicket, status, ticket)) {
+            latestStatus = retainUnreadLetter(status, latestStatus, unrefreshedReceipt); latestTicket = ticket;
+            if (!statusRefreshPromise && !status.letter_unavailable) unrefreshedReceipt = null;
+        }
+        if (letterRefreshError && checkedSince(status.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null;
+        render();
+    });
+    const readInView = (options = { preservePhase: true }) => { if (livePageShown('updates') && page.parentElement.getClientRects().length && !statusRefreshPromise) loadStatus(options); };
+    // The page on screen under either list is this one reader (live_pages.js). Opened (its tab, its Settings row, a door) it
+    // reads; returned to beside its list, a visit no tab event announces, it reads under what is shown, a door's own
+    // opening first. What such a read may say over a restart asked for or owed is the read's own rule (loadStatus `kept`).
+    watchLivePage('updates', state, { shown(how) {
+        if (how === 'returned') return void queueMicrotask(readInView);
         loadStatus({ fetchRemote: false });
         versions.load();
-    });
+    } });
 }

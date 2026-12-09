@@ -295,7 +295,8 @@ def _reasons():
             {"_project_admission_restore_hold": {"reason": reason}, **task}))
 
     return [
-        ws.sleep_reason({"tasks": ["t1"], "any_mail": True}, names), ws.sleep_reason({"tasks": ["t2"], "any_mail": True}, names),
+        # A task wait on one named child (its terminal, or any message): a sleep's own named task would also write.
+        *(ws.sleep_reason({"tasks": [tid], "any_mail": True, "task_wait": {"mode": "any_terminal"}}, names) for tid in ("t1", "t2")),
         ws.sleep_reason({"wake_at": _AT}, {}), ws.queued_reason({"task_id": "t1", "lane": "project"}, names),
         ws.queued_reason({"task_id": "t2", "lane": "project"}, names), ws.reason("helpers_running", count=21),
         {**ws.reason("paused_by_owner"), "by": {"actor": "owner", "text": _PRIVATE[0]}},

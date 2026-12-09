@@ -342,37 +342,37 @@ def validate_quiz_payload(
 ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
     "name": "escalate",
     "description": (
-        "Escalate one decision outside your authority, or one your human asked you to ask, to the nearest "
-        "mind that holds it; within your authority, decide. A root task asks its human through a quiz card; a "
-        "subagent asks its parent through a typed mailbox frame, answered with forward_to_worker or escalated "
-        "higher verbatim. From Presence work in a place conversation, the card goes privately to Main: in a "
-        "private one with your human, briefly tell them through its connector what you asked and where before any "
-        "requested wait, so they can find it; in a shared one, judge what suits that audience.\n\n"
-        "The card may be the only thing your human sees, possibly read later outside this room by someone who "
-        "remembers the work's purpose but not its mechanisms or your earlier discussion. Issue, specification and "
-        "question numbers, function and reviewer names are your working context, not shared context by "
-        "themselves. The card carries the explanation needed to understand this decision and its consequences.\n\n"
-        "That explanation names the fork's source in ordinary prose: the human's words, a document they "
-        "supplied, your idea, or a helper's or reviewer's proposal. Human words the fork rests on are quoted "
-        "exactly if available; missing wording is disclosed, and your paraphrase is marked as your "
-        "interpretation. Your own proposal is a distinct option, not a premise of every option.\n\n"
-        "Offer 0-6 real alternatives: none for an open question the human answers in their own words; with "
-        "options, mark your recommendation with recommended=true. A substantive position you or a helper set "
-        "aside is one of them, at its strongest, with its cost and why you set it aside. By default, state the "
-        "assumption you continue under and keep working. A card stays answerable, from Main after the task ends "
-        "too, and a late answer still arrives. Set wait_for_answer=true on a live root, including an ordinary "
-        "conversation, when the next step is irreversible or costly to redo, or the work cannot go on without the "
-        "answer; your judgment decides. A requested wait starts after this tool batch, without model calls; one "
-        "batch's waiting questions share it, ending on the first incoming message, not necessarily an owner "
-        "answer. A plain-text clarification ends this turn; a waited question keeps it alive. How many "
-        "decisions to raise and when remains your judgment. A decision whose cause other works share is framed at "
-        "that reach, naming whom it concerns. An applicable answer your human already gave, in view, needs no new "
-        "card; keep your open cards consistent with it. Another work's open card may already ask the same decision. "
-        "To retire a question, use action=close, quiz_id and a non-empty reason; question_task_id may name a "
-        "recorded Continue or retry predecessor, or another finished task. Before you finish, close each of your "
-        "own unanswered questions whose answer would no longer change anything, saying why; leave the rest open. "
-        "Closing is your decision, never the human's approval. Materials may name existing task artifacts the "
-        "decision needs."
+        (
+            'Escalate one decision outside your authority, or one your human asked you to ask, to the nearest '
+            'mind that holds it; within your authority, decide. A root task asks its human through a quiz card; '
+            'a subagent asks its parent through a typed mailbox frame, answered with forward_to_worker or '
+            'escalated higher verbatim. From Presence work in a place conversation, the card goes privately to '
+            'Main: in a private one with your human, briefly tell them through its connector what you asked and '
+            'where before any requested wait, so they can find it; in a shared one, judge what suits that '
+            'audience.\n'
+            '\n'
+            'A reader may see only this card, later or outside the room. Explain the work, decision and '
+            'consequences in ordinary words. Issue/spec/question numbers, functions and reviewer names alone '
+            "give no context. Identify whose fork it is: my human's words, their document, my idea or a "
+            'helper/reviewer proposal. Quote available human words exactly, disclose missing wording and label '
+            'my interpretation. Offer my proposal as its own option.\n'
+            '\n'
+            'Offer 0-6 real alternatives: none for an open question the human answers in their own words; with '
+            'options, mark your recommendation with recommended=true. A substantive position you or a helper set '
+            'aside is one of them, at its strongest, with its cost and why you set it aside. By default, state '
+            'the assumption you continue under and keep working. A card stays answerable, from Main after the '
+            'task ends too, and a late answer still arrives. Set wait_for_answer=true on a live root, including '
+            'an ordinary conversation, when the next step is irreversible or costly to redo, or the work cannot '
+            'go on without the answer; your judgment decides. A requested wait starts after this batch without '
+            'model calls. Its waiting questions share one wait. The first incoming message ends it, even from '
+            'another sender. Plain clarification ends this turn. A waited question keeps it live. Judge which '
+            'decisions to raise and when. Frame shared causes for all affected works and name them. Honor '
+            'applicable answers already in view, align open cards, and check if another work already asks. To '
+            'retire a question use action=close, quiz_id and a nonempty reason. question_task_id may name a '
+            'recorded Continue/retry predecessor or another finished task. Before finishing, close and explain '
+            'only your unanswered questions whose answer could no longer matter. Closure records your decision, '
+            'never human approval. Materials may name existing task artifacts the decision needs.'
+        )
     ),
     "parameters": {"type": "object", "properties": {
         "reply_to": REPLY_TO_SCHEMA,
@@ -409,7 +409,7 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
         "wait_for_answer": {"type": "boolean", "default": False, "description": (
             "Live roots: wait for addressed owner input before another model round. Waiting keeps "
             "this work alive with what it holds — its browser, task-session connections, services "
-            "and, when it holds one, its project's lane — until the answer, the wait bound, a restart or "
+            "and, when it holds one, its folder's lane — until the answer, the wait bound, a restart or "
             "another ending. Default false: the card stays answerable while the work goes on under its stated "
             "assumption.")},
         "max_wait_minutes": {"type": "integer", "description": (
@@ -562,6 +562,13 @@ def _quiz_host_facts(ctx: ToolContext, canonical_root: pathlib.Path, task_id: st
         minutes = max(0, int((utc_now() - last).total_seconds() // 60))
         seen = f"your last message in this chat: {shown(last)} ({minutes} minutes before this question)"
     return f"Asked by task {task_id}, {started}; {seen}."
+
+
+def _questions_unavailable(ctx: ToolContext, what: str) -> str:
+    """The ask's one storage refusal (``owner_quiz.record_asked``'s ``owner_questions_unavailable``, or its record
+    unread before any repair): nothing accepted, sent or waited for; a retry asks again."""
+    return argument_refusal(ctx, "QUIZ_MEMBERSHIP_UNAVAILABLE", [f"{what}; retry when storage is available."],
+                            effect="The question was not accepted or sent; no wait was selected.")
 
 
 def _escalate(
@@ -745,7 +752,7 @@ def _escalate(
                 + (f" ({ignored_bound.strip().rstrip('.')})" if ignored_bound else ""))
 
     # Root task: the owner gets a typed quiz card.
-    from ouroboros.owner_quiz import record_asked
+    from ouroboros.owner_quiz import asked_or_full, record_asked
 
     fingerprint = ""
     if origin is not None or request_id:
@@ -768,6 +775,22 @@ def _escalate(
         from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
         card_chat_id = WEB_UI_CHAT_ID
     host_facts = _quiz_host_facts(ctx, canonical_root, task_id, card_chat_id)
+    from ouroboros.mermaid_repair import authoring_step, delivered_fields, unshown  # identity keeps the author's words
+    from ouroboros.store import StoreError
+    repairable = unshown([payload.get("question"), payload.get("stake")],  # asked before or no room: never repaired
+                         lambda: asked_or_full(canonical_root, task_id, quiz_id), unreadable=StoreError)
+    if repairable is None:  # unread is not unasked: the ask's own refusal, before any repair or registration
+        return _questions_unavailable(ctx, "Whether this question was already asked could not be read")
+    if repairable:
+        step = f"quiz:{quiz_id}" if fingerprint else authoring_step(ctx, emission=True)
+        try:
+            payload = {**payload, **delivered_fields(ctx, {name: payload[name] for name in ("question", "stake")
+                                                           if payload.get(name)}, step=step)}  # one request for both
+        except Exception as met:  # met before the question: the materials it already kept stay the task's
+            if getattr(met, "effect_not_started", False) and material_refs:
+                met.effect_not_started = ("the materials it retained (" + ", ".join(
+                    str(ref.get("name")) for ref in material_refs) + ") stay registered with this task")
+            raise
     question_text = payload["question"]
     asked = record_asked(
         canonical_root, task_id,
@@ -792,9 +815,7 @@ def _escalate(
             return argument_refusal(ctx, "QUIZ_REQUEST_CONFLICT", [problem],
                                     effect="The original question is unchanged; no new question or wait was selected.")
         if asked["refused"] == "owner_questions_unavailable":
-            return argument_refusal(ctx, "QUIZ_MEMBERSHIP_UNAVAILABLE",
-                ["The current-question address could not be registered; retry when storage is available."],
-                effect="The question was not accepted or sent; no wait was selected.")
+            return _questions_unavailable(ctx, "The current-question address could not be registered")
         if wait_for_answer:
             return ("⚠️ ESCALATE_UNAVAILABLE: the task already has the maximum number "
                     "of open owner questions. No default answer or wait was selected.")
@@ -809,9 +830,9 @@ def _escalate(
         "type": "send_quiz",
         "chat_id": card_chat_id,
         "quiz_id": quiz_id,
-        "question": question_text,
+        "question": asked["question"],  # the stored words, as its card and every retry say them
         "options": payload["options"],
-        "stake": payload["stake"],
+        "stake": asked["stake"],
         "assumption": payload["assumption"],
         "state": "open",
         "task_id": task_id,

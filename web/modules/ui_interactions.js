@@ -25,7 +25,9 @@ function focusable(root) {
  * onEscape belongs to the caller's result contract (confirm/input/Project).
  * `preventScroll` returns focus without scrolling its container, for an opener
  * in a scrolled feed whose place must not move. `returnFocus` may be a function
- * read at close, for an opener a repaint may replace while the dialog is open.
+ * read at close, for an opener a repaint may replace while the dialog is open;
+ * it is asked only when focus goes back, so what it does to show the opener
+ * happens for a real return alone.
  */
 export function bindDialogFocus(dialog, {
     initialFocus,
@@ -77,8 +79,8 @@ export function bindDialogFocus(dialog, {
         disposeBodyFade();
         const ownedFocus = dialog.contains(doc.activeElement) || doc.activeElement === doc.body;
         if (originalTabIndex === null) dialog.removeAttribute('tabindex');
-        const target = typeof returnFocus === 'function' ? returnFocus() : returnFocus;
-        if (restoreFocus && ownedFocus && target && available(target)) target.focus({ preventScroll });
+        const target = !restoreFocus || !ownedFocus ? null : typeof returnFocus === 'function' ? returnFocus() : returnFocus;
+        if (target && available(target)) target.focus({ preventScroll });
     };
 }
 
@@ -327,7 +329,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
     doc.defaultView.addEventListener('blur', onBlur);
     // The anchor's middle: a row that lifts under its long-press menu (style.css, a scale about its middle) keeps it.
     const middle = (box) => box && { x: box.left + (box.width || 0) / 2, y: box.top + (box.height || 0) / 2 };
-    const openedAt = middle(anchor?.getBoundingClientRect());
+    let openedAt = middle(anchor?.getBoundingClientRect());
     const position = bindPopoverPosition(menu, {
         anchor, point, align, onAnchorScroll: () => {
             const now = middle(anchor?.getBoundingClientRect());
@@ -339,5 +341,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
         },
     });
     if (initialFocus) items()[0]?.focus();
-    return { close, reposition: position.reposition, destroy: cleanup };
+    // An owner that changed its own anchor places the menu again, from where the anchor stands now.
+    const reposition = () => { position.reposition(); openedAt = middle(anchor?.getBoundingClientRect()); };
+    return { close, reposition, destroy: cleanup };
 }

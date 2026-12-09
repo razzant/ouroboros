@@ -794,8 +794,9 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:RemoteCopyReleaseResponse 409:ErrorResponse", note="lets go the files its record names now, so its host "
         "copy may be removed once nothing else holds it; a record it cannot read or change is refused, nothing let go"),
     "GET /api/update/remote-impact": Shape(
-        "200:RemoteImpactResponse", query="target", note="what a code change to target does to connected computers, "
-        "read before Restore, Replace or Update Apply is confirmed; the same report the door says in Main"),
+        "200:RemoteImpactResponse", query="target engine", note="what a code change to target does to connected "
+        "computers (the same report the door says in Main), read before Restore, Replace or Update Apply is confirmed; "
+        "engine=1 (Restore) adds this computer's own engine (engine): passive, one attach-only handshake, never a start"),
     "GET /api/claudexor/maintenance/harnesses": Shape(
         "200:ClaudexorMaintenanceInventory 400,503:ClaudexorMaintenanceProblem", query="harness fresh checkLatest",
         note=f"passive; an engine refusal keeps the engine's status; {_ENGINE}"),

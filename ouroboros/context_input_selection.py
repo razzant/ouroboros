@@ -154,6 +154,8 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
         from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
 
+        if "pieces" in (notice or {}):
+            return paged_matches(composed, rows)
         if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
             return False
         system, opened = rows[:2]
@@ -167,6 +169,27 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         return (same and system.get("role") == "system" and opened.get("role") == "user"
                 and texts[0].find("\n" + notice["end"], bounds[0] - 1) == bounds[1]  # a reader's end is the host's
                 and (after == "" if notice.get("part") == "alone" else after.startswith("\n\n")))
+
+    def paged_matches(composed, rows):
+        """Whether the sealed rows open with the paged projection of the composed message (``local_request_pages``)
+        its insertion fact ``notice`` names: the same system row, each page's message as the fact places it, and the
+        turn's message opening with the same notice under the same end line before the person's words."""
+        from ouroboros.llm_messages import project_local_system_prefix
+
+        last = notice.get("message")
+        if type(last) is not int or len(rows) <= last or not all(isinstance(row, dict) for row in rows[:last + 1]):
+            return False
+        sent, moved, placed = project_local_system_prefix([composed, {"role": "user", "content": ""}],
+                                                          end=notice["end"], layered=True)
+        if not moved or not placed or placed.get("pieces") != notice["pieces"] or len(sent) != last + 1:
+            return False
+        content, kept = rows[0].get("content"), sent[0]["content"]
+        same = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
+        texts = [block_texts(row.get("content"))[:1] for row in rows[1:last + 1]]
+        return (same and rows[0].get("role") == "system" and all(len(text) == 1 for text in texts)
+                and all(row.get("role") == "user" for row in rows[1:last + 1])
+                and [text[0] for text in texts[:-1]] == [row["content"] for row in sent[1:last]]
+                and texts[-1][0].startswith(sent[last]["content"]))
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
@@ -442,7 +465,7 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
 # A start view's receipt fact (``rescued_start``): the serving instance's exact count that admitted it whole.
 EXACT_VIEW_KEY = "exact_view_tokens"
 # The fact of a view a refused send walked for its exact input pointer (``exact_input_delivery``): the pointer is the
-# send's, never a rescue its start chose (``memory_counterfactual.rescued_inputs``, Astra r13).
+# send's, never a rescue its start chose (Astra r13).
 SENT_POINTER_KEY = "input_pointer_at_send"
 
 
@@ -487,29 +510,27 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
         return json.loads(pointer), plan
     system, facts, data = contents[walked]
     estimated = _request_tokens(system, pointer, supplementary_messages_json=plan.core.supplementary_messages_json,
-                                room_data=data, provider=plan.provider, base_url=plan.route_base_url)
+                                room_data=data, provider=plan.provider, base_url=plan.route_base_url,
+                                api_surface=getattr(plan, "route_api_surface", ""))
     view = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
                    estimated_tokens=estimated, calibrated_tokens=int(estimated * projection.calibration_ratio),
                    user_content_json=pointer, room_data=data, **projection_fields(system, {**facts, SENT_POINTER_KEY: True}))
     return json.loads(pointer), replace(plan, **{f"{mode}_projection": view})
 
 
-def start_view(plan: Any, user_content_json: str, *, core: Any = None, governance: Any = None,
-               retain: Any = None, shape: Any = None) -> Tuple[Any, str]:
+def start_view(plan: Any, user_content_json: str) -> Tuple[Any, str]:
     """``user_content_json`` walked as a fresh start of this plan's one captured frame by the start's own fitter
-    (``context_fit._view_projections``): its core (``core``: another memory in it), books (``governance``: rendered
-    once for several walks), the tool schemas in the shape the start priced (``shape``: its density, tools and their
-    observed price, ``context_measurement.counterfactual_start_shape``), window record, reply and working reserves,
-    density and owner mode. ``retain`` prices a host step's section at the address its capture would publish and writes
-    nothing (``memory_counterfactual.counterfactual_starts``)."""
+    (``context_fit._view_projections``): its core and books, the tool schemas in the shape the start priced (its
+    density, tools and their observed price, ``context_measurement.counterfactual_start_shape``), window record, reply
+    and working reserves, density and owner mode."""
     from ouroboros import context_fit as cf
 
-    core, record = core or plan.core, plan.window_record
+    core, record = plan.core, plan.window_record
     return cf._view_projections(
-        core, governance or {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
+        core, {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
         preferred=plan.preferred_mode, window_tokens=record.total_equivalent, known_window=record.usable is not None,
-        output_reserve=plan.output_reserve_tokens, window_record=record, **(shape or cf.counterfactual_start_shape(plan)[0]),
-        working_reserve_tokens=plan.working_reserve_tokens, retain=retain, provider=plan.provider,
+        output_reserve=plan.output_reserve_tokens, window_record=record, **cf.counterfactual_start_shape(plan),
+        working_reserve_tokens=plan.working_reserve_tokens, provider=plan.provider,
         nano_base=getattr(plan, "start_nano_base", None), reasoning_effort=getattr(plan, "start_reasoning_effort", ""),
         base_url=getattr(plan, "route_base_url", ""))
 
@@ -589,9 +610,10 @@ def project_start_input(ctx: Any, last: bool = False) -> bool:
 
 def _wake_forms(wake: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[str]:
     """A wake's bound deliveries in rescue order (``consciousness_wake.bind_wake_observation``): the projection (my
-    human's card answers, any interrupted project work lines and the standing sections whole beside the exact
-    pointer), an older wake's middle step when it bound one, then the bare pointer when bound apart (those lines kept,
-    the sections counted). The choice among them is only ever their actual fit."""
+    human's card answers, every interruption line (``consciousness_observation_views.INTERRUPTION_KINDS``: moved
+    Project work and my human's Main turns) and the standing sections whole beside the exact pointer), an older wake's
+    middle step when it bound one, then the bare pointer when bound apart (those lines kept, the sections counted).
+    The choice among them is only ever their actual fit."""
     keys = ("projection_text", "owner_projection_text", "pointer_text")
     return [text for text in dict.fromkeys([*(wake.get(key) for key in keys), exact_start]) if text]
 
@@ -608,7 +630,7 @@ def wake_deliveries(wake: Dict[str, Any], full: Dict[str, Any], *, exact_start: 
 def wake_input_checkpoint(wake: Dict[str, Any], content: Any, *, round_idx: int, after_overflow: bool) -> Dict[str, Any]:
     """The record of the wake delivery a request carried (``content``; ``None``: the whole observation): its
     ``form`` is ``whole``, ``projection`` (my human's card answers or the standing sections inline) or ``pointer``
-    (the bare pointer: no card answer or standing row inline, only any interrupted project work lines)."""
+    (the bare pointer: no card answer or standing row inline, only any interruption lines)."""
     forms = _wake_forms(wake)
     if content is None:
         form = "whole"
@@ -649,32 +671,36 @@ def wake_projection_inputs(task: Dict[str, Any]) -> List[str]:
 
 
 def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
-    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names project work from
-    conversations that ended technically (its composition's count), larger first: those lines from the verified source,
-    then their count, read in the exact input that pointer names. ``[]`` for any other task."""
+    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names turns that ended
+    technically (``INTERRUPTION_KINDS``, its composition's counts), larger first: those lines from the verified source,
+    each kind under its heading, then their counts, read in the exact input that pointer names. ``[]`` for any other
+    task."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.consciousness_authority import is_own_clock_wake
-    from ouroboros.consciousness_observation_views import INTERRUPTED_PROJECT_TURN
+    from ouroboros.consciousness_observation_views import INTERRUPTION_KINDS
     from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     wake = metadata.get(WAKE_OBSERVATION_KEY)
-    count = (wake.get("composition") or {}).get(INTERRUPTED_PROJECT_TURN) if isinstance(wake, dict) else None
-    if not is_own_clock_wake(metadata) or type(count) is not int or count <= 0:
+    composition = wake.get("composition") if isinstance(wake, dict) else None
+    named = [(kind, f"{heading}, named by this wake's observation", start, count)
+             for kind, heading, start in INTERRUPTION_KINDS
+             if isinstance(composition, dict) and type(count := composition.get(kind)) is int and count > 0]
+    if not is_own_clock_wake(metadata) or not named:
         return []
-    head = "Project work from conversations that ended technically, named by this wake's observation"
     notes = []
     try:
         source = wake["source"]
         data = read_actor_source_bytes(source["canonical_root"], str(source["task_id"]), source)
         # JSON lines: one record per LF (a value may hold any other line separator, e.g. U+2028).
         rows = [json.loads(line.decode("utf-8")) for line in data.split(b"\n") if line]
-        lines = [row["line"] for row in rows if row.get("kind") == INTERRUPTED_PROJECT_TURN]
-        if len(lines) == count:
-            notes.append(f"{head}:\n" + "\n".join(lines))
+        found = [(head, [row["line"] for row in rows if row.get("kind") == kind], count) for kind, head, _, count in named]
+        if all(len(lines) == count for _head, lines, count in found):
+            notes.append("\n\n".join(f"{head}:\n" + "\n".join(lines) for head, lines, _count in found))
     except (KeyError, TypeError, AttributeError, OSError, ValueError):
         pass
-    return [*notes, f"{head}: {count}, each a line starting \"- Interrupted project work \" in the exact input above."]
+    return [*notes, "\n".join(f"{head}: {count}, each a line starting \"{start}\" in the exact input above."
+                              for _kind, head, start, count in named)]
 
 
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:

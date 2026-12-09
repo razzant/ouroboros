@@ -1060,6 +1060,10 @@ def _rail_result(tmp_path, monkeypatch, rail, *, reason="absolute_ceiling"):
     elif rail == "finalization_grace":
         text, usage, trace = loop._handle_forced_finalization(limit_ctx, reason)
     elif rail == "budget_exhausted":
+        from tests._usage_store_testing import fresh_tariff_reads
+
+        fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
         limit_ctx.round_idx = 1
         text, usage, trace = loop._check_budget_limits(limit_ctx, 0.0)
     else:  # deadline_local / owner_requested_finalization through the one forced-answer rail

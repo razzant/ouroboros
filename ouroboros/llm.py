@@ -72,13 +72,11 @@ from ouroboros.context_budget import estimate_message_chars as _estimate_message
 from ouroboros.llm_local import (
     _LocalLaneMixin,  # noqa: F401
     LocalContextTooLargeError,  # noqa: F401
-    leading_thought,
-    outside_code,
 )
 from ouroboros.llm_messages import (
     _MessageShapingMixin,  # noqa: F401
 )
-from ouroboros.local_reply_grammar import LINE_END, _code_line
+from ouroboros.local_reply_grammar import read_qwen_reply
 from ouroboros.llm_openai_compatible import (
 
     openrouter_web_search_server_tool as _openrouter_web_search_server_tool,
@@ -177,56 +175,6 @@ def _xml_tool_argument(value: str, schema: Any) -> Any:
     return parsed
 
 
-# What ``_strip_reasoning_wrappers`` pairs: the tag's kind is the group that matched, never its letters as written.
-_WRAPPER_TAG = re.compile(r"<(/?)(?:(think)|(reasoning))>", re.IGNORECASE)
-_THOUGHT_OPENER = re.compile(r"<(?:think|reasoning)>", re.IGNORECASE)
-_CALL_MARKER = re.compile("<tool_call>")
-
-
-def _first_call_line(text: str) -> int:
-    """Where the first ``<tool_call>`` that opens a line of a reply's visible ``text`` stands, else -1: the first
-    visible character of its line (the visible text's own start counts as a line's start), outside Markdown code
-    (``llm_local.code_ranges``: a fenced block, closed or still open at the end of the reply, a line indented four
-    spaces or by a tab, inline code). A blockquote's ``>`` or any other text before it keeps it inside that line."""
-    return next((call.start() for call, first, _last in outside_code(text, _CALL_MARKER) if first == call.start()), -1)
-
-
-def _tool_call_bodies(text: str, i: int = 0) -> Optional[List[str]]:
-    """The bodies of ``text[i:]`` when it is nothing but ``<tool_call>`` blocks, else None. A JSON body is read by the
-    JSON decoder, so a string argument may itself contain ``</tool_call>``. A block that starts a new line
-    (``local_reply_grammar.LINE_END``) after the one before must not be indented as Markdown code there
-    (``local_reply_grammar._code_line``): then all of it is text."""
-    decoder, bodies, n = json.JSONDecoder(), [], len(text)
-    while True:
-        gap = i
-        while i < n and text[i].isspace():
-            i += 1
-        if i == n:
-            return bodies or None
-        if not text.startswith("<tool_call>", i) or (bodies and LINE_END.search(text, gap, i) and _code_line(text, i, gap)):
-            return None
-        i += len("<tool_call>")
-        while i < n and text[i].isspace():
-            i += 1
-        end = None
-        if text.startswith("{", i):
-            try:
-                end = decoder.raw_decode(text, i)[1]
-            except ValueError:
-                end = None  # a double-brace or malformed object: its own reader decides below
-        if end is None:
-            end = text.find("</tool_call>", i)
-            if end < 0:
-                return None
-        body, j = text[i:end], end
-        while j < n and text[j].isspace():
-            j += 1
-        if not text.startswith("</tool_call>", j):
-            return None
-        bodies.append(body.strip())
-        i = j + len("</tool_call>")
-
-
 def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]],
                            schema_lookup: Optional[Callable[[str], Any]] = None) -> Tuple[str, Dict[str, Any]]:
     """``(name, arguments)`` of one ``<tool_call>`` body: a JSON object (Qwen3 and earlier) or a
@@ -314,7 +262,7 @@ class LLMClient(
         self._client_api_key: Optional[str] = None
         self._async_client = None
         self._async_client_api_key: Optional[str] = None
-        self._local_clients: Dict[bool, Tuple[int, Any]] = {}
+        self._local_clients: Dict[Tuple[int, bool], Any] = {}  # the built-in server's clients: port, one strict send
         self._remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._async_remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}
@@ -482,9 +430,12 @@ class LLMClient(
         no_proxy = no_proxy or transport_no_proxy()
         if use_local:
             turn_state_for_route(model_turn_state, "local")
+            from ouroboros._usage_wait import _CANCEL
             from ouroboros.usage_accounting import adopt_physical_attempt_capture, last_physical_attempt_capture
+            left = threading.Event()  # this caller stopped awaiting: its worker starts no further send for it
 
             def local_call():
+                _CANCEL.set(left)  # in the worker's own context copy, read as ``presend_off_loop``'s (``caller_left``)
                 adopt_physical_attempt_capture(None)
                 role = work_role or model_role  # whose work the send serves (``work_role``)
                 local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
@@ -499,6 +450,7 @@ class LLMClient(
                 try:
                     result, capture = await asyncio.to_thread(local_call)
                 except BaseException as exc:
+                    left.set()  # a cancellation leaves the worker running: it repeats no send (``_execute_candidate``)
                     adopt_physical_attempt_capture(getattr(exc, "physical_attempt_capture", None))
                     raise
                 adopt_physical_attempt_capture(capture)
@@ -624,33 +576,6 @@ class LLMClient(
         return _one_shot_result(result, tools)
 
     @staticmethod
-    def _strip_reasoning_wrappers(text: str, thought: Any = False):
-        """``(visible, reasoning)``: the leading thought (``llm_local.leading_thought``; ``thought`` is its result where
-        the caller has it) and the think/reasoning blocks before the first <tool_call> go to the reasoning; the rest is
-        the reply as written, never trimmed or joined, so each line keeps its start. A tag in Markdown code
-        (``llm_local.code_ranges``) is the reply's own text: it opens and closes nothing."""
-        thought = leading_thought(text) if thought is False else thought
-        reasoning_parts = [thought[0]] if thought and thought[0] else []
-        text = text[thought[1]:] if thought else text
-        # Stop at the first <tool_call> so we never touch JSON inside tool payloads.
-        call = re.search(r"<tool_call\b", text, re.IGNORECASE)
-        cut = call.start() if call else len(text)
-        kept, pos, opener = [], 0, None
-        for tag, _first, _last in outside_code(text, _WRAPPER_TAG):
-            if tag.start() >= cut:
-                break
-            if opener is None:
-                opener = None if tag.group(1) else tag
-            elif tag.group(1) and tag.lastindex == opener.lastindex:
-                kept.append(text[pos:opener.start()])
-                inner = text[opener.end():tag.start()].strip()
-                if inner:
-                    reasoning_parts.append(inner)
-                pos, opener = tag.end(), None
-        kept.append(text[pos:])
-        return "".join(kept), "\n\n".join(reasoning_parts)
-
-    @staticmethod
     def _parse_tool_calls_from_content(
         msg: Dict[str, Any],
         allowed_tool_names: Optional[Set[str]] = None,
@@ -659,96 +584,41 @@ class LLMClient(
         schema_lookup: Optional[Callable[[str], Any]] = None,
         think_opened: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Read a local reply's calls: the ``<tool_call>`` blocks it ends with, after any words of its own.
-
-        A reply that is nothing but whole calls, from its first visible character to its end, is those calls: its
-        arguments are no reasoning, whatever they hold, and a call refused there (a name outside
-        ``allowed_tool_names``) leaves all of it text, never read again past a tag in an argument. The same holds for
-        the whole package a reply ends with after words: a ``</think>`` in its arguments ends no thought, unless a
-        ``<tool_call>`` opens a line between that tag and the block's end (an unfinished block of the thought). Any other is
-        read as written after its reasoning (``_strip_reasoning_wrappers``): its calls start at the first ``<tool_call>`` that opens a line outside
-        Markdown code (``_first_call_line``) and run to its end, nothing but whole blocks (``_tool_call_bodies``) of
-        tools in ``allowed_tool_names``; anything else, or a thought opened before them outside code and never closed,
-        keeps the whole reply text. ``think_opened`` True (the request's exact count: its template opened the reply's
-        thought, ``llm_local.counted_think_opened``) leaves such a reply that never closes that thought
-        (``llm_local.leading_thought``) all thought: no call. The words before the calls stay the reply's content
-        (None without words); its reasoning goes beside the calls.
+        """Read a local reply's calls by one rule (``local_reply_grammar.read_qwen_reply``, which names what it still
+        misreads): the calls are the whole blocks that END the reply, the thought ends at the last ``</think>`` line
+        before them and what the reply quotes is text. Every block must parse into a call of a tool in
+        ``allowed_tool_names``: one refused or malformed block keeps the reply as it came. The words before the calls
+        stay its content (None without words); the thoughts go beside the calls in the portable ``reasoning`` the
+        outbound scrubber drops. ``think_opened`` True (the request's exact count: its template opened the reply's
+        thought, ``llm_local.counted_think_opened``) on a reply that never closes that thought still reads the calls it
+        ends with: all before them is that thought.
 
         ``tool_schemas`` (tool name -> its JSON parameters schema) types the values of the XML form, and
         ``schema_lookup`` (``tool_discovery.local_catalog_schema_lookup``) those of a tool outside them."""
         content = str(msg.get("content", "") or "")
+        found = read_qwen_reply(content, think_opened) if content.rstrip().endswith("</tool_call>") else None
+        if found is None:
+            return msg
+        (thoughts, gaps, bodies), tool_calls = found, []
         allowed = {name for name in (allowed_tool_names or set()) if name}
-
-        def package(text: str, at: int) -> Optional[List[Tuple[str, Any, str]]]:
-            """``(name, arguments, body)`` of each block where ``text[at:]`` is a whole package: nothing but
-            ``<tool_call>`` blocks (``_tool_call_bodies``), every one of them parsing; else None."""
-            blocks = []
-            for raw in _tool_call_bodies(text, at) or ():
-                try:
-                    blocks.append((*_parse_tool_call_block(raw, tool_schemas, schema_lookup), raw))
-                except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
-                    log.warning("Rejected local <tool_call> block: %s (%s)", raw[:200], exc)
-                    return None
-            return blocks or None
-
-        def admitted(blocks: Optional[List[Tuple[str, Any, str]]]) -> Optional[List[Dict[str, Any]]]:
-            """The calls of a whole package (``package``), None where there is none; [] where a call of it is refused
-            (a name outside ``allowed``, no name, arguments that are no object): only a package whose every block
-            parses is refused as a whole, and that ends the reading."""
-            for name, args, raw in blocks or ():
+        for raw in bodies:
+            try:
+                name, args = _parse_tool_call_block(raw, tool_schemas, schema_lookup)
                 refusal = ("tool_call missing function name" if not name else f"unknown tool '{name}'"
                            if allowed and name not in allowed else "" if isinstance(args, dict)
                            else "tool_call arguments must be an object")
-                if refusal:
-                    log.warning("Rejected local <tool_call> block: %s (%s)", raw[:200], refusal)
-                    return []
-            return blocks and [{"id": f"call_local_{i}", "type": "function",
-                                "function": {"name": name, "arguments": json.dumps(args)}}
-                               for i, (name, args, _raw) in enumerate(blocks)]
-
-        visible, reasoning, at = content, "", _first_call_line(content)
-        whole = at >= 0 and not content[:at].strip()
-        ending = package(content, at) if at >= 0 else None
-        tool_calls = admitted(ending) if whole else None
-        if tool_calls is None:
-            thought = leading_thought(content)
-            if thought is not None and 0 <= at < thought[1]:
-                # The closing tag stands after a call line. Inside the arguments of the package the reply ends with
-                # it closes no thought: the package is looked for where the reply's first call line opens and where
-                # the last one before the tag does, so two readings at most, whatever the reply holds. A block that
-                # holds, after the tag and before its own end, a ``<tool_call>`` opening a line is one the thought left
-                # unfinished: it swallowed the thought's end and the reply's real call, so there the tag does close.
-                # That stretch is read as the visible text after the tag will be: its reasoning wrappers taken away;
-                # a marker that removal assembled from pieces around a wrapper is no opening. And the tag closes only
-                # where the reply after it then reads as calls: else the lines after it are the argument's own text.
-                last, block_end = at, content.find("</tool_call>", thought[1])
-                for call, first, _last in outside_code(content[:thought[1]], _CALL_MARKER):
-                    last = call.start() if first == call.start() else last
-                stretch = content[thought[1]:max(block_end, thought[1])]
-                after = LLMClient._strip_reasoning_wrappers(stretch, None)[0]
-                closes = _first_call_line(after) >= 0 and after.count("<tool_call>") <= stretch.count("<tool_call>")
-                if closes:
-                    rest = LLMClient._strip_reasoning_wrappers(content, thought)[0]
-                    closes = _first_call_line(rest) >= 0 and package(rest, _first_call_line(rest)) is not None
-                if not closes and (ending is not None or (last != at and package(content, last) is not None)):
-                    thought = None
-            if thought is None and (whole or think_opened is True):
+            except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+                refusal = str(exc) or type(exc).__name__
+            if refusal:  # one refused block leaves the whole reply text
+                log.warning("Rejected local <tool_call> block: %s (%s)", raw[:200], refusal)
                 return msg
-            visible, reasoning = LLMClient._strip_reasoning_wrappers(content, thought)
-            at = _first_call_line(visible)
-            if at < 0 or next(outside_code(visible[:at], _THOUGHT_OPENER), None):
-                return msg
-            tool_calls = admitted(package(visible, at))
-        if not tool_calls:
-            return msg
-
-        msg = dict(msg)
-        msg["tool_calls"] = tool_calls
-        # The calls and the words before them are the reply; its reasoning is the model's, kept for progress in the
-        # portable ``reasoning`` that the outbound scrubber drops.
-        msg["content"] = visible[:at].strip() or None
-        if reasoning:
-            msg["reasoning"] = reasoning
+            tool_calls.append({"id": f"call_local_{len(tool_calls)}", "type": "function",
+                               "function": {"name": name, "arguments": json.dumps(args)}})
+        words = "".join(content[a:b] for a, b in zip(gaps[::2], gaps[1::2])).strip()
+        thought = "\n\n".join(part for a, b in thoughts if (part := content[a:b].strip()))
+        if think_opened is True and not gaps[0]:
+            words, thought = "", content[:gaps[-1]].strip()  # the template's thought, never closed
+        msg = {**msg, "tool_calls": tool_calls, "content": words or None, **({"reasoning": thought} if thought else {})}
         log.info("Parsed %d local tool call(s) from text output", len(tool_calls))
         return msg
 

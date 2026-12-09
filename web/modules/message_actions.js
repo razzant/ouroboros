@@ -105,23 +105,39 @@ function cardOf(entry) {
     } catch { return null; }
 }
 
+/** The words a person reads in a rendered message or question, shared by the quote preview and the text actions:
+ * a formula once, as its TeX source (its MathML and drawn glyphs repeat it), the words a question's host preview
+ * keeps (chat_references.py `drawn_words`); a code block's lines without its language or Copy; a link its label. */
+export function askedWords(node) {
+    if (node?.tagName === 'BR') return '\n';
+    if (node?.nodeType === 8) return ''; // A comment has textContent of its own, but supplies no visible words.
+    if (node?.matches?.('.md-code-block')) return `\n${node.querySelector('pre')?.textContent || ''}\n`;
+    if (node?.matches?.('.katex')) return node.querySelector('annotation')?.textContent || '';
+    if (!node?.querySelector?.('.md-code-block, .katex, br')) return node?.textContent || '';
+    return Array.from(node.childNodes, askedWords).join('');
+}
+
 /**
- * What an action sees of a saved bubble: its address, its author's role, its task, its plain words, its content
- * node (read it, never change it) and, for an Ouroboros message, `answerWords`: its exact source as Copy writes it
+ * What an action sees of a saved bubble: its address, its author's role, its task, its plain words (`askedWords`; a
+ * question card's question alone), its content node (read it, never change it) and, for an Ouroboros message,
+ * `answerWords`: its exact source as Copy writes it
  * ('' for any other row), or for a living card, `card`: what `recordCardSource` describes (null for any other row);
  * with `holdTransient`, its room's hold for an overlay opened from either (null for any other).
- * Null for a bubble the host has not saved (no row address).
+ * Null for a bubble the host has not saved (no row address), and for a question card still showing its stand-in line
+ * in place of the question (`data-text-unread`, the same fact Reply waits on): an action never receives that line as words.
  */
 export function messageRow(bubble) {
     const address = bubble?.dataset?.rowAddress || '';
-    if (!address) return null;
-    const content = bubble.querySelector(':scope > .message');
+    if (!address || bubble.querySelector('.chat-quiz-card[data-text-unread]')) return null;
+    // A question card's words are its question alone, as asked: never its options, field or a requested secret's form.
+    const content = bubble.querySelector(':scope > .message')
+        || bubble.querySelector(':scope > .chat-quiz-card > .chat-quiz-question');
     const source = SOURCES.get(bubble);
     return {
         address,
         role: ROLE_NAMES.find((name) => bubble.classList.contains(name)) || '',
         taskId: bubble.dataset.taskId || '',
-        text: String(content?.textContent || bubble.dataset.rowWords || '').trim(),  // a living card: its fallback words
+        text: String(askedWords(content) || bubble.dataset.rowWords || '').trim(),  // a living card: its fallback words
         content,
         answerWords: source?.words || '',
         card: cardOf(source),

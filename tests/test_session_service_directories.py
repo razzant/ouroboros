@@ -198,6 +198,27 @@ def test_a_full_access_scratch_that_cannot_be_made_is_a_typed_gap(tmp_path):
     assert "your engine grants this run none" not in text
 
 
+def test_a_remote_engines_facts_name_its_own_host_folders_and_never_a_shared_cache(tmp_path):
+    """On a remote engine every folder the facts name is this run's own on that host, made empty and removed with
+    it: a granted scratch and download caches, or the full-access scratch beside a cache this computer keeps to
+    itself. Nothing there is called shared or durable, as this computer's own cache is."""
+    data = tmp_path / "data"
+    grant = _prepare(tmp_path, _Catalog(GRANTED))
+    owned = _prepare(tmp_path, _Catalog(GRANTED), access="full")
+    assert grant.roots and owned.scratch and not owned.roots
+    own = "this run's own folder on the engine's host, removed with its host folder and never captured."
+    for service in (grant, owned):
+        here, there = (workspace_preflight.session_service_facts(service, data, remote=remote) for remote in (0, 1))
+        assert "Shared download cache" in here and "Shared download cache" not in there
+        assert own in there and own not in here and f"the scratch {service.scratch} for disposable" in there
+    there = workspace_preflight.session_service_facts(grant, data, remote=True)
+    assert ("- Download caches on the engine's host: this run's own folders, empty at start, removed with its host "
+            "folder and never shared across sessions: " + ", ".join(
+                f"{variable}={root}" for (_name, variable), root in zip(CACHES, grant.roots[1:]))) in there
+    assert ("- Download cache: the Ouroboros host's package-download cache is local to that computer and is not "
+            "mounted on this remote engine") in workspace_preflight.session_service_facts(owned, data, remote=True)
+
+
 POSIX = pytest.mark.skipif(os.name != "posix", reason="the private scratch home is a macOS and Linux path")
 
 
