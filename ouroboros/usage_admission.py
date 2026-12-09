@@ -1157,7 +1157,9 @@ def needs_paid_admission(work: Any, *, root: Any = None) -> bool:
     it to the reservation every send meets, the update door says its budget authority is unavailable). The supervisor
     loop's own doors never call it: they answer off the queue lock and read no network."""
     if root is None and isinstance(work, Mapping):
-        root = work.get("budget_drive_root")
+        from ouroboros.usage_origin import payer_root
+
+        root = payer_root(work)  # its payer as every door reads it: the row's, else its metadata's
     return global_limit_refuses(work, root=root, read="fetch") is not False
 
 

@@ -426,6 +426,21 @@ def test_a_queued_row_is_decided_on_its_payer_however_its_producer_names_it(tmp_
     assert load_task_result(own, "split") is None, "the supervisor's own root holds none of this row's money"
 
 
+@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_the_one_question_about_a_row_with_no_root_reads_its_payer(tmp_path, monkeypatch, spent, carried):
+    """P1 (#5062): ``usage_admission.needs_paid_admission`` asked about a task row without a root reads that row's payer
+    as every door does (``usage_origin.payer_root``: the row's, else its metadata's): spent there, a paid route needs
+    paid admission; spent only on the process's own root, it does not."""
+    from ouroboros.usage_admission import needs_paid_admission
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    _queue, _workers, own, payer = _roots(tmp_path, monkeypatch, "openai::gpt-5.2")  # no catalog prices it: paid
+    fresh_tariff_reads(monkeypatch)
+    _charge_elsewhere(payer if spent == "payer" else own, 5)
+    assert needs_paid_admission({"id": "t", "type": "task", **_named(payer, carried)}) is (spent == "payer")
+
+
 @pytest.mark.parametrize("ledger", ["readable", "held"])
 def test_a_payer_whose_ledger_cannot_answer_holds_back_only_its_own_rows(tmp_path, monkeypatch, ledger):
     """P2 (#5062): the tick's pre-pass asks each payer root apart: an exclusive writer held on another payer's ledger
