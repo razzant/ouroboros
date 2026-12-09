@@ -636,10 +636,13 @@ def _settled_row(current, seats, record):
                    review_record_id=record["record_id"])
 
 
-def settle_collected_attempt(root, attempt, seats, record, *, ledger=None):
+def settle_collected_attempt(root, attempt, seats, record, *, ledger=None, late_commit=False):
     """Merge each collected seat against the current attempt under its state lock (``_settled_row``). The record's
     verdict and every recorded answer stay as they are, and a collection that changes nothing (a periodic replay of a
-    wave still waiting, a seat already merged) writes nothing (``ReviewStateMutation``)."""
+    wave still waiting, a seat already merged) writes nothing (``ReviewStateMutation``). ``late_commit``: a commit wave
+    the late path settles; a row that kept no override reason keeps ``review_late_result_pending``, so an author who
+    goes on over its late FAIL or no verdict leaves the loud trace (``review_overrides._went_on_over``, BIBLE P3)."""
+    from dataclasses import replace
     from ouroboros.review_state import ReviewStateMutation, update_state
 
     def mutate(state):
@@ -648,7 +651,9 @@ def settle_collected_attempt(root, attempt, seats, record, *, ledger=None):
                     attempt.repo_key, attempt.tool_name, attempt.task_id, attempt.attempt) or (
                     current.review_record_id and current.review_record_id != record["record_id"]):
                 continue
-            state.attempts[index] = _settled_row(current, seats, record)
+            settled = _settled_row(current, seats, record)
+            late = late_commit and not settled.review_override_reason
+            state.attempts[index] = replace(settled, review_override_reason="review_late_result_pending") if late else settled
             # The saved bytes decide: the file keeps each seat's named evidence as a reference to its producer
             # payload, so a seat collected again with its full inventory differs in memory and not on disk.
             return ReviewStateMutation(None, changed=False)
