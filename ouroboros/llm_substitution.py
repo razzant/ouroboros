@@ -867,3 +867,104 @@ def announce_capability_refusal(error: Exception, *, drive_root: Any) -> None:
     except Exception:
         import logging
         logging.getLogger(__name__).warning("Capability refusal notice could not be queued", exc_info=True)
+
+
+def announce_api_connection_refusal(
+    drive_root: Any,
+    *,
+    model: str,
+    failure: dict[str, Any] | None = None,
+    event_queue: Any = None,
+    task_id: str = "",
+    task: Any = None,
+) -> bool:
+    """Emit one episode-deduplicated Main System notice when an API connection refused and work could not continue.
+
+    Funnels through ``_enqueue_owner_route_notice`` (keeping ``model_capability_notice`` as the single producer)
+    and ``host_notice.phrase``, placing ``connection_display`` and a bounded 1-line provider reason in the
+    top-level phrase so Telegram Bot Chat and headless CLI show why the key failed, while raw details stay behind
+    ``details``. Returns True if queued.
+    """
+    import hashlib
+    import logging
+
+    from ouroboros import host_notice, route_health
+    from ouroboros.provider_connections import PROVIDER_KINDS, connection_id
+    from ouroboros.provider_models import parse_model_route
+
+    if not drive_root or not model:
+        return False
+    fail = dict(failure or {})
+    if fail.get("use_local") is True:
+        return False
+    parsed = parse_model_route(str(model or ""), use_local=False)
+    if not parsed.valid or parsed.kind not in PROVIDER_KINDS:
+        return False
+    cid = connection_id(parsed.kind, parsed.connection)
+    ep = route_health.active_connection_refusal(drive_root, parsed.kind, parsed.connection)
+    status = ep.get("status_code") if isinstance(ep, dict) else fail.get("status_code")
+    code = str((ep or {}).get("code") or fail.get("provider_code") or "").strip()
+    err_kind = str(fail.get("failure_code") or "").strip()
+    words = str((ep or {}).get("words") or "").strip()
+    if not words:
+        raw_disp = fail.get("provider_display")
+        if isinstance(raw_disp, dict):
+            words = str(raw_disp.get("_last_llm_provider_message") or "").strip()
+        if not words:
+            words = route_health.extract_provider_words(payload={"error": {"message": str(fail.get("error") or "")}}, limit=160)
+    if ep is None and not route_health.is_connection_refusal_episode(
+        status_code=status if isinstance(status, int) else None,
+        error_kind=err_kind,
+        code=code,
+        provider_code=code,
+        words=words,
+        is_in_flight_budget=(code.lower() == "openrouter_in_flight_budget"),
+    ):
+        return False
+    conn_disp = route_health.connection_display_for_id(parsed.kind, parsed.connection) or cid
+    short_words = " ".join(words.split()).strip()
+    if len(short_words) > 140:
+        short_words = short_words[:139].rstrip() + "…"
+    status_tag = f"HTTP {status}" if isinstance(status, int) else (code or err_kind or "refusal")
+    reason = f"{status_tag}: {short_words}" if short_words else status_tag
+    step = "contact_org_admin_key" if route_health.is_org_fixed_connection(cid) else "check_api_connection"
+    detail_parts = [f"connection={cid}", f"model={model}"]
+    if isinstance(status, int):
+        detail_parts.append(f"status={status}")
+    if code:
+        detail_parts.append(f"code={code}")
+    if ep and ep.get("failing_since"):
+        detail_parts.append(f"since={ep['failing_since']}")
+    if ep and ep.get("upstream"):
+        detail_parts.append(f"upstream={ep['upstream']}")
+    if words:
+        detail_parts.append(f"provider={words}")
+    text, notice_fields = host_notice.phrase(
+        "api_connection_refusal",
+        "{connection} is refusing requests ({reason}).",
+        step=step,
+        details="; ".join(detail_parts),
+        connection=conn_disp,
+        reason=reason,
+    )
+    rev = str((ep or {}).get("connection_revision") or route_health.connection_revision_key(str(model)) or "unknown")
+    since = str((ep or {}).get("failing_since") or (fail.get("ts") or "")[:10])
+    digest = hashlib.sha256(f"{cid}|{rev}|{since}".encode("utf-8")).hexdigest()[:20]
+    delivery_id = f"api-connection:{digest}"
+    label = ""
+    if task_id:
+        try:
+            from ouroboros.projects_registry import task_presentation_snapshot
+
+            label = task_presentation_snapshot(drive_root, task_id, task=task).get("target_label") or ""
+        except Exception:
+            label = ""
+    try:
+        _enqueue_owner_route_notice(
+            root=drive_root, delivery_id=delivery_id, text=text,
+            event_queue=event_queue, notice_fields=notice_fields, label=label,
+        )
+        return True
+    except Exception:
+        logging.getLogger(__name__).warning("API connection refusal notice could not be queued", exc_info=True)
+        return False

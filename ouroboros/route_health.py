@@ -540,6 +540,46 @@ def observe_attempt_outcome(
         log.debug("route_health observation skipped", exc_info=True)
 
 
+def is_org_fixed_connection(conn_id: str) -> bool:
+    """Whether ``conn_id`` is managed by deployment policy's fixed Safety Supervisor checker."""
+    cid = str(conn_id or "").strip()
+    if not cid:
+        return False
+    try:
+        from ouroboros.deployment_policy import policy_state
+
+        state = policy_state()
+        checker = ((state or {}).get("deployment") or {}).get("checker") if isinstance(state, Mapping) else None
+        fixed = checker.get("connections") if isinstance(checker, Mapping) else None
+        return isinstance(fixed, list) and cid in fixed
+    except Exception:
+        return False
+
+
+def attach_connection_refusals(connections: List[Dict[str, Any]], drive_root: Any) -> List[Dict[str, Any]]:
+    """Attach active ``refusal_episode`` facts onto ``GET /api/settings`` ``_meta.connections`` rows."""
+    if not drive_root or not isinstance(connections, list):
+        return connections
+    try:
+        episodes = active_refusal_episodes(drive_root)
+    except Exception:
+        return connections
+    if not episodes:
+        return connections
+    out: List[Dict[str, Any]] = []
+    for row in connections:
+        if not isinstance(row, Mapping):
+            out.append(row)
+            continue
+        cid = str(row.get("id") or "")
+        ep = episodes.get(cid)
+        if ep and row.get("enabled", True) is not False and row.get("configured", True) is not False:
+            out.append({**row, "refusal_episode": ep})
+        else:
+            out.append(dict(row))
+    return out
+
+
 def observe_connection_unavailable(
     drive_root: Any,
     model: str,

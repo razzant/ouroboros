@@ -166,9 +166,21 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
 
     def _route_preferences_view() -> List[Dict[str, Any]]:
         try:
-            from ouroboros.serving_preferences import list_serving_preferences
+            from ouroboros.route_health import connection_revision_key
+            from ouroboros.provider_connections import live_connection_account
+            from ouroboros.serving_preferences import is_standing_refused, list_serving_preferences
 
-            return list_serving_preferences(drive_root=data_dir)
+            rows = list_serving_preferences(drive_root=data_dir)
+            out: List[Dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                if "observed_refusal" in item:
+                    route_key = str(item.get("route") or "")
+                    rev = connection_revision_key(route_key, dispatch_account=live_connection_account(route_key))
+                    if not is_standing_refused(item, rev, route_key=route_key):
+                        item.pop("observed_refusal", None)
+                out.append(item)
+            return out
         except Exception:
             log.debug("Serving preferences unreadable for cost breakdown", exc_info=True)
             return []
