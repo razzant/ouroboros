@@ -662,33 +662,42 @@ def _asked(row: Dict[str, Any], remaining: float) -> bool:
     its pause, a hold (no second pause row over it; an admission's: no receipt), its owner wait (the checkpoint
     restores; the loop keeps its budget stop) or the owner's fresh input, its worker's start gate's
     (``usage_admission.start_gate_owns``)."""
+    named, pool = payer_root(row), _pool().DRIVE_ROOT  # a funded tick asks nothing of a row its pool pays
+    if remaining > 0 and (not named or str(named) == str(pool) or pathlib.Path(named) == pathlib.Path(pool)):
+        return False  # (a path only for the pool's root named in another spelling)
     from ouroboros.usage_admission import start_gate_owns
 
-    return (remaining <= 0 or _payer(row) != pathlib.Path(_pool().DRIVE_ROOT)) and not (
-        isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume") or start_gate_owns(row)
-        or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))
+    return not (isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume") or start_gate_owns(row)
+                or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))
 
 
 def _price_queue_at_limit(remaining: float) -> bool:
     """Off Q, once a tick: owner 2A's one question for every queued row this tick decides (``_asked``), on that row's
     own payer root: one ``usage_admission.global_limit_refusals`` per distinct root (``read="warm"``: no tariff is read
     on this thread), whose quick read answers a root with room with no tariff at all. Under Q the pause sweep and the
-    chooser read only this map: a row it does not name, or whose tariff is being read, waits this tick. False: a money
-    read failed, and the tick stops as for an unavailable money authority."""
+    chooser read only this map: a row it does not name, or whose tariff is being read, waits this tick. Another payer's
+    ledger is read within the display wait, never the loop's exact deadline, and one that cannot answer leaves only its
+    own rows waiting. False: the pool's own money read failed, and the tick stops as for an unavailable money
+    authority."""
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from ouroboros.usage_admission import global_limit_refusals
 
     _PAID_AT_LIMIT.clear()
+    pool = pathlib.Path(_pool().DRIVE_ROOT)
     roots: Dict[pathlib.Path, Dict[str, Any]] = {}
     with _queue_lock:
         for row in _pool().PENDING:
             if _asked(row, remaining):
                 roots.setdefault(_payer(row), {})[str(row.get("id") or "")] = dict(row)
-    try:
-        for root, rows in roots.items():  # no row to answer: no read
-            _PAID_AT_LIMIT.update(global_limit_refusals(rows, root=root, read="warm"))
-    except Exception:
-        log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
-        return False
+    for root, rows in roots.items():  # no row to answer: no read
+        try:
+            _PAID_AT_LIMIT.update(global_limit_refusals(
+                rows, root=root, read="warm", wait=None if root == pool else USAGE_DISPLAY_LOCK_TIMEOUT_SEC))
+        except Exception as exc:
+            if root == pool:
+                log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
+                return False
+            log.warning("Queued rows paying from %s wait this tick: its ledger did not answer (%s)", root, exc)
     return True
 
 

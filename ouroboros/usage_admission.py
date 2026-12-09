@@ -984,15 +984,16 @@ def _limit_may_be_reached(root: pathlib.Path) -> Optional[bool]:
         return None
 
 
-def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any]) -> Any:
+def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any], wait: Optional[float] = None) -> Any:
     """One exact snapshot decides with the live limit, as the reservation does: ``decide(txn, reached)``. The limit is
     read before the snapshot is pinned and again inside it; a change (an owner's save between the two) pins again
-    within this read's one deadline, so a limit is never paired with spend from another moment. A limit that keeps
-    moving past that deadline is ``UsageLockUnavailable``, each door's typed retry (#5062, D2)."""
+    within this read's one deadline (``wait`` seconds when its caller narrows it, else the store's), so a limit is
+    never paired with spend from another moment. A limit that keeps moving past that deadline is
+    ``UsageLockUnavailable``, each door's typed retry (#5062, D2)."""
     from ouroboros import usage_store
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
 
-    deadline = time.monotonic() + USAGE_LOCK_TIMEOUT_SEC
+    deadline = time.monotonic() + (USAGE_LOCK_TIMEOUT_SEC if wait is None else wait)
     while time.monotonic() < deadline:
         before = resolve_total_budget_usd()
         with usage_store.hold(root, write=False, remaining_sec=lambda: max(0.0, deadline - time.monotonic())) as txn:
@@ -1091,7 +1092,8 @@ def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
     return request, None if zero is None else 0.0 if zero else math.inf
 
 
-def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: str = "cache") -> Dict[Any, Optional[bool]]:
+def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: str = "cache",
+                          wait: Optional[float] = None) -> Dict[Any, Optional[bool]]:
     """Owner 2A at a door, for each work (a task row, or a ``task_route`` tuple) by its key: True when the reached
     GLOBAL limit refuses its next call (the call needs paid admission, ``usage_accounting._paid_at_limit``), False
     when it runs (room left, or the call is free by the reservation's own evidence), None when its tariff is still
@@ -1102,18 +1104,21 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
     ledger, then one exact read (``_deciding_read``) decides the limit and each route's settled model cash together.
     ``read`` is what the caller may do for a tariff this process does not hold fresh: ``fetch`` reads it on this
     thread (joining a read in flight), ``warm`` starts one background read, ``cache`` (a display) reads nothing and
-    decides on one display read. An unreadable ledger raises; each door keeps its own typed outcome for it. A route
-    that does not resolve pays, its traceback logged once per work and error in this process (``_UNRESOLVED_LOGGED``)
-    and its repeats at debug: a loop door asks again every pass while the limit stays reached."""
+    decides on one display read. ``wait`` narrows the exact read's deadline: the queue's pass reads another payer's
+    ledger within the display wait, so one that cannot answer raises in time instead of holding the supervisor loop.
+    An unreadable ledger raises; each door keeps its own typed outcome for it. A route that does not resolve pays, its
+    traceback logged once per work and error in this process (``_UNRESOLVED_LOGGED``) and its repeats at debug: a
+    loop door asks again every pass while the limit stays reached."""
     from ouroboros import usage_accounting as ua
 
     if read not in READS:
         raise ValueError(f"unknown tariff read: {read!r}")
     root = ua._drive_root(root)
+    deciding = _deciding_read if wait is None else functools.partial(_deciding_read, wait=wait)
     if read != "cache":
         reached = _limit_may_be_reached(root)
         if reached is None:  # the quick read could not answer: the exact read decides the money before any tariff
-            reached = _deciding_read(root, lambda _txn, exact: exact)
+            reached = deciding(root, lambda _txn, exact: exact)
         if not reached:
             return dict.fromkeys(works, False)
     evidence: Dict[Any, Any] = {}
@@ -1136,7 +1141,7 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
                                   else ua._paid_at_limit(txn, evidence[key][0].provider, evidence[key][1],
                                                          evidence[key][0].model)) for key in works}
 
-    return (_display_read if read == "cache" else _deciding_read)(root, decide)
+    return (_display_read if read == "cache" else deciding)(root, decide)
 
 
 def global_limit_refuses(work: Any, *, root: Any = None, read: str = "cache") -> Optional[bool]:

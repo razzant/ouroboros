@@ -426,6 +426,73 @@ def test_a_queued_row_is_decided_on_its_payer_however_its_producer_names_it(tmp_
     assert load_task_result(own, "split") is None, "the supervisor's own root holds none of this row's money"
 
 
+@pytest.mark.parametrize("ledger", ["readable", "held"])
+def test_a_payer_whose_ledger_cannot_answer_holds_back_only_its_own_rows(tmp_path, monkeypatch, ledger):
+    """P2 (#5062): the tick's pre-pass asks each payer root apart: an exclusive writer held on another payer's ledger
+    leaves only that payer's row waiting (unanswered, never paused) while the row the pool pays beside it is
+    dispatched, and that payer's read on the supervisor loop is bounded by the display wait, never by the exact read's
+    deadline; with that ledger readable both rows run."""
+    from ouroboros import usage_admission, usage_store
+    from tests._store_journal_shared import exclusive_hold
+
+    _queue, workers, _own, payer = _roots(tmp_path, monkeypatch, "vendor/paid-model")
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", 8.0)  # long enough to tell a wait to it apart
+    for task_id, named in (("pool", {}), ("split", _named(payer, "row"))):
+        workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "admitted_dispatch": "none",
+                                "priority": 1, **named})
+    sent = []
+    for wid in (0, 1):
+        workers.WORKERS[wid] = affirm_ready(SimpleNamespace(wid=wid, busy_task_id=None, reaping=False,
+                                                            in_q=SimpleNamespace(put=lambda t: sent.append(dict(t)))))
+    hold = exclusive_hold(payer / usage_store.STORE_REL) if ledger == "held" else None
+    try:
+        started = time.monotonic()
+        workers.assign_tasks()
+        elapsed = time.monotonic() - started
+    finally:
+        if hold is not None:
+            hold.rollback()
+            hold.close()
+    dispatched = [task["id"] for task in sent if task.get("id")]  # an idle surplus slot gets a quiescence probe
+    if ledger == "readable":
+        assert sorted(dispatched) == ["pool", "split"]
+        return
+    assert dispatched == ["pool"] and elapsed < 4.0, (sent, elapsed)
+    [waiting] = workers.PENDING
+    assert waiting["id"] == "split" and "_budget_pause" not in waiting
+
+
+def test_a_funded_pools_pass_builds_no_path_and_reads_nothing_for_the_rows_it_pays(tmp_path, monkeypatch):
+    """P2 (#5062): with the pool's own root funded the tick's pre-pass walks the queued rows that pool pays (naming no
+    payer, or naming its root, on the row or in metadata) building no path for any of them and reading no ledger, as
+    the pass before split payers did; a row naming another payer is still asked, on that payer's root."""
+    import pathlib as paths
+
+    from ouroboros import usage_admission
+    from supervisor import worker_assignment
+
+    _queue, workers, own, payer = _roots(tmp_path, monkeypatch, "vendor/paid-model")
+    workers.PENDING.extend([{"id": f"pool-{index}", "type": "task"} for index in range(40)]
+                           + [{"id": f"named-{carried}", **_named(own, carried)} for carried in ("row", "metadata")])
+    made, asked, real = [], [], paths.Path
+
+    def path(*parts):
+        made.append(parts)
+        return real(*parts)
+
+    def question(works, *, root, read, wait=None):
+        asked.append((real(root), sorted(works)))
+        return dict.fromkeys(works, False)
+
+    monkeypatch.setattr(worker_assignment, "pathlib", SimpleNamespace(Path=path))
+    monkeypatch.setattr(usage_admission, "global_limit_refusals", question)
+    assert worker_assignment._price_queue_at_limit(5.0) is True
+    assert asked == [] and len(made) <= 1, made  # the pool's own root, once a pass
+    workers.PENDING.append({"id": "split", "type": "task", **_named(payer, "row")})
+    assert worker_assignment._price_queue_at_limit(5.0) is True
+    assert asked == [(payer, ["split"])] and worker_assignment._PAID_AT_LIMIT == {"split": False}
+
+
 def test_resume_refuses_while_money_is_still_exhausted(tmp_path, monkeypatch):
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # a paid route: unknown price on an API provider
