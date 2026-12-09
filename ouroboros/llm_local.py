@@ -467,8 +467,12 @@ class _LocalLaneMixin:
                 return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
 
         built = prepared(alternating)
-        # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
-        with nullcontext(True) if held else measurement_slot(built[0], wait=queued) as admitted:
+        # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection. A
+        # server with no confirmed window at that endpoint is sent no count (``measure_prepared_input``), so none takes
+        # the slot: one left with no request lets a waiting background call take the engine before this send.
+        confirmed = built[0].get("context_window_confirmed") is True
+        slot = nullcontext(True) if held else measurement_slot(built[0], wait=queued) if confirmed else nullcontext(False)
+        with slot as admitted:
             target, candidate = finalized(alternating, admitted, built)
             if alternating is not None:  # the copy its caller named, counted alone: no other copy, no record
                 return target, candidate

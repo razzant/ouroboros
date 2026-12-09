@@ -681,6 +681,75 @@ def test_a_best_effort_count_declines_a_busy_slot_and_opens_nothing(monkeypatch,
     assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
 
 
+@pytest.mark.parametrize("document", [{}, {KEY: 1, "_model_cap_format": 1}], ids=["blank", "number-1"])
+@pytest.mark.parametrize("confirmed", [False, True], ids=["unconfirmed", "confirmed"])
+def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypatch, isolated_queue, no_controls,
+                                                                        document, confirmed):
+    """The built-in sender's own count (``llm_local._prepared_local_candidate``) opens its connection only to a server
+    whose window is confirmed on the endpoint it names (``local_model.measure_prepared_input``). With none, no count is
+    sent and it takes no ticket or slot, so a background holder of the built-in model is not asked to give way for it:
+    the live run's second yield came from a count slot left with no request, which a waiting background call took
+    before the send. Confirmed, on a blank limit and on the owner's one, the count queues as before: it waits for the
+    slot the background holder gives up for the owner's call and counts holding it."""
+    from types import SimpleNamespace
+
+    from ouroboros import local_model
+    from ouroboros.llm import LLMClient
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.delenv(KEY)
+    atomic_write_json(isolated_queue / "settings.json", document)
+    port, counted, waiters = 8766, [], []
+    evidence = ({"context_window": 16384, "confirmed": True, "process_id": 123,
+                 "source": "published_server_arguments", "port": port} if confirmed else
+                {"context_window": None, "confirmed": False, "source": "serving_window_unobserved", "process_id": None})
+
+    def measure(payload, **_kwargs):  # the count's request: the slots held while it opens its connection
+        counted.append(len(_records(isolated_queue, "slot")))
+        return {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
+
+    monkeypatch.setattr(local_model, "get_manager", lambda **_kw: SimpleNamespace(
+        serving_context_evidence=lambda **_kw: evidence, measure_prepared_input=measure))
+    route = mc.built_in_route(port)
+
+    class Cut:  # ``net_transport.SendCut`` as the queue sees it: the holder's send ends once it is cut
+        def __init__(self):
+            self.asked, self.done = threading.Event(), threading.Event()
+
+        def cut(self):
+            self.asked.set()
+            self.done.set()
+
+    cut, holding = Cut(), threading.Event()
+
+    def background():  # a background generation holding the built-in model's one slot, its send cuttable
+        with mc.model_call_slot("local-model", True, route=route, cut=cut):
+            holding.set()
+            cut.done.wait(30)
+
+    holder = threading.Thread(target=background, name="background")
+    holder.start()
+    try:
+        assert holding.wait(30)
+        waiter = mc._Waiter
+        monkeypatch.setattr(mc, "_Waiter", lambda *args, **kwargs: waiters.append(args[0]) or waiter(*args, **kwargs))
+        with mc.owner_action_calls():  # a call the owner awaits prepares its send
+            target, _candidate = LLMClient.__new__(LLMClient)._prepared_local_candidate(
+                [{"role": "user", "content": "How many days are in a week?"}], None, 64, "auto", None, "auto",
+                queued=True, base_url=route["base_url"])
+        assert target["context_window_confirmed"] is confirmed
+        if confirmed:
+            assert waiters == ["local-model"] and counted == [1] and cut.asked.is_set()
+        else:
+            time.sleep(0.3)  # several polls of the holder's watch
+            assert waiters == [] and counted == [] and not cut.asked.is_set()
+            assert len(_records(isolated_queue, "slot")) == 1 and not _records(isolated_queue, "ticket")
+    finally:
+        cut.done.set()
+        holder.join(30)
+    assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
+
+
 def test_a_count_waiting_for_the_built_in_servers_slot_ends_at_its_callers_deadline(monkeypatch, isolated_queue,
                                                                                     no_controls):
     from ouroboros.utils import atomic_write_json
