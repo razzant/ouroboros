@@ -157,7 +157,7 @@ def test_claimed_room_reaches_parent_under_low_and_nano_and_its_helpers_by_their
     parent = _plan(world, 300_000, mode="low", task=project_task)
     assert parent.initial_mode == "low"
     assert parent.low_projection.memory_facts["floor"]["target_missed"]
-    assert "Low's target (1,000 tokens) is not met" in _blocks(parent)[-1]["text"]
+    assert "Low's target (1,000 input tokens) is not met" in _blocks(parent)[-1]["text"]
     assert head in _held(parent) and not _cuts(parent)
     nano = _plan(world, 300_000, mode="nano", task=project_task)
     assert nano.initial_mode == "nano" and head in _held(nano) and not _cuts(nano)

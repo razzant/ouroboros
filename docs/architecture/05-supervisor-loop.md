@@ -1,6 +1,6 @@
 # 5. Supervisor Loop
 
-This part gives me my scheduler: `server.py::_run_supervisor()` owns the pooled scheduling tick and lifecycle lock that admit, assign and supervise my work, schedules and wakes. I start work with `start_task`, keep schedules with `schedule_followup` and `manage_schedules`, and read the host's queue snapshot through `query_data` (`queue_snapshot`). Intent precedes teardown; intent, outcome and money stay separate.
+I schedule via `server.py::_run_supervisor()`, which owns the pooled tick and lifecycle lock for admission, assignment and supervision of work, schedules and wakes. Use `start_task`, `schedule_followup` and `manage_schedules`; read the host queue via `query_data` (`queue_snapshot`). Intent precedes teardown. Distinguish intent, outcome and money.
 
 ### Tick and locks
 

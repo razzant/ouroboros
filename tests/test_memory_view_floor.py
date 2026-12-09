@@ -250,7 +250,7 @@ def test_an_owner_target_keeps_every_conversation_by_its_line_and_only_the_windo
     steps, floor = dict(missed.level.addressed), missed.facts["floor"]
     assert "F6a" not in steps and len(steps["F6g"]) == 164 and floor["target_missed"] is True
     assert all(conversations.identity_line(group) in missed.room for group in groups)
-    assert "Low's target (250,000 tokens) is not met at this start" in missed.note and "shortest forms" not in missed.note
+    assert "Low's target (250,000 input tokens) is not met at this start" in missed.note and "shortest forms" not in missed.note
     shortest = tokens(snapshot, missed.level)  # every conversation by its line: the floor a target may not cross
     window = (shortest + 300_000 + 65_536) * 8 // 7 - 2_000  # its start bound cannot hold one line per conversation
     counted = low(window)
@@ -753,8 +753,8 @@ def test_this_rooms_notes_never_yield_to_lows_target_and_the_window_owns_its_cut
             known_window=True, output_reserve=65536, ratio=1, non_memory_tokens=fixed)
     roomy = fit('low', 1_000_000, 250_000)  # the rest of the request alone exceeds Low's 250,000
     assert 'F8' not in roomy.facts['floor']['steps'] and roomy.facts['floor']['target_missed']
-    assert "Low's target (250,000 tokens) is not met at this start" in roomy.note
-    assert roomy.facts['floor']['no_memory_tokens'] == 250_000 + 65_536  # what the mode's screen names (3A)
+    assert "Low's target (250,000 input tokens) is not met at this start" in roomy.note
+    assert roomy.facts['floor']['no_memory_tokens'] == 250_000  # Low's input-only target screen (2A)
     tight = fit('low', 300_000, 250_000)  # the window's own start bound cannot hold the note
     assert tight.facts['floor']['steps']['F8'] == 1 and tight.facts['floor']['by_budget'] == 0
     assert 'only physical pressure can narrow them' not in tight.room
@@ -772,8 +772,8 @@ def test_lows_target_never_counts_the_windows_cut_of_my_humans_words():
     uncovered row of them, its address is the window's cut: the target's count (``by_budget``) never names it."""
     rows = [{**syn.spoken(0, "human", 200_000), "owner_side": True}]
     snap = syn.snapshot(room_facts=syn.room("1", lane1=rows))
-    fit = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
-                                  output_reserve=65_536, ratio=1, non_memory_tokens=210_000)
+    fit = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=400_000, known_window=True,
+                                  output_reserve=65_536, ratio=1, non_memory_tokens=310_000)
     floor = fit.facts["floor"]
     assert floor["steps"]["F7"] == 1 and floor["target_missed"]  # 24,464 left beside the rest: the window's cut
     assert floor["by_budget"] == 0

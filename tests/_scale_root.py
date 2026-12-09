@@ -51,7 +51,7 @@ the process data root then write there) and ``OUROBOROS_SETTINGS_PATH``, when se
 ``settings.json``: ``python -m tests._scale_root ROOT K OUT.json``. The
 build names ``<home>/worktrees`` the process's worktree root, as the measured boot must too; the
 meter's execution root is the copies' own folder inside it, so resolving the configured root on a
-pass is no walk of a checkout. The root's configured budget (state and ``settings.json``) is the limit its
+pass is no walk of a checkout. The root's configured budget (its ``settings.json``) is the limit its
 money is settled under (``spend_limit_usd``), so an owner's turn has room at every size; ``facts["budget"]``
 records what admission reads back from the root: the budget its settings resolve to (no limit is handed to
 the read), the settled spend and what remains.
@@ -695,7 +695,7 @@ def build(root: Any, k: int) -> Dict[str, Any]:
     (root / "logs").mkdir(parents=True, exist_ok=True)
     (root / "state").mkdir(parents=True, exist_ok=True)
     limit = spend_limit_usd(k)  # the budget the history's money is settled under, so a turn still has room
-    state.init(root, limit)
+    state.init(root)
     state.init_state()  # a first boot's state, before any history exists
     # No fallback model: the turn law (B10) ends a turn at its first model request, which the driver refuses.
     (root / "settings.json").write_text(json.dumps({"TOTAL_BUDGET": limit, "OUROBOROS_MAX_WORKERS": 2,

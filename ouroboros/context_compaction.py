@@ -23,6 +23,7 @@ from collections import Counter
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.context_budget import (
+    FACTS_DELTA_KEY,
     HOST_CONTEXT_KIND_KEY,
     HOST_TEXT_SHA_KEY,
     NATIVE_TOOL_FOLD_HOLD_KEY,
@@ -402,6 +403,8 @@ def _is_dialogue_prose_row(message: Any) -> bool:
         return False
     role = str(message.get("role") or "")
     allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
+    if role == "user" and message.get(HOST_CONTEXT_KIND_KEY) == "ouroboros_context_facts":
+        allowed = allowed | {FACTS_DELTA_KEY}
     if _review_source_ref(message):
         allowed = allowed | {REVIEW_HISTORY_MESSAGE_KEY}
     if any(key not in allowed for key in message) or message.get("tool_calls") or message.get("function_call"):

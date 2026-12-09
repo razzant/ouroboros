@@ -1493,7 +1493,7 @@ def _api_state_payload(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
     monkeypatch.setattr(workers, "RUNNING", {})

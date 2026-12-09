@@ -37,11 +37,6 @@ NANO_SCHEMA_META_NAMES = META_TOOL_NAMES | frozenset({"compact_context"})
 NANO_STANDING_SET = frozenset(NANO_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 STANDARD_STANDING_SET = frozenset(STANDARD_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 NANO_RESIDENT_SCHEMA_NAMES = NANO_STANDING_SET
-NANO_RESIDENT_SCHEMA_TOKENS = 8_600
-# What a Low/Max request carries in tools[] from its first round, on the heavier install class: the 51-tool seed
-# with delegate_start where the work can start an external coding session, plus a little headroom; the home test
-# measures both classes against it. Standing more is a reviewed decision that raises it.
-STANDARD_STANDING_SCHEMA_TOKENS = 42_500
 # Stands in Low and Max where the work can start an external coding session itself (owner 6 Dec 2026);
 # everywhere else it stays on demand: mapped in Block B, callable through call_tool, its schema shown by enable_tools.
 SESSION_STANDING_TOOL = "delegate_start"

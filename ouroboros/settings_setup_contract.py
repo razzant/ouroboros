@@ -31,8 +31,9 @@ from ouroboros.settings_integrity import operator_variables, skill_environ
 _SAVED_TOTAL_BUDGET: Dict[str, Any] = {"stamp": None, "raw": ""}
 
 
-def _saved_total_budget() -> str:
-    """The owner's CURRENT saved ``TOTAL_BUDGET``, or "" when the document has none.
+def _saved_total_budget() -> Optional[str]:
+    """The owner's CURRENT saved ``TOTAL_BUDGET``, "" when the verified document has none, None when no verified
+    document answers (a missing file, a refused pin, a failed read).
 
     ``TOTAL_BUDGET`` is an immediate setting, but a worker process re-projects the
     settings document into its environment only when a task STARTS, so for the
@@ -53,7 +54,7 @@ def _saved_total_budget() -> str:
     try:
         found = path.stat()
     except OSError:
-        return ""
+        return None
     stamp = (str(path), found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size)
     if _SAVED_TOTAL_BUDGET["stamp"] != stamp:
         try:
@@ -62,12 +63,12 @@ def _saved_total_budget() -> str:
             # Never remembered: a refused pin or a transient read error must not
             # become a sticky answer; the environment (the last verified
             # projection of this same document) answers until a read succeeds.
-            return ""
+            return None
         if not isinstance(document, dict):
             # Without a pin the verified reader answers None for an absent,
             # unreadable or undecodable file instead of raising: the same
             # failure, the same rule -- the environment answers, nothing is kept.
-            return ""
+            return None
         saved = document.get("TOTAL_BUDGET")
         _SAVED_TOTAL_BUDGET.update(stamp=stamp, raw="" if saved is None else str(saved).strip())
     return str(_SAVED_TOTAL_BUDGET["raw"])
@@ -97,7 +98,13 @@ def resolve_total_budget_usd() -> Optional[float]:
     run_cap = run_cap_from_env()
     if run_cap is not None:
         return run_cap
-    raw = _saved_total_budget() or str(os.environ.get("TOTAL_BUDGET", "") or "").strip()
+    raw = _saved_total_budget()
+    if not raw:
+        # A verified document without the key ("") leaves it to an operator's own launch variable, never to this
+        # process tree's projection of an earlier save (``settings_integrity.skill_environ``, as the server reads it
+        # after an Undo); with no verified document (None) the environment answers as it is (a launch-only install,
+        # the last verified projection).
+        raw = str((os.environ if raw is None else skill_environ()).get("TOTAL_BUDGET", "") or "").strip()
     default = float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
     if not raw:
         return default
@@ -232,10 +239,12 @@ _BUDGET_NOTE = (
     "known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price "
     "and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. "
     "Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once "
-    "known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 "
-    "calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap "
-    "covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call "
-    "of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
+    "known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that "
+    "sends an image or other media to a model whose tariff charges media separately among them), while known $0 "
+    "calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt "
+    "shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task "
+    "Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new "
+    "model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
     "without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the "
     "limit. Raising the cap does not resume a paused task; it must be resumed explicitly."
 )

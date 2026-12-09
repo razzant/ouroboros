@@ -103,6 +103,7 @@ def test_zero_budget_resumes_owner_wait_and_keeps_parked_evolution_across_foreca
     """At zero dispatch only owner-wait; never clean paused work, with or without a free slot."""
     from supervisor import state
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # the evolution pays
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", str(3))
     resume = {**assigning.meta["task"], "_owner_wait_resume": {**assigning.wait, "restart_transaction_id": "tx"}}
     workers.RUNNING.clear()

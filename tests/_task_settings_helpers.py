@@ -27,7 +27,7 @@ def isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(config.SETTINGS_PATH))
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
-    state.init(data, 200.0)
+    state.init(data)  # the global limit resolves to the product default: no saved TOTAL_BUDGET, none in the env
     queue.init(data)
     for module in (git_ops, workers):
         monkeypatch.setattr(module, "DRIVE_ROOT", data)

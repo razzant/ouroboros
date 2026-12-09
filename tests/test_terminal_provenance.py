@@ -369,7 +369,10 @@ def test_budget_rejection_before_any_work_is_a_host_notice(monkeypatch):
     """The host wrote this text alone, so it must be attributable — and it must
     be published verbatim rather than replaced by the outage receipt."""
     import ouroboros.loop as L
+    from tests._usage_store_testing import fresh_tariff_reads
 
+    fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
     ctx = _rail_ctx(task_id="t-budget", round_idx=1)
     result = L._check_budget_limits(ctx, 0.0)
     assert result is not None
@@ -393,6 +396,10 @@ def test_the_round_one_budget_rejection_still_makes_no_call_and_gains_no_facts_b
         raise AssertionError("a no-call rail entered _prepare_forced_prompt")
 
     monkeypatch.setattr(L, "_prepare_forced_prompt", never)
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
     ctx = _rail_ctx(task_id="t-budget", round_idx=1)
     result = L._check_budget_limits(ctx, 0.0)
     assert result is not None

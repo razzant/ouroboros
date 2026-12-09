@@ -482,6 +482,8 @@ def test_child_budget_fence_allows_only_restored_owner_continuation(restart_case
     monkeypatch.setattr(workers, "load_state", lambda: {})
     monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda task: True)
     monkeypatch.setattr(state, "budget_remaining", lambda *args, **kwargs: remaining)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: ordinary work pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     workers.assign_tasks()
     assert set(workers.RUNNING) == {case.task_id}
     sent = commands.get_nowait()

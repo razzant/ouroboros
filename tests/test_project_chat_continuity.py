@@ -233,7 +233,7 @@ def test_api_state_emits_combined_activities_field(tmp_path, monkeypatch):
     from starlette.requests import Request
 
     (tmp_path / "state").mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
