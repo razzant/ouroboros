@@ -291,24 +291,28 @@ def _tipping_window(held):
     return window
 
 
-def _map_band(probe, window, cause, *, target=1_500):
+def _map_band(probe, window, cause, *, target=1_500, map_step=2_700):
     """``(window, gap, plan)`` of a start in the band the resident Body Map opens (BIBLE P1: the Map steps down to its
     parts and addresses before any of my memory goes below a telling): Max misses by ``gap`` (the gate's need at my
     tellings less the window, on the probe's own plan), more than the loop's own host rows (about 630 tokens) and less
-    than the Map's step saves (about 2,800), so the lowered start holds my tellings and its first real send keeps the
+    than the Map's step saves (``map_step``), so the lowered start holds my tellings and its first real send keeps the
     reply reserve and the work room. ``None`` when no window gives ``cause`` inside that band."""
     import math as _math
 
+    # The first real send adds ~630 tokens of loop host rows beyond the start fit (#4351),
+    # so the lowered start keeps both reply reserve and work room only while gap + ~700 < map_step.
+    upper = max(701, int(map_step) - 700)
+    aim = min(int(target), (700 + upper) // 2)
     for _ in range(8):
         plan = probe(window)
         fact = plan.projection(plan.initial_mode).memory_facts["max_room"]
         need = fact.get("telling_need", fact["need"])
         gap = need - fact["window"]
-        if plan.start == ("low", cause) and 700 < gap < 2_700:
+        if plan.start == ("low", cause) and 700 < gap < upper:
             return window, gap, plan
-        if cause == "request" and need - fact["zero_need"] >= 2_700:
+        if cause == "request" and need - fact["zero_need"] >= upper:
             return None  # no memory beside a request-tipped start fits the band: memory alone exceeds the Map's step
-        window = _math.ceil((need - fact["work"] - target) / (1 - fact["levels"] / 8))
+        window = _math.ceil((need - fact["work"] - aim) / (1 - fact["levels"] / 8))
     return None
 
 
@@ -346,10 +350,15 @@ def test_owner_max_or_its_recorded_reason_reaches_what_the_person_sees(main_loop
     env, memory = _installation(tmp_path / "world", monkeypatch)
     real = _capture_context_core(env, memory, {"id": "authored-main", "type": "task", "text": "Assignment"}, None, None)
     schemas, core = f.registry.schemas(), _replies(real, replies)
+    map_step = (
+        cf.estimate_context_prompt_tokens([{"role": "system", "content": [{"type": "text", "text": real.body_map}]}], [], provider="openai")
+        - cf.estimate_context_prompt_tokens([{"role": "system", "content": [{"type": "text", "text": real.body_map_parts}]}], [], provider="openai")
+    )
     if window_of == "crowded":  # half of a 2,400-reply memory's ordinary forms fit beside the Body Map
         held = _owner_start(env, _replies(real, 2_400), 2_000_000, schemas)
         band = _map_band(lambda w: _owner_start(env, _replies(real, 2_400), w, schemas),
-                         _crowded_window(held.projection("max").memory_facts["max_room"]), "memory")
+                         _crowded_window(held.projection("max").memory_facts["max_room"]), "memory",
+                         map_step=map_step)
         assert band, "no window puts the 2,400-reply start in the Body Map's band"
         window = band[0]
         twin = _owner_start(env, _replies(real, 24), window, schemas)
@@ -362,8 +371,8 @@ def test_owner_max_or_its_recorded_reason_reaches_what_the_person_sees(main_loop
                 break
             window = min(window - 1, _tipping_window(probe.projection(probe.initial_mode).memory_facts["max_room"]))
         # No request-tipped window lies in the Map's band: with no memory the request already misses Max, so the gate
-        # misses by at least my 24 replies' tellings (about 3,360 tokens), more than the Map's step saves (about 2,700).
-        assert _map_band(lambda w: _owner_start(env, core, w, schemas), window, "request") is None
+        # misses by at least my 24 replies' tellings (about 3,360 tokens), more than the Map's step saves.
+        assert _map_band(lambda w: _owner_start(env, core, w, schemas), window, "request", map_step=map_step) is None
         band = None
         twin = _owner_start(env, core, window, [])
     plan = _owner_start(env, core, window, schemas)

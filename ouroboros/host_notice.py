@@ -57,6 +57,13 @@ STEPS: Dict[str, str] = {
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
+    "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
+                         "image, deploy a newer image."),
+    "deploy_newer_ouroboros": "Ask the administrator of this deployment for a newer version of Ouroboros.",
+    "check_api_connection": ("Check this key's balance, permissions, or endpoint in Settings → Accounts and keys "
+                             "(or your provider dashboard)."),
+    "contact_org_admin_key": ("This key is managed by your organization; contact your administrator to check its "
+                              "balance or permissions."),
 }
 _STEP_CODE = "code:notice.step."
 _MISSES: Dict[str, set] = {}

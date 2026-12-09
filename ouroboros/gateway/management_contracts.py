@@ -582,8 +582,9 @@ class ClaudexorRestartRuns(TypedDict):
 
 
 class ClaudexorRestartWarning(TypedDict):
-    """``engine_pin_below_serving``: this checkout pins an older engine than the one serving. Engine
-    data only moves forward, so the pinned engine may refuse it and not start after the restart."""
+    """``engine_pin_below_serving``: this checkout pins an older engine than the one serving. Engine data only moves
+    forward, so the pin cannot open what that engine served (a recovery-only answer proves no floor: it may refuse);
+    ``message`` says what the restart's start runs: the kept copy of the release that served this data, or nothing."""
 
     code: str
     message: str
@@ -1355,9 +1356,12 @@ class AgentNoteResponse(TypedDict):
 
 
 class CommandResponse(TypedDict, total=False):
-    """``{status: "ok"}``: queued, except Panic acknowledges its latch. ``{ok, deduped, task_id}`` for a deduped repeat."""
+    """``{status: "ok"}``: queued, except Panic: ``{status: "ok", persisted: true}``, latched and saved for the next
+    start; an older core's bare ``{status: "ok"}`` answered Panic before its save. ``{ok, deduped, task_id}`` for a
+    deduped repeat."""
 
     status: str
+    persisted: bool  # Panic only, always true: its stop is saved (#5015)
     ok: bool
     deduped: bool
     task_id: str

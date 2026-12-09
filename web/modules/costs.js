@@ -331,11 +331,17 @@ export function routePreferencesPresentation(rows) {
         const byLabel = row.by === 'owner_words' ? 'From your instruction' : 'Saved by Ouroboros';
         const updated = String(row.updated_at || '').slice(0, 10);
         const meta = [byLabel, String(row.why || '').trim(), updated].filter(Boolean).join(' · ');
+        const refusal = row.observed_refusal && typeof row.observed_refusal === 'object' ? row.observed_refusal : null;
+        const refusalStatus = refusal
+            ? (Number.isInteger(refusal.status) ? `Yielding · HTTP ${refusal.status}` : 'Yielding')
+            : '';
+        const refusalWords = refusal ? String(refusal.words || '').trim() : '';
         return {
             route: row.route.trim(),
             summary: formatPreferenceOptions(row.options),
             meta,
             byLabel,
+            ...(refusalStatus ? { refusalStatus, refusalWords } : {}),
         };
     });
 }
@@ -345,6 +351,7 @@ const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-row-ke
             <span class="costs-pref-route">${escapeHtmlAttr(item.route)}</span>
             <span class="costs-pref-summary"${item.summary ? '' : ' hidden'}>${escapeHtmlAttr(item.summary)}</span>
             <span class="costs-pref-meta">${escapeHtmlAttr(item.meta)}</span>
+            ${item.refusalStatus ? `<span class="costs-pref-refusal ui-status" data-tone="warn">${escapeHtmlAttr(item.refusalStatus)}${item.refusalWords ? ` · ${escapeHtmlAttr(item.refusalWords)}` : ''}</span>` : ''}
             <p class="costs-pref-error ui-status" data-tone="warn" role="alert" hidden></p>
         </div>
         <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">Clear</button>

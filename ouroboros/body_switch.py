@@ -448,7 +448,7 @@ def _bind_windows_successor(parent, proc):
     _write_json(path, row)
 
 
-def _windows_handoff(argv):
+def _windows_handoff(argv, env=None):
     """Forward original-parent proof and release final main only after rebinding.
 
     EOF is a gate, never proof: even a failed write or this helper's death releases
@@ -458,7 +458,7 @@ def _windows_handoff(argv):
     import _winapi
     import msvcrt
 
-    env = dict(os.environ)
+    env = dict(os.environ if env is None else env)
     argv = list(argv)
     base = getattr(sys, "_base_executable", None) or sys.executable
     if base != sys.executable:
@@ -501,7 +501,7 @@ def _windows_handoff(argv):
         return proc  # close the gate BEFORE waiting for the final process
 
 
-def _wait_as_parent(argv):
+def _wait_as_parent(argv, env=None):
     """Windows has no process-image replacement: run the fresh entry and stay its waited-on parent.
 
     The child keeps this console group, as an exec would, so the console's
@@ -510,7 +510,7 @@ def _wait_as_parent(argv):
     status (a Panic, a stop, the restart code of a supervising launcher) is
     returned unchanged.
     """
-    proc = _windows_handoff(argv)
+    proc = _windows_handoff(argv, env)
     while True:
         try:
             return proc.wait()
@@ -519,16 +519,20 @@ def _wait_as_parent(argv):
 
 
 def _handover():
-    """Give the switched tree to a FRESH process through the owning lifecycle."""
+    """Give the switched tree to a FRESH process through the owning lifecycle. What the entry keeps for that process
+    alone (``sys._ouroboros_successor_env``: a source launcher's handoff marker and Panic mark) joins its environment
+    only, never a Git or dependency child of the switch; its own command line (``sys._ouroboros_successor_argv``)
+    replaces the one an older helper would hand on, which starts it automatic (#5015)."""
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError, OSError, ValueError):
             stream.flush()
     if os.environ.get("OUROBOROS_MANAGED_BY_LAUNCHER") == "1":
         os._exit(RESTART_EXIT_CODE)  # the launcher's own cycle: dependencies, native host, relaunch
-    argv = [sys.executable, *sys.orig_argv[1:]]
+    argv = [sys.executable, *getattr(sys, "_ouroboros_successor_argv", sys.orig_argv)[1:]]
+    env = dict(os.environ, **getattr(sys, "_ouroboros_successor_env", {}))
     if sys.platform == "win32":
-        os._exit(_wait_as_parent(argv))
-    os.execv(sys.executable, argv)
+        os._exit(_wait_as_parent(argv, env))
+    os.execve(sys.executable, argv, env)
 
 
 def _return_to_old(root, helper_dir, handoff, reason, files_at_start):

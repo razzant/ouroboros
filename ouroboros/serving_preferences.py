@@ -35,6 +35,10 @@ PREFERENCES_REL_PATH = pathlib.Path("state") / "serving_preferences.json"
 _LOCK = threading.Lock()
 # Stat-gated process memo: {resolved_path_str: ((st_dev, st_ino, st_mtime_ns, st_size), parsed_entries_dict)}
 _MEMO: Dict[str, Tuple[Tuple[int, int, int, int], Dict[str, Dict[str, Any]]]] = {}
+# Process-local refusal caches: pinned-settings fallback for standing layers + work-layer refusals.
+_PINNED_REFUSALS: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_WORK_REFUSALS: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_SHED_STATUS_CODES = frozenset({400, 402, 403, 404, 422})
 
 
 def preferences_path(drive_root: Any) -> pathlib.Path:
@@ -237,6 +241,8 @@ def save_serving_preference(
         }
         entries[route_key] = record
         _write_store_unlocked(path, entries)
+        for key in [k for k in _PINNED_REFUSALS if k[0] == route_key]:
+            _PINNED_REFUSALS.pop(key, None)
     return {"route": route_key, **copy.deepcopy(record)}
 
 
@@ -266,6 +272,7 @@ def clear_serving_preference(
             removed_count = len(entries)
             if entries:
                 _write_store_unlocked(path, {})
+            _PINNED_REFUSALS.clear()
             return {"cleared": True, "route": "*", "removed_count": removed_count}
         existing = entries.get(route_key)
         if (
@@ -281,6 +288,8 @@ def clear_serving_preference(
         removed = entries.pop(route_key, None)
         if removed is not None:
             _write_store_unlocked(path, entries)
+        for key in [k for k in _PINNED_REFUSALS if k[0] == route_key]:
+            _PINNED_REFUSALS.pop(key, None)
         return {
             "cleared": removed is not None,
             "route": route_key,
@@ -299,6 +308,330 @@ def resolve_standing_layers(route: str, drive_root: Any = None) -> Tuple[Optiona
     if entry.get("by") == "owner_words":
         return copy.deepcopy(opts), None
     return None, copy.deepcopy(opts)
+
+
+def is_standing_refused(
+    entry: Optional[Mapping[str, Any]],
+    connection_revision: str,
+    *,
+    route_key: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Return active ``observed_refusal`` dict if ``entry`` is a mind layer yielding on ``connection_revision``."""
+    rev = str(connection_revision or "").strip()
+    if not rev or not isinstance(entry, Mapping) or entry.get("by") == "owner_words":
+        return None
+    from ouroboros.route_health import _revision_is_current
+
+    refusal = entry.get("observed_refusal")
+    if not isinstance(refusal, Mapping) and route_key:
+        with _LOCK:
+            refusal = _PINNED_REFUSALS.get((canonical_route_key(route_key), rev))
+    if not isinstance(refusal, Mapping):
+        return None
+    stored_rev = str(refusal.get("connection_revision") or "").strip()
+    if stored_rev != rev or not _revision_is_current(stored_rev, rev):
+        return None
+    return dict(refusal)
+
+
+def is_work_refused(route: str, work_options: Optional[Mapping[str, Any]], connection_revision: str) -> Optional[Dict[str, Any]]:
+    """Return active work-layer refusal record if this exact work choice already yielded on ``connection_revision``."""
+    rev = str(connection_revision or "").strip()
+    rkey = canonical_route_key(route)
+    if not rev or not rkey or not isinstance(work_options, Mapping) or not work_options:
+        return None
+    with _LOCK:
+        rec = _WORK_REFUSALS.get((rkey, _canonical_json(dict(work_options)), rev))
+    return dict(rec) if isinstance(rec, Mapping) else None
+
+
+def resolve_standing_layers_for_dispatch(
+    route: str,
+    drive_root: Any = None,
+    *,
+    connection_revision: str = "",
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Return ``(owner_words_options, mind_standing_options, refused_info)`` for dispatch.
+
+    A mind-authored standing entry whose ``observed_refusal`` matches ``connection_revision``
+    yields automatically (returning ``mind_standing_options=None`` and ``refused_info``) until
+    re-saved, cleared, or the connection revision changes. ``owner_words`` entries never yield.
+    """
+    entry = get_serving_preference(route, drive_root=drive_root)
+    if not entry:
+        return None, None, None
+    opts = entry.get("options")
+    if not isinstance(opts, dict) or not opts:
+        return None, None, None
+    if entry.get("by") == "owner_words":
+        return copy.deepcopy(opts), None, None
+    rkey = canonical_route_key(route)
+    refused = is_standing_refused(entry, connection_revision, route_key=rkey)
+    if refused is not None:
+        return None, None, refused
+    return None, copy.deepcopy(opts), None
+
+
+def record_observed_refusal(
+    route: str,
+    *,
+    connection_revision: str,
+    status: int,
+    words: str = "",
+    drive_root: Any = None,
+) -> bool:
+    """Best-effort write of revision-bound ``observed_refusal`` onto a mind standing entry.
+
+    Never raises and never crashes a succeeded send (falls back to process-local cache under
+    ``OUROBOROS_SETTINGS_SHA256`` or on storage errors). Never modifies ``owner_words`` entries.
+    """
+    rkey = canonical_route_key(route)
+    rev = str(connection_revision or "").strip()
+    if not rkey or not rev:
+        return False
+    record = {
+        "ts": utc_now_iso(),
+        "status": int(status),
+        "words": str(words or "")[:240],
+        "connection_revision": rev,
+    }
+    if _settings_digest_pinned():
+        with _LOCK:
+            _PINNED_REFUSALS[(rkey, rev)] = record
+        return True
+    try:
+        path = preferences_path(drive_root)
+        with _LOCK, json_update_lock(path):
+            entries = _read_store_unlocked(path, bypass_memo=True)
+            entry = entries.get(rkey)
+            if not isinstance(entry, dict) or entry.get("by") == "owner_words":
+                return False
+            entry["observed_refusal"] = record
+            _write_store_unlocked(path, entries)
+        return True
+    except Exception:
+        with _LOCK:
+            _PINNED_REFUSALS[(rkey, rev)] = record
+        return False
+
+
+def prepare_dispatch_refusal_layers(
+    route_model: str,
+    route_key: str,
+    target: Mapping[str, Any],
+    *,
+    drive_root: Any,
+    work_opts: Optional[Dict[str, Any]],
+    work_by: str,
+) -> Tuple[str, Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Resolve standing/work layers with revision-bound refusal yielding for ``llm_routing.openrouter_chat_routing``."""
+    from ouroboros.route_health import connection_revision_key
+
+    conn_rev = connection_revision_key(
+        route_model, dispatch_account=str(target.get("dispatch_account") or ""),
+        connection_document=str(target.get("connection_document") or ""), use_local=False)
+    owner_words_opts, standing_opts, standing_refused = (None, None, None)
+    if route_key:
+        try:
+            owner_words_opts, standing_opts, standing_refused = resolve_standing_layers_for_dispatch(
+                route_key, drive_root=drive_root, connection_revision=conn_rev)
+        except Exception:
+            owner_words_opts, standing_opts, standing_refused = None, None, None
+    work_refused = None
+    if work_by != "owner_words" and work_opts and (work_refused := is_work_refused(route_key, work_opts, conn_rev)):
+        work_opts = None
+    return conn_rev, owner_words_opts, standing_opts, work_opts, standing_refused, work_refused
+
+
+def stamp_refusal_drop_provenance(
+    provenance: Dict[str, str],
+    standing_refused: Optional[Mapping[str, Any]],
+    work_refused: Optional[Mapping[str, Any]],
+) -> None:
+    """Stamp ``_drop_code='serving_layer_refused'`` when a mind layer yielded due to an observed refusal."""
+    refused = work_refused or standing_refused
+    if refused and "_drop_code" not in provenance:
+        provenance.update(
+            _dropped_layer="work" if work_refused else "standing",
+            _drop_code="serving_layer_refused",
+            _drop_message=f"HTTP {refused.get('status')}: {refused.get('words') or 'provider refused'}".strip(),
+        )
+
+
+def attach_mind_layer_shed_context(
+    target: Any,
+    *,
+    route_model: str,
+    route_key: str,
+    conn_rev: str,
+    drive_root: Any,
+    composed_provider: Mapping[str, Any],
+    owner_baseline_provider: Mapping[str, Any],
+    eff_work_mind: Optional[Mapping[str, Any]],
+    standing_opts: Optional[Mapping[str, Any]],
+    provenance: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Record owner baseline and active mind layer metadata on ``target`` for wire shedding."""
+    if not isinstance(target, dict):
+        return
+    for k in ("_mind_routing_layer_active", "_owner_baseline_routing", "_mind_routing_route_key",
+              "_mind_routing_connection_revision", "_mind_routing_drive_root", "_mind_routing_work_options"):
+        target.pop(k, None)
+    dropped = {part.strip() for part in str((provenance or {}).get("_dropped_layer") or "").split("+") if part.strip()}
+    work_active = bool(eff_work_mind) and "work" not in dropped
+    standing_active = bool(standing_opts) and "standing" not in dropped
+    active_layer = "mind_work" if work_active else ("mind_standing" if standing_active else "")
+    if not active_layer or dict(composed_provider) == dict(owner_baseline_provider):
+        return
+    target["_mind_routing_layer_active"] = active_layer
+    target["_owner_baseline_routing"] = copy.deepcopy(dict(owner_baseline_provider))
+    target["_mind_routing_route_key"] = route_key
+    target["_mind_routing_connection_revision"] = conn_rev
+    target["_mind_routing_drive_root"] = drive_root
+    if active_layer == "mind_work":
+        target["_mind_routing_work_options"] = copy.deepcopy(dict(eff_work_mind or {}))
+
+
+def mind_layer_shed_kwargs(
+    target: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    failure: Optional[BaseException] = None,
+    response: Any = None,
+    rotate_affinity: Any = None,
+) -> Optional[Tuple[Dict[str, Any], Tuple[int, str]]]:
+    """Return ``(owner_baseline_kwargs, (status_code, words))`` for one differential wire retry, else ``None``.
+
+    Fires ONLY pre-output on HTTP 400 / 402 (excluding ``openrouter_in_flight_budget``) /
+    403 (excluding ToS/content-policy) / 404 / 422 when a mind-authored layer was active.
+    """
+    if not isinstance(target, Mapping) or not target.get("_mind_routing_layer_active"):
+        return None
+    from ouroboros._usage_response import provider_answer, provider_failure_payload, typed_values
+    from ouroboros.llm_attempt import ProviderNotDispatched, _is_provider_policy_refusal, is_processing_refusal
+    from ouroboros.route_health import _is_tos_or_content_refusal, extract_provider_words
+
+    status: Optional[int] = None
+    codes: List[str] = []
+    words = ""
+    if failure is not None:
+        if (_is_provider_policy_refusal(failure) or isinstance(failure, ProviderNotDispatched)
+                or is_processing_refusal(failure) or getattr(failure, "stream_rejected", False)):
+            return None
+        streamed = getattr(failure, "stream_receipt", None)
+        if getattr(failure, "model_output_received", False) or (
+            getattr(failure, "stream_incomplete", False)
+            and not (isinstance(streamed, Mapping) and streamed.get("model_output_received") is False)
+        ):
+            return None
+        raw_status = getattr(failure, "status_code", None) or getattr(getattr(failure, "response", None), "status_code", None)
+        if type(raw_status) is int:
+            status = raw_status
+        else:
+            body = provider_failure_payload(failure)
+            if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping) and type(body["error"].get("code")) is int:
+                status = body["error"]["code"]
+        if status not in _SHED_STATUS_CODES:
+            return None
+        codes = typed_values(failure, provider_answer(failure))
+        words = extract_provider_words(exc=failure)
+    elif response is not None:
+        raw_body = response if isinstance(response, Mapping) else (
+            response.model_dump() if callable(getattr(response, "model_dump", None)) else None
+        )
+        err = raw_body.get("error") if isinstance(raw_body, Mapping) and isinstance(raw_body.get("error"), Mapping) else None
+        if not err:
+            return None
+        raw_code = err.get("code")
+        try:
+            status = int(raw_code) if raw_code is not None and not isinstance(raw_code, bool) else None
+        except (TypeError, ValueError):
+            status = None
+        if status not in _SHED_STATUS_CODES:
+            return None
+        codes = [str(v) for v in (err.get("code"), err.get("type")) if v is not None and str(v).strip()]
+        words = extract_provider_words(payload=raw_body)
+    else:
+        return None
+    if status == 402 and any(c.lower() == "openrouter_in_flight_budget" for c in codes):
+        return None
+    if status == 403 and _is_tos_or_content_refusal(failure, words, codes[0] if codes else ""):
+        return None
+    retry_payload = copy.deepcopy(dict(payload))
+    baseline = copy.deepcopy(dict(target.get("_owner_baseline_routing") or {}))
+    extra = retry_payload.get("extra_body")
+    if baseline:
+        if not isinstance(extra, dict):
+            extra = {}
+            retry_payload["extra_body"] = extra
+        extra["provider"] = baseline
+    elif isinstance(extra, dict):
+        extra.pop("provider", None)
+        if not extra:
+            retry_payload.pop("extra_body", None)
+    if callable(rotate_affinity):
+        rotate_affinity(retry_payload, target)
+    return retry_payload, (int(status), words)
+
+
+def record_mind_layer_shed_result(
+    target: Mapping[str, Any],
+    *,
+    status_code: int,
+    words: str = "",
+    drive_root: Any = None,
+) -> bool:
+    """Persist ``observed_refusal`` after an owner-baseline retry succeeded.
+
+    HTTP 402 (BYOK balance) rescues the current send without writing a durable refusal
+    mark (credits can be topped up externally without changing ``connection_revision``).
+    """
+    if not isinstance(target, Mapping) or int(status_code) == 402:
+        return False
+    layer = str(target.get("_mind_routing_layer_active") or "")
+    route_key = str(target.get("_mind_routing_route_key") or "")
+    conn_rev = str(target.get("_mind_routing_connection_revision") or "")
+    if not layer or not route_key or not conn_rev:
+        return False
+    if layer == "mind_standing":
+        return record_observed_refusal(
+            route_key,
+            connection_revision=conn_rev,
+            status=int(status_code),
+            words=words,
+            drive_root=drive_root or target.get("_mind_routing_drive_root"),
+        )
+    if layer == "mind_work":
+        opts = target.get("_mind_routing_work_options")
+        if isinstance(opts, Mapping) and opts:
+            with _LOCK:
+                if len(_WORK_REFUSALS) >= MAX_SERVING_PREFERENCES:
+                    _WORK_REFUSALS.pop(next(iter(_WORK_REFUSALS)), None)
+                _WORK_REFUSALS[(route_key, _canonical_json(dict(opts)), conn_rev)] = {
+                    "ts": utc_now_iso(),
+                    "status": int(status_code),
+                    "words": str(words or "")[:240],
+                    "connection_revision": conn_rev,
+                }
+            return True
+    return False
+
+
+def list_serving_preferences_view(*, drive_root: Any = None) -> List[Dict[str, Any]]:
+    """List standing preferences with stale ``observed_refusal`` entries filtered against live revisions."""
+    from ouroboros.route_health import live_connection_revision_key
+
+    rows = list_serving_preferences(drive_root=drive_root)
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        if "observed_refusal" in item:
+            route_key = str(item.get("route") or "")
+            rev = live_connection_revision_key(route_key)
+            if not is_standing_refused(item, rev, route_key=route_key):
+                item.pop("observed_refusal", None)
+        out.append(item)
+    return out
 
 
 # The work layer: one work's own serving options per exact route (switch_model route_scope="work").
@@ -397,6 +730,12 @@ def set_work_route_choice(ctx: Any, route: str, options: Mapping[str, Any], *, b
     state = (own if isinstance(own, WorkRouteOptions) else WorkRouteOptions()).replaced(
         route, options, by=by, basis=basis)
     ctx.work_route_options = state
+    key = canonical_route_key(route)
+    if key and isinstance(options, Mapping):
+        opts_json = _canonical_json(dict(options))
+        with _LOCK:
+            for k in [entry for entry in _WORK_REFUSALS if entry[0] == key and entry[1] == opts_json]:
+                _WORK_REFUSALS.pop(k, None)
     return state.choice(route)
 
 
