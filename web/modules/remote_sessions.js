@@ -236,13 +236,12 @@ function filesHtml(session, files, where) {
 
 const count = (n, one, many = `${one}s`) => `${Number(n).toLocaleString('en-US')} ${Number(n) === 1 ? one : many}`;
 
-/** What this Mac sent when the session was staged: the copy it works in (a project folder's, or the folder a No-folder
- *  room prepared for it), the instructions with the memory they carry, the attached inputs, and when; '' when it was
- *  not recorded. */
+/** What this Mac sent when the session was staged: the files in its copy, the instructions with the memory they
+ *  carry, the attached inputs, and when; '' when it was not recorded. */
 export function sentWords(sent) {
     if (!sent || typeof sent !== 'object') return '';
     const inputs = Number(sent.inputs) || 0;
-    return `A working copy (${count(sent.files || 0, 'file')}, ${sizeWords(sent.bytes)}), the task's `
+    return `${count(sent.files || 0, 'file')} (${sizeWords(sent.bytes)}), the task's `
         + `instructions with the memory they carry (${sizeWords(sent.instructions_bytes)})`
         + (inputs ? ` and ${count(inputs, 'attached input')}` : '') + (sent.at ? ` · ${hhmm(sent.at)}` : '');
 }

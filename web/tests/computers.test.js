@@ -80,7 +80,7 @@ test('a session\'s words are conditional: no later than, not confirmed yet, the 
     const rows = sessionRows(SESSION, { computers: computersOf(STATE), nowMs: at(18, 40) * 1000 });
     assert.deepEqual(rows.map(([label]) => label),
         ['Runs on', 'If MacBook Pro goes silent', 'Sent', 'Still to come', 'Started by', 'Files']);
-    assert.equal(rows[2][1], 'A working copy (2,318 files, 41 MB), the task&#39;s instructions with the memory '
+    assert.equal(rows[2][1], '2,318 files (41 MB), the task&#39;s instructions with the memory '
         + 'they carry (12 KB) · 18:32');
     assert.equal(rows[3][1], 'Its changed files and outputs, when it ends; 1 file still on build-box (below)');
     assert.match(rows[4][1], /Ouroboros on MacBook Pro · 18:32/);
