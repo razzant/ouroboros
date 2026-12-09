@@ -32,7 +32,8 @@ mid-production makes the next probe differ: one more production, never a stale b
              ``checkout`` the runtime checkout's identity and, when another tree, that of the checkout the builtin
              interface's ``web/`` resolves into, observed once per refresh for the key and the body alike;
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
-             the one seam for their source), the post-task owners still running, the budget limit;
+             the one seam for their source), the post-task owners still running, the resolved budget limit
+             (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
 ``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``): who holds one,
              and whether every held one could be read (a released unreadable one makes the census whole again),
              and the cancel intents (``state/cancel_intents.json``): a recorded Stop a live turn has not taken yet
@@ -307,8 +308,8 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` is a
     refresh's observation (``checkout_identities``), read here when absent."""
     from ouroboros.cancel_intents import _intents_path_read
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from supervisor.consciousness_carriers import observed_stop_here
-    from supervisor.state import TOTAL_BUDGET_LIMIT
 
     every = sorted({str(drive_root), *map(str, roots)})
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
@@ -323,7 +324,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
-         TOTAL_BUDGET_LIMIT),
+         resolve_total_budget_usd()),
         ("presence", _presence_authors(str(drive_root)), _file_stamps([_intents_path_read(drive_root)])),
     )
 

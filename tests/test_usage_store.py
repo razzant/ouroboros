@@ -852,7 +852,7 @@ def _api_state(root, monkeypatch):
     from ouroboros.gateway.state import api_state
     from supervisor import queue, state, workers
 
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 100.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     monkeypatch.setattr(state, "DRIVE_ROOT", str(root))
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     for module in (workers, queue):

@@ -36,7 +36,8 @@ def test_real_escalation_bridge_history_detail_and_answer(tmp_path, monkeypatch)
     assert quiz_states(tmp_path, "task-1")[qid]["option_details"] == [
         "Single-machine files", "Multiple writers over network"]
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    state.init(tmp_path, 100)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     frames = []
     bridge = message_bus.LocalChatBridge({})
     bridge._broadcast_fn = frames.append
@@ -117,7 +118,8 @@ def test_an_optional_question_projects_into_main_with_its_assumption_and_never_r
                      options=[{"label": "PNG"}, {"label": "WebP", "recommended": True}]).startswith("OK:")
     optional = ctx.pending_events[0]
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    state.init(tmp_path, 100)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     frames = []
     bridge = message_bus.LocalChatBridge({})
     bridge._broadcast_fn = frames.append

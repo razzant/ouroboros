@@ -29,7 +29,8 @@ def request(env, acting, tid="receipt-child"):
 
 def install_worker(env, monkeypatch):
     from supervisor import state
-    state.init(env.data, total_budget_limit=1000)
+    state.init(env.data)
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
     state.init_state()
     delivered = []
     # Assignment opens only a ready slot of a live process birth (on-demand pool).

@@ -174,13 +174,11 @@ def _project_naming_usage_scope(drive_root: Optional[Any], task_id: str):
     root_task_id = str(persisted.get("root_task_id") or metadata.get("root_task_id") or scoped_task_id)
     parent_task_id = str(persisted.get("parent_task_id") or metadata.get("parent_task_id") or "")
     budget_root = persisted.get("budget_drive_root") or metadata.get("budget_drive_root") or drive_root
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
-
-    global_limit = resolve_total_budget_usd()
     try:
         root_limit = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
     except (TypeError, ValueError):
         root_limit = 0.0
+    # No copy of the total budget: the reservation resolves the live limit (``usage_accounting._global_limit``).
     return UsageScope(
         drive_root=budget_root,
         task_id=scoped_task_id,
@@ -188,7 +186,6 @@ def _project_naming_usage_scope(drive_root: Optional[Any], task_id: str):
         parent_task_id=parent_task_id,
         category="project_naming",
         source="project_naming",
-        global_limit_usd=global_limit,
         root_limit_usd=root_limit if root_limit > 0 else None,
     )
 

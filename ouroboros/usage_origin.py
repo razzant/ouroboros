@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,16 @@ class UsageScope:
     # derives (#1544: retry_key or a fresh id) is attribution only; the split stays per task.
     cache_wave: str = ""
     consciousness_cause: str = ""
+
+
+def payer_root(task: Mapping[str, Any], default: Any = None) -> Any:
+    """The data root whose ledger decides and pays a task's money: its row's ``budget_drive_root``, else its
+    metadata's, else the caller's ``default`` (the queue's: its pool root; a worker's: its own budget root, then its
+    drive). The one reading of the worker's start, context and loop, the queue's at-limit pass, the Resume, its exact
+    grant and the grant's revocation (#5062)."""
+    metadata = task.get("metadata")
+    named = metadata.get("budget_drive_root") if isinstance(metadata, Mapping) else None
+    return task.get("budget_drive_root") or named or default
 
 
 def task_usage_scope(task: dict, *, drive_root, root_task_id: str, parent_task_id: str,

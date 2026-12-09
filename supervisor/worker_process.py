@@ -704,16 +704,20 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         except Exception as task_error:
             if on_failure is not None and on_failure(runner, task_error):
                 return
-            if carrier_turn is not None and not task.get("_presence_run"):
+            events = None
+            if not task.get("_presence_run") and (carrier_turn is not None or _owner_input_refused(task, task_error)):
                 # A conversation turn's failure is its own terminal, with the owner's keyed final (the old
-                # lane's words); a saved pause or unreadable evidence is left to recovery, as below.
+                # lane's words); a saved pause or unreadable evidence is left to recovery, as below. The spent
+                # budget's refusal before the body is returned like a carrier refusal: the slot stays alive. That
+                # refusal of the owner's fresh input ends the same way whatever first step its carrier still owed.
                 from supervisor.worker_chat_lane import conversation_exception_terminal
 
-                conversation_exception_terminal(runner, task, task_error, task_queue, drive_root,
-                                                quiet=carrier_turn.quiet)
+                events = conversation_exception_terminal(runner, task, task_error, task_queue, drive_root,
+                                                         quiet=carrier_turn is not None and carrier_turn.quiet)
             else:
                 _record_task_exception(runner, task, task_error, drive_root)
-            raise
+            if events is None:
+                raise
         finally:
             runner._event_queue = pool_queue
             if carrier_turn is not None:
@@ -744,6 +748,18 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
     _drain_dialogue_retry()
     if task_drive_root != str(drive_root):
         _release_drive_stores(task_drive_root)
+
+
+def _owner_input_refused(task: dict, error: BaseException) -> bool:
+    """Whether ERROR is the start gate's spent-budget refusal before the body (``agent.handle_task``'s typed
+    ``budget_exhausted``) of the owner's own fresh direct input (``usage_admission.start_gate_owns``, never a wake's):
+    by that origin and outcome it is the turn's own end, though the row carries no first step of its carrier, as a
+    message an older release saved for after Restart does (writers before b7316f35463 removed it, #5062)."""
+    from ouroboros.consciousness_authority import is_consciousness_origin
+    from ouroboros.usage_admission import start_gate_owns
+
+    refused = getattr(error, "before_task_start", False) and getattr(error, "control_reason", "") == "budget_exhausted"
+    return bool(refused) and start_gate_owns(task) and not is_consciousness_origin(task.get("metadata"))
 
 
 def _run_task_body(runner: Any, task: dict, task_drive_root: str, task_queue: Any, repo_dir: str = "",

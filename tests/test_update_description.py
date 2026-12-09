@@ -325,7 +325,7 @@ def door(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(queue, "QUEUE_SEQ_COUNTER_REF", {"value": 0})
     state.update_state(lambda live: live.update(owner_chat_id=1))
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": None)
     pool = {"available": True, "disabled_reason": ""}
     monkeypatch.setattr("supervisor.workers._worker_pool_execution_state", lambda: dict(pool))
