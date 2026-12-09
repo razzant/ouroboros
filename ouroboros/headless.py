@@ -283,7 +283,24 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                   retention_days: Optional[int], now: Optional[float], live: Any, guard: Any, stop: Any,
                   budget: Optional[int], after: str, extra_checks: Any, rested: Any = None,
                   only: Optional[Any] = None, progress: Any = None, rest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Shared drive prune: cheap per-name facts select candidates, strict canonical rows and custody decide."""
+    """The prune both layouts share: cheap per-name facts select possible work;
+    fresh strict canonical status/date and existing checks still decide eligibility.
+    Settlement through ``task_custody.settle_child_drive`` runs in name order after ``after`` (wrapping), at
+    most ``budget`` attempts per call; ``cursor`` is the last attempted drive, ``deferred`` the unreached rest
+    (no verdict is read and no row decoded for it). ``rested`` is the caller's durable verdicts
+    (``task_custody.rested_verdict``), updated in place, or a callable that loads them: a pass that walks reads
+    them, one that looks at named drives only when one of them reaches a verdict (a running or young drive
+    never does), one at rest never. ``rest`` is the layout's durable rest, updated in place: the inputs
+    (``task_custody.layout_basis``) and the earliest retention instant of a drive it left young; while both
+    hold, the pass lists nothing (``rested`` in the report). When only inputs with an addressed reading moved
+    (``_moved_inputs``: the terminal-write counter, rows written terminal somewhere; the published arrivals,
+    with or without the directory's mtime they moved), the pass looks only at the drives whose own rows
+    those were (``_changed_drives``) and at the drives published (``task_custody.arrived_drives``; the
+    report's ``arrivals``, which the caller forgets in the transaction recording the pass): a completion
+    elsewhere or a new drive leaves the rest standing under the moved inputs, still without a listing. A
+    whole pass that attempted nothing and read no row busy (``store_busy``) records the rest; any other clears it.
+    ``only`` restricts the pass to those task ids (the free action's previewed folders; every other drive is
+    untouched, no rest is kept); ``progress`` is called with the report after each settlement attempt."""
     from ouroboros.retention import age_cutoff
     from ouroboros.store import StoreBusy, StoreError
     from ouroboros.task_custody import (arrived_drives, forget_departed, layout_basis, record_rest, rested_verdict,
@@ -369,7 +386,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
             attempts += 1
             report["cursor"] = task_id
             if (outcome := settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
-                                              report=report, owed=owed, adopt_budget=adopt_budget))["status"] == "removed":
+                                              report=report, owed=owed,
+                                              adopt_budget=adopt_budget))["status"] == "removed":
                 report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
             record_rest(verdicts(), base.name, parent, task_id, task_dir, drive_of(task_dir), outcome)
             if progress is not None:
@@ -539,8 +557,10 @@ def adopt_child_drive(
             canonical_existing = load_task_result(parent_drive_root, task_id) or {}
             if cancellation_blocks_child_result(canonical_existing):
                 return canonical_existing  # cancelled while this publisher waited: the child's authority is declined
-            effective_task = task if task is not None else {**(load_task_result(child_drive, task_id) or {}), **canonical_existing, "id": task_id}
-            return _copy_child_task_result_locked(parent_drive_root, effective_task, task_id, canonical_existing, child_drive, stop=stop)
+            effective_task = task if task is not None else {
+                **(load_task_result(child_drive, task_id) or {}), **canonical_existing, "id": task_id}
+            return _copy_child_task_result_locked(parent_drive_root, effective_task, task_id, canonical_existing,
+                                                  child_drive, stop=stop)
 
 
 def copy_child_task_result(parent_drive_root: pathlib.Path, task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -559,7 +579,8 @@ def copy_child_task_result(parent_drive_root: pathlib.Path, task: Dict[str, Any]
 
 
 def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[str, Any], task_id: str,
-                                   canonical_existing: Dict[str, Any], child_drive: pathlib.Path, *, stop: Any = None) -> Optional[Dict[str, Any]]:
+                                   canonical_existing: Dict[str, Any], child_drive: pathlib.Path,
+                                   *, stop: Any = None) -> Optional[Dict[str, Any]]:
     from ouroboros.task_custody import CustodyBusy
     if stop is not None and stop():
         raise CustodyBusy(f"adoption of {task_id} stopped")
@@ -595,13 +616,17 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[s
             if (native_capture_owner(parent_drive_root, task_id, _workspace_root_from_task(canonical_existing))
                     and any(row.get("kind") == "workspace_patch_manifest" for row in canonical_existing.get("artifacts", []))):
                 incoming = _capture_history(incoming)
-            child_result["artifacts"] = _merge_artifacts(list(canonical_existing.get("artifacts") or []), incoming)
-            child_result.update({key: canonical_existing[key] for key in _ARTIFACT_LIFECYCLE_FIELDS if key in canonical_existing})
+            child_result["artifacts"] = _merge_artifacts(
+                list(canonical_existing.get("artifacts") or []), incoming)
+            child_result.update({key: canonical_existing[key] for key in _ARTIFACT_LIFECYCLE_FIELDS
+                            if key in canonical_existing})
         else:
             child_result["artifact_status"] = ARTIFACT_STATUS_FINALIZING
         child_result["child_status"] = child_status
 
-    return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id, replica={**child_result, "task_id": task_id, "status": child_status}, stop=stop, late_source=late_source)
+    return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id,
+                                         replica={**child_result, "task_id": task_id, "status": child_status},
+                                         stop=stop, late_source=late_source)
 
 
 def _ended(row: Any) -> bool:
@@ -626,7 +651,8 @@ class LateResultRetentionFailed(Exception):
 
 
 def retry_child_task_refs(parent: pathlib.Path, child: pathlib.Path, task_id: str,
-                          *, replica: Optional[Dict[str, Any]] = None, stop: Any = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+                          *, replica: Optional[Dict[str, Any]] = None, stop: Any = None,
+                          timeout_sec: Optional[float] = None) -> Dict[str, Any]:
     """One optimistic publisher for pending CURRENT refs and prepared copyback, under the task's custody
     lock (``CustodyBusy`` when held). ``stop()`` fences every file it promotes (``publication_fence``) and is
     re-asked at the commit: a closed generation starts no further write and returns CURRENT."""
