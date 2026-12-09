@@ -1174,7 +1174,7 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
     head += (f"Its record now reads {outcome_words(outcome)}" if (outcome or {}).get("verdict")
              else "No panel verdict was formed for it, and none can be formed from these answers now; a new review is "
              "a new purchase" if _formed_no_record(record, attempt) else "No panel verdict was formed for it")
-    head += (("; " if surface == "skill" else "; the review call itself committed or applied nothing; ")
+    head += (("; " if surface == "skill" or uncollected else "; the review call itself committed or applied nothing; ")
              + (f"per-seat attempt details are unavailable ({gap}), and the saved ledger outcome is retained." if gap and (outcome or {}).get("verdict")
                 else f"its record could not be read ({gap}), so every seat's outcome stays unknown." if gap else "each seat's recorded state follows."))
     if surface == "skill":

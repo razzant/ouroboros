@@ -670,12 +670,12 @@ def settle_collected_attempt(root, attempt, seats, record, *, ledger=None, late_
 
 def close_recordless_attempt(root, attempt, seats, details, *, ledger=None):
     """``settle_collected_attempt``'s sibling for a final wave that formed no panel record (no record id, or its record
-    file positively absent): the row closes as infrastructure (``failed``/``infra``/``infra_failure``, ``paid`` kept,
-    ``details`` saying it records no verdict of its own and where its answers are), never as a returned outcome a
-    commit could continue from (``reviewed``/``review_only``) and never ``late_wait``; no ledger record is written. Each
-    of ``seats`` (collected, or closed lost by its caller) merges (``_merge_seat``). Under the review-state lock, and
-    only while the row is still the row that was read and still holds review custody: a row a writer changed meanwhile
-    is left for the next pass, and one that already closed with its own outcome is left as it is (nothing to close)."""
+    file positively absent): each of ``seats`` (collected, or closed lost by its caller) merges (``_merge_seat``) and the
+    row's custody is released; no ledger record is written. A row still ``reviewing`` closes as infrastructure
+    (``failed``/``infra``/``infra_failure``, ``paid`` kept, ``details`` saying it records no verdict of its own and where
+    its answers are), never as an outcome a commit could continue from or ``late_wait``; one that recorded its own
+    outcome (a landing with a seat still out, a block) keeps its status, phase, reason and details. Under the
+    review-state lock, only while the row is the one that was read and holds custody: else the next pass decides."""
     from dataclasses import replace
     from ouroboros.review_state import ReviewStateMutation, _attempt_has_active_review_custody, _utc_now, update_state
     from ouroboros.review_state_records import _attempt_identity_tuple
@@ -687,9 +687,9 @@ def close_recordless_attempt(root, attempt, seats, details, *, ledger=None):
             raise LookupError("the paid attempt disappeared before its closure was saved")
         if state.attempts[index] != attempt or not _attempt_has_active_review_custody(state.attempts[index]):
             return ReviewStateMutation(None, changed=False)
-        stamp = _utc_now()
-        state.attempts[index] = replace(_settled_row(attempt, seats, {"record_id": attempt.review_record_id}),
-                                        status="failed", phase="infra", block_reason="infra_failure", block_details=details,
+        stamp, infra = _utc_now(), attempt.status == "reviewing"  # one that recorded its own outcome keeps it
+        state.attempts[index] = replace(_settled_row(attempt, seats, {"record_id": attempt.review_record_id}), **(dict(
+            status="failed", phase="infra", block_reason="infra_failure", block_details=details) if infra else {}),
                                         late_result_pending=False, updated_ts=stamp, finished_ts=attempt.finished_ts or stamp)
         return ReviewStateMutation(None, changed=True)
     if ledger is None or pathlib.Path(root) == pathlib.Path(ledger):

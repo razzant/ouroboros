@@ -392,3 +392,41 @@ def test_a_recordless_closure_leaves_a_row_that_already_closed_with_its_own_outc
         assert "2 seat(s) kept an answer" in after.block_details and "in room 1" in after.block_details, after.block_details
     else:
         assert (after.status, after.phase, after.block_reason, after.block_details) == (status, phase, reason, "its own outcome")
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_landed_commit_with_a_seat_still_out_keeps_its_landing_when_its_wave_closes(tmp_path, monkeypatch, landed):
+    """The row the post-Git writer records (``succeeded``/``commit``) while a seat is still out, its record file absent:
+    once its author ended, the pass merges its seats and releases its custody with its landing intact, and its one mark
+    claims no effect of the review call; the same wave that never got an outcome of its own closes as infrastructure."""
+    from ouroboros import review_ledger, review_pause
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.commit_gate import record_bound_commit_success
+    from tests.test_unwaited_review_settlement import TASK, _commit_world, _saved, _seat
+
+    world = _commit_world(tmp_path, monkeypatch)
+    review_ledger.record_path(world.data, world.record_id).unlink()
+    if landed:
+        world.ctx._current_review_attempt_number = 1
+        world.ctx._last_triad_raw_results = _saved(world).triad_raw_results
+        record_bound_commit_success(world.ctx, "candidate", 0, {"fingerprint": "fp-reviewed"}, {"fingerprint": "fp-reviewed"})
+    held = _saved(world)
+    assert rs._attempt_has_active_review_custody(held)
+    assert (held.status, held.phase) == (("succeeded", "commit") if landed else ("reviewing", "late_wait"))
+    lost = {**_seat("s2"), "operation_state": "custody_lost", "late_result_pending": True, "raw_text": "",
+            "reported_cause": "Original review assignment unavailable"}
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), lost], ""))
+    write_task_result(world.data, TASK, "completed", chat_id=1)
+
+    assert replay_owed_late_reviews(world.data)["settled"] == 1
+    saved = _saved(world)
+    assert not rs._attempt_has_active_review_custody(saved) and saved.paid
+    if landed:
+        assert (saved.status, saved.phase, saved.block_reason, saved.block_details) == (
+            held.status, held.phase, held.block_reason, held.block_details)
+    else:
+        assert (saved.status, saved.phase, saved.block_reason) == ("failed", "infra", "infra_failure")
+    [mark] = [mark for mark in ChronicleStore(world.data).active_marks(None) if is_late_review_mark(mark)]
+    assert "committed or applied nothing" not in mark["text"]
