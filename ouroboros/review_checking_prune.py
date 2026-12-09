@@ -584,8 +584,11 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 holds.note("run_open" if over is False else "task_live", home.name)
                 return True
             receipt = _receipt(data_root, task_id, operation) if operation else {}
-            # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host.
-            local_git = (marker.get("source") or {}).get("kind") == "git_tree" and not marker.get("remote")
+            # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host,
+            # and one whose frozen tree is not recorded keeps its copy: a capture against the parent would take the
+            # author's staged candidate for the reviewer's work.
+            basis = marker.get("source") or {}
+            local_git = basis.get("kind") == "git_tree" and bool(basis.get("tree")) and not marker.get("remote")
             if (over or receipt.get("status") == "capture_failed") and operation and receipt.get("status") not in _RECEIPTED:
                 _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
                 receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
