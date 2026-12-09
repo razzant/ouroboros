@@ -1361,6 +1361,64 @@ def test_a_switch_export_writes_what_the_older_body_reopens_and_nothing_for_a_cu
     assert tss.get_source_bytes(root, "t-run", "delegated_runs/run-applied/after-0") == b"applied"
 
 
+def test_a_switch_export_writes_the_call_bodies_an_older_body_reads_on_their_own_drive(tmp_path, monkeypatch):
+    """An older body reads call bodies only as loose files: a parked root task's and every child-drive task's bodies
+    (a finished child's too) come back as private gzip files on their own drive; a finished root task's stay in its
+    call container. An identical loose file is kept, a differing one replaced, a damaged container recorded and
+    skipped; a current body gets nothing and no row is deleted."""
+    import gzip
+
+    from ouroboros import observability as obs, task_results, task_source_export as tse
+    from ouroboros import task_source_store as tss
+
+    root = _bound_root(tmp_path)
+    child = root / "task_drives" / "t-child"
+    child.mkdir(parents=True)
+    view = {"messages": [{"role": "user", "content": "inspect Ω " * 50}, {"role": "assistant", "content": "done"}]}
+    calls = {tid: obs.persist_call(drive, task_id=tid, call_id="c1", call_type="llm_request", payload=view)
+             for tid, drive in (("t-parked", root), ("t-done", root), ("t-child", child))}
+    monkeypatch.setattr(task_results, "load_task_result",
+                        lambda _drive, tid, **_kw: {"status": "completed" if tid in ("t-done", "t-child") else "running"})
+    bad = tss.call_container_path(root, "t-bad")
+    bad.write_bytes(b"not a database at all, but long enough to be read as one" * 20)
+
+    def loose(drive):
+        directory = drive / "observability" / "blobs"
+        return sorted(path.name for path in directory.iterdir()) if directory.is_dir() else []
+
+    assert store_switch.export_sources_for_older_body(root, tse.CURRENT)["status"] == "nothing_to_export"
+    report: dict = {}
+    obs.export_call_bodies_for_older_body(root, tse.CURRENT, report)
+    assert report == {} and loose(root) == [] and loose(child) == []
+
+    names = {tid: sorted(row["path"] for row in tss.list_sources(drive, tid, container_path=tss.call_container_path(
+        drive, tid))) for tid, drive in (("t-parked", root), ("t-child", child))}
+    assert any(name.endswith(".json.shared") for name in names["t-parked"]), names
+    differing = root / "observability" / "blobs" / f"{names['t-parked'][0]}.gz"
+    differing.parent.mkdir(parents=True, exist_ok=True)
+    differing.write_bytes(gzip.compress(b"damaged"))
+    out = store_switch.export_sources_for_older_body(root, tse.STEP_1)
+    assert out["status"] == "restored", out
+    assert [item["task_id"] for item in out["skipped_containers"]] == ["t-bad"], out
+    assert loose(root) == [f"{name}.gz" for name in names["t-parked"]]
+    assert loose(child) == [f"{name}.gz" for name in names["t-child"]]
+    for tid, drive in (("t-parked", root), ("t-child", child)):
+        for name in names[tid]:
+            path = drive / "observability" / "blobs" / f"{name}.gz"
+            raw = tss.get_source_bytes(drive, tid, name, container_path=tss.call_container_path(drive, tid))
+            assert gzip.decompress(path.read_bytes()) == raw
+            if obs.posix_private_modes_supported():
+                assert os.stat(path).st_mode & 0o777 == 0o600
+        manifest = json.loads(pathlib.Path(calls[tid]["manifest_ref"]["path"]).read_text(encoding="utf-8"))
+        older_ref = {key: value for key, value in manifest["full_payload_ref"].items() if key != "task_id"}
+        assert obs.read_blob_ref(drive, older_ref) == view, "the older body's loose reader finds the whole"
+    kept = {path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in (root / "observability" / "blobs").iterdir()}
+    store_switch.export_sources_for_older_body(root, tse.BEFORE_CONTAINERS)
+    assert {path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in kept} == kept, "identical files are kept"
+    assert tss.list_sources(root, "t-done", container_path=tss.call_container_path(root, "t-done")), "rows stay"
+    assert bad.read_bytes().startswith(b"not a database")
+
+
 def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path, monkeypatch):
     import contextlib
     import os

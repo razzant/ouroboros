@@ -92,7 +92,7 @@ def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
     assert (load_task_result(canonical, "task-batch-10") or {}).get("result") == "ANS-10"
 
 
-def test_maintenance_job_order_and_promotion_slice_cursor(tmp_path, monkeypatch):
+def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_path, monkeypatch):
     # Promotion runs in a lane of its own, never in the ordinary lane's order before retirement.
     assert maintenance.lane_of("child_ref_promotion") == "promotion"
     assert maintenance.lane_of("runtime_retirement") == "ordinary"
@@ -114,39 +114,24 @@ def test_maintenance_job_order_and_promotion_slice_cursor(tmp_path, monkeypatch)
         })
 
     monkeypatch.setattr("ouroboros.obligations.members", lambda *_a, **_k: candidates)
-    monkeypatch.setattr("ouroboros.source_retention.retention_memo", lambda *_a, **_k: {})
-    monkeypatch.setattr("ouroboros.source_retention.unchanged_unavailable_retry", lambda *_a, **_k: False)
-    monkeypatch.setattr("ouroboros.source_retention.remember_unavailable_retry", lambda *_a, **_k: None)
-    monkeypatch.setattr("ouroboros.source_retention.log_retention_change", lambda *_a, **_k: None)
-
-    clock = {"now": 0.0}
-    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr("ouroboros.child_promotion_retry.retention_memo", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.child_promotion_retry.unchanged_unavailable_retry", lambda *_a, **_k: False)
+    monkeypatch.setattr("ouroboros.child_promotion_retry.remember_unavailable_retry", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.child_promotion_retry.log_retention_change", lambda *_a, **_k: None)
 
     def fake_retry(_parent, _child, tid, result, **_kw):
         seen_order.append(tid)
-        clock["now"] += 0.6
         return result
 
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion", fake_retry)
+    monkeypatch.setattr("ouroboros.child_promotion_retry._retry_pending_child_ref_promotion", fake_retry)
 
-    # Malformed env falls back safely rather than raising ValueError.
-    monkeypatch.setenv("OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC", "not-a-float")
-    res_bad_env = observability.retry_pending_child_ref_promotions(parent)
-    assert len(res_bad_env["retried"]) >= 1
-
-    clock["now"] = 0.0
-    seen_order.clear()
-    first = observability.retry_pending_child_ref_promotions(parent, max_seconds=0.5)
-    assert first.get("budget_sliced") is True
-    assert first["retried"] == ["t-a"]
-    assert first["deferred"] == ["t-b", "t-c"]
+    # A cursor an earlier body left is read by nothing: one run attempts every member, in the set's order.
     cursor_file = parent / "state" / "child_ref_promotion_cursor.json"
-    assert json.loads(cursor_file.read_text(encoding="utf-8"))["cursor"] == "t-a"
-
-    second = observability.retry_pending_child_ref_promotions(parent, max_seconds=10.0)
-    assert second.get("budget_sliced") is not True
-    assert seen_order[1:] == ["t-b", "t-c", "t-a"]
-    assert not cursor_file.exists()
+    cursor_file.parent.mkdir(parents=True, exist_ok=True)
+    cursor_file.write_text(json.dumps({"cursor": "t-a"}), encoding="utf-8")
+    report = observability.retry_pending_child_ref_promotions(parent)
+    assert seen_order == ["t-a", "t-b", "t-c"] and report["retried"] == seen_order
+    assert report["deferred"] == [] and "budget_sliced" not in report
 
 
 def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, monkeypatch):

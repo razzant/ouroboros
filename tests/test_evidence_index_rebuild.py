@@ -1528,14 +1528,15 @@ def test_start_made_archives_read_byte_exact_after_the_index_is_deleted_and_rebu
     with acting_as(root):
         store_import.ensure_current_store(root, with_children=False)
         shared = json.dumps({"message": {"content": "an answer both tasks received " + "s" * 3000}}).encode()
+        view = {"messages": [{"role": "user", "content": f"Shared turn {n} " + "x" * 2000} for n in range(8)]}
+        obs.persist_call(root, task_id="first", call_id="llm_9_request", call_type="llm_request", payload=view)
+        legacy.as_an_earlier_body_wrote_it(root)  # the view's skeleton and parts loose, as that body wrote them
         handles = {}
         for task in ("first", "second"):
             handle = f"# focus of {task}\n".encode() + b"h" * 2000
             _refs, handle_ref = _task(root, task, blobs=2, payloads=[shared, f'{{"own": "{task}"}}'.encode()],
                                       handle=handle)
             handles[task] = (handle_ref["path"], handle)
-        view = {"messages": [{"role": "user", "content": f"Shared turn {n} " + "x" * 2000} for n in range(8)]}
-        obs.persist_call(root, task_id="first", call_id="llm_9_request", call_type="llm_request", payload=view)
         blobs = {}
         for task in ("first", "second"):
             for kind, sha, size in legacy._manifest_refs(root, task):

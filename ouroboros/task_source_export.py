@@ -150,10 +150,6 @@ def _materialize_container_rows(
             report["bytes"] += int(row["size"])
 
 
-def container_restore_checkpoint_handles(roots: Iterable[Any], report: Dict[str, Any]) -> None:
-    materialize_containers_for_older_body(roots, report)
-
-
 def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str, Any]) -> None:
     """Write the checkpoint rows of every container back as loose files before rolling back (no older body reads
     ``workspace_residual`` rows). A container that cannot be read or locked is skipped and listed in

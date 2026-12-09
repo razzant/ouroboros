@@ -14,6 +14,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import pathlib
 
 import pytest
 
@@ -251,6 +252,47 @@ def test_blobs_fall_back_to_the_owner_only_after_a_proven_local_miss(planes, mon
     assert status == "unavailable" and missing["message"].startswith("blob not found in the caller or canonical plane;")
     assert "memory_read(source_ref=" in missing["message"]  # the miss names the task-source reader, not another plane
     assert owner_path.read_bytes() == owner_bytes  # reads never touch the owner's bytes
+
+
+def test_a_digest_held_only_in_a_call_container_is_found_in_its_own_plane_first(planes, monkeypatch):
+    from ouroboros import observability
+    from ouroboros.evidence_packs import EvidenceUnavailable
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    contexts = _contexts(planes)
+    helper, forked = _registry(contexts["helper"]), _registry(contexts["forked_root"])
+    local = observability.write_blob(planes["helper"], {"local": "helper call body"}, task_id="helper-call")
+    owner = observability.write_blob(planes["canonical"], {"owner": "canonical call body"}, task_id="owner-call")
+    assert not any((planes[name] / "observability" / "blobs").exists() for name in ("helper", "canonical"))
+    status, result = _query(helper, op="blob", sha256=local["sha256"])
+    assert status == "ok" and result["data"] == {"local": "helper call body"} and result["source"]["plane"] == "caller"
+    status, result = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "ok" and result["data"] == {"owner": "canonical call body"}, result
+    assert result["source"]["plane"] == "canonical", "only a proven local miss reaches the owner's call containers"
+    container = planes["canonical"] / "observability" / "call_containers" / "owner-call.sqlite"
+    restricted_ctx = _contexts(planes)["forked_root"]
+    restricted_ctx.task_contract = {"resource_policy": {"protected_artifacts": [
+        {"paths": [str(container)], "role": "black_box_reference"}]}}
+    status, refused = _query(_registry(restricted_ctx), op="blob", sha256=owner["sha256"])
+    assert status == "blocked" and refused["message"].startswith(
+        "blob not found in the caller plane; the canonical plane is not readable"), refused
+    assert "canonical call body" not in json.dumps(refused)
+    status, served = _query(forked, op="blob", sha256=owner["sha256"])
+    assert status == "ok" and served["source"]["plane"] == "canonical"
+
+    real = observability.read_blob_ref
+
+    def catalog_cannot_answer(root, ref, **kwargs):
+        if pathlib.Path(root) == planes["helper"]:
+            raise EvidenceUnavailable("evidence_unavailable: the packs catalog cannot answer now", reason="damaged")
+        return real(root, ref, **kwargs)
+
+    monkeypatch.setattr(observability, "read_blob_ref", catalog_cannot_answer)
+    status, result = _query(helper, op="blob", sha256=local["sha256"])
+    assert status == "ok" and result["data"] == {"local": "helper call body"} and result["source"]["plane"] == "caller"
+    status, waiting = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+    assert "canonical call body" not in json.dumps(waiting), "an unknown local answer never crosses planes"
 
 
 @pytest.mark.parametrize("copy", ["absent", "corrupt"])

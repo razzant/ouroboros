@@ -692,13 +692,14 @@ def _shared_whole(root: pathlib.Path, sha256: str, size: int, max_bytes: Optiona
 def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_bytes: Optional[int] = None,
                admit: Optional[Callable[[pathlib.Path], None]] = None, task_id: Optional[str] = None) -> bytes:
     """Verified bytes, cheapest place first, in two phases over every admissible root (``_blob_roots``):
-    first the loose file, a view's skeleton placement spliced with its parts and, when the caller names
-    the owning task (a cost hint, never a proof of absence), that task's own sidecars, in each root;
+    first the loose file, a view's skeleton placement spliced with its parts and, when the caller or the ref
+    (``ref["task_id"]``) names the owning task (a cost hint, never a proof of absence), that task's private call
+    container (``observability.container_blob_bytes``) and its own sidecars, in each root;
     only then each root's shared index, one copy per question (the next once that one fails). Any copy found
     is right: its size and sha256 are checked. Without bytes, a typed placement gap (index, sidecar I/O or view part)
     outranks copy failures; its ``copy`` names the last pack copy confirmed missing or corrupt, if any.
 
-    ``admit`` (optional) sees each loose, placement or pack file before it is opened; what it
+    ``admit`` (optional) sees each loose, placement, call container or pack file before it is opened; what it
     raises propagates, so a refusal never becomes a miss, corruption or fallback. A read a pack answered
     counts once as the measured window's ``packed_reads`` (``context_timing.counted``)."""
     from ouroboros.context_timing import counted
@@ -709,6 +710,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
         raise ValueError("observability blob ref has an unexpected kind or encoding")
     if max_bytes is not None and size > max_bytes:
         raise ValueError("blob exceeds byte limit")
+    task_id = task_id or ref.get("task_id") or None  # before the view's parts and the call container ask for it
     failure: Optional[Exception] = None
     unknown: Optional[OSError] = None  # first copy I/O failure, not proof of corrupt bytes
     unavailable: Optional[EvidenceUnavailable] = None
@@ -756,6 +758,32 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                             unknown = unknown or exc
                         else:
                             failure = exc  # a part gone or damaged names itself; the whole may still be packed below
+                if task_id:  # the task's private call container, before any pack
+                    from ouroboros.observability import container_blob_bytes
+
+                    container_refused = False
+
+                    def admit_container(path):
+                        nonlocal container_refused
+                        try:
+                            admit(path)
+                        except Exception:
+                            container_refused = True
+                            raise
+
+                    try:
+                        raw = container_blob_bytes(candidate, ref, expected_kind=expected_kind, max_bytes=max_bytes,
+                                                   admit=admit_container if admit is not None else None,
+                                                   task_id=task_id)
+                        if raw is not None:
+                            return raw
+                    except (ValueError, OSError, sqlite3.Error) as exc:
+                        if container_refused:
+                            raise
+                        if isinstance(exc, (OSError, sqlite3.Error)) and not isinstance(exc, FileNotFoundError):
+                            unknown = unknown or exc  # the container cannot be read now: no verdict on the bytes
+                        else:
+                            failure = exc  # a damaged body or a part nothing holds names itself; a pack may answer
                 if not task_id:
                     continue
             after: tuple = ("", 0)  # the index answers one copy per question; the next one once this one failed

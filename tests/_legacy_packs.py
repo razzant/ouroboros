@@ -27,6 +27,21 @@ from ouroboros.utils import utc_now_iso
 CHECKPOINT_FOLDER = packs.CHECKPOINTS_REL
 
 
+def as_an_earlier_body_wrote_it(drive):
+    """The drive's call bodies as a body before private call containers left them: loose files only (the export a
+    switch to such a body writes), no call container. Its legacy loose and packed promotion paths stay supported.
+    Only such a drive is what the retired writer packed: it took loose files, never a call container's rows."""
+    import shutil
+
+    from ouroboros import observability, task_source_export as tse
+
+    report = {}
+    observability.export_call_bodies_for_older_body(drive, tse.STEP_1, report)
+    assert not report.get("skipped_containers"), report
+    if (drive / "observability" / "call_containers").exists():  # a drive with no task body has none
+        shutil.rmtree(drive / "observability" / "call_containers")
+
+
 def _ordered(members: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Checkpoint handles first in the order given (the sidecar's prefix rule), then blobs by size, sha256, kind."""
     return sorted(members, key=lambda m: (0, 0, "", "") if m["kind"] == packs.CHECKPOINT

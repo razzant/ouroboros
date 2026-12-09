@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from ouroboros import headless, observability, source_retention
+from tests._legacy_packs import as_an_earlier_body_wrote_it
 from tests._packed_read_probe import count_packed_reads
 from tests._store_shared import remove_store_tree
 
@@ -28,6 +29,7 @@ def test_promoted_blob_shares_inode_or_copies_and_survives_child_removal(tmp_pat
     payload = {"messages": [{"role": "user", "content": "Retained Ω evidence"}]}
     # A record written whole (a request view is a skeleton placement plus parts: tests/test_shared_views.py).
     call = observability.persist_call(child, task_id=task, call_id="request", call_type="tool_call", payload=payload)
+    as_an_earlier_body_wrote_it(child)  # the loose placement this legacy promotion path carries
     original = Path(call["redacted_projection_ref"]["path"])
     compressed, inode = original.read_bytes(), original.stat().st_ino
     _, state = observability.promote_child_task_refs(parent, child, task, {})
@@ -54,6 +56,7 @@ def test_failed_blob_publication_retains_child_until_retry(tmp_path, monkeypatch
     child = headless.prepare_task_drive(parent, task, "empty")
     payload = {"result": "exact evidence survives failed publication"}
     observability.persist_call(child, task_id=task, call_id="call", call_type="tool", payload=payload)
+    as_an_earlier_body_wrote_it(child)  # the loose placement this legacy promotion path carries
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
     headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
     replace, attempts = utils.replace_atomic, []
@@ -97,6 +100,7 @@ def test_a_retry_after_the_parent_packed_its_copies_reads_each_member_once(tmp_p
                 "tool": ("tool_call", {"tool": "read_file", "result": "x" * (160 * 1024)})}  # above any LZMAFile buffer
     for call_id, (call_type, payload) in payloads.items():
         observability.persist_call(child, task_id=task, call_id=call_id, call_type=call_type, payload=payload)
+    as_an_earlier_body_wrote_it(child)  # the loose placement this legacy promotion path carries
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
     headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
     manifest = json.loads(observability.call_manifest_path(child, task, "response").read_text(encoding="utf-8"))

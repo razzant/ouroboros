@@ -312,7 +312,8 @@ def _finalize_service_log_for_drive(
             if size <= _MAX_SERVICE_LOG_BLOB_BYTES:
                 masked = _service_diagnostic(record, log_path.read_text(encoding="utf-8", errors="replace"))
                 result["tail"] = tail
-                result["full_log_ref"] = write_blob(pathlib.Path(drive_root), masked, kind="txt")
+                result["full_log_ref"] = write_blob(pathlib.Path(drive_root), masked, kind="txt",
+                                                    task_id=record.task_id)
             else:
                 result["tail"] = tail
                 result["full_log_omitted"] = f"log exceeds {_MAX_SERVICE_LOG_BLOB_BYTES} byte blob cap"
@@ -947,7 +948,8 @@ def _service_logs(ctx: ToolContext, name: str = "service", tail: int = 8000) -> 
             size = record.log_path.stat().st_size if record.log_path.exists() else 0
             if size <= _MAX_SERVICE_LOG_BLOB_BYTES:
                 full = record.log_path.read_text(encoding="utf-8", errors="replace") if record.log_path.exists() else ""
-                ref = write_blob(pathlib.Path(ctx.drive_root), _service_diagnostic(record, full), kind="txt")
+                ref = write_blob(pathlib.Path(ctx.drive_root), _service_diagnostic(record, full), kind="txt",
+                                 task_id=getattr(ctx, "task_id", ""))
             else:
                 omitted_reason = f"log exceeds {_MAX_SERVICE_LOG_BLOB_BYTES} byte blob cap"
         except Exception:
