@@ -1534,4 +1534,3 @@ def test_a_restart_whose_checkout_marker_cannot_be_read_is_recorded_and_goes_on(
         assert outcome["source_containers"]["status"] == "failed", outcome
     else:
         assert failed and outcome["source_containers"]["status"] == "nothing_to_export", outcome
-
