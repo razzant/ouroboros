@@ -354,7 +354,8 @@ def container_blob_bytes(
     verified against the ref's sha256 and size, as ``evidence_packs.blob_bytes`` honours and verifies them for a loose
     file. A request view's skeleton is spliced with its parts read from the same container, in one read; a part the
     container lacks is read loose or packed (``evidence_packs.blob_bytes`` without the task: this container is not
-    opened again), and one nothing holds raises ``FileNotFoundError``."""
+    opened again; a walk's part cache answers a part it already read), and one nothing holds raises
+    ``FileNotFoundError``."""
     from ouroboros import task_source_store as tss
     from ouroboros.evidence_packs import EvidenceCorrupt, blob_ref_fields
     from ouroboros.shared_values import splice_chunks
@@ -386,10 +387,15 @@ def container_blob_bytes(
         def part(digest: str) -> bytes:
             raw = row(call_body_name(digest, "json"), max_bytes)
             if raw is None:  # a part stored before the container, or by a refused write: loose or packed
-                from ouroboros.evidence_packs import blob_bytes
+                from ouroboros.evidence_packs import active_part_cache, blob_bytes
 
-                raw = blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"}, expected_kind="json",
-                                 max_bytes=max_bytes, admit=admit)
+                cache = active_part_cache.get()  # the walk's part cache, as a loose skeleton's splice reads it
+                raw = cache.get((os.path.realpath(root), digest)) if cache is not None else None
+                if raw is None:
+                    raw = blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
+                                     expected_kind="json", max_bytes=max_bytes, admit=admit)
+                    if cache is not None:
+                        cache.offer(root, digest, raw)
             return raw
 
         raw = row(call_body_name(sha256, kind), max_bytes)
