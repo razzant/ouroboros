@@ -247,21 +247,39 @@ def test_worker_death_after_a_consumed_grant_is_not_reopened(tmp_path, monkeypat
 
 # --------------------------------------------------------------------------- supervisor: resume
 
-def test_a_reached_limit_refuses_resume_only_for_work_that_needs_paid_admission(monkeypatch):
-    """A money pause named a refused paid send and still refuses; a $0 route's other pauses resume."""
+def test_a_reached_limit_refuses_resume_only_for_work_that_needs_paid_admission(tmp_path, monkeypatch):
+    """Every Resume asks the one question of what it starts, a money pause's too (#5062): a $0 route's pauses resume
+    at the reached limit and a paid one stays refused. A supervisor-loop caller answers ``tariff_reading`` while a
+    cold tariff is read off its thread; the owner's own door reads it on its request's thread."""
     from types import SimpleNamespace
+    from ouroboros.control_actor import owner_door
     from supervisor import budget_resume
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
 
-    q, zero = SimpleNamespace(load_state=lambda: {}), (lambda *_a, **_k: 0.0)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    q, zero = SimpleNamespace(load_state=lambda: {}, DRIVE_ROOT=tmp_path), (lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
     assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}]) is None
-    assert budget_resume._global_money_refusal(q, zero)["error"] == "budget_still_exhausted"
-    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+    assert budget_resume._global_money_refusal(q, zero, []) is None  # it starts nothing that needs money
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # an API route no catalog prices
     assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}])["error"] == "budget_still_exhausted"
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    tariffs.gate.clear()
+    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}])["error"] == "tariff_reading"
+    tariffs.gate.set()
+    assert tariffs.settled() and budget_resume._global_money_refusal(q, zero, [{"id": "t"}]) is None
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/paid-model")
+    with owner_door("api_task_resume"):
+        assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}])["error"] == "budget_still_exhausted"
+    assert [(model, thread == "pricing-warm") for model, thread, _q in tariffs.reads] == [
+        ("vendor/free-model", True), ("vendor/paid-model", False)]
 
 
 def test_resume_refuses_while_money_is_still_exhausted(tmp_path, monkeypatch):
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # a paid route: unknown price on an API provider
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
     task, _row = _parked(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
     result = queue.resume_budget_paused_task(task["id"])
@@ -426,6 +444,10 @@ def test_owner_resume_renews_a_child_first_allowance_without_releasing_the_child
     ("unavailable", "consciousness_allowance_unknown"), ("off", "consciousness_disabled"),
     ("both", "root_hard_cap_exhausted"), ("wallet", "budget_still_exhausted")])
 def test_owner_resume_leaves_the_wake_parked_without_authorized_room(tmp_path, monkeypatch, case, error):
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     from ouroboros import budget_pause, consciousness_allowance
     from ouroboros.gateway.tasks import api_task_resume
     from ouroboros.pause_notices import RESUME_REFUSAL_WORDS
@@ -588,6 +610,8 @@ def test_grant_is_revoked_when_money_vanishes_before_dispatch(tmp_path, monkeypa
     assert queue.resume_budget_paused_task("revoke-1")["ok"] is True
     assert task["_budget_pause_resume"]["grant_generation"] == 1
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     sent = []
     workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
                                          in_q=SimpleNamespace(put=lambda t: sent.append(t))))

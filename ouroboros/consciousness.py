@@ -545,6 +545,7 @@ class BackgroundConsciousness:
         return min(self._next_wake_at, max(basis[2], self._booted_at) + self.floor)
 
     def _launch(self, now: float, chat_id: int, window: Dict[str, Any]) -> str:
+        from ouroboros.usage_admission import TARIFF_READING
         from supervisor import workers
 
         reason = HEARTBEAT  # the schedule is the only cause of a wake
@@ -634,6 +635,8 @@ class BackgroundConsciousness:
                     self._set_state(OWN_WAKE_STATE_KEY, self._own_wake)
         if not receipt.get("admitted"):
             why = str(receipt.get("reason") or "refused")
+            if why == TARIFF_READING:  # its tariff is being read off the loop: due again at the next tick, no back-off
+                return f"rejected:{why}"
             self._last_wake_outcome = f"rejected:{why}"
             # A wake the lane could not admit (its admission raised; the lane logged it) backs off
             # like a failed wake. A closed door is retried quietly — the repo-writer gate at

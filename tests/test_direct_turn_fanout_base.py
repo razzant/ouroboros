@@ -282,7 +282,10 @@ def test_a_budget_refusal_of_a_minted_turn_writes_no_base(lane, monkeypatch):
     the preparation's base or binding)."""
     from ouroboros.host_notice import STEPS
     from ouroboros import usage_accounting as ua
+    from tests._usage_store_testing import fresh_tariff_reads
 
+    fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 10.0)  # the live $10
     usage_store.migrate_from_journal(lane.root)
     reservation = ua.reserve_attempt(ua.AttemptRequest(
         model="m", provider="openai", reservation_usd=10.0, global_limit_usd=10.0,

@@ -1025,21 +1025,17 @@ def subagents_fact_line() -> str:
         return "Subagents: unknown (room settings unavailable)"
 
 
-def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, measured: bool = True,
-                       focus_fact: str = "", subagents_fact: Optional[str] = None, now: Optional[float] = None) -> str:
-    """Round facts, no advice (owner decisions 5A, 11 Oct 1A).
-    ``_remember_main_fit`` supplies distinct window/target room, largest residents and own cost; tariffs stay cached.
-    ``money`` is the round's wallet/tree/ceiling observation, each bound named, and ``quota`` the subscription
-    census part when it changed (``subscription_census.quota_part``).
-    Time and nanny burn keep their owners/anchors; tool counts are observed results.
-    ``measured=False`` reports unmeasured input rather than stale numbers.
-    ``now`` is the row's sample instant, shared with the focus line's age; None samples the clock.
-    """
+def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, measured: bool = True,
+                         focus_fact: str = "", subagents_fact: Optional[str] = None,
+                         now: Optional[float] = None) -> tuple[str, Dict[str, Any]]:
+    """Build the round's ``[CONTEXT_FACTS]`` text and its structured delta state (5A)."""
+    from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS, facts_delta_baseline, over_target_cue
     from ouroboros.context_runtime_facts import round_clock_fact
     from ouroboros.context_source_view import superseded_host_fact
     from ouroboros.event_usage import format_cumulative_token_fact
+    from ouroboros.loop_routes import priced_schemas
     from ouroboros.nanny_pacing import nanny_burn_fact
-    from ouroboros.transcript_prefix import cache_facts, reasoning_retirement_fact
+    from ouroboros.transcript_prefix import SCOPED_SANCTION_ATTR, cache_facts, reasoning_retirement_fact
 
     usage = ctx.accumulated_usage
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
@@ -1047,6 +1043,12 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     reserve = usage.get("_context_reply_allowance_tokens")
     capacity = usage.get("_context_capacity_total_tokens") if measured else None
     target = usage.get("_context_target_total_tokens") if measured else None
+    target_input = usage.get("_context_target_input_tokens") if measured else None
+    if target_input is None and target is not None:
+        profile = str(usage.get("_context_profile") or "")
+        if profile == "owner_low" or (not profile and ctx.active_context_mode == "low" and int(target) == OWNER_LOW_TARGET_TOKENS):
+            floor_hint = int(usage.get("_context_response_reserve_tokens") or reserve or 0)
+            target_input = min(int(target), max(0, int(capacity) - floor_hint)) if capacity is not None else int(target)
     # The task's own anchor outranks comparable same-model witnesses; its largest accepted input floors W.
     anchor, anchor_round = usage.get("_context_anchor_input_tokens"), usage.get("_context_anchor_round")
     accepted = usage.get("_context_accepted_input_tokens") if measured else None
@@ -1054,16 +1056,37 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     refused = refused_input(usage, getattr(ctx, "context_fit_plan", None)) if measured else None
     from ouroboros.lead_fact import model_fact_words
     from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
-    mode = mode_words(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode)  # Low for the window, by name
-    parts = [_round_fact(ctx, tool_ctx), f"mode {mode}", model_fact_words(tool_ctx, ctx.active_model)]
+    carried, over_active, cue_shown = facts_delta_baseline(ctx.messages)
+    scoped_rebuild = bool(getattr(tool_ctx, SCOPED_SANCTION_ATTR, None) or getattr(ctx, SCOPED_SANCTION_ATTR, None))
+    if scoped_rebuild or (usage.get("_context_anchor_rewritten") and anchor_round is not None
+                          and int(anchor_round) == int(ctx.round_idx) - 1):
+        carried, over_active, cue_shown = {}, False, ""
+    mode_seg = f"mode {mode_words(getattr(ctx, 'context_fit_plan', None), ctx.active_context_mode)}"
+    model_seg = model_fact_words(tool_ctx, ctx.active_model)
+    delta_state: Dict[str, Any] = {}
+    parts = [_round_fact(ctx, tool_ctx)]
+    for key, seg in (("mode", mode_seg), ("model", model_seg)):
+        if carried.get(key) != seg:
+            parts.append(seg)
+            delta_state[key] = seg
     notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted else "",
                                f"refused at ~{int(refused):,}" if refused else "") if note]
     largest = f" ({'; '.join(notes)})" if notes else ""
     source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens")) if measured else ""
-    parts.append((source or ("window unknown" if capacity is None else f"window {int(capacity):,}")) + largest)
+    window_seg = (source or ("window unknown" if capacity is None else f"window {int(capacity):,}")) + largest
+    if carried.get("window") != window_seg:
+        parts.append(window_seg)
+        delta_state["window"] = window_seg
     parts.extend(filter(None, [memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages)]))
-    if target is not None:
-        parts.append(f"target {int(target):,}")
+    effective_target = target_input if target_input is not None else target
+    capped = False
+    if effective_target is not None:
+        capped = target_input is not None and target is not None and int(target_input) < int(target)
+        target_seg = (f"target {int(effective_target):,} (Low {int(target):,} capped by window)"
+                      if capped else f"target {int(effective_target):,}")
+        if carried.get("target") != target_seg:
+            parts.append(target_seg)
+            delta_state["target"] = target_seg
     if estimate is None:
         parts.append("input unmeasured")
     else:
@@ -1082,10 +1105,32 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
                      if capacity is not None and refused is None else
                      "free unknown (acceptance established no reply room)")
         book = int(usage.get("_context_required_book_tokens") or 0)
-        if target is not None:  # a directly required handbook stands beside the target, never inside it
-            excess = int(estimate) + floor - int(target) - book
-            parts.append((f"over target {excess:,}" if excess > 0 else f"target room {-excess:,}")
-                         + (f" (reply floor {floor:,})" if floor != int(reserve or 0) else ""))
+        if effective_target is not None:  # a directly required handbook stands beside the target, never inside it
+            input_only = target_input is not None
+            excess = (int(estimate) - int(effective_target) - book) if input_only else (
+                int(estimate) + floor - int(effective_target) - book)
+            if excess > 0:
+                raw_schemas = getattr(ctx, "tool_schemas", None)
+                sent_schemas = priced_schemas(ctx) if raw_schemas is not None else None
+                if sent_schemas is not None:
+                    compact_callable = any(isinstance(s, dict) and (s.get("function") or {}).get("name") == "compact_context" for s in sent_schemas)
+                elif raw_schemas is not None:
+                    compact_callable = False  # route explicitly withheld tool catalog (e.g. tool-less Ollama)
+                else:
+                    tools_obj = getattr(ctx, "tools", None)
+                    compact_callable = "compact_context" in (tools_obj.available_tools() if tools_obj is not None and hasattr(tools_obj, "available_tools") else ())
+                cue = over_target_cue(input_only=input_only, compact_callable=compact_callable, window_capped=capped)
+                emit_cue = bool(cue and (not over_active or cue_shown != cue))
+                cue_suffix = f" ({cue})" if emit_cue else ""
+                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
+                parts.append(f"over target {excess:,}{cue_suffix}{floor_suffix}")
+                delta_state["over_target_active"] = True
+                if emit_cue:
+                    delta_state["over_target_cue_shown"] = cue
+            else:
+                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
+                parts.append(f"target room {-excess:,}{floor_suffix}")
+                delta_state["over_target_active"] = False
     parts.append("largest by kind " + largest_parts_text(largest_parts(ctx, measured=measured)))
     from ouroboros.context_compaction import _capsule_metadata
     # The mind's own folds stay countable to it (17.10.2026: after 42 folds it told the owner it never folded).
@@ -1120,9 +1165,15 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
             _eff_routing = openrouter_chat_routing(_t, [], drive_root=_droot)
         except Exception:
             _eff_routing = None
-    parts.extend(filter(None, [cached_tariff_text(ctx.active_model, _prov,
-                                                  usage.get("_context_prompt_estimate"), unknown="",
-                                                  served_provider=_prev_up, routing=_eff_routing)]))  # a quote, never a standing "unknown"
+    tariff_seg = cached_tariff_text(ctx.active_model, _prov, usage.get("_context_prompt_estimate"),
+                                    unknown="", served_provider=_prev_up, routing=_eff_routing)
+    prev_tariff = carried.get("tariff")
+    if tariff_seg and prev_tariff != tariff_seg:
+        parts.append(tariff_seg)
+        delta_state["tariff"] = tariff_seg
+    elif not tariff_seg and prev_tariff and prev_tariff != "tariff unavailable":
+        parts.append("tariff unavailable")
+        delta_state["tariff"] = "tariff unavailable"
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
             parts.append(round_clock_fact(tool_ctx, now))
@@ -1136,7 +1187,21 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     parts.append(_tool_results_fact(usage))
     parts.extend(filter(None, [focus_fact, reasoning_retirement_fact(usage, ctx.round_idx), superseded_host_fact(ctx.messages)]))
     mode_fact = subagents_fact_line() if subagents_fact is None else subagents_fact
-    return f"{CONTEXT_FACTS_HEADER} " + " | ".join(parts) + ("\n" + mode_fact if mode_fact else "")
+    if mode_fact and carried.get("subagents") == mode_fact:
+        mode_fact = ""
+    elif mode_fact:
+        delta_state["subagents"] = mode_fact
+    line = f"{CONTEXT_FACTS_HEADER} " + " | ".join(parts) + ("\n" + mode_fact if mode_fact else "")
+    return line, delta_state
+
+
+def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, measured: bool = True,
+                       focus_fact: str = "", subagents_fact: Optional[str] = None, now: Optional[float] = None) -> str:
+    """Round facts, no advice (owner decisions 5A, 11 Oct 1A)."""
+    line, delta_state = _build_context_facts(ctx, money=money, measured=measured, focus_fact=focus_fact,
+                                             subagents_fact=subagents_fact, now=now)
+    ctx.accumulated_usage["_context_facts_delta_state"] = delta_state
+    return line
 
 
 def _round_fact(ctx: Any, tool_ctx: Any) -> str:
@@ -1465,9 +1530,13 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
         money = {**money, "quota": quota}
     if main_room is not None:
         money = {**money, "main_room": main_room}
+    from ouroboros.context_budget import FACTS_DELTA_KEY
+
     line = context_facts_line(ctx, money=money, measured=measured, focus_fact=focus_fact, subagents_fact=subagents_fact,
                               now=now)
-    ctx.messages.append(row := bound_host_row(CONTEXT_FACTS_NAME, line))
+    delta_state = usage.pop("_context_facts_delta_state", None)
+    ctx.messages.append(row := bound_host_row(CONTEXT_FACTS_NAME, line,
+                                              extra={FACTS_DELTA_KEY: delta_state} if isinstance(delta_state, dict) else None))
     if (trial := getattr(ctx, "unsent_max", None)) is not None:
         trial.rows.append(row)  # it states a Max not sent yet: one that never goes takes it along (``loop_routes.leave_max``)
     usage[FRESH_FACTS_KEY] = row[HOST_TEXT_SHA_KEY]  # new: no candidate has carried it yet

@@ -327,12 +327,12 @@ class ContextFitPlan:
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,
                                          current_messages=projection.rows_of(current_messages), room_data=data,
-                                         provider=self.provider, base_url=self.route_base_url))
+                                         provider=self.provider, base_url=self.route_base_url, api_surface=self.route_api_surface))
             elif projection is not None and current_messages is not None:
                 projection = replace(projection, continuation_messages_json=tail_json,
                     estimated_tokens=_request_tokens(json.loads(projection.system_content_json),
                         projection.user_content_json or self.user_content_json, current_messages=projection.rows_of(current_messages),
-                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url))
+                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url, api_surface=self.route_api_surface))
             if projection is not None and projection.mode == start and held_cost is not None:
                 projection = replace(projection, memory_facts={**projection.memory_facts,
                                                                "held_note_request_tokens": held_cost})
@@ -695,7 +695,9 @@ def narrowed_by_window(contents: Mapping[str, Tuple[Any, Mapping[str, Any], str]
     facts = contents[mode][1] or {}
     floor = facts.get("floor") or {}
     target = context_budget.context_mode_limits(preferred, preferred, state.output_reserve)[0]
-    budget = bool(target) and target < state.window_record.total_equivalent
+    budget = (floor.get("budget_allowance_tokens") is not None if "budget_allowance_tokens" in floor else
+              context_budget.target_bounds_start(target, state.window_record.total_equivalent, state.output_reserve,
+                                                 margin_count=2, input_only=preferred == "low"))
     steps = floor.get("steps") or {}
     cut = any(steps.values())
     owners = budget and not (floor.get("ordinary_unfit") and steps.get("F7"))  # no physical fold: the budget cut alone
@@ -1050,7 +1052,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         boundary = record.boundary if record else None
         host_allowances = floor.floor_allowances(window_tokens=window if known_window else None,
             output_reserve_tokens=reserve, non_memory_tokens=0, target_tokens=target if kept is None else None,
-            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary)
+            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary, target_input_only=selected == "low")
         least_level = [None]  # reprice this frame's shortest level after each host step, walk again on a miss
         frame_view = partial(view, selected, sent, window=window, boundary=boundary, kept=None if kept is None else held)
         def shortest(forms, physical):  # what a start sends once its own walk took each form before uncovered owner rows
@@ -1080,7 +1082,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
             slack=max(slack, slack + host_saving - asked) if running else slack,  # a trial's growth buys no host outline
             root=core.section_root, task_id=core.section_task_id, bare=lambda forms: measure(selected, sent, forms),
             allowance=host_allowances["margin" if kept is None or start_work else "physical"],
-            budget_mode=selected if kept is None and target and target < window else None,
+            budget_mode=selected if kept is None and host_allowances["budget"] is not None else None,
             window_bound=host_allowances["window"], retain=retain,  # the window's own start bound, whatever target frames the start
             optional_walk=frame_view if snapshot else None, map_held=tellings_only,  # a numberless first pass yields no Map
             # The Map: whole while every memory item of this frame stands at a telling or better beside it (BIBLE P1).
@@ -1089,12 +1091,13 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         fixed = measure(selected, sent, section_views(sections[selected], receipts))
         allowances = floor.floor_allowances(window_tokens=window if known_window else None,
             output_reserve_tokens=reserve, non_memory_tokens=fixed, target_tokens=target if kept is None else None,
-            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary)
+            calibration_ratio=ratio, work_room_levels=levels, boundary_tokens=boundary, target_input_only=selected == "low")
         return sent, fixed, reserve, window, boundary, allowances, receipts
 
     sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
     def work():
-        return math.ceil(min(boundary or window, limits(mode)[0] or window) / context_budget.RECLAIM_LOW_WATER_DIVISOR) * levels
+        return context_budget.request_context_budget(window_tokens=window, output_reserve_tokens=reserve, non_memory_tokens=0,
+            target_tokens=limits(mode)[0], margin_count=levels, boundary_tokens=boundary, target_input_only=mode == "low")["working_margin_tokens"]
 
     if (kept is None or start_work) and mode == "max":
         forms = section_views(sections[mode], receipts)
@@ -1512,7 +1515,7 @@ def build_context_fit_plan(
                                               supplementary_messages_json=core.supplementary_messages_json,
                                               current_messages=current_messages, room_data=data,
                                               provider=str(route.get("provider") or ""),
-                                              base_url=str(route.get("base_url") or ""))
+                                              base_url=str(route.get("base_url") or ""), api_surface=state.api_surface)
         estimated = estimates[form]
         return ContextFitProjection(
             mode=mode,

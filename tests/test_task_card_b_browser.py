@@ -306,7 +306,7 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
         assert facts["reviewsColor"] == facts["detailsColor"] and facts["reviewsFont"] == facts["detailsFont"], facts
     # The name and the line wrap whole: no clamp and no cut, at 16px and 14px, the line close under the name.
     head = max(box["b"] for box in (chip, facts["whenBox"], details) if box)
-    assert title is None or (title["t"] >= head + 4 and facts["titleFont"] == "16px" and facts["titleWeight"] == "500"), facts
+    assert title is None or (title["t"] >= head + 4 and facts["titleFont"] == "16px" and facts["titleWeight"] == "600"), facts
     assert facts["titleClamp"] in ("none", None, "") and not facts["titleCut"], facts
     if facts["line"]:
         assert facts["lineFont"] == "14px" and facts["lineClamp"] in ("none", None, "") and not facts["lineCut"], facts

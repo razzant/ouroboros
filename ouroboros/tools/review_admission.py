@@ -1175,7 +1175,10 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     refuses the remaining seats at their own reservation with truthful custody.
     Returns the typed refusal text ($0, nothing dispatched) naming the binding
     axis, or None; fail-open on unknowns like the task-level surfaces that
-    already ride ``review_wave_budget_gate``."""
+    already ride ``review_wave_budget_gate``. A worker's tariff cache is its own:
+    at a reached limit the wave reads, on this thread, the tariff of each seat
+    it cannot price before refusing (``fetch_tariffs``), as each seat's
+    reservation would; a funded wave reads none (#5062)."""
     if not seats:
         return None
     from ouroboros.review_substrate import review_usage_category
@@ -1194,6 +1197,7 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
         slot_ids=[seat["slot_id"] for seat in seats],
         processing_preferences=[seat.get("processing_preference", "") for seat in seats],
         use_local=[seat.get("use_local") for seat in seats],
+        fetch_tariffs=True,
         extra={"seats": [f"{seat['surface']}:{seat['slot_id']}" for seat in seats],
                **({"uncounted_frame_images": uncounted} if uncounted else {})},
     )

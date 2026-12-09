@@ -33,6 +33,8 @@ AMBER_REGISTRY = """
 # The owner's move: a question to answer or an action only the owner can take (sign in, a spending limit, a
 # suggested trust to confirm, local changes before an update, an Evolution chip that needs the owner).
 owner | web/ui.css | .status-mark[data-hue="owner"] | color
+owner | web/ui.css | .btn-warn | background, color
+owner | web/ui.css | .btn-warn:not(:disabled):hover | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-fill | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color

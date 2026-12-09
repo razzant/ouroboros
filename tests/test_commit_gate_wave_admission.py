@@ -462,12 +462,13 @@ def test_paid_seats_are_priced_seat_by_seat_before_the_first_paid_call(gate, tmp
     monkeypatch.delenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", raising=False)
 
     def _gate(ctx, *, surface, models, prompt_chars, max_completion_tokens, extra=None,
-              categories="", slot_ids="", processing_preferences="", use_local=None):
+              categories="", slot_ids="", processing_preferences="", use_local=None, fetch_tariffs=False):
         order.append("admission")
         seen.update(surface=surface, models=models, prompt_chars=prompt_chars,
                     max_completion_tokens=max_completion_tokens, extra=extra,
                     categories=categories, slot_ids=slot_ids,
-                    processing_preferences=processing_preferences, use_local=use_local)
+                    processing_preferences=processing_preferences, use_local=use_local,
+                    fetch_tariffs=fetch_tariffs)
         return None
 
     monkeypatch.setattr("ouroboros.tools.review_helpers.review_wave_budget_gate", _gate)
@@ -483,6 +484,8 @@ def test_paid_seats_are_priced_seat_by_seat_before_the_first_paid_call(gate, tmp
 
     assert order and order[0] == "admission" and order.count("admission") == 1
     assert seen["surface"] == "commit_gate"
+    # A worker's tariff cache is its own: at a reached limit this binding wave reads an unknown seat's tariff (#5062).
+    assert seen["fetch_tariffs"] is True
     assert seen["models"] == [COUPLING_MODEL, *PACKET_MODELS]
     native_chars, packet_chars = seen["prompt_chars"][0], seen["prompt_chars"][1]
     assert seen["prompt_chars"] == [native_chars, packet_chars, packet_chars]

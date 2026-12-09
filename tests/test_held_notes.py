@@ -157,7 +157,7 @@ def test_claimed_room_reaches_parent_under_low_and_nano_and_its_helpers_by_their
     parent = _plan(world, 300_000, mode="low", task=project_task)
     assert parent.initial_mode == "low"
     assert parent.low_projection.memory_facts["floor"]["target_missed"]
-    assert "Low's target (1,000 tokens) is not met" in _blocks(parent)[-1]["text"]
+    assert "Low's target (1,000 input tokens) is not met" in _blocks(parent)[-1]["text"]
     assert head in _held(parent) and not _cuts(parent)
     nano = _plan(world, 300_000, mode="nano", task=project_task)
     assert nano.initial_mode == "nano" and head in _held(nano) and not _cuts(nano)
@@ -463,7 +463,8 @@ def test_reviewers_councils_safety_and_writers_never_reach_the_held_heads():
              "append_held_changes(": {"ouroboros/held_note_relay.py", "ouroboros/live_context_view.py"},
              "held_note_relay.append_round_changes(": {"ouroboros/loop_round_limits.py"},
              "session_memory_references(": {"ouroboros/subagent_work_order.py"},
-             "session_host_references(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
+             "session_host_references(": {"ouroboros/subagent_work_order.py"},
+             "session_host(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
     for needle, owners in seams.items():
         assert {path for path, text in sources.items() if needle in text} == owners, needle
 

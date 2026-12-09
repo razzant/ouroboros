@@ -108,6 +108,29 @@ def reservation_cache_ttl(request) -> str:
     return "default" if request.candidate_measurement_kind == "canonical_json_v1" else resolve_prompt_cache_ttl()
 
 
+def reservation_cache_write(request) -> str:
+    """The write lifetime a reservation prices ``request``'s prompt at, "" when it prices no cache class: only an
+    ``anthropic/`` model's prompt is reserved as cache reads and writes (``reservation_cache_usage``; the zero test
+    asks the same classes, ``pricing.zero_tariff``)."""
+    from ouroboros.provider_models import normalize_model_identity
+
+    anthropic = normalize_model_identity(str(request.model or "").lstrip("~")).startswith("anthropic/")
+    return reservation_cache_ttl(request) if anthropic else ""
+
+
+def reservation_cache_usage(request, prompt_tokens: int) -> dict:
+    """The cache facts ``usage_accounting._reservation_cost`` prices a prompt of ``prompt_tokens`` with: none unless
+    the model's prompt is reserved as cache classes (``reservation_cache_write``); then the task's OWN last observed
+    split as reads, not a full write every round, and the rest as writes at that lifetime (a missing, stale or
+    other-model split keeps the full-write reservation)."""
+    ttl = reservation_cache_write(request)
+    cached = min(prompt_tokens, last_task_cache_split(
+        request.task_id, request.model, provider=request.provider,
+        processing_mode=request.submitted_processing_mode) or 0) if ttl and prompt_tokens else 0
+    writes = prompt_tokens - cached if ttl else 0
+    return {"cache_write_tokens": writes, "cached_tokens": cached, "prompt_cache_ttl": ttl if writes else None}
+
+
 def reset_task_cache_splits() -> None:
     """Test seam: forget every observed split (process-local, no durable state)."""
     _SPLITS.clear()

@@ -510,7 +510,8 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
         return json.loads(pointer), plan
     system, facts, data = contents[walked]
     estimated = _request_tokens(system, pointer, supplementary_messages_json=plan.core.supplementary_messages_json,
-                                room_data=data, provider=plan.provider, base_url=plan.route_base_url)
+                                room_data=data, provider=plan.provider, base_url=plan.route_base_url,
+                                api_surface=getattr(plan, "route_api_surface", ""))
     view = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
                    estimated_tokens=estimated, calibrated_tokens=int(estimated * projection.calibration_ratio),
                    user_content_json=pointer, room_data=data, **projection_fields(system, {**facts, SENT_POINTER_KEY: True}))
