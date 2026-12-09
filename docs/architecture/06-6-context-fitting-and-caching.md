@@ -1,6 +1,6 @@
 # 6.6 Agent Core — Context Fitting & Caching
 
-My context fit/retry/folding (`compact_context`) and prompt caching.
+Context fit/retry/folding (`compact_context`) and my prompt caching.
 
 #### Context fitting, retry, and compaction
 
