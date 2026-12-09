@@ -336,6 +336,27 @@ def _two_roots(tmp_path, monkeypatch, model, carried="row"):
     return queue, workers, own, payer, task
 
 
+def _restored_at_start(monkeypatch, drive, task):
+    """The saved continuation a pooled worker on ``drive`` restores as it starts ``task``: its context's first read
+    (``agent._load_start_continuation`` in ``OuroborosAgent._prepare_task_context``), the start stopped right after."""
+    from ouroboros import agent
+
+    real, restored = agent._load_start_continuation, []
+
+    class Restored(Exception):
+        pass
+
+    def read(ctx, row):
+        restored.append(real(ctx, row))
+        raise Restored
+
+    monkeypatch.setattr(agent, "_load_start_continuation", read)
+    worker = SimpleNamespace(env=agent.Env(repo_dir=drive, drive_root=drive))
+    with pytest.raises(Restored):
+        agent.OuroborosAgent._prepare_task_context(worker, task, authority_refusal={})
+    return restored[0]
+
+
 @pytest.mark.parametrize("carried", ["row", "metadata"])
 @pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
 def test_an_exact_resume_reads_a_tariff_only_where_its_payer_is_spent(tmp_path, monkeypatch, spent, carried):
@@ -366,7 +387,8 @@ def test_the_queue_decides_a_granted_resume_on_its_payer_root(tmp_path, monkeypa
     """B3 (#5062): the queue's at-limit pass decides each row on its own payer root: an exact Resume granted on a funded
     payer keeps its grant through assignment though the supervisor's own root is spent, and a payer whose money is
     spent after the grant returns it to its exact pause though the supervisor's root is funded. P1: the same for a
-    payer the row names only in its metadata (the grant, the pass and the revocation read one payer)."""
+    payer the row names only in its metadata (the grant, the pass and the revocation read one payer), and the worker
+    that receives the dispatched row restores the saved task from that payer's checkpoint in either form."""
     from ouroboros import budget_pause
     from ouroboros.control_actor import owner_door
     from tests._budget_pause_exact_helpers import _idle_worker
@@ -380,13 +402,17 @@ def test_the_queue_decides_a_granted_resume_on_its_payer_root(tmp_path, monkeypa
         assert queue.resume_budget_paused_task(task["id"]).get("ok") is True
     if spent == "payer_after_grant":
         _charge_elsewhere(payer, 5)
-    _idle_worker(workers, [])
+    sent = []
+    _idle_worker(workers, sent)
     for _ in range(2):  # a cold tariff is warmed by the first tick and answers the second
         workers.assign_tasks()
         assert tariffs.settled()
     pause = budget_pause.budget_pause_row(payer, task["id"])
     if spent == "supervisor_root":
         assert pause["state"] in (budget_pause.STATE_RESUME_GRANTED, budget_pause.STATE_RESUMED), pause
+        dispatched, = (row for row in sent if row.get("id") == task["id"])
+        restored = _restored_at_start(monkeypatch, own, dispatched)  # a pooled worker on the supervisor's own drive
+        assert (restored["task_id"], restored["pause_id"]) == (task["id"], pause["pause_id"])
     else:
         assert pause["state"] == budget_pause.STATE_PAUSED, pause
         assert (pause.get("grant") or {}).get("revoke_reason") == "budget_exhausted_before_dispatch", pause

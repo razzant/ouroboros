@@ -676,8 +676,8 @@ class OuroborosAgent:
         from types import SimpleNamespace
         from ouroboros.settings_integrity import restore_cognition
         saved_start = _load_start_continuation(SimpleNamespace(
-            task_id=str(task.get("id") or ""), task_attempt=task.get("_attempt"),
-            drive_root=self.env.drive_root, budget_drive_root=task.get("budget_drive_root"),
+            task_id=str(task.get("id") or ""), task_attempt=task.get("_attempt"), drive_root=self.env.drive_root,
+            budget_drive_root=payer_root(task, getattr(self.env, "budget_drive_root", None)),  # as the ToolContext below
             task_metadata=task.get("metadata") or {}, task_contract=task.get("task_contract") or {},
         ), task)
         restore_cognition(saved_start.get("cognition"))
