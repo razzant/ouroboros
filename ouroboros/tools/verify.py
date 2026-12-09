@@ -184,6 +184,17 @@ def _readonly_verification_refusal(ctx: ToolContext, kind: str) -> str:
     )
 
 
+def _explicit_metric_expected_error(kind: str, match_mode: str, expected: Any) -> str:
+    """Refuse explicit_metric with empty expected (unless bytes_equal) before execution (BIBLE P6/P13)."""
+    if kind != "explicit_metric" or match_mode == "bytes_equal" or str(expected or "").strip():
+        return ""
+    return (
+        "⚠️ TOOL_ARG_ERROR (verify_and_record): contract_kind=explicit_metric requires a non-empty `expected` "
+        "metric string (or expected_match=bytes_equal with artifact_paths=[a, b]). For an exit-code-only check "
+        "use contract_kind=explicit_command. Nothing ran; no receipt was written."
+    )
+
+
 def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str:
     kind = normalize_verification_kind(args.get("contract_kind"))
     if kind not in _CONTRACT_KINDS:
@@ -192,7 +203,38 @@ def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str
     # Before Settings selection, caller text that would need masking cannot be echoed.
     echo = not (args.get("env_from_settings") or args.get(SETTINGS_FILE_FIELD))
     error = _verification_command(kind, args.get("check"), echo_check=echo)[1]
-    return (_readonly_verification_refusal(ctx, kind) or error) if error else ""
+    if error:
+        return _readonly_verification_refusal(ctx, kind) or error
+    match_mode = str(args.get("expected_match") or "substring").strip().lower() or "substring"
+    metric_error = _explicit_metric_expected_error(kind, match_mode, args.get("expected"))
+    return (_readonly_verification_refusal(ctx, kind) or metric_error) if metric_error else ""
+
+
+def _json_strict_equal(left: Any, right: Any) -> bool:
+    """Iterative JSON structural equality where booleans never alias ints/floats (True != 1, False != 0)."""
+    stack = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        if isinstance(a, bool) or isinstance(b, bool):
+            if type(a) is not type(b) or a != b:
+                return False
+        elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            if a != b:
+                return False
+        elif type(a) is not type(b):
+            return False
+        elif isinstance(a, dict):
+            if a.keys() != b.keys():
+                return False
+            for k in a:
+                stack.append((a[k], b[k]))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            stack.extend(zip(a, b))
+        elif a != b:
+            return False
+    return True
 
 
 def _expected_matches(out: str, expected: str, mode: str) -> bool:
@@ -206,7 +248,7 @@ def _expected_matches(out: str, expected: str, mode: str) -> bool:
         return any(line.strip() == target for line in out.splitlines())
     if mode == "json_equals":
         try:
-            return json.loads(out) == json.loads(expected)
+            return _json_strict_equal(json.loads(out), json.loads(expected))
         except (ValueError, TypeError):
             return False
     return expected in out  # substring
@@ -679,6 +721,43 @@ def _record_delegation_zero_run(
     )
 
 
+def _format_run_reply(
+    *,
+    kind: str,
+    passed: bool,
+    rc: int,
+    match_mode: str,
+    expected_s: str,
+    binding: ResolvedResourceBinding,
+    receipt: dict[str, Any],
+    missing_after: list[str],
+    masked: bool,
+    mask_reasons: list[str],
+    shown: str,
+) -> str:
+    """Format the live tool reply for a completed run-kind verify_and_record check."""
+    src_note = _criterion_source_note(receipt)
+    missing_note = f"; absent after check: {', '.join(missing_after)}" if missing_after else ""
+    mask_note = f"\n\n{exit_masking_note(mask_reasons)}" if masked and rc == 0 else ""
+    if passed:
+        cmp_fact = (
+            "files_equal=true" if match_mode == "bytes_equal"
+            else f"matched={expected_s!r} ({match_mode})" if expected_s
+            else "no output comparison"
+        )
+        header = (
+            f"verify_and_record [{kind}] recorded: exit={rc} ({cmp_fact}); "
+            f"root={binding.root}, cwd={binding.target_path}{src_note}{missing_note}. Receipt recorded."
+        )
+    else:
+        exp_note = f" expected={expected_s!r}" if expected_s else ""
+        header = (
+            f"verify_and_record [{kind}] FAIL: exit={rc}{exp_note}; "
+            f"root={binding.root}, cwd={binding.target_path}{src_note}{missing_note}. Receipt recorded."
+        )
+    return f"{header}\n\n{shown}{mask_note}"
+
+
 @process_environment_tool
 def _verify_and_record(
     ctx: ToolContext,
@@ -726,6 +805,8 @@ def _verify_and_record(
     task_id = str(getattr(ctx, "task_id", "") or "")
     drive_root = getattr(ctx, "drive_root", None)
     expected_s = str(expected or "").strip()
+    if metric_error := _explicit_metric_expected_error(kind, match_mode, expected_s):
+        return metric_error
     if kind == "delegation_zero_run":
         # This is a typed actor-first disclosure, not a general-purpose way to
         # relabel an ordinary task.  The private bootstrap marker is created by
@@ -911,6 +992,7 @@ def _verify_and_record(
         # C: after-only artifact-lifecycle FLAG (status unchanged — flag-only). If the agent
         # declared artifact_paths, record whether each still exists after the check, probed via
         # the SAME surface as the check, so a build-then-delete is visible to the advisory reviewer.
+        _missing_after: list[str] = []
         if artifact_paths:
             _lifecycle, _missing_after = _probe_artifact_lifecycle(ctx, artifact_paths, pathlib.Path(work_dir), use_executor=use_executor)
             if _lifecycle:
@@ -928,15 +1010,13 @@ def _verify_and_record(
             return _receipt_custody_failure(
                 kind, f"verdict={'PASS' if passed else 'FAIL'}, exit={rc}",
             ) + f"\n\n{shown}"
-        verdict = "PASS" if passed else "FAIL"
-        exp_note = f" expected={expected_s!r}" if expected_s else ""
-        src_note = _criterion_source_note(receipt)
-        mask_note = f"\n\n{exit_masking_note(_mask_reasons)}" if _masked and rc == 0 else ""
-        return _publish_verification(ctx, (
-            f"verify_and_record [{kind}] {verdict}: exit={rc}{exp_note}; "
-            f"root={binding.root}, cwd={binding.target_path}{src_note}. Host-attested receipt recorded.\n\n"
-            f"{shown}{mask_note}"
-        ), receipt, compared=compared, detail=_cmp_detail if match_mode == "bytes_equal" else "")
+        reply = _format_run_reply(
+            kind=kind, passed=passed, rc=rc, match_mode=match_mode, expected_s=expected_s,
+            binding=binding, receipt=receipt, missing_after=_missing_after,
+            masked=_masked, mask_reasons=_mask_reasons, shown=shown,
+        )
+        return _publish_verification(ctx, reply, receipt,
+                                     compared=compared, detail=_cmp_detail if match_mode == "bytes_equal" else "")
 
     if kind == "artifact_observation":
         obs_status, detail = _observe_artifacts(ctx, artifact_paths)
@@ -955,7 +1035,7 @@ def _verify_and_record(
             )
         verdict = "OBSERVED" if obs_status == "observed" else "FAIL"
         src_note = _criterion_source_note(receipt) if obs_status == "fail" else ""
-        text = f"verify_and_record [artifact_observation] {verdict}: {detail}{src_note}. Host-attested receipt recorded."
+        text = f"verify_and_record [artifact_observation] {verdict}: {detail}{src_note}. Receipt recorded."
         return _publish_verification(ctx, text, receipt, compared=False, detail=detail) if obs_status == "fail" else text
 
     # no_visible_machine_contract: an honest escape hatch — no host run, the agent's
@@ -975,16 +1055,15 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("verify_and_record", {
             "name": "verify_and_record",
             "description": (
-                "Verify BEFORE claiming completion; the host runs your check and records a durable attested "
-                "receipt, replacing a separate verification run. contract_kind: visible_verifier/explicit_command "
-                "run check and pass on exit 0 plus any expected substring; explicit_metric runs check and "
-                "requires the expected metric string; artifact_observation confirms artifact_paths exist; "
-                "no_visible_machine_contract records your best proxy and risk for review when no machine "
-                "check exists; delegation_zero_run records an incomplete/unknown decision for configured "
-                "session actors whose physical leaf never started (zero_run_decision + zero_run_basis). "
-                "Verify against the task's own statement "
-                "and materials, your human's words, installed oracles and your independent checks. "
-                "A passing receipt attests only this check, not an outcome the check could have passed without."
+                "Run a verification check or observe deliverable paths and record the observed result as a receipt. "
+                "Run kinds (require check): visible_verifier/explicit_command (exit 0 plus any expected match), "
+                "explicit_metric (requires expected unless expected_match='bytes_equal'). "
+                "Other kinds: artifact_observation (confirms artifact_paths exist), "
+                "no_visible_machine_contract (records your best proxy and risk for review when no machine check exists), "
+                "delegation_zero_run (incomplete/unknown decision for configured session actors whose physical leaf never "
+                "started; requires zero_run_decision + zero_run_basis). "
+                "Verify against the task's own statement and materials, your human's words, installed oracles and your "
+                "independent checks. A passing receipt attests only this check, not an outcome the check could have passed without."
             ),
             "parameters": {"type": "object", "properties": {
                 "contract_kind": {"type": "string", "enum": list(_CONTRACT_KINDS), "description": "Declare how the deliverable is verifiable; the host never guesses."},
@@ -993,29 +1072,29 @@ def get_tools() -> List[ToolEntry]:
                 "criterion_basis": {"type": "string", "default": "", "description": "Optional line explaining why an agent_defined check sufficiently proves the task's requirement."},
                 "zero_run_decision": {"type": "string", "enum": list(_ZERO_RUN_DECISIONS), "description": "delegation_zero_run only: actor's typed decision when no selected physical leaf started."},
                 "zero_run_basis": {"type": "string", "description": "Required for delegation_zero_run: concise host-visible evidence/blocker, never inferred from final prose."},
-                "check": {"description": "Command as argv (['pytest','-q']) or shell one-liner. Required for visible_verifier/explicit_command/explicit_metric.", "type": ["array", "string"], "items": {"type": "string"}},
-                "expected": {"type": "string", "default": "", "description": "Expected output substring/metric for explicit_command/explicit_metric."},
-                "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": 'Compare expected as substring (default), exact stripped output, exact_line (one stripped line), or json_equals (parsed equality ignoring key order). bytes_equal compares artifact_paths=[a,b] after check and records a bounded first-divergence hexdump for golden/migration parity. Prefer strict matching for exact outputs and worked examples.'},
-                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "artifact_observation checks existence/size only in active_workspace and this profile's readable roots. Orchestrating parents can confirm subagent_projects/deliverables. Child/readonly profiles lack these roots. Outside returns non-fatal refused_out_of_scope. After visible_verifier/explicit_command/explicit_metric also check cwd-relative paths still exist. Advisory artifact_lifecycle identifies checks that deleted deliverables."},
-                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: environment variable → saved setting key mapping; existing Settings-selection authority and secret masking apply."},
+                "check": {"description": "Command as argv (['pytest','-q']) or shell one-liner (required for run kinds).", "type": ["array", "string"], "items": {"type": "string"}},
+                "expected": {"type": "string", "default": "", "description": "Expected output string/metric for run kinds (required for explicit_metric unless bytes_equal)."},
+                "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Compare expected as substring (default), exact stripped output, exact_line (any trimmed line equals expected), or json_equals (strict parsed JSON: bool != int, key-order agnostic). bytes_equal compares artifact_paths=[a,b] after check, records a bounded first-divergence hexdump for golden/migration parity, and takes no expected. Prefer strict matching for exact outputs and worked examples."},
+                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "artifact_observation checks existence/size only in active_workspace and this profile's readable roots (orchestrating parents can confirm subagent_projects/deliverables; child/readonly profiles lack these roots; outside returns non-fatal refused_out_of_scope). On run kinds, also checks cwd-relative paths still exist (advisory artifact_lifecycle identifies checks that deleted deliverables)."},
+                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: env var → saved setting key; existing Settings-selection authority and secret masking apply."},
                 SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
                 "cwd": {
                     "type": "string",
                     "default": "",
                     "description": (
-                        "For run-kind checks, omit for active_workspace; use system_repo[/subdir] "
-                        "for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. "
+                        "Run kinds: omit for active_workspace; system_repo[/subdir] for Ouroboros; "
+                        "skill_payload[/subdir] with bucket+skill_name for a skill. "
                         "Docker backend aliases inside active_workspace are accepted."
                     ),
                 },
                 "bucket": {
                     "type": "string",
                     "enum": ["external", "clawhub", "ouroboroshub", "user_repo"],
-                    "description": "Physical skill location for a run-kind cwd=skill_payload[/subdir].",
+                    "description": "Physical skill location for cwd=skill_payload[/subdir].",
                 },
                 "skill_name": {
                     "type": "string",
-                    "description": "Exact skill identity for a run-kind cwd=skill_payload[/subdir].",
+                    "description": "Exact skill identity for cwd=skill_payload[/subdir].",
                 },
                 "timeout_sec": {"type": "integer", "description": "Optional check timeout override; one this platform cannot wait on is refused."},
             }, "required": ["contract_kind"]},

@@ -381,7 +381,8 @@ def _named(rows: list, name: str, drive_root: Any = None, unread: Any = ()) -> d
             "No readable skill folder holds this name; the folders in unreadable_sources could not be read.")}
     if not matches:
         return {"found": False, "name": name,
-                "message": "No installed skill has this exact name; list_skills() pages every name."}
+                "message": "No installed skill has this exact name; list_skills() pages installed skills "
+                           "and skill_search() searches connected sources."}
     out = {"found": True, "name": name, "skills": matches,
            **({"unreadable_sources": list(unread)} if unread else {})}  # the match is of the folders that were read
     if len(matches) > 1:

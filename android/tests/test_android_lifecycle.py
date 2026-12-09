@@ -1,8 +1,11 @@
-"""Execute the actual CoreService with deterministic work queues and Android stubs."""
+"""Execute the actual CoreService with deterministic work queues and Android stubs,
+and the actual RuntimeClient against a scripted local core socket."""
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
+import threading
 
 import pytest
 
@@ -77,7 +80,8 @@ STUBS = {
         void close() {} }""",
     "ai/ouroboros/android/RuntimeClient.java": """package ai.ouroboros.android; class RuntimeClient {
         static final java.util.List<String> calls=new java.util.ArrayList<>();
-        static boolean stopped=true, healthFailure=false, controlFailure=false;
+        static final class Unconfirmed extends java.io.IOException { Unconfirmed(String m) { super(m); } }
+        static boolean stopped=true, healthFailure=false, controlFailure=false, panicUnconfirmed=false;
         static Runnable onHealth;
         static String startResult="running";
         static String dnsConfiguration(java.util.List<java.net.InetAddress> values) { return ""; }
@@ -93,9 +97,13 @@ STUBS = {
         static org.json.JSONObject request(String path,String method) throws Exception {
             return request(path,method,new org.json.JSONObject());
         }
+        static org.json.JSONObject panic() throws Exception {
+            return request("/api/command","POST",new org.json.JSONObject().put("cmd","/panic"));
+        }
         static org.json.JSONObject request(String path,String method,org.json.JSONObject body) throws Exception {
             calls.add(path);
             if (path.equals("/api/command")) stopped=true;
+            if (path.equals("/api/command") && panicUnconfirmed) throw new Unconfirmed("HTTP 503: panic_unconfirmed");
             if (path.equals("/api/health") && onHealth!=null) { Runnable hook=onHealth; onHealth=null; hook.run(); }
             if (path.equals("/api/health") && healthFailure) throw new java.io.IOException("health-failure");
             return new org.json.JSONObject();
@@ -142,6 +150,14 @@ public class LifecycleTest {
                 require(RuntimeClient.stopped && RuntimeClient.calls.contains("/api/command"),"in-flight Panic lost");
                 require(service.notifications.messages.stream().noneMatch(m->m.startsWith(PENDING)
                     || m.startsWith("Action failed")),"stale start outcome overwrote Panic");
+            } else if (scenario.equals("panic_unconfirmed")) {
+                RuntimeClient.panicUnconfirmed=true;
+                send(service,"panic",1); urgent.drain();
+                require(RuntimeClient.calls.contains("/api/command"),"Panic not sent");
+                require(service.notifications.messages.stream().noneMatch(m->m.startsWith("Action failed")),
+                    "an accepted but unconfirmed Panic was reported as a failed action");
+                require(service.notifications.messages.stream().anyMatch(m->m.startsWith("Stop requested.")),
+                    "the unconfirmed Panic was not reported");
             } else if (scenario.equals("starting_pending")) {
                 RuntimeClient.startResult="starting"; RuntimeClient.healthFailure=true;
                 send(service,"start",1); work.drain();
@@ -224,7 +240,7 @@ def test_service_orders_owner_and_automatic_intents(lifecycle_java, scenario):
 
 
 @pytest.mark.parametrize("scenario", ["starting_pending", "health_failure", "control_failure",
-                                    "panic_during_start_observation"])
+                                    "panic_during_start_observation", "panic_unconfirmed"])
 def test_start_observation_is_distinct_from_action_failure(lifecycle_java, scenario):
     lifecycle_java(scenario)
 
@@ -232,3 +248,164 @@ def test_start_observation_is_distinct_from_action_failure(lifecycle_java, scena
 @pytest.mark.parametrize("scenario", ["foreground_special_only", "foreground_location"])
 def test_foreground_service_type_discloses_background_location_grant(lifecycle_java, scenario):
     lifecycle_java(scenario)
+
+
+REPLY_STUBS = {  # Android's org.json: a checked JSONException, a cut object does not parse, optBoolean takes "true"
+    "org/json/JSONException.java": """package org.json; public class JSONException extends Exception {
+        public JSONException(String m) { super(m); }}""",
+    "org/json/JSONObject.java": """package org.json; public class JSONObject {
+        private String text = "{}";
+        public JSONObject() {}
+        public JSONObject(String source) throws JSONException {
+            text = source.trim();
+            if (!text.startsWith("{") || !text.endsWith("}")) throw new JSONException("End of input at " + text);
+        }
+        public JSONObject put(String key, Object value) throws JSONException {
+            text = "{\\"" + key + "\\":\\"" + value + "\\"}"; return this; }
+        public Object opt(String key) {
+            String flat = text.replace(" ", ""), name = "\\"" + key + "\\":";
+            if (!flat.contains(name)) return null;
+            String value = flat.substring(flat.indexOf(name) + name.length()).split("[,}]")[0];
+            return value.equals("true") || value.equals("false") ? (Object) Boolean.valueOf(value) : value.replace("\\"", ""); }
+        public boolean optBoolean(String key) { return "true".equalsIgnoreCase(String.valueOf(opt(key))); }
+        public String toString() { return text; }}""",
+    "ai/ouroboros/android/ReplyTest.java": """package ai.ouroboros.android;
+public class ReplyTest {
+    public static void main(String[] args) throws Exception {
+        RuntimeClient.port = Integer.parseInt(args[0]);
+        try {
+            System.out.println("OK " + (args[1].equals("GET") ? RuntimeClient.request("/api/state", "GET")
+                    : RuntimeClient.panic()));
+        } catch (RuntimeClient.Unconfirmed unconfirmed) {
+            System.out.println("UNCONFIRMED " + unconfirmed.getMessage() + " | " + unconfirmed.getCause());
+        } catch (Exception failed) {
+            System.out.println("FAILED " + failed);
+        }
+    }
+}""",
+}
+
+
+def _reply(status, body, length=None, headers=""):
+    length = len(body) if length is None else length
+    return (f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n{headers}"
+            f"Connection: close\r\n\r\n").encode() + body
+
+
+_CORE = {  # what the scripted core does once it has read one whole request
+    "ok": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok","persisted":true}')),
+    "old_core": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok"}')),  # answered before any save
+    "said_true": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok","persisted":"true"}')),
+    "said_false": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok","persisted":false}')),
+    "unconfirmed": lambda c, _l: c.sendall(_reply("503 Service Unavailable",
+                                                  b'{"error":"not saved","code":"panic_unconfirmed"}')),
+    "refusal": lambda c, _l: c.sendall(_reply("503 Service Unavailable",
+                                              b'{"error":"Panic emergency owner is unavailable."}')),
+    "truncated": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":', length=40)),
+    "truncated_refusal": lambda c, _l: c.sendall(_reply("503 Service Unavailable", b'{"error":"Panic emerg',
+                                                        length=60)),
+    "dropped_body": lambda c, _l: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                            b"Transfer-Encoding: chunked\r\n\r\n40\r\n{\"status\":"),
+    "not_http": lambda c, _l: c.sendall(b"not an HTTP reply\r\n\r\n"),
+    "no_reply": lambda c, _l: None,
+    "no_reply_then_gone": lambda c, listener: listener.close(),  # a resend, were there one, would find no core
+}
+
+
+class _ScriptedCore(threading.Thread):
+    def __init__(self, behaviour):
+        super().__init__(daemon=True)
+        self.behaviour, self.requests = _CORE[behaviour], []
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+
+    def run(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return  # closed
+            with connection:
+                connection.settimeout(10)
+                data = b""
+                while b"\r\n\r\n" not in data and (chunk := connection.recv(4096)):
+                    data += chunk
+                head, _, body = data.partition(b"\r\n\r\n")
+                length = next((int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")
+                               if line.lower().startswith(b"content-length:")), 0)
+                while len(body) < length and (chunk := connection.recv(4096)):
+                    body += chunk
+                self.requests.append(head.split(b"\r\n", 1)[0].decode() + " " + body.decode())
+                self.behaviour(connection, self.listener)
+
+
+@pytest.fixture(scope="module")
+def runtime_reply(tmp_path_factory):
+    output = tmp_path_factory.mktemp("android-runtime-reply")
+    java_home = os.environ.get("JAVA_HOME")
+    javac = str(Path(java_home) / "bin/javac") if java_home else shutil.which("javac")
+    java = str(Path(java_home) / "bin/java") if java_home else shutil.which("java")
+    if not javac or not java:
+        pytest.skip("The reply check requires the build JDK")
+    for name, text in REPLY_STUBS.items():
+        path = output / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    source = Path(__file__).resolve().parents[1] / "host/src/ai/ouroboros/android/RuntimeClient.java"
+    shutil.copy2(source, output / "ai/ouroboros/android" / source.name)
+    compiled = subprocess.run([javac, "-encoding", "UTF-8", "-d", str(output),
+        *map(str, output.rglob("*.java"))], capture_output=True, text=True, timeout=60)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+
+    def invoke(behaviour, method="POST"):
+        core = None
+        if behaviour == "refused":  # no core listens: the connection is never made
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+        else:
+            core = _ScriptedCore(behaviour)
+            core.start()
+            port = core.port
+        try:
+            result = subprocess.run([java, "-Djava.net.preferIPv4Stack=true", "-cp", str(output),
+                "ai.ouroboros.android.ReplyTest", str(port), method], capture_output=True, text=True, timeout=30)
+        finally:
+            if core is not None:
+                core.listener.close()
+                core.join(10)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout.strip(), (core.requests if core is not None else [])
+
+    return invoke
+
+
+@pytest.mark.parametrize("behaviour,outcome", [
+    ("ok", 'OK {"status":"ok","persisted":true}'),
+    ("old_core", "UNCONFIRMED The core did not say the stop is saved"),  # a success without the saved stop
+    ("said_true", "UNCONFIRMED The core did not say the stop is saved"),  # a string is not the core's own answer
+    ("said_false", "UNCONFIRMED The core did not say the stop is saved"),
+    ("unconfirmed", "UNCONFIRMED HTTP 503"),
+    ("refusal", "FAILED java.io.IOException: HTTP 503"),  # a complete refusal: no stop was taken
+    ("refused", "FAILED java.net.ConnectException"),  # never connected: ordinary failure
+    ("truncated", "UNCONFIRMED "),  # a cut body (the JDK reads it short; Android's stack raises)
+    ("truncated_refusal", "UNCONFIRMED "),  # cut: refusal or not is unknown
+    ("dropped_body", "UNCONFIRMED "),  # the body's read fails
+    ("not_http", "UNCONFIRMED "),  # not HTTP: the JDK raises "Invalid Http response"; a -1 status is the same case
+    ("no_reply", "UNCONFIRMED "),
+    ("no_reply_then_gone", "UNCONFIRMED "),
+])
+def test_a_sent_panic_whose_reply_never_came_whole_is_unconfirmed(runtime_reply, behaviour, outcome):
+    """#5015: after the command may have been taken, only a complete answer decides; never "Action failed". Exactly
+    one POST per press whatever the core does (X6): a streamed body is never resent on a new connection."""
+    printed, requests = runtime_reply(behaviour)
+    assert printed.startswith(outcome), printed
+    assert behaviour == "refused" or len(requests) == 1 and '"cmd":"/panic"' in requests[0], requests
+
+
+@pytest.mark.parametrize("behaviour", ["truncated", "dropped_body", "no_reply"])
+def test_a_status_read_cut_short_stays_an_ordinary_failure(runtime_reply, behaviour):
+    printed, _ = runtime_reply(behaviour, method="GET")
+    assert printed.startswith("FAILED "), printed

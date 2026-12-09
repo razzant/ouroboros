@@ -483,8 +483,8 @@ def test_execute_panic_stop_wires_owner_stop(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "update_state", _panic_update)
     monkeypatch.setattr(lifecycle, "record_evolution_stop_intent", lambda *a, **k: True)
     monkeypatch.setattr(lifecycle, "complete_evolution_campaign",
-                        lambda reason="", *, status="stopped", cleanup_worktree=True:
-                        calls["complete"].append((reason, status, cleanup_worktree)))
+                        lambda reason="", *, status="stopped", cleanup_worktree=True, drive_root=None:
+                        calls["complete"].append((reason, status, cleanup_worktree, drive_root)))
     monkeypatch.setattr(pte_mod, "drop_pending_request", lambda dr: calls["drop"].append(dr))
     # Neutralize destructive teardown: real process/port kills and the hard exit must not run.
     # The native Panic door also visits retained multiprocessing children.
@@ -517,7 +517,7 @@ def test_execute_panic_stop_wires_owner_stop(tmp_path, monkeypatch):
     assert saved.get("evolution_mode_enabled") is False
     # terminal-close + Emergency Stop Invariant: panic must NOT run the mid-cycle git
     # worktree cleanup (cleanup_worktree=False) so nothing delays the panic hard-exit.
-    assert calls["complete"] == [("panic stop", "stopped", False)]
+    assert calls["complete"] == [("panic stop", "stopped", False, tmp_path)]  # in the folder it saves in (#5015)
     assert calls["drop"] == [tmp_path]                       # queued promotion dropped
 
 

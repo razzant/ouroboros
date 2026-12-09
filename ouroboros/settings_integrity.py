@@ -76,12 +76,21 @@ def projected_proposals(environ: Mapping) -> dict:
 
 
 # Projected value digests (or explicit absence), handed down beside the proposal echo. Skill reads use this record
-# to distinguish mirrors from the operator's variables; the settings loader also uses it for the two worker caps.
-# Their shadowed launch inputs are non-secret values, kept alongside the digests for the lifetime of the process tree.
+# to distinguish mirrors from the operator's variables; the settings loader also uses it for the live caps
+# (``_launch_input_keys``). Their shadowed launch inputs are non-secret values, kept alongside the digests for the
+# lifetime of the process tree.
 PROJECTED_SETTINGS_ENV = "OUROBOROS_PROJECTED_SETTINGS"
 _SHADOWED_CAP_INPUTS = "_shadowed_cap_inputs"
 NETWORK_PASSWORD_KEY = "OUROBOROS_NETWORK_PASSWORD"
 LAUNCHER_RESET_PROTECTION_ENV = "OUROBOROS_LAUNCHER_RESET_PROTECTION"
+
+
+def _launch_input_keys() -> tuple[str, ...]:
+    """The live caps whose launch input a saved value can shadow: the two worker caps and the total budget, all
+    immediate settings, so removing the saved value (Undo, Reset) brings the operator's launch value back."""
+    from ouroboros.settings_scales import OWNER_NUMBERS
+
+    return (*OWNER_NUMBERS, "TOTAL_BUDGET")
 
 
 def _projection_record(environ: Mapping) -> dict | None:
@@ -140,6 +149,15 @@ def _value_digest(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
+def _projected_text(key: str, value, *, named: bool = False) -> str | None:
+    """The text a projection writes for ``value`` (``config.apply_settings_to_env``): a budget of 5 or 30 as ``5.0``.
+    ``named``: ``None`` for a text naming no value of its type (a blank budget), whose projection is our fallback."""
+    from ouroboros import config
+
+    typed = config._coerce_setting_value(key, value, fallback=config._NO_VALUE if named else None)
+    return None if typed is config._NO_VALUE else config.setting_env_text(key, typed)
+
+
 def projected_settings(environ: Mapping) -> dict:
     """Values this process tree last projected, by digest."""
     record = _projection_record(environ) or {}
@@ -148,25 +166,24 @@ def projected_settings(environ: Mapping) -> dict:
 
 
 def operator_cap_inputs(environ: Mapping, *, record: Mapping | None = None, raw: Mapping | None = None) -> dict:
-    """Launch inputs for the live worker caps, even while a saved number or blank shadows them.
+    """Launch inputs for the live caps (``_launch_input_keys``), even while a saved number or blank shadows them.
 
-    These two non-secret inputs ride the existing projection record to child processes. A changed variable is
+    These non-secret inputs ride the existing projection record to child processes. A changed variable is
     independent; an unchanged mirror (including a projected absence) is not a launch choice of its own.
-    Without a record, equality with the already-read document is the legacy mirror convention; a known
-    empty record distinguishes an independent launch input even when it matches the saved number.
+    Without a record, equality with the already-read document, as written or as a projection spells it, is the
+    legacy mirror convention; a known empty record distinguishes an independent launch input even when it matches
+    the saved number.
     """
-    from ouroboros.settings_scales import OWNER_NUMBERS
-
     record = _projection_record(environ) if record is None else record
     shadowed = record.get(_SHADOWED_CAP_INPUTS) if record else None
     legacy = record is None and isinstance(raw, Mapping)
     result = {}
-    for key in OWNER_NUMBERS:
+    for key in _launch_input_keys():
         value = environ.get(key)
         if record and key in record and record[key] == (None if value is None else _value_digest(value)):
             prior = shadowed.get(key) if isinstance(shadowed, dict) else None
             value = prior if isinstance(prior, str) else None
-        elif legacy and (saved := raw.get(key)) not in (None, "") and value == str(saved):
+        elif legacy and (saved := raw.get(key)) not in (None, "") and value in (str(saved), _projected_text(key, saved)):
             value = None
         result[key] = value
     return result
@@ -211,8 +228,9 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
     for a text naming no value and what the deployment policy supplied stay ours; ``true`` written ``True`` and the
     default spelled the operator's way stay theirs.
 
-    A recorded projection distinguishes an unchanged operator input from our mirror even if the document agrees.
-    An unrecorded legacy input still recognizes equality with the document as a mirror, not as operator proof."""
+    A recorded projection distinguishes an unchanged or only respelled operator input from our mirror even if the
+    document agrees. An unrecorded legacy input still recognizes equality with the document as a mirror, not as
+    operator proof."""
     from ouroboros.configured_subagents import SUBAGENTS_SETTING
     from ouroboros.server_runtime import MODEL_SLOT_KEYS
     from ouroboros.settings_defaults import settings_env_keys
@@ -246,7 +264,11 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
         if not theirs:
             record[key] = _value_digest(value)
     for key, original in caps.items():
-        if (value := environ.get(key)) == original:
+        # A launch input the projection only respelled (5 as 5.0) stays the operator's, so an older body handed this
+        # environment reads it as one; a value that shadows it, or our fallback for a text naming none, is our
+        # mirror, kept with the launch input.
+        if (value := environ.get(key)) == original or (
+                None not in (value, original) and value == _projected_text(key, original, named=True)):
             continue
         record[key] = _value_digest(value) if value is not None else None
         if original is not None:
@@ -359,8 +381,6 @@ def entry_setting(key: str, default=None, environ: Mapping | None = None):
 
 def runtime_environ() -> dict[str, str]:
     """Explicit child environment with this task's next-task settings overlaid."""
-    from ouroboros.settings_scales import OWNER_NUMBERS
-
     with SETTINGS_ENV_LOCK:
         env = dict(os.environ)
     # Launcher authority belongs only to the launcher-owned server process. A
@@ -380,7 +400,7 @@ def runtime_environ() -> dict[str, str]:
                     env[key] = snapshot.environ[key]
         if live_record is not None:
             # Live cap strings do not take the task overlay; their provenance must follow the same generation.
-            cap_entries = (*OWNER_NUMBERS, _SHADOWED_CAP_INPUTS)
+            cap_entries = (*_launch_input_keys(), _SHADOWED_CAP_INPUTS)
             merged = {k: v for k, v in (_projection_record(env) or {}).items() if k not in cap_entries}
             merged.update({k: live_record[k] for k in cap_entries if k in live_record})
             env[PROJECTED_SETTINGS_ENV] = json.dumps(merged, sort_keys=True)

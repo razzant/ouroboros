@@ -261,15 +261,11 @@ def admit_continuation_starts(
         return None
 
     def _gate(group: List[tuple]) -> Optional[Dict[str, Any]]:
+        # Only a session seat continues (``review_continuation``): it rides the subscription, counted as a session seat
+        # as every review wave counts one (``usage_admission.review_slot_wave_fields``), never priced as an API model.
         return review_wave_budget_gate(
-            ctx,
-            surface=str(group[0][1]["surface"]),
-            models=[model for _seat, _dec, model, _tokens, _chars in group],
-            prompt_chars=[chars for *_rest, chars in group],
-            max_completion_tokens=[int(tokens or 65536) for _seat, _dec, _model, tokens, _chars in group],
-            categories=[review_usage_category(str(dec["surface"])) for _seat, dec, *_rest in group],
-            slot_ids=[seat for seat, *_rest in group],
-            extra={"continuation": True},
+            ctx, surface=str(group[0][1]["surface"]), models=[], prompt_chars=[], session_slots=len(group),
+            extra={"continuation": True, "seats": [seat for seat, *_rest in group]},
         )
 
     by_payer: Dict[tuple, tuple] = {}
