@@ -554,8 +554,20 @@ def reaches_directly(target: Mapping[str, Any], no_proxy: bool = False) -> bool:
     cut, and only there does a blank limit queue it (``model_concurrency``)."""
     from ouroboros.transport_custody import is_loopback_base_url
 
-    return ((bool(no_proxy) and not model_proxy_required()) or is_loopback_base_url(target.get("base_url"))
-            or not env_proxies_configured())
+    url = target.get("base_url")
+    if not model_proxy_required():
+        return bool(no_proxy) or is_loopback_base_url(url) or not env_proxies_configured()
+    if is_loopback_base_url(url):
+        return True
+    if not url:
+        return not env_proxies_configured()
+    # Match the client's actual scheme and NO_PROXY mounts, without building a client/TLS pool for a queue decision.
+    from httpx import URL
+    from httpx._utils import URLPattern, get_environment_proxies
+
+    target_url = URL(str(url))
+    mounts = {URLPattern(pattern): proxy for pattern, proxy in get_environment_proxies().items()}
+    return next((mounts[p] is None for p in sorted(mounts) if p.matches(target_url)), True)
 
 
 def proxy_may_answer(client: Any, url: str) -> bool:

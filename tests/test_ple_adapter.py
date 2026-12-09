@@ -95,7 +95,7 @@ def test_short_task_leaves_an_execution_window(seconds, grace):
 
 
 @pytest.mark.parametrize(("at_start", "at_dispatch", "budget"), [
-    (100, 100, 50), (100, 40, None), (100, 30, None), (100, 0.5, 0), (21600, 21500, 21350),
+    (100, 100, 50), (100, 68, None), (100, 40, None), (100, 30, None), (100, 0.5, 0), (21600, 21500, 21350),
 ])
 def test_task_budget_ends_with_its_grace_before_the_evaluator(at_start, at_dispatch, budget):
     settings = settings_for(model(), [], time_left=at_start)
@@ -217,6 +217,7 @@ def test_admission_sends_the_tool_policy_and_only_a_real_budget(trial_server, mo
     [(method, path, body)] = seen
     assert (method, path, body["task_id"]) == ("POST", "/api/tasks", task_id)
     assert body["disabled_tools"] == list(policy.withheld_tools())
+    assert body["review_answer"] is True  # the required result review gets the answer when the host sees no file
     assert body.get("execution_timeout_sec") == body.get("timeout_sec") == budget
 
 
@@ -251,7 +252,7 @@ def test_local_reads_keep_unknown_apart_from_zero(trial_server, monkeypatch):
         server.result("task")
 
 
-def scripted(results=(RUNNING,), usage=(None,), *, prepare=None, stop=None, alive=True):
+def scripted(results=(RUNNING,), usage=(None,), *, prepare=None, submit=None, stop=None, alive=True):
     """A TrialServer stand-in. Each read takes the next scripted entry and the last one repeats; a callable
     entry receives the trial's ordinal."""
     log = []
@@ -277,6 +278,8 @@ def scripted(results=(RUNNING,), usage=(None,), *, prepare=None, stop=None, aliv
         def submit(self, description, effort, budget, _stop):
             log.append(("submit", self.n, budget))
             assert description.endswith("fixture") and effort == "max"
+            if submit:
+                submit(self.n)
             return f"task-{self.n}"
 
         def result(self, _task_id):
@@ -290,7 +293,10 @@ def scripted(results=(RUNNING,), usage=(None,), *, prepare=None, stop=None, aliv
 
         def stop(self):
             log.append(("stop", self.n))
-            return stop(self.n) if stop else []
+            unconfirmed = stop(self.n) if stop else []
+            if not unconfirmed and not alive:  # as TrialServer.stop reports a server that had already exited
+                unconfirmed = ["the server had already exited before its stop was requested"]
+            return unconfirmed
 
     return Server, log
 
@@ -364,11 +370,22 @@ def test_unsuccessful_task_ends_with_an_error_frame(tmp_path, monkeypatch, resul
     assert log[-1] == ("stop", 1)
 
 
-def test_unanswered_reads_fail_only_once_the_server_is_gone(tmp_path, monkeypatch):
+def test_unanswered_reads_fail_once_the_server_is_gone(tmp_path, monkeypatch):
+    """A dead server fails the trial at once, and nothing then proves its process group is gone: the state stays."""
     server, log = scripted(results=[None], alive=False)
-    frames = run_trial(tmp_path, monkeypatch, server)
-    assert frames == [{"type": "error", "message": "TaskError: could not collect task result (RuntimeError)"}]
-    assert log[-1] == ("stop", 1)
+
+    async def exercise():
+        monkeypatch.setattr(adapter, "TrialServer", server)
+        harness = adapter.Harness(tmp_path, tmp_path / "node", tmp_path, model())
+        async with evaluator(harness) as url, connect(url, proxy=None) as ws:
+            await ws.send(task_frame())
+            frames = await until_end(ws)
+        await asyncio.wait_for(harness.cleanup, 8)
+        assert frames == [{"type": "error", "message": "TaskError: could not collect task result (RuntimeError)"}]
+        assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)]
+        assert harness.active and [path.name[:4] for path in tmp_path.iterdir()] == ["ple-"]
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize(("limit", "delay", "end"), [(100, 1.0, "done"), (2, 1.7, "error")])
@@ -483,3 +500,147 @@ def test_unconfirmed_teardown_keeps_the_trial_and_the_container_closed(tmp_path,
         assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)]
 
     asyncio.run(exercise())
+
+
+def _no_boot(monkeypatch):
+    """The trial server's own start, replaced: these tests drive the adapter's settle loop, not a real boot."""
+    monkeypatch.setattr(server_runner.IsolatedServer, "start", lambda self, ready_timeout=180: self)
+
+
+def test_prepare_waits_until_the_task_tools_are_published(trial_server, monkeypatch):
+    """A complete listing whose catalog publication failed is not ready: a fresh worker would load no task tool."""
+    _no_boot(monkeypatch)
+    listed = {"id": "container", "complete": True}
+    seen = replies(
+        monkeypatch,
+        {"status": 200, "body": {"enabled": False}},  # one host-only skill switched off
+        {"status": 404, "body": {}},  # another one is absent
+        {"status": 200, "body": {"enabled": False}},  # the third one switched off
+        {"status": 200, "body": {"servers": [listed | {"publication_error": "disk full"}]}},
+        {"status": 200, "body": {"servers": [listed]}},
+    )
+    trial_server().prepare([{"id": "container"}], threading.Event())
+    assert [(method, path) for method, path, _body in seen] == [
+        ("POST", "/api/skills/unix_computer_use/toggle"),
+        ("POST", "/api/skills/windows_computer_use/toggle"),
+        ("POST", "/api/skills/ui_look/toggle"),
+        ("GET", "/api/mcp/status"),
+        ("GET", "/api/mcp/status"),  # the unpublished listing did not settle the trial
+    ]
+
+
+def test_prepare_fails_when_the_task_tools_never_publish(trial_server, monkeypatch):
+    _no_boot(monkeypatch)
+    monkeypatch.setattr(runtime, "SETTLE_SEC", 0)
+    replies(monkeypatch, {"status": 404, "body": {}}, {"status": 404, "body": {}}, {"status": 404, "body": {}},
+            {"status": 200, "body": {"servers": [{"id": "container", "complete": True, "publication_error": "disk full"}]}})
+    with pytest.raises(RuntimeError, match="did not settle"):
+        trial_server().prepare([{"id": "container"}], threading.Event())
+
+
+def test_prepare_refuses_a_skill_toggle_the_server_rejects(trial_server, monkeypatch):
+    _no_boot(monkeypatch)
+    replies(monkeypatch, {"status": 403, "body": {}})
+    with pytest.raises(RuntimeError, match="could not disable a host-only skill"):
+        trial_server().prepare([], threading.Event())
+
+
+def test_prepare_gives_the_readiness_wait_the_trial_cancel(trial_server, monkeypatch):
+    seen = {}
+
+    def start(self, ready_timeout):
+        seen.update(cancelled=self._cancelled, ready_timeout=ready_timeout)
+        raise runtime.StartupCancelled("cancelled")
+
+    monkeypatch.setattr(server_runner.IsolatedServer, "start", start)
+    server = trial_server()
+    with pytest.raises(runtime.StartupCancelled):
+        server.prepare([], threading.Event())
+    assert seen["ready_timeout"] == 100 and not seen["cancelled"].is_set()
+    assert server._cancelled is None
+
+
+def test_readiness_probe_stops_when_the_evaluator_cancels(trial_server):
+    """A cancelled trial stops waiting for a stalled boot instead of holding the teardown to the timeout."""
+    server = trial_server()
+    server._cancelled = threading.Event()
+    server._cancelled.set()
+    with pytest.raises(runtime.StartupCancelled):
+        server._state()
+
+
+def test_a_server_that_exited_before_its_stop_is_not_released(trial_server, monkeypatch):
+    """The shared runner skips the original group once the server has exited, so nothing proves it is gone."""
+    dead, live = SimpleNamespace(pid=123, poll=lambda: 0), SimpleNamespace(pid=123, poll=lambda: None)
+    monkeypatch.setattr(server_runner.IsolatedServer, "stop", lambda self: [])
+    monkeypatch.setattr(runtime, "process_group_is_alive", lambda pgid: False)
+
+    never_started = trial_server()
+    assert never_started.proc is None and never_started.stop() == [] and never_started.released
+
+    gone = trial_server()
+    gone.proc = dead
+    assert gone.stop() == ["the server had already exited before its stop was requested"]
+    assert not gone.released
+
+    stopped = trial_server()
+    stopped.proc = live
+    assert stopped.stop() == [] and stopped.released
+    stopped.proc = dead  # the confirmed stop of the live tree stays proved
+    assert stopped.stop() == [] and stopped.released
+
+    monkeypatch.setattr(runtime, "process_group_is_alive", lambda pgid: pgid == live.pid)
+    survivor = trial_server()
+    survivor.proc = live
+    assert survivor.stop() == ["the original server process group is not confirmed empty"]
+    assert not survivor.released
+
+    monkeypatch.setattr(server_runner.IsolatedServer, "stop", lambda self: ["pid 1"])
+    unconfirmed = trial_server()
+    unconfirmed.proc = live
+    assert unconfirmed.stop() == ["pid 1"] and not unconfirmed.released
+
+
+def test_cancel_during_admission_reports_what_the_ledger_measured(tmp_path, monkeypatch):
+    """The POST may already have admitted paid work when the evaluator stops the trial mid-admission."""
+    reconciling, release = threading.Event(), threading.Event()
+
+    def submit(_n):
+        reconciling.set()
+        assert release.wait(8)
+
+    server, log = scripted(usage=[tokens(400, 40, 100)], submit=submit)
+
+    async def exercise():
+        monkeypatch.setattr(adapter, "TrialServer", server)
+        harness = adapter.Harness(tmp_path, tmp_path / "node", tmp_path, model())
+        async with evaluator(harness) as url, connect(url, proxy=None) as ws:
+            await ws.send(task_frame())
+            assert await asyncio.to_thread(reconciling.wait, 3)
+            await ws.send('{"type":"cancel","reason":"timeout"}')
+            try:
+                frames = await until_end(ws, timeout=3)
+                assert frames == [
+                    {"type": "usage", "model": "claude-opus-5-5", **tokens(400, 40, 100)},
+                    {"type": "done", "final_message": adapter.STOPPED},
+                ]
+            finally:
+                release.set()
+        await asyncio.wait_for(harness.cleanup, 5)
+        assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)]
+        assert not harness.active
+
+    asyncio.run(exercise())
+
+
+def test_an_unconfirmed_admission_reports_usage_before_its_error(tmp_path, monkeypatch):
+    def submit(_n):
+        raise RuntimeError("PLE task admission is unconfirmed")
+
+    server, log = scripted(usage=[tokens(7, 1, 0)], submit=submit)
+    frames = run_trial(tmp_path, monkeypatch, server)
+    assert frames == [
+        {"type": "usage", "model": "claude-opus-5-5", **tokens(7, 1, 0)},
+        {"type": "error", "message": "TaskError: could not admit task (RuntimeError)"},
+    ]
+    assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)]

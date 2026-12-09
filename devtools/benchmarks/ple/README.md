@@ -13,7 +13,10 @@ execution status, never provider diagnostics. Only the evaluator's `cancel` fram
 or a closed socket stops a trial; the local clock does not. On that stop the
 adapter answers `done` with a fixed summary within the two seconds the kit's
 bridge gives it, then shuts the runtime down. A local read that gets no answer
-is asked again while the server process lives, and the task is admitted
+is asked again while the server process lives, but a task read that stays
+unanswered for 300 seconds in a row (nothing answered, a timeout, or a retryable
+5xx from a live gateway) fails the trial with `error` and tears the runtime down;
+a server process that is gone fails it at once. The task is admitted
 exactly once under an id the adapter chose, so a lost admission reply is
 looked up instead of resent.
 
@@ -40,23 +43,49 @@ the task inherit that contract, and the bundled skills that register tools are
 turned off before admission. Safety and required result review are host organs
 of the runtime and still run.
 
+The root's admission sets `review_answer`, so the required result review has the
+final answer to review on every trial. That review reads the task's recorded
+request and the answer's text, with whatever production and host-attested
+verification receipts the host observed beside them. In a trial it sees no
+graded file: those live in the evaluator's task container and are written only
+through its MCP tools, and no tool-call trace is part of the subject. It is a
+review of the answer's prose against the instruction, not a check of the
+deliverables.
+
+Data and files from a task application belong in the evaluator's task
+container. When an application returns a result only as an embedded binary
+resource, the native marker points at a service copy on the serve host that the
+task cannot open. Use the application's own export into the task container, or a
+text or table selection it offers, when one is available; do not repeat a
+command that already had its effect just to obtain the answer. No host file tool
+is part of the work's surface.
+
 The time left when the task is admitted sets its execution budget. The
 runtime begins finalizing one grace period before that budget ends and stops
 the task one grace period after it, so budget plus grace end before a reserve
 kept for the result and usage. If startup leaves less time than the runtime
 needs for that grace, the task sees the remaining seconds and uses the
-evaluator's deadline alone. An untimed task gets no invented deadline.
+evaluator's deadline alone. An untimed task gets no invented deadline. A native
+deadline also forces one tool-less answer once that grace is all that remains on
+it, so the adapter keeps the deadline only when at least 20 seconds of tool use
+would remain before it; otherwise the task again uses the evaluator's deadline
+alone.
 
 Usage comes from the trial runtime's own ledger, which covers the task, its
 helpers, reviews and Safety. The adapter reports what that ledger measured
 since its previous report: every 15 seconds while the task runs and once at
-the end, briefly after a `cancel`. Cached input stays inside `input_tokens`
+the end, briefly after a `cancel`. An admission that was already sent is treated
+the same way: a `cancel` during it, or a refused or unconfirmed admission,
+reports what the ledger measured by then. Cached input stays inside `input_tokens`
 and is not added again. While the ledger is unavailable nothing is reported,
 never a zero; spend after the last read before shutdown is not reported.
 
 A serve container runs one trial at a time. A session that arrives during the
 previous trial's teardown waits for it. When the runtime's stop cannot be
 confirmed, the trial directory stays and the container refuses further trials.
+This includes an unexpected server exit before the stop request and an original
+server process group not confirmed empty after the stop. The adapter leaves
+that trial to the disposable container rather than reusing its state.
 
 ## Create the standalone entry
 

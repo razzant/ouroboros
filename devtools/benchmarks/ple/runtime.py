@@ -16,6 +16,7 @@ from devtools.benchmarks.common import model_slots, server_runner
 from ouroboros.deployment_policy import POLICY_ENV
 from ouroboros.net_transport import MODEL_PROXY_REQUIRED_ENV
 from ouroboros.node_runtime import CARRIED_NODE_ENV
+from ouroboros.platform_layer import process_group_is_alive
 from ouroboros.settings_defaults import FINALIZATION_GRACE_DEFAULT_SEC
 
 from . import policy
@@ -26,7 +27,12 @@ INITIAL_FREE_BYTES = 64 * 1024 * 1024
 FINAL_RESERVE_SEC = 30  # kept after the task's last possible second to collect its result and usage
 SETTLE_SEC = 60  # host-only skills off and task MCP discovery complete
 ADMISSION_CHECK_SEC = 30  # how long an admission whose reply was lost is looked up by its id
+MIN_WORK_SEC = 20  # a native deadline leaving less tool time than this only forces a tool-less first turn
 GRACE_KEY = "OUROBOROS_FINALIZATION_GRACE_SEC"
+
+
+class StartupCancelled(RuntimeError):
+    """The evaluator stopped the trial while the server was still starting."""
 
 
 def git_environment(repo: Path) -> dict[str, str]:
@@ -85,9 +91,11 @@ def task_budget(settings: dict, left: float | None) -> int | None:
     """Execution seconds for the task, from the evaluator time left at dispatch.
 
     The runtime starts finalizing ``grace`` seconds before this budget ends and stops the task ``grace``
-    seconds after it, so the budget plus that grace must end before the adapter's reserve. ``0``: no time
-    is left for work. ``None`` leaves the evaluator in charge: either its trial is untimed or startup
-    consumed enough time that a second, native deadline would force a tool-less first turn.
+    seconds after it, so the budget plus that grace must end before the adapter's reserve. It also forces one
+    answer without tools once ``grace`` seconds or less remain on that deadline, checked at the top of every
+    round, so only ``budget - grace`` seconds can call the task's tools at all. ``0``: no time is left for
+    work. ``None`` leaves the evaluator in charge: either its trial is untimed, or what is left would not hold
+    a usable tool window (``MIN_WORK_SEC``) after that grace.
     """
     if left is None:
         return None
@@ -96,11 +104,14 @@ def task_budget(settings: dict, left: float | None) -> int | None:
     if room < 1:
         return 0
     budget = room - grace
-    return budget if budget > grace else None
+    return budget if budget - grace >= MIN_WORK_SEC else None
 
 
 class TrialServer(server_runner.IsolatedServer):
     """A read-only source snapshot with all mutable state in a trial directory."""
+
+    _cancelled = None  # the trial's cancel event while it prepares; None outside that
+    released = False  # a stop that began with a live server tree confirmed its exit
 
     def __init__(self, repo: Path, root: Path, node: Path, settings: dict):
         self.trial_root = root
@@ -151,6 +162,32 @@ class TrialServer(server_runner.IsolatedServer):
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def _state(self, timeout: float = 5) -> dict:
+        """``IsolatedServer``'s readiness probe, stopped when the evaluator cancels the trial: a stalled boot
+        then tears down at once instead of holding the teardown until the readiness timeout."""
+        if self._cancelled is not None and self._cancelled.is_set():
+            raise StartupCancelled("the evaluator stopped the trial while Ouroboros was starting")
+        return super()._state(timeout)
+
+    def stop(self) -> list[str]:
+        """``IsolatedServer``'s stop, with what it cannot prove about the original process group.
+
+        The shared runner stops a live leader and its restart successors. In the kit's Linux container the
+        leader starts a fresh process group. Even when the runner reaps it, another group member can remain.
+        Check that original group without sending a terminating signal. An unexpected loss of the leader
+        before stop is unconfirmed even with an empty group: the runner skipped its tree.
+        """
+        was_alive = self.alive()
+        unconfirmed = super().stop()
+        if not unconfirmed and not self.released and self.proc is not None:
+            if not was_alive:
+                unconfirmed.append("the server had already exited before its stop was requested")
+            elif process_group_is_alive(self.proc.pid):
+                unconfirmed.append("the original server process group is not confirmed empty")
+        self.stop_unconfirmed = unconfirmed
+        self.released = not unconfirmed
+        return unconfirmed
+
     def _call(self, method: str, path: str, payload: dict | None = None, *, timeout: float = 5) -> dict:
         """One local request: ``{"status", "body"}``, with status 0 when nothing answered (a torn reply too)."""
         try:
@@ -171,14 +208,22 @@ class TrialServer(server_runner.IsolatedServer):
 
     def prepare(self, servers: list[dict], cancelled) -> None:
         """Start the real server, turn off the host-only skills and let task MCP discovery settle before
-        submitting. A request that does not answer is asked again until the settle deadline."""
-        self.start(ready_timeout=100)
+        submitting. A request that does not answer is asked again until the settle deadline, and a cancelled
+        trial stops waiting for a stalled boot. A server is ready only when its tools are complete AND
+        published: a listing kept in memory after a failed catalog publication is not loaded by a fresh
+        worker, so the trial would start without its task tools."""
+        self._cancelled = cancelled
+        try:
+            self.start(ready_timeout=100)
+        finally:
+            self._cancelled = None
         skills, expected = list(policy.HOST_SKILLS), {row["id"] for row in servers}
         deadline = time.monotonic() + SETTLE_SEC
         while not cancelled.is_set():
             skills = [name for name in skills if not self._skill_off(name)]
             status = self.read("/api/mcp/status") or {}
-            ready = {row["id"] for row in status.get("servers", []) if row.get("complete")}
+            ready = {row["id"] for row in status.get("servers", [])
+                     if row.get("complete") and not row.get("publication_error")}
             if not skills and expected <= ready:
                 return
             if time.monotonic() >= deadline:
@@ -210,6 +255,9 @@ class TrialServer(server_runner.IsolatedServer):
             "actor_id": "ple",
             "source": "ple",
             "disabled_tools": list(policy.withheld_tools()),
+            # The graded work is written through the task's MCP servers, so the host observes no local file or
+            # effect: without this the required result review would find nothing to review on every trial.
+            "review_answer": True,
         }
         if budget is not None:
             body.update(execution_timeout_sec=budget, timeout_sec=budget)

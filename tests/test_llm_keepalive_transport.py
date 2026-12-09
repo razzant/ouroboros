@@ -936,3 +936,25 @@ def test_a_required_proxy_outranks_the_sends_own_no_proxy_read(monkeypatch, asyn
     options, transport = sends_through(loopback)
     assert type(transport._pool._network_backend) is recording
     assert net_transport.reaches_directly(loopback, True) and model_concurrency._local_engine(False, loopback)
+
+
+@pytest.mark.parametrize(("scheme", "exceptions", "direct"), [
+    ("http", "", True), ("https", "", False), ("https", "192.168.1.50", True),
+])
+def test_required_proxy_agrees_with_the_clients_mount_for_this_server(monkeypatch, scheme, exceptions, direct):
+    from ouroboros import model_concurrency
+
+    proxies = {"https": "http://proxy.invalid:3128", "no": exceptions}
+    monkeypatch.setattr("httpx._utils.getproxies", lambda: proxies)
+    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
+    target = {**_target(), "provider": "openai-compatible", "base_url": f"{scheme}://192.168.1.50:11434/v1",
+              "ollama_record": {"protocol": "ollama", "local_model": True}, "ollama_probe_no_proxy": True}
+    url = httpx.URL(target["base_url"])
+    with httpx.Client(trust_env=True) as ordinary:
+        assert (ordinary._transport_for_url(url) is ordinary._transport) == direct
+    assert model_concurrency._local_engine(False, target) == direct
+    _sdk, client = net_transport.make_no_proxy_client(target, timeout=2)
+    with client:
+        assert (client._transport_for_url(url) is client._transport) == direct
+        if direct:
+            assert isinstance(client._transport._pool._network_backend, net_transport._RecordingBackend)

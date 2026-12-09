@@ -161,13 +161,18 @@ class Harness:
                 description = policy.description(session, servers)
                 if budget is None and (left := session.time_left()) is not None:
                     description = f"About {max(0, int(left))} seconds remain before the evaluator stops this trial.\n" + description
-                if await stopped(session, thread(server.submit, description, self.model.effort, budget, stop)):
-                    return STOPPED
-                task_id = jobs[-1].result()
+                # A lost POST reply does not mean the task never ran. Meter once from admission through exit.
+                meter, task_id = UsageMeter(), None
                 session.final_message = STOPPED
-                stage = "collect task result"
-                answer = await self.follow(session, server, task_id, (self.model.key, relay.token))
-                return answer or STOPPED
+                try:
+                    if await stopped(session, thread(server.submit, description, self.model.effort, budget, stop)):
+                        return STOPPED
+                    task_id = jobs[-1].result()
+                    stage = "collect task result"
+                    return await self.follow(session, server, task_id, (self.model.key, relay.token), meter)
+                finally:
+                    wait = STOPPED_USAGE_SEC if not task_id or session.cancelled.is_set() else FINAL_USAGE_SEC
+                    await self.report_usage(session, server, meter, wait=wait)
         except taskbridge.Cancelled:
             raise
         except taskbridge.TaskError:
@@ -182,30 +187,26 @@ class Harness:
             self.running = False
             self.cleanup = asyncio.create_task(self.finish(root, server, *jobs))
 
-    async def follow(self, session, server, task_id, hidden: tuple[str, str]) -> str:
-        """The task's full answer, or "" once the evaluator stops the trial; a final result that is not a
-        successful completion raises. Measured usage is reported on the way and once more at the end, briefly
-        when the evaluator has stopped the trial. The answer is the session's final message before that last
-        read, so a cancel arriving during it still delivers the answer."""
-        meter = UsageMeter()
-        try:
-            result = await self.wait_result(session, server, task_id, meter)
-            if result is None:
-                return ""
-            if problem := failure(result):
-                raise taskbridge.TaskError(problem)
-            answer = str(result["result"]).strip()
-            for secret, mark in zip(hidden, ("[credential]", "[relay token]")):
-                answer = answer.replace(secret, mark)
-            session.final_message = answer
-            return answer
-        finally:
-            wait = STOPPED_USAGE_SEC if session.cancelled.is_set() else FINAL_USAGE_SEC
-            await self.report_usage(session, server, meter, wait=wait)
+    async def follow(self, session, server, task_id, hidden: tuple[str, str], meter: UsageMeter) -> str:
+        """Select the full answer before the last usage read so a cancel during that read can still deliver it."""
+        result = await self.wait_result(session, server, task_id, meter)
+        if result is None:
+            return STOPPED
+        if problem := failure(result):
+            session.final_message = ""
+            raise taskbridge.TaskError(problem)
+        answer = str(result["result"]).strip()
+        for secret, mark in zip(hidden, ("[credential]", "[relay token]")):
+            answer = answer.replace(secret, mark)
+        session.final_message = answer
+        return answer
 
     async def wait_result(self, session, server, task_id, meter) -> dict | None:
         """Poll the task until its result is final. Only the evaluator's cancel or a closed socket stops the
-        wait: the local clock does not, and a read that does not answer is asked again."""
+        wait: the local clock does not, and a read that does not answer is asked again. A task read that stays
+        unanswered for ``SILENCE_LIMIT_SEC`` in a row (nothing answered, a timeout, or a retryable 5xx from a
+        live gateway) fails the trial with ``error`` and tears the runtime down; a server process that is gone
+        fails it at once. Usage reads do not count as an answer."""
         heard = usage_due = time.monotonic()
         while not session.cancelled.is_set():
             if time.monotonic() >= usage_due:
@@ -225,13 +226,20 @@ class Harness:
         return None
 
     async def report_usage(self, session, server, meter, wait: float | None = None) -> None:
-        totals = await ask(session, server.usage, wait=wait)
+        try:
+            totals = await ask(session, server.usage, wait=wait)
+        except (OSError, ValueError, TypeError) as exc:
+            # No usable measurement; it must not replace the task's result or invent zero spend.
+            print(f"PLE usage unavailable ({type(exc).__name__})", file=sys.stderr, flush=True)
+            return
         if isinstance(totals, dict) and (step := meter.step(totals)):
             await session.usage(self.model.name, **step)
 
     async def finish(self, root, server, *jobs):
         """Wait for unfinished thread work, stop every trial process, and only then remove the trial's state.
-        A stop that cannot be confirmed keeps the state and the container closed to new trials."""
+        A stop that cannot be confirmed keeps the state and the container closed to new trials; ``TrialServer``
+        also reports a server that had already exited before its stop was requested, because nothing then
+        proves the rest of its process group is gone."""
         try:
             for job in jobs:
                 with contextlib.suppress(Exception):
