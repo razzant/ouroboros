@@ -125,7 +125,7 @@ _FILE_ROOT_DESCRIPTION = (
     "physical root (including user_files for home paths). Explicit roots remain explicit."
 )
 # Reference for sibling file tools co-resident with read_file (standing in every mode, Nano included).
-_FILE_ROOT_REF = "Resource root (same default/omission rules as read_file.root)."
+_FILE_ROOT_REF = "Resource root (same rules when omitted as read_file.root)."
 
 
 # ---------------------------------------------------------------------------

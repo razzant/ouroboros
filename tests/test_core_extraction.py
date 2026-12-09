@@ -196,7 +196,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for repeat-only deduplication in core file tools (read_file.root stays SSOT for sibling root descriptions;
     # top-level repeats of root/max_lines/start_line/skill_payload removed; 0 structure drift; 6193b54b... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b85d47223f50351ec7f73da7ad6a81c41918e0dab0e3d98bbc3ddc40a929ac64"
+        "22e795045dd90d45d120285384dfb34faeb786ddca430b5fce3a36ff05028cef"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
