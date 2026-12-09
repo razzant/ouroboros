@@ -1048,7 +1048,10 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
                 log.critical("Task bindings not exported for the checked-out older tree %s", head[:12], exc_info=True)
                 supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
                 out["bindings_failed"] = f"{type(exc).__name__}: {exc}"
-    kind = _working_tree_kind(repo_dir)
+    try:
+        kind: Optional[str] = _working_tree_kind(repo_dir)
+    except OSError:  # unreadable now: the export reads it again under its own handler, which records the failure
+        kind = None
     if kind != task_source_export.CURRENT:
         wait_ready(root)
         out["source_containers"] = export_sources_for_older_body(root, kind, repo_dir, head=head, blockers=blockers)

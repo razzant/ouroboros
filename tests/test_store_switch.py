@@ -1488,3 +1488,50 @@ def test_switch_at_restart_reset_interrupted_under_a_checkout_without_container_
         mp.setattr(state_initialization, "hand_off_runtime_reset", lambda *_a, **_k: "reset_interrupted")
         assert store_switch.switch_at_restart(data, repo, census, restart_drained=True) == {"status": "reset_interrupted"}
         assert store_switch.switch_at_restart(empty_data, repo, census, restart_drained=True) == {"status": "reset_interrupted"}
+
+
+@pytest.mark.parametrize("fault", ["permission", "one_failed_read"])
+def test_a_restart_whose_checkout_marker_cannot_be_read_is_recorded_and_goes_on(tmp_path, monkeypatch, target_repo, fault):
+    """A restart with no switch intent reads the checkout's own ``task_source_store.py`` to learn what that body
+    reads. A read that fails never fails the restart: the export reads the file again under its own handler, which
+    records a file that stays unreadable and finds a current checkout when the second read answers."""
+    import errno
+
+    from ouroboros import task_source_store
+    from tests.test_store_activation import _census
+
+    root = tmp_path / "isolated-data"
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    repo, _, _ = target_repo
+    marker = repo / "ouroboros" / "task_source_store.py"
+    marker.write_bytes(pathlib.Path(task_source_store.__file__).read_bytes())
+    (marker.parent / "store_bindings.py").write_text("# has the bindings reader\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "current readers")
+    assert store_switch.restart_preflight(root, repo) == ""
+    real_read, failed = pathlib.Path.read_bytes, []
+    if fault == "permission":
+        marker.chmod(0)
+        if os.access(marker, os.R_OK):  # a platform or user that reads it anyway cannot show this case
+            marker.chmod(0o644)
+            pytest.skip("this platform reads a mode-0 file")
+    else:
+        def read_once(path):
+            if path == marker and not failed:
+                failed.append(path)
+                raise OSError(errno.EIO, "one failed read of the checkout's file")
+            return real_read(path)
+        monkeypatch.setattr(pathlib.Path, "read_bytes", read_once)
+    try:
+        outcome = store_switch.switch_at_restart(root, repo, _census(), restart_drained=True)
+    finally:
+        marker.chmod(0o644)
+    assert outcome.get("status") == "no_intent", outcome
+    if fault == "permission":
+        rows = (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+        assert "source_containers_export_failed" in [json.loads(row)["type"] for row in rows]
+        assert outcome["source_containers"]["status"] == "failed", outcome
+    else:
+        assert failed and outcome["source_containers"]["status"] == "nothing_to_export", outcome
+

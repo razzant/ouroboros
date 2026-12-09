@@ -329,6 +329,23 @@ def test_a_damaged_or_busy_call_container_is_passed_over_and_never_breaks_a_dige
     assert served["source"]["plane"] == "canonical", "once the container answers again, a proven miss reaches the owner"
 
 
+def test_a_call_container_body_past_the_byte_limit_is_named_too_large_as_a_loose_one_is(planes, monkeypatch):
+    """The digest-only lookup's byte limit is a fact about the request: a body past it is refused with that limit,
+    whether it lies loose or in a call container, and is never reported as a container that cannot answer."""
+    from ouroboros import observability, query_data_sql
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    helper = _registry(_contexts(planes)["helper"])
+    loose = observability.write_blob(planes["helper"], {"loose": "v" * 4096})
+    held = observability.write_blob(planes["helper"], {"held": "w" * 4096}, task_id="big-call")
+    monkeypatch.setattr(query_data_sql, "MAX_BYTES", 2048)
+    status, by_file = _query(helper, op="blob", sha256=loose["sha256"], max_bytes=2048)
+    assert status == "error" and "byte limit" in by_file["message"], by_file
+    status, by_row = _query(helper, op="blob", sha256=held["sha256"], max_bytes=2048)
+    assert status == "error" and "byte limit" in by_row["message"], by_row
+    assert by_row.get("code") == by_file.get("code") != "evidence_unavailable", by_row
+
+
 def test_a_loose_skeleton_whose_parts_are_call_container_rows_is_found_by_digest_alone(tmp_path, monkeypatch):
     """A child's second request is written loose (its call container is held past the write's timeout) while the parts
     it shares with the first are already rows of the parent's call container; after promotion the digest alone, with
