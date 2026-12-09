@@ -303,13 +303,13 @@ class _FirstContactHint:
             if accepted is not False and (sha := getattr(request, "candidate_raw_sha256", None)):
                 self.admitted[sha] = None
             return accepted
-        guarded.start_room = self.start_room  # what this seam keeps beside the reply, for a paged copy's choice
+        guarded.start_room = self.start_room  # a Max asked back takes no pages (``local_request_pages``)
         return guarded
 
     def start_room(self) -> Optional[int]:
         """The work's room the send seam keeps beside the whole reply for a Max this call prepared on my ask
-        (``max_unfit``), None without one: a local paged copy goes only where its frames leave that room too
-        (``llm_attempt.pages_fit``), so they never keep out a Max its one notice would bring back."""
+        (``max_unfit``), None without one: such a send to a local server goes as its one notice
+        (``local_request_pages.pages_allowed``), so page frames never keep out a Max it would bring back."""
         unsent = getattr(self.ctx, "unsent_max", None)
         return None if unsent is None else int(unsent.work or 0)
 
