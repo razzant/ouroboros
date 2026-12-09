@@ -469,6 +469,7 @@ def attach_mind_layer_shed_context(
     owner_baseline_provider: Mapping[str, Any],
     eff_work_mind: Optional[Mapping[str, Any]],
     standing_opts: Optional[Mapping[str, Any]],
+    provenance: Optional[Mapping[str, Any]] = None,
 ) -> None:
     """Record owner baseline and active mind layer metadata on ``target`` for wire shedding."""
     if not isinstance(target, dict):
@@ -476,7 +477,10 @@ def attach_mind_layer_shed_context(
     for k in ("_mind_routing_layer_active", "_owner_baseline_routing", "_mind_routing_route_key",
               "_mind_routing_connection_revision", "_mind_routing_drive_root", "_mind_routing_work_options"):
         target.pop(k, None)
-    active_layer = "mind_work" if eff_work_mind else ("mind_standing" if standing_opts else "")
+    dropped = {part.strip() for part in str((provenance or {}).get("_dropped_layer") or "").split("+") if part.strip()}
+    work_active = bool(eff_work_mind) and "work" not in dropped
+    standing_active = bool(standing_opts) and "standing" not in dropped
+    active_layer = "mind_work" if work_active else ("mind_standing" if standing_active else "")
     if not active_layer or dict(composed_provider) == dict(owner_baseline_provider):
         return
     target["_mind_routing_layer_active"] = active_layer
@@ -601,6 +605,8 @@ def record_mind_layer_shed_result(
         opts = target.get("_mind_routing_work_options")
         if isinstance(opts, Mapping) and opts:
             with _LOCK:
+                if len(_WORK_REFUSALS) >= MAX_SERVING_PREFERENCES:
+                    _WORK_REFUSALS.pop(next(iter(_WORK_REFUSALS)), None)
                 _WORK_REFUSALS[(route_key, _canonical_json(dict(opts)), conn_rev)] = {
                     "ts": utc_now_iso(),
                     "status": int(status_code),
@@ -609,6 +615,23 @@ def record_mind_layer_shed_result(
                 }
             return True
     return False
+
+
+def list_serving_preferences_view(*, drive_root: Any = None) -> List[Dict[str, Any]]:
+    """List standing preferences with stale ``observed_refusal`` entries filtered against live revisions."""
+    from ouroboros.route_health import live_connection_revision_key
+
+    rows = list_serving_preferences(drive_root=drive_root)
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        if "observed_refusal" in item:
+            route_key = str(item.get("route") or "")
+            rev = live_connection_revision_key(route_key)
+            if not is_standing_refused(item, rev, route_key=route_key):
+                item.pop("observed_refusal", None)
+        out.append(item)
+    return out
 
 
 # The work layer: one work's own serving options per exact route (switch_model route_scope="work").
@@ -707,6 +730,12 @@ def set_work_route_choice(ctx: Any, route: str, options: Mapping[str, Any], *, b
     state = (own if isinstance(own, WorkRouteOptions) else WorkRouteOptions()).replaced(
         route, options, by=by, basis=basis)
     ctx.work_route_options = state
+    key = canonical_route_key(route)
+    if key and isinstance(options, Mapping):
+        opts_json = _canonical_json(dict(options))
+        with _LOCK:
+            for k in [entry for entry in _WORK_REFUSALS if entry[0] == key and entry[1] == opts_json]:
+                _WORK_REFUSALS.pop(k, None)
     return state.choice(route)
 
 

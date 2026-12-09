@@ -289,8 +289,64 @@ def test_preflight_receipt_discloses_catalog_scope_and_recent_empirical_stats(is
     # inspect_route reflects standing_yielding when observed_refusal is active.
     sp.record_observed_refusal(
         "anthropic/claude-opus-5.5",
-        connection_revision=route_health.connection_revision_key("anthropic/claude-opus-5.5"),
+        connection_revision=route_health.live_connection_revision_key("anthropic/claude-opus-5.5"),
         status=404, words="guardrail", drive_root=isolated_root,
     )
     view = route_inspection.inspect_route(route="anthropic/claude-opus-5.5", drive_root=isolated_root)
     assert view["controls"]["standing_yielding"] is True
+
+
+def test_signature_repair_runs_before_shedding_and_dropped_work_attributes_standing(isolated_root, monkeypatch):
+    route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
+    sp.save_serving_preference(route_key, {"ignore": ["Google"]}, by="mind", drive_root=isolated_root)
+    client = LLMClient()
+    monkeypatch.setattr(client, "_rotate_openrouter_session_affinity", lambda payload, target: payload)
+
+    # 1. Stale reasoning-signature 400 repairs signature FIRST without shedding or blaming standing!
+    target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    monkeypatch.setattr(
+        client, "_openrouter_signature_retry_kwargs",
+        lambda t, cand, err: ({**cand, "_sig_stripped": True} if not cand.get("_sig_stripped") else None),
+    )
+    seen_calls = []
+
+    def create_sig(**kwargs):
+        seen_calls.append(kwargs)
+        if not kwargs.get("_sig_stripped"):
+            raise _HttpError("Invalid thought signature", status_code=400)
+        return _OkResponse("sig-repaired")
+
+    resp = client._create_chat_completion_with_retries(
+        create_sig,
+        {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing}},
+        target,
+    )
+    assert resp.model_dump()["choices"][0]["message"]["content"] == "sig-repaired"
+    assert len(seen_calls) == 2
+    assert (seen_calls[1].get("extra_body") or {}).get("provider", {}).get("ignore") == ["Google"]
+    assert "observed_refusal" not in (sp.get_serving_preference(route_key, drive_root=isolated_root) or {})
+
+    # 2. If work layer was dropped at composition, active_layer attributes mind_standing!
+    t_attr = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    sp.attach_mind_layer_shed_context(
+        t_attr, route_model="anthropic/claude-opus-5.5", route_key=route_key, conn_rev="api:openrouter@or-anth#rev1",
+        drive_root=isolated_root, composed_provider={"ignore": ["Google"]}, owner_baseline_provider={},
+        eff_work_mind={"only": ["Bad"]}, standing_opts={"ignore": ["Google"]}, provenance={"_dropped_layer": "work"},
+    )
+    assert t_attr["_mind_routing_layer_active"] == "mind_standing"
+
+    # 3. Re-saving work route options via set_work_route_choice evicts in-process _WORK_REFUSALS.
+    work_ctx = SimpleNamespace(work_route_options=None)
+    sp.set_work_route_choice(work_ctx, route_key, {"only": ["Anthropic"]})
+    sp.record_mind_layer_shed_result(
+        {
+            "_mind_routing_layer_active": "mind_work", "_mind_routing_route_key": route_key,
+            "_mind_routing_connection_revision": "api:openrouter@or-anth#rev1",
+            "_mind_routing_work_options": {"only": ["Anthropic"]},
+        },
+        status_code=404, words="guardrail",
+    )
+    assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is not None
+    sp.set_work_route_choice(work_ctx, route_key, {"only": ["Anthropic"]})
+    assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is None

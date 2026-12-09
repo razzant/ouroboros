@@ -45,7 +45,9 @@ test('keyRefusalBannerHtml escapes verbatim provider words, renders disclosure d
     };
     const ownerHtml = keyRefusalBannerHtml(refused, false);
     assert.match(ownerHtml, /data-connection-refusal/);
+    assert.match(ownerHtml, /settings-key-refusal/);
     assert.match(ownerHtml, /Last requests refused \(HTTP 402\)\./);
+    assert.match(ownerHtml, /Clears automatically on the next accepted request or key update\./);
     assert.match(ownerHtml, /Credit balance &lt;low&gt; &amp; exhausted/);
     assert.match(ownerHtml, /<details class="ui-disclosure"/);
     assert.match(ownerHtml, /Anthropic \(400\)/);
@@ -53,6 +55,7 @@ test('keyRefusalBannerHtml escapes verbatim provider words, renders disclosure d
 
     const fixedHtml = keyRefusalBannerHtml(refused, true);
     assert.match(fixedHtml, /Managed by your organization — contact your administrator\./);
+    assert.match(fixedHtml, /Clears automatically once requests succeed again\./);
     assert.equal(keyRefusalBannerHtml(null, false), '');
 });
 

@@ -329,6 +329,7 @@ def _empirical_route_stats(
             {"status": st, "words": w, "count": cnt}
             for (st, w), cnt in sorted(failure_cause_counts.items(), key=lambda kv: (-kv[1], kv[0][0] or 0, kv[0][1]))[:10]
         ],
+        "failure_causes_omitted": max(0, len(failure_cause_counts) - 10),
         "by_upstream": upstream_list if any(u["provider"] != "(unlabelled)" for u in upstream_list) else [],
     }
 
@@ -524,7 +525,7 @@ def inspect_route(
             if idx < 0 or idx >= len(chain):
                 raise ValueError(f"Fallback slot '{role}' is not configured ({len(chain)} fallback(s) configured).")
             resolved_route = str(chain[idx] or "").strip()
-            target_use_local = route_choice._local_flag("USE_LOCAL_FALLBACK")
+            target_use_local = route_choice.local_flag("USE_LOCAL_FALLBACK")
         else:
             valid = ", ".join((*single_roles, "fallback:0"))
             raise ValueError(f"Unknown role '{role}'. Use one of {valid}, or pass route/subagent_id.")
@@ -568,12 +569,15 @@ def inspect_route(
     standing_entry = get_serving_preference(canonical, drive_root=root) if provider == "openrouter" else None
     standing_yielding = False
     if provider == "openrouter" and standing_entry:
-        from ouroboros.route_health import connection_revision_key
+        from ouroboros.route_health import connection_revision_key, live_connection_revision_key
         from ouroboros.serving_preferences import is_standing_refused
 
-        conn_rev = connection_revision_key(
-            resolved_route, dispatch_account=str(target.get("dispatch_account") or ""),
-            connection_document=str(target.get("connection_document") or ""), use_local=False)
+        conn_rev = (
+            connection_revision_key(
+                resolved_route, dispatch_account=str(target.get("dispatch_account") or ""),
+                connection_document=str(target.get("connection_document") or ""), use_local=False)
+            if target else live_connection_revision_key(resolved_route, use_local=False)
+        )
         standing_yielding = is_standing_refused(standing_entry, conn_rev, route_key=canonical) is not None
     owner_floor = _resolve_or_provider(target.get("provider_routing")) if provider == "openrouter" else {}
     effective_routing: Dict[str, Any] = {}

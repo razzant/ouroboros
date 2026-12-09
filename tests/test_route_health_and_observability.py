@@ -44,7 +44,7 @@ class _HttpError(RuntimeError):
 def test_connection_revision_key_saved_env_local_and_unproven():
     assert route_health.connection_revision_key("anthropic/claude-opus-5.5", dispatch_account="api:openrouter#abc123") == "api:openrouter#abc123"
     proc_rev = route_health.connection_revision_key("openrouter@or-anth::anthropic/claude-opus-5.5")
-    assert proc_rev.startswith(f"proc:{route_health._PROCESS_BOOT_ID}:openrouter@or-anth:env")
+    assert proc_rev.startswith(f"proc:{route_health._session_boot_id()}:openrouter@or-anth:env")
     assert route_health.connection_revision_key("local-model", use_local=True) == ""
     assert route_health.connection_revision_key("anthropic/claude-opus-5.5", connection_document="unproven:deadbeef") == ""
 
@@ -251,3 +251,48 @@ def test_inspect_route_all_roles_connection_disclosure_failure_causes_and_breaka
     seen_after = capability_breakage.read_facts(isolated_root, mcp=False, skills=False, connections=True)
     text_rec, after_rec = capability_breakage.change_text(after, seen_after)
     assert "no longer reported broken" in text_rec and "conn:openrouter@or-anth" not in after_rec
+
+
+def test_proc_session_id_sharing_document_invalidation_provider_test_isolation_and_multi_code_tos(isolated_root, monkeypatch):
+    from ouroboros import llm_attempt, process_custody
+
+    # 1. Shared custody session id makes proc: episodes visible across server & workers, and fresh on restart!
+    orig_sid = process_custody.current_custody_session_id()
+    try:
+        process_custody.adopt_session_id("session_aaa111222333")
+        rev_a = route_health.live_connection_revision_key("anthropic/claude-opus-5.5")
+        assert rev_a.startswith("proc:session_aaa1:openrouter:")
+        route_health.record_connection_refusal(
+            isolated_root, provider="openrouter", connection="", connection_revision=rev_a,
+            status_code=402, words="Insufficient credits",
+        )
+        assert route_health.active_connection_refusal(isolated_root, "openrouter", "") is not None
+        # Restart (new custody session id) invalidates old proc: episode immediately.
+        process_custody.adopt_session_id("session_bbb444555666")
+        assert route_health.active_connection_refusal(isolated_root, "openrouter", "") is None
+
+        # 2. Saved api: episode is invalidated when live connection switches to env/proc!
+        route_health.record_connection_refusal(
+            isolated_root, provider="openrouter", connection="", connection_revision="api:openrouter#rev1",
+            status_code=401, words="Unauthorized",
+        )
+        assert route_health.active_connection_refusal(isolated_root, "openrouter", "") is None
+    finally:
+        process_custody.adopt_session_id(orig_sid)
+
+    # 3. Unsaved Settings Test draft (request_source='provider_test' / _explicit_settings) never writes/clears route_health!
+    draft_target = {
+        "provider": "openrouter", "resolved_model": "anthropic/claude-opus-5.5",
+        "usage_model": "anthropic/claude-opus-5.5", "connection": "", "_explicit_settings": True,
+    }
+    req = llm_attempt._attempt_request(
+        draft_target, {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}]},
+        source="provider_test",
+    )
+    assert req.connection_revision == ""
+
+    # 4. Multi-code 403 content_policy_violation never opens a connection refusal episode.
+    assert route_health.is_connection_refusal_episode(
+        status_code=403, code="403", provider_code="403",
+        codes=["403", "content_policy_violation"], words="Blocked by safety policy",
+    ) is False

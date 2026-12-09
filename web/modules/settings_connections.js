@@ -835,6 +835,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (gone || sent !== generation) return;
         // The list's head says it short; the key's own line carries the server's words.
         if (!key.fresh && !moved()) TESTS.set(id(), { text: verdict.code ? guardChip(verdict.code) : verdict.text, tone: verdict.tone });
+        const refusalBanner = find('[data-connection-refusal]');
+        if (refusalBanner && verdict.tone === 'ok') refusalBanner.hidden = true;
         withheld = nextOutcome(answered, withheld);  // what the check withheld for decides the box (connection_server_check.js)
         const hint = qwen() ? qwenCloudTestHint(answered) : '';
         say(hint ? { ...verdict, text: `${verdict.text}. ${hint}` } : verdict);

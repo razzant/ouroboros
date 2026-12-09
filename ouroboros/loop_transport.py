@@ -1573,13 +1573,15 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
     }.get(kind):
         failure = deciding_failure(accumulated_usage)
         if kind in ("quota_exhausted", "auth_error") and failure.get("model") and not failure.get("use_local"):
-            from ouroboros.provider_connections import api_connection_for_model
-            from ouroboros.route_health import connection_display_for_route, is_org_fixed_connection
-            if cid := api_connection_for_model(str(failure["model"]), False):
-                disp = connection_display_for_route(str(failure["model"]), use_local=False) or cid
-                where = "managed by your organization (contact your administrator)" if is_org_fixed_connection(cid) else "Settings → Accounts and keys"
-                return f" {guidance} Connection: {disp} ({where})."
+            from ouroboros.route_health import api_connection_recovery_hint
+            return f" {guidance}{api_connection_recovery_hint(failure)}"
         return f" {guidance}"
+    failure = deciding_failure(accumulated_usage)
+    if failure.get("model") and not failure.get("use_local"):
+        from ouroboros.route_health import api_connection_recovery_hint, is_connection_refusal_episode
+        if is_connection_refusal_episode(status_code=failure.get("status_code"), error_kind=kind,
+                                         code=str(failure.get("provider_code") or "")):
+            return api_connection_recovery_hint(failure)
     detail = str(accumulated_usage.get("_last_llm_error") or "").lower()
     if "prefill" in detail or "conversation must end with a user message" in detail:
         return (

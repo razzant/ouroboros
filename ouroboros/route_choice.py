@@ -850,19 +850,34 @@ def _helper_role_follows_settings(waiter: Any, role: str) -> bool:
     return role not in managed_model_roles()
 
 
+def _fallback_watch_state() -> Tuple[str, bool, Tuple[Tuple[str, Any], ...]]:
+    from ouroboros.model_slots import parse_fallback_chain
+
+    fb_local = _local_flag("USE_LOCAL_FALLBACK")
+    return (
+        str(_runtime("OUROBOROS_MODEL_FALLBACKS") or "").strip(),
+        fb_local,
+        tuple((m, _api_connection_watch_state(m, fb_local)) for m in parse_fallback_chain()),
+    )
+
+
+local_flag = _local_flag
+
+
 def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
                      round_wake: bool = False, after_fallback_walk: bool = False) -> dict[str, Any]:
     """Capture live-binding baselines at wait entry so parked calls wake on Settings, fallback, or key edits."""
+    ctx = getattr(waiter, "tool_context", None)
     slot_entry = None
     if round_wake:
-        followed = follows(getattr(getattr(waiter, "tool_context", None), "route_choice", None))
-        if followed:
+        if followed := follows(getattr(ctx, "route_choice", None)):
             slot_entry = (followed, _slot_role_binding(followed))
     elif _helper_role_follows_settings(waiter, role):
         slot_entry = (role, _slot_role_binding(role))
-    fb = (str(_runtime("OUROBOROS_MODEL_FALLBACKS") or "").strip(), _local_flag("USE_LOCAL_FALLBACK")) if (round_wake and after_fallback_walk) else None
+    watch_fb = round_wake and (after_fallback_walk or not (getattr(ctx, "exact_model_route", False) or getattr(ctx, "route_wait_on_primary", False)))
     return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake),
-            "slot_entry": slot_entry, "fallback_entry": fb, "connection_entry": _api_connection_watch_state(model, bool(use_local))}
+            "slot_entry": slot_entry, "fallback_entry": _fallback_watch_state() if watch_fb else None,
+            "connection_entry": _api_connection_watch_state(model, bool(use_local))}
 
 
 def wait_watch_change(waiter: Any, state: Mapping[str, Any]) -> Tuple[str, Any]:
@@ -877,7 +892,7 @@ def wait_watch_change(waiter: Any, state: Mapping[str, Any]) -> Tuple[str, Any]:
         elif _helper_role_follows_settings(waiter, watched_role):
             if (current := _slot_role_binding(watched_role)) != entry_binding:
                 return ROUTE_MOVED_WAKE, current
-    if (fb := state.get("fallback_entry")) is not None and (str(_runtime("OUROBOROS_MODEL_FALLBACKS") or "").strip(), _local_flag("USE_LOCAL_FALLBACK")) != fb:
+    if (fb := state.get("fallback_entry")) is not None and _fallback_watch_state() != fb:
         return ROUTE_MOVED_WAKE, None
     if (conn_entry := state.get("connection_entry")) is not None:
         conn_now = _api_connection_watch_state(str(state.get("model") or ""), bool(state.get("use_local")))
@@ -888,8 +903,8 @@ def wait_watch_change(waiter: Any, state: Mapping[str, Any]) -> Tuple[str, Any]:
 
 def apply_wait_rebind(kwargs: Mapping[str, Any], binding: Tuple[str, bool, str]) -> dict[str, Any]:
     """Rebind a waiting helper call's kwargs in place for a moved slot role without writing overrides."""
+    from ouroboros.llm import LLMClient
     from ouroboros.model_slots import resolve_processing_preference
-    from ouroboros.provider_models import parse_model_route
 
     new_model, new_local, new_account = binding
     role = str(kwargs.get("model_role") or "")
@@ -898,7 +913,7 @@ def apply_wait_rebind(kwargs: Mapping[str, Any], binding: Tuple[str, bool, str])
         updated["model_account_override"] = new_account
     if "processing_preference" in updated:
         updated["processing_preference"] = resolve_processing_preference(role, model=new_model, use_local=bool(new_local))
-    if updated.get("response_format") is not None and (new_local or parse_model_route(new_model, use_local=False).kind in {"claudexor", "anthropic", "gigachat"}):
+    if updated.get("response_format") is not None and not LLMClient.supports_response_format(new_model, use_local=bool(new_local)):
         updated["response_format"] = None
     return updated
 

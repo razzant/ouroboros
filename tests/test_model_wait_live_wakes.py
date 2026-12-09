@@ -230,3 +230,30 @@ def test_standin_light_helper_does_not_spuriously_wake_and_local_model_not_watch
     local_state = route_choice.wait_watch_entry(waiter, "lead", "Qwen3-32B-Q4_K_M.gguf", True, round_wake=False)
     assert local_state["connection_entry"] is None
     assert route_choice.wait_watch_change(waiter, local_state) == ("", None)
+
+
+def test_direct_round_wait_wakes_on_fallback_added_from_empty_and_fallback_key_repair(tmp_path, monkeypatch):
+    """Adding a fallback from empty (after_fallback_walk=False) or repairing a fallback's API key wakes a round wait."""
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6.2-astra")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    waiter = _waiter(tmp_path)
+    waiter.tool_context = SimpleNamespace(
+        route_choice=route_choice.following("main"), exact_model_route=False, route_wait_on_primary=False,
+    )
+
+    # 1. Empty fallback chain at wait entry (after_fallback_walk=False) -> adding a fallback wakes!
+    state = route_choice.wait_watch_entry(
+        waiter, "main", "claudexor::codex=gpt-6.2-astra", False, round_wake=True, after_fallback_walk=False,
+    )
+    assert route_choice.wait_watch_change(waiter, state) == ("", None)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openrouter@work::anthropic/claude-opus-5.5")
+    assert route_choice.wait_watch_change(waiter, state) == (route_choice.ROUTE_MOVED_WAKE, None)
+
+    # 2. Existing fallback whose API connection is disabled -> re-enabling the fallback's key wakes!
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", '[{"kind":"openrouter","name":"work","label":"Work","enabled":false,"api_key":"sk-or-test"}]')
+    state2 = route_choice.wait_watch_entry(
+        waiter, "main", "claudexor::codex=gpt-6.2-astra", False, round_wake=True, after_fallback_walk=True,
+    )
+    assert route_choice.wait_watch_change(waiter, state2) == ("", None)
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", '[{"kind":"openrouter","name":"work","label":"Work","enabled":true,"api_key":"sk-or-test"}]')
+    assert route_choice.wait_watch_change(waiter, state2) == (route_choice.ROUTE_MOVED_WAKE, None)

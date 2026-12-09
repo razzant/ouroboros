@@ -177,7 +177,11 @@ export function keyRefusalBannerHtml(refused, fixed = false) {
     if (!refused || typeof refused !== 'object') return '';
     const status = Number.isInteger(refused.status_code) ? ` (HTTP ${refused.status_code})` : '';
     const words = String(refused.words || '').trim();
+    const wordsSentence = words ? (/[.!?]$/.test(words) ? ` ${words}` : ` ${words}.`) : '';
     const orgNote = fixed ? ' Managed by your organization — contact your administrator.' : '';
+    const clearNote = fixed
+        ? ' Clears automatically once requests succeed again.'
+        : ' Clears automatically on the next accepted request or key update.';
     const details = [
         refused.failing_since ? `Failing since: ${refused.failing_since}` : '',
         Number.isInteger(refused.count) && refused.count > 0 ? `Refusals in this episode: ${refused.count}` : '',
@@ -186,7 +190,7 @@ export function keyRefusalBannerHtml(refused, fixed = false) {
             ? `Upstream attempts: ${refused.upstream.map((pair) => Array.isArray(pair) ? `${pair[0]} (${pair[1]})` : String(pair)).join(', ')}` : '',
     ].filter(Boolean);
     const fold = details.length
-        ? `<details class="ui-disclosure" data-connection-refusal-details><summary>Details</summary><p class="settings-card-note">${escapeHtml(details.join(' · '))}</p></details>`
+        ? `<details class="ui-disclosure" data-connection-refusal-details><summary>Details</summary><p class="settings-card-note settings-key-refusal">${escapeHtml(details.join(' · '))}</p></details>`
         : '';
-    return `<div class="settings-card-note" data-connection-refusal><p class="ui-status" data-tone="warn">Last requests refused${escapeHtml(status)}.${words ? ` ${escapeHtml(words)}` : ''}${escapeHtml(orgNote)}</p>${fold}</div>`;
+    return `<div class="settings-card-note" data-connection-refusal><p class="ui-status settings-key-refusal" data-tone="warn">Last requests refused${escapeHtml(status)}.${escapeHtml(wordsSentence)}${escapeHtml(orgNote)}${escapeHtml(clearNote)}</p>${fold}</div>`;
 }

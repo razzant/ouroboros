@@ -371,6 +371,7 @@ def _room_choice_matches(previous: Mapping[str, Any], match_model: str) -> bool:
     """Whether a concrete ``kind == 'model'`` room choice matches ``match_model`` (exact route or lane/connection prefix).
 
     Never matches ``{"kind": "main"}`` rooms so batch filters cannot silently detach rooms following Main.
+    Local-lane rooms match only ``local``/``local::`` or exact ``<model> (local)`` filters.
     """
     if previous.get("kind") != "model":
         return False
@@ -382,24 +383,62 @@ def _room_choice_matches(previous: Mapping[str, Any], match_model: str) -> bool:
     low_needle = needle.lower()
     if low_needle in ("local", "local::"):
         return use_local or model.lower().startswith("local::") or model.endswith(" (local)")
-    if model == needle or (use_local and f"{model} (local)" == needle):
+    if use_local:
+        if low_needle.startswith("local::"):
+            rest = needle.split("::", 1)[1].strip()
+            return bool(rest) and (model == rest or model.startswith(rest) if rest.endswith("/") else model == rest or model.startswith(rest + "/"))
+        return needle == f"{model} (local)"
+    if model == needle:
         return True
+    from ouroboros.provider_connections import PROVIDER_KINDS
     from ouroboros.provider_models import parse_model_route
 
-    parsed = parse_model_route(model, use_local=use_local)
-    if low_needle in ("openrouter", "openrouter::"):
-        return not use_local and parsed.valid and parsed.kind == "openrouter" and not parsed.connection
-    if low_needle.startswith("openrouter::") and not use_local and parsed.valid and parsed.kind == "openrouter" and not parsed.connection:
-        rest = needle.split("::", 1)[1].strip()
-        if rest and (model == rest or parsed.model == rest):
+    parsed = parse_model_route(model, use_local=False)
+    if not parsed.valid:
+        return False
+    # Normalize "<kind>@default" / "<kind>@default::..." to built-in default connection filters.
+    norm_needle = needle
+    default_only = False
+    if "@" in norm_needle:
+        head, tail = norm_needle.split("@", 1)
+        if head.lower() in PROVIDER_KINDS:
+            if tail.lower() == "default":
+                norm_needle, default_only = head.lower(), True
+            elif tail.lower().startswith("default::"):
+                norm_needle, default_only = f"{head.lower()}::{tail.split('::', 1)[1]}", True
+    low_norm = norm_needle.lower()
+    if "::" not in norm_needle and "/" not in norm_needle and "@" not in norm_needle:
+        return parsed.kind == low_norm and (not default_only or not parsed.connection)
+    if low_norm.endswith("::"):
+        prefix_head = norm_needle[:-2]
+        if "@" in prefix_head:
+            k, c = prefix_head.split("@", 1)
+            return parsed.kind == k.lower() and parsed.connection == c
+        return parsed.kind == prefix_head.lower() and not parsed.connection
+    if "@" in norm_needle and "::" not in norm_needle:
+        k, c = norm_needle.split("@", 1)
+        return parsed.kind == k.lower() and parsed.connection == c
+    if "::" in norm_needle:
+        head, rest = norm_needle.split("::", 1)
+        rest = rest.strip()
+        if "@" in head:
+            k, c = head.split("@", 1)
+            if parsed.kind != k.lower() or parsed.connection != c:
+                return False
+        else:
+            if parsed.kind != head.lower() or parsed.connection:
+                return False
+        if not rest:
             return True
-    if needle.endswith(("::", "@", ":", "/", "=")):
-        return model.startswith(needle)
-    if "::" not in needle and "/" not in needle and "@" not in needle:
-        return parsed.valid and parsed.kind == low_needle
-    if "@" in needle and "::" not in needle:
-        return model.startswith(needle + "::")
-    return model.startswith(needle + "::") or model.startswith(needle + "=") or model.startswith(needle + "/")
+        if rest.endswith(("/", "=", ":")):
+            return parsed.model.startswith(rest)
+        return parsed.model == rest or parsed.model.startswith(rest + "/") or parsed.model.startswith(rest + "=")
+    # Bare route or prefix (default OpenRouter storage e.g. "anthropic/claude-opus-5.5" or "anthropic/").
+    if parsed.kind == "openrouter" and not parsed.connection:
+        if norm_needle.endswith("/"):
+            return parsed.model.startswith(norm_needle)
+        return parsed.model == norm_needle or parsed.model.startswith(norm_needle + "/")
+    return False
 
 
 def _choice_label(choice: Mapping[str, Any]) -> str:
@@ -483,10 +522,14 @@ def update_projects_model_choice(
 
         updated_count = 0
         unchanged_count = 0
+        copied_cleared_count = 0
         previous_counts: dict[str, int] = {}
         sample_ids: list[str] = []
         for project in matched:
+            copied_before = "model_choice_copied" in project
             previous, saved, _, _ = _apply_project_model_choice(project, current)
+            if copied_before and "model_choice_copied" not in project:
+                copied_cleared_count += 1
             if previous == saved:
                 unchanged_count += 1
             else:
@@ -495,7 +538,7 @@ def update_projects_model_choice(
                 previous_counts[lbl] = previous_counts.get(lbl, 0) + 1
                 if len(sample_ids) < 20:
                     sample_ids.append(str(project.get("id") or ""))
-        if updated_count > 0:
+        if updated_count > 0 or copied_cleared_count > 0:
             registry._save(drive_root, data)
 
     return {

@@ -341,7 +341,7 @@ def _route_inspection_tool_entries() -> List[ToolEntry]:
             "description": (
                 "Inspect a model route (acting route by default, or named route, role, or subagent_id): "
                 "serving controls/floors, connection & refusal episodes, dated OpenRouter catalog (price, cache discount, "
-                "quantization, uptime, latency, throughput, context/output limits), usage.sqlite history (per-upstream cost, "
+                "quantization, uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
                 "effective $/M, cache %, cache-base provenance, p50/p90 latency/TTFT, accepted/failed/unresolved, "
                 "failure causes), cold/warm counterfactual cost, and passive Claudexor quota/computer facts. "
                 "No OpenRouter HTTP on non-OpenRouter lanes."
@@ -352,7 +352,7 @@ def _route_inspection_tool_entries() -> List[ToolEntry]:
                 "role": {"type": "string", "description": "Role slot (main, light, safety, vision, consciousness, deep_review, websearch, fallback:N)."},
                 "period": {"type": "string", "enum": ["24h", "7d", "30d"], "default": "24h", "description": "Empirical history window."},
                 "request_kind": {"type": "string", "enum": ["text", "image"], "default": "text"},
-                "refresh_catalog": {"type": "boolean", "default": False, "description": "Refresh OpenRouter /endpoints (no-op on other lanes)."},
+                "refresh_catalog": {"type": "boolean", "default": False, "description": "Force live OpenRouter /endpoints refresh (no-op on other lanes)."},
                 "sample_prompt_tokens": {"type": "integer", "default": 200000, "description": "Prompt tokens for counterfactual cost."},
                 "sample_output_tokens": {"type": "integer", "default": 4000, "description": "Output tokens for counterfactual cost."},
                 "sample_cache_hit_rate": {"type": "number", "default": 0.9, "description": "Cache hit rate (0..1) for warm cost."},
@@ -392,14 +392,14 @@ def _switch_model_entry() -> ToolEntry:
                        "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; pinned/model-named focus keeps its level. Empty keeps current."},
             "primary": {"type": "string", "enum": ["return", "wait"],
                         "description": (
-                            "Return to this turn's primary route (model, role, account policy incl. Auto, owner wait choice); "
+                            "Return to this turn's primary route (model, role, account policy; Auto stays Auto; owner wait choice); "
                             "effort stays; omit to keep current. 'return': retry configured routes if primary refuses. "
-                            "'wait': wait where allowed instead of paid fallbacks (after content-filter stop, ends interrupted). "
+                            "'wait': wait where allowed instead of paid fallbacks (after content-filter stop, ends interrupted, without them). "
                             "Next real send tests it; no timer/probe. Not with model."
                         )},
             "route_options": {"type": "object", "description": "OpenRouter routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect via inspect_route."},
             "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",
-                            "description": "With route_options: 'work' for this task; 'standing' saves per-route preference for all calls (integrating foci / Full Consciousness)."},
+                            "description": "With route_options: 'work' for this task; 'standing' saves per-route preference for all calls on that route (integrating foci / Full Consciousness)."},
             "route": {"type": "string", "description": "With route_options + standing: target exact route (e.g. openrouter::z-ai/glm-5.3) without switching acting model."},
             "why": {"type": "string", "description": "Brief rationale saved with a standing route_options preference."},
         }, "required": []},

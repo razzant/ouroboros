@@ -939,18 +939,6 @@ def announce_api_connection_refusal(
         detail_parts.append(f"upstream={ep['upstream']}")
     if words:
         detail_parts.append(f"provider={words}")
-    text, notice_fields = host_notice.phrase(
-        "api_connection_refusal",
-        "{connection} is refusing requests ({reason}).",
-        step=step,
-        details="; ".join(detail_parts),
-        connection=conn_disp,
-        reason=reason,
-    )
-    rev = str((ep or {}).get("connection_revision") or route_health.connection_revision_key(str(model)) or "unknown")
-    since = str((ep or {}).get("failing_since") or (fail.get("ts") or "")[:10])
-    digest = hashlib.sha256(f"{cid}|{rev}|{since}".encode("utf-8")).hexdigest()[:20]
-    delivery_id = f"api-connection:{digest}"
     label = ""
     if task_id:
         try:
@@ -959,10 +947,23 @@ def announce_api_connection_refusal(
             label = task_presentation_snapshot(drive_root, task_id, task=task).get("target_label") or ""
         except Exception:
             label = ""
+    template = "{connection} is refusing requests ({reason}). First seen in {label}." if label else "{connection} is refusing requests ({reason})."
+    phrase_vals = {"connection": conn_disp, "reason": reason, **({"label": label} if label else {})}
+    text, notice_fields = host_notice.phrase(
+        "api_connection_refusal",
+        template,
+        step=step,
+        details="; ".join(detail_parts),
+        **phrase_vals,
+    )
+    rev = str((ep or {}).get("connection_revision") or route_health.live_connection_revision_key(str(model)) or "unknown")
+    since = str((ep or {}).get("failing_since") or (fail.get("ts") or "")[:10])
+    digest = hashlib.sha256(f"{cid}|{rev}|{since}".encode("utf-8")).hexdigest()[:20]
+    delivery_id = f"api-connection:{digest}"
     try:
         _enqueue_owner_route_notice(
             root=drive_root, delivery_id=delivery_id, text=text,
-            event_queue=event_queue, notice_fields=notice_fields, label=label,
+            event_queue=event_queue, notice_fields=notice_fields, label="",
         )
         return True
     except Exception:

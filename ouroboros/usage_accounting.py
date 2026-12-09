@@ -289,7 +289,8 @@ class AttemptRequest:
     candidate_image_digests: Optional[tuple[str, ...]] = None
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
     sealed_layout: Optional[Dict[str, Any]] = None  # the send copy's layout facts for the sealed manifest (``llm_attempt._SEALED_LAYOUT``)
-    connection: str = ""; connection_revision: str = ""
+    connection: str = ""
+    connection_revision: str = ""
     def settlement_policy(self) -> dict:
         return {k: True for k in ("provider_reported_cost_only", "unpriced_add_on", "has_nontext_input") if getattr(self, k)}
 @dataclass(frozen=True)
@@ -306,7 +307,9 @@ class AttemptReservation:
     provider_reported_cost_only: bool = False
     unpriced_add_on: bool = False
     has_nontext_input: bool = False
-    opencode_go: bool = False; connection: str = ""; connection_revision: str = ""
+    opencode_go: bool = False
+    connection: str = ""
+    connection_revision: str = ""
 PhysicalAttemptState = Literal["reserved", "released", "dispatched", "settled", "unresolved"]
 PHYSICAL_ATTEMPT_STATES = frozenset(get_args(PhysicalAttemptState))
 POSITIVE_PHYSICAL_ATTEMPT_STATES = frozenset({"settled", "dispatched", "unresolved"})
@@ -1237,7 +1240,8 @@ def _retain_physical_failure(reservation, *, exc=None, response=None):
                 row = view.attempt(reservation.attempt_id)
                 view.record_evidence(reservation.attempt_id, {"physical_failure": facts}, expected_revision=row["revision"])
         if exc is None:
-            from ouroboros.route_health import observe_attempt_outcome; observe_attempt_outcome(reservation, accepted=(facts is None), payload=payload, facts=facts)
+            from ouroboros.route_health import observe_attempt_outcome
+            observe_attempt_outcome(reservation, accepted=(facts is None), payload=payload, facts=facts)
     except Exception:
         log.exception("Failed to retain physical failure evidence: %s", reservation.attempt_id)
     return payload
@@ -1326,7 +1330,8 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if release_pre_dispatch_attempt(reservation, exc):
         _return_physical_claim(reservation.attempt_id)
         return "released"
-    from ouroboros.route_health import observe_attempt_outcome; observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload)
+    from ouroboros.route_health import observe_attempt_outcome
+    observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload)
     receipt = getattr(exc, "stream_receipt", None)
     if isinstance(receipt, dict) and receipt.get("attempt_id") not in (None, "", reservation.attempt_id):
         mark_unresolved(reservation, "Received stream evidence names another physical attempt")

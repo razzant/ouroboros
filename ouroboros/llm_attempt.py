@@ -717,7 +717,12 @@ def _attempt_request(
     usage_model = str(target.get("usage_model") or target.get("resolved_model") or payload.get("model") or "")
     raw_conn = str(target.get("connection") or "").strip()
     attempt_conn = raw_conn or ("default" if provider in PROVIDER_KINDS else "")
-    conn_rev = ("" if target.get("settings_test") and not target.get("dispatch_account") else connection_revision_key(
+    skip_health_rev = (
+        target.get("settings_test")
+        or str(request_source or "") == "provider_test"
+        or (target.get("_explicit_settings") and not target.get("dispatch_account"))
+    )
+    conn_rev = ("" if skip_health_rev else connection_revision_key(
         usage_model, dispatch_account=str(target.get("dispatch_account") or ""),
         connection_document=str(target.get("connection_document") or ""), use_local=(provider == "local")))
     return AttemptRequest(

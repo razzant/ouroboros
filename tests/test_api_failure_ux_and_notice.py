@@ -131,3 +131,65 @@ def test_attach_connection_refusals_and_provider_recovery_hint_with_org_fixed_gu
     hint_fixed = loop_transport.provider_recovery_hint(usage)
     assert "OpenRouter · Claude credits" in hint_fixed and "managed by your organization" in hint_fixed
     assert "Settings → Accounts and keys" not in hint_fixed
+
+    # HTTP 404 OpenRouter guardrail refusal (provider_error) also receives Connection recovery hint!
+    monkeypatch.setattr("ouroboros.route_health.is_org_fixed_connection", lambda cid: False)
+    usage_404 = {
+        "_last_llm_error_kind": "provider_error",
+        "_last_llm_failure": {
+            "model": "openrouter@or-anth::anthropic/claude-opus-5.5",
+            "status_code": 404,
+            "failure_code": "provider_error",
+        },
+    }
+    hint_404 = loop_transport.provider_recovery_hint(usage_404)
+    assert "OpenRouter · Claude credits" in hint_404 and "Settings → Accounts and keys" in hint_404
+
+
+def test_provider_unavailable_result_emits_notice_on_multi_round_salvage_and_skips_local(isolated_root, monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros import loop
+
+    emitted = []
+    monkeypatch.setattr(
+        "ouroboros.llm_substitution.announce_api_connection_refusal",
+        lambda root, **kw: (emitted.append((root, kw)), True)[1],
+    )
+    ctx = SimpleNamespace(
+        messages=[{"role": "assistant", "content": "Partial round 1 progress"}],
+        accumulated_usage={
+            "_last_llm_error_kind": "provider_error",
+            "_last_llm_failure": {
+                "model": "openrouter@or-anth::anthropic/claude-opus-5.5",
+                "status_code": 404,
+                "failure_code": "provider_error",
+            },
+        },
+        round_idx=2,
+        active_model="openrouter@or-anth::anthropic/claude-opus-5.5",
+        active_use_local=False,
+        drive_root=isolated_root,
+        task_id="t-multi",
+        event_queue=None,
+        tools=SimpleNamespace(_ctx=SimpleNamespace(budget_drive_root=isolated_root)),
+        llm_trace={"assistant_notes": [], "tool_calls": []},
+    )
+    monkeypatch.setattr(
+        loop, "_forced_final_answer",
+        lambda c, *, fallback_text="", reason_code="provider_unavailable", **kw: (
+            fallback_text, {**c.accumulated_usage, "reason_code": reason_code}, c.llm_trace
+        ),
+    )
+    loop._provider_unavailable_result(ctx, error_kind="provider_unavailable")
+    assert len(emitted) == 1
+    assert emitted[0][1]["model"] == "openrouter@or-anth::anthropic/claude-opus-5.5"
+    assert emitted[0][1]["failure"]["use_local"] is False
+
+    # Local turn propagates use_local=True even when failure dict omits use_local.
+    emitted.clear()
+    ctx_local = SimpleNamespace(
+        **{**ctx.__dict__, "active_model": "qwen3.gguf", "active_use_local": True,
+           "accumulated_usage": {"_last_llm_error_kind": "provider_error", "_last_llm_failure": {"model": "qwen3.gguf", "status_code": 404}}}
+    )
+    loop._provider_unavailable_result(ctx_local, error_kind="provider_unavailable")
+    assert len(emitted) == 1 and emitted[0][1]["failure"]["use_local"] is True

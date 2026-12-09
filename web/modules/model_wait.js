@@ -435,7 +435,16 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         node.querySelector('[data-wait-retry]').addEventListener('click', () => { void submit(taskId, view, 'retry'); });
         node.querySelector('[data-wait-persist]').addEventListener('change', () => { onDomWrite(() => paint(taskId)); });
         node.querySelector('[data-wait-repeat]').addEventListener('click', () => { void submit(taskId, view, '', {}, true); });
-        node.querySelector('[data-wait-settings]').addEventListener('click', () => { void openSettings('accounts'); });
+        node.querySelector('[data-wait-settings]').addEventListener('click', () => {
+            const raw = String(view.row.connection || '').trim();
+            if (raw && !raw.startsWith('claudexor')) {
+                const at = raw.indexOf('@');
+                const kind = at > 0 ? raw.slice(0, at) : raw;
+                const name = at > 0 ? raw.slice(at + 1) : '';
+                if (kind) { void openSettings(`accounts/key/${encodeURIComponent(kind)}${name ? `/${encodeURIComponent(name)}` : ''}`); return; }
+            }
+            void openSettings('accounts');
+        });
         node.querySelector('[data-wait-login]').addEventListener('click', async () => {
             // The sign-in card lives on the provider's own page, so that page is the one opened.
             const harness = view.row.credential_harness && view.row.credential_profile_id ? view.row.credential_harness : '';

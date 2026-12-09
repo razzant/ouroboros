@@ -203,6 +203,8 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
         route_model, route_key, target, drive_root=drive_root, work_opts=work_opts, work_by=work_by)
     if not mind:  # the mind's layers may yield at the send: a planned budget never rests on them
         standing_opts, work_opts = None, work_opts if work_by == "owner_words" else None
+    # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte; its provenance is
+    # the composer's (a Settings value the pin repeats keeps its name beside the pin).
     if not owner_words_opts and not standing_opts and work_opts is None:
         provenance = {key: "host_pin" for key in pins}
         for key, value in owner_floor.items():
@@ -215,6 +217,8 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
                 drive_root=drive_root, composed_provider=pins, owner_baseline_provider=pins, eff_work_mind=None, standing_opts=None)
         return pins
 
+    # Work-scoped verified owner_words merge with non-conflicting standing owner_words (Fork 1A/2B)
+    # and suppress mind standing ({} != None) so mind preferences cannot veto owner_words.
     eff_owner_words, eff_work_mind = (merge_owner_words_layers(owner_words_opts, work_opts), {}) if work_by == "owner_words" and work_opts is not None else (owner_words_opts, work_opts)
     effective_mode = str(target.get("effective_runtime_mode") or ctx_rt_mode or get_runtime_mode() or "").strip()
     proc_mode = str((target["processing_preference"] if isinstance(target, Mapping) and "processing_preference" in target else resolve_processing_preference()) or "").strip()
@@ -233,7 +237,7 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
         base_prov = compose_openrouter_routing_for_dispatch(**common, standing_options=None, work_options=None).provider if (eff_work_mind or standing_opts) else composed.provider
         attach_mind_layer_shed_context(target, route_model=route_model, route_key=route_key, conn_rev=conn_rev,
             drive_root=drive_root, composed_provider=composed.provider, owner_baseline_provider=base_prov,
-            eff_work_mind=eff_work_mind, standing_opts=standing_opts)
+            eff_work_mind=eff_work_mind, standing_opts=standing_opts, provenance=prov)
     return composed.provider
 
 
@@ -309,6 +313,8 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured),
             "connection": route.connection, **qwencloud.target_profile(provider, get, route.connection)}
+    if overridden:
+        target["_explicit_settings"] = True
     if require_configured and not route.connection:
         require_connection_credential(route, configured, ())
     from ouroboros.provider_models import capability_base_url

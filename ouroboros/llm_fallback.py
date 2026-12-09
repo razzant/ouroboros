@@ -652,18 +652,19 @@ class _RecoveryLadderMixin:
                         if retry_kwargs is None:
                             return current_response
                     else:
+                        # A typed refusal is permanent by class (D09): no rung may re-attempt the refused call.
                         if _is_provider_policy_refusal(current_failure):
                             raise current_failure
                         retry_kwargs = plan_next_wire_retry(current_candidate, error=current_failure, target=target)
-                        if retry_kwargs is None and shed_info is None:
-                            if shed := mind_layer_shed_kwargs(target, current_candidate, failure=current_failure, rotate_affinity=self._rotate_openrouter_session_affinity):
-                                retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
                         if retry_kwargs is None and not signature_used:
                             retry_kwargs = self._openrouter_signature_retry_kwargs(target, current_candidate, current_failure)
                             signature_used = retry_kwargs is not None
                         if retry_kwargs is None and role_order is None:
                             retry_kwargs = role_order_retry(target, sent[0], current_candidate, current_failure)
                             role_order, role_send = (current_failure, True) if retry_kwargs is not None else (None, False)
+                        if retry_kwargs is None and shed_info is None:
+                            if shed := mind_layer_shed_kwargs(target, current_candidate, failure=current_failure, rotate_affinity=self._rotate_openrouter_session_affinity):
+                                retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
                         if retry_kwargs is None:
                             raise current_failure
                     current_candidate = retry_kwargs
@@ -676,6 +677,7 @@ class _RecoveryLadderMixin:
                             role_order_unlearned(target, role_order, retry_exc, sent[0])
                         current_failure, current_response = retry_exc, None
                     else:
+                        # An error body or an error finish answering the alternating copy is its refusal in another form.
                         bad_resp = ((refused := _response_body_error(self, current_response)) is not None
                                     or failed_chat_completion(_plain(current_response)))
                         if role_send:
@@ -871,18 +873,19 @@ class _RecoveryLadderMixin:
                         if retry_kwargs is None:
                             return current_response
                     else:
+                        # A typed refusal is permanent by class (D09): no rung may re-attempt the refused call.
                         if _is_provider_policy_refusal(current_failure):
                             raise current_failure
                         retry_kwargs = plan_next_wire_retry(current_candidate, error=current_failure, target=target)
-                        if retry_kwargs is None and shed_info is None:
-                            if shed := mind_layer_shed_kwargs(target, current_candidate, failure=current_failure, rotate_affinity=self._rotate_openrouter_session_affinity):
-                                retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
                         if retry_kwargs is None and not signature_used:
                             retry_kwargs = self._openrouter_signature_retry_kwargs(target, current_candidate, current_failure)
                             signature_used = retry_kwargs is not None
                         if retry_kwargs is None and role_order is None:
                             retry_kwargs = role_order_retry(target, sent[0], current_candidate, current_failure)
                             role_order, role_send = (current_failure, True) if retry_kwargs is not None else (None, False)
+                        if retry_kwargs is None and shed_info is None:
+                            if shed := mind_layer_shed_kwargs(target, current_candidate, failure=current_failure, rotate_affinity=self._rotate_openrouter_session_affinity):
+                                retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
                         if retry_kwargs is None:
                             raise current_failure
                     current_candidate = retry_kwargs
@@ -895,6 +898,7 @@ class _RecoveryLadderMixin:
                             await asyncio.to_thread(role_order_unlearned, target, role_order, retry_exc, sent[0])
                         current_failure, current_response = retry_exc, None
                     else:
+                        # An error body or an error finish answering the alternating copy is its refusal in another form.
                         bad_resp = ((refused := _response_body_error(self, current_response)) is not None
                                     or failed_chat_completion(_plain(current_response)))
                         if role_send:

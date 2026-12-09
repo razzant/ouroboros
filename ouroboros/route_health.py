@@ -30,7 +30,7 @@ from ouroboros.provider_connections import (
     live_connection_account,
 )
 from ouroboros.provider_models import parse_model_route
-from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +57,19 @@ def _health_path(drive_root: Any) -> pathlib.Path:
     return pathlib.Path(drive_root) / "state" / ROUTE_HEALTH_FILENAME
 
 
+def _session_boot_id() -> str:
+    """Shared server-generation boot id across server and spawned workers (fresh on restart)."""
+    try:
+        from ouroboros.process_custody import current_custody_session_id
+
+        sid = str(current_custody_session_id() or "").strip()
+        if sid:
+            return sid[:12]
+    except Exception:
+        pass
+    return _PROCESS_BOOT_ID
+
+
 def connection_revision_key(
     model: str,
     *,
@@ -68,10 +81,10 @@ def connection_revision_key(
 
     Saved UI/settings connections carry ``api:<conn>#<rev>`` from
     ``provider_connections``. When credentials come from environment variables or a
-    hand-edited document (``dispatch_account == ""``), falls back to a process-scoped
-    token ``proc:<boot_id>:<conn>:<doc_or_env>`` so in-process episodes still work
-    without ever conflating rotated env credentials across restarts. Unproven/racy
-    reads return ``""``.
+    hand-edited document (``dispatch_account == ""``), falls back to a server-session-scoped
+    token ``proc:<boot_id>:<conn>:<doc_or_env>`` shared by server and spawned workers via
+    ``process_custody.current_custody_session_id()`` without ever conflating rotated env
+    credentials across restarts. Unproven/racy reads return ``""``.
     """
     if use_local:
         return ""
@@ -84,7 +97,34 @@ def connection_revision_key(
     doc = str(connection_document or "").strip()
     if doc.startswith("unproven:"):
         return ""
-    return f"proc:{_PROCESS_BOOT_ID}:{conn_id}:{doc or 'env'}"
+    return f"proc:{_session_boot_id()}:{conn_id}:{doc or 'env'}"
+
+
+def live_connection_revision_key(model: str, *, use_local: bool = False) -> str:
+    """Current non-secret revision identity for ``model`` from live settings/document state."""
+    if use_local:
+        return ""
+    account = ""
+    try:
+        account = live_connection_account(str(model or ""))
+    except Exception:
+        account = ""
+    doc = ""
+    if not account:
+        try:
+            from ouroboros.config import settings_snapshot
+
+            snap = settings_snapshot()
+            if snap:
+                doc = "document:" + ":".join(str(part) for part in snap[1:])
+        except Exception:
+            doc = ""
+    return connection_revision_key(
+        str(model or ""),
+        dispatch_account=account,
+        connection_document=doc,
+        use_local=False,
+    )
 
 
 def connection_display_for_route(
@@ -233,6 +273,7 @@ def is_connection_refusal_episode(
     error_kind: str = "",
     code: str = "",
     provider_code: str = "",
+    codes: Optional[List[str]] = None,
     words: str = "",
     is_policy_refusal: bool = False,
     is_in_flight_budget: bool = False,
@@ -247,24 +288,28 @@ def is_connection_refusal_episode(
     low_kind = str(error_kind or "").strip().lower()
     low_code = str(code or "").strip().lower()
     low_pcode = str(provider_code or "").strip().lower()
+    all_codes = {c.strip().lower() for c in (codes or []) if str(c or "").strip()}
+    if low_code:
+        all_codes.add(low_code)
+    if low_pcode:
+        all_codes.add(low_pcode)
     if is_policy_refusal or is_in_flight_budget:
         return False
-    if low_code == "openrouter_in_flight_budget" or low_pcode == "openrouter_in_flight_budget":
+    if "openrouter_in_flight_budget" in all_codes:
         return False
     if low_kind in ("subscription_window_exhausted", "context_overflow", "request_too_large",
                     "provider_transient", "transport_unavailable", "provider_outcome_unknown"):
         return False
-    if _is_tos_or_content_refusal(exc, words, low_code or low_pcode):
+    if (all_codes & _CONTENT_POLICY_CODES) or _is_tos_or_content_refusal(exc, words, low_code or low_pcode):
         return False
-    if low_code == "connection_unavailable":
+    if "connection_unavailable" in all_codes:
         return True
     if status_code in (401, 402, 404):
         return True
     if status_code == 403:
         return True
     billing_hit = (
-        low_code in BILLING_CREDIT_CODES
-        or low_pcode in BILLING_CREDIT_CODES
+        bool(all_codes & BILLING_CREDIT_CODES)
         or ANTHROPIC_BYOK_LOW_CREDIT_PHRASE in str(words or "").lower()
         or low_kind == "quota_exhausted"
     )
@@ -273,7 +318,7 @@ def is_connection_refusal_episode(
     return low_kind in ("auth_error", "quota_exhausted")
 
 
-def _read_store(drive_root: Any) -> Dict[str, Any]:
+def _read_store(drive_root: Any, *, bypass_memo: bool = False) -> Dict[str, Any]:
     path = _health_path(drive_root)
     key = str(path.resolve(strict=False))
     try:
@@ -282,9 +327,10 @@ def _read_store(drive_root: Any) -> Dict[str, Any]:
         _CACHE.pop(key, None)
         return {"version": 1, "connections": {}}
     sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-    cached = _CACHE.get(key)
-    if cached is not None and cached[0] == sig:
-        return cached[1]
+    if not bypass_memo:
+        cached = _CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
     raw = read_json_dict(path)
     conns = raw.get("connections") if isinstance(raw, dict) and isinstance(raw.get("connections"), dict) else {}
     data = {"version": 1, "connections": {str(k): dict(v) for k, v in conns.items() if isinstance(v, dict)}}
@@ -316,17 +362,11 @@ def _norm_connection(connection: str) -> str:
 def _revision_is_current(stored_rev: str, current_rev: str) -> bool:
     stored = str(stored_rev or "").strip()
     current = str(current_rev or "").strip()
-    if not stored:
+    if not stored or not current:
         return False
-    if stored.startswith("proc:"):
-        if not stored.startswith(f"proc:{_PROCESS_BOOT_ID}:"):
-            return False
-        if current.startswith("api:"):
-            return False
-        return True
-    if current and current != stored:
+    if stored.startswith("proc:") and not stored.startswith(f"proc:{_session_boot_id()}:"):
         return False
-    return True
+    return stored == current
 
 
 def _current_revision_for_id(provider: str, connection: str) -> str:
@@ -335,10 +375,7 @@ def _current_revision_for_id(provider: str, connection: str) -> str:
         return ""
     conn = _norm_connection(connection)
     probe_model = f"{kind}@{conn}::probe" if conn else f"{kind}::probe"
-    try:
-        return live_connection_account(probe_model)
-    except Exception:
-        return ""
+    return live_connection_revision_key(probe_model, use_local=False)
 
 
 def record_connection_accepted(
@@ -352,8 +389,11 @@ def record_connection_accepted(
     if kind not in PROVIDER_KINDS or not drive_root:
         return False
     cid = connection_id(kind, _norm_connection(connection))
-    with _LOCK:
-        store = _read_store(drive_root)
+    if cid not in _read_store(drive_root)["connections"]:
+        return False
+    path = _health_path(drive_root)
+    with _LOCK, json_update_lock(path):
+        store = _read_store(drive_root, bypass_memo=True)
         if cid not in store["connections"]:
             return False
         conns = dict(store["connections"])
@@ -388,12 +428,13 @@ def record_connection_refusal(
     rev = str(connection_revision or "").strip()
     if not rev:
         probe_model = str(model or "").strip() or (f"{kind}@{conn}::probe" if conn else f"{kind}::probe")
-        rev = connection_revision_key(probe_model, dispatch_account=_current_revision_for_id(kind, conn))
+        rev = live_connection_revision_key(probe_model, use_local=False)
     if not rev:
         return None
     ts = str(now or utc_now_iso())
-    with _LOCK:
-        store = _read_store(drive_root)
+    path = _health_path(drive_root)
+    with _LOCK, json_update_lock(path):
+        store = _read_store(drive_root, bypass_memo=True)
         conns = dict(store["connections"])
         prev = conns.get(cid)
         same_episode = isinstance(prev, dict) and prev.get("connection_revision") == rev
@@ -520,6 +561,7 @@ def observe_attempt_outcome(
             status_code=status if isinstance(status, int) else None,
             code=matched_code,
             provider_code=first_code,
+            codes=codes,
             words=words,
             is_in_flight_budget=in_flight,
             exc=exc,
@@ -580,6 +622,19 @@ def attach_connection_refusals(connections: List[Dict[str, Any]], drive_root: An
     return out
 
 
+def api_connection_recovery_hint(failure: Mapping[str, Any]) -> str:
+    """Owner-facing connection suffix for ``provider_recovery_hint`` when an API key refused."""
+    model = str((failure or {}).get("model") or "").strip()
+    if not model or (failure or {}).get("use_local"):
+        return ""
+    cid = api_connection_for_model(model, False)
+    if not cid:
+        return ""
+    disp = connection_display_for_route(model, use_local=False) or cid
+    where = "managed by your organization (contact your administrator)" if is_org_fixed_connection(cid) else "Settings → Accounts and keys"
+    return f" Connection: {disp} ({where})."
+
+
 def observe_connection_unavailable(
     drive_root: Any,
     model: str,
@@ -594,7 +649,7 @@ def observe_connection_unavailable(
         route = parse_model_route(str(model or ""), use_local=False)
         if not route.valid or route.kind not in PROVIDER_KINDS:
             return
-        rev = connection_revision_key(str(model or ""), dispatch_account=_current_revision_for_id(route.kind, route.connection))
+        rev = live_connection_revision_key(str(model or ""), use_local=False)
         if not rev:
             return
         record_connection_refusal(

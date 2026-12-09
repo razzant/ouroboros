@@ -130,3 +130,44 @@ def test_batch_explicit_list_atomic_rollback_and_arg_guards(tmp_path, monkeypatc
     assert "match_model" in bad_scope
     bad_empty_pid = control_runtime._switch_model(_ctx(root), model="main", owner_words="switch", scope="room", match_model="openrouter")
     assert "project_id='*'" in bad_empty_pid
+
+    # Caller-level batch ValueError (archived room in list or empty list) returns clean refusal, NOT unconfirmed!
+    bad_list = control_runtime._switch_model(_ctx(root), model="main", owner_words="switch", scope="room", project_id=["r1", "r-dead"])
+    assert "unavailable" in bad_list and "not confirmed" not in bad_list.lower()
+    empty_list = control_runtime._switch_model(_ctx(root), model="main", owner_words="switch", scope="room", project_id=[])
+    assert "non-empty list" in empty_list and "not confirmed" not in empty_list.lower()
+
+
+def test_match_model_local_isolation_openrouter_prefix_default_and_copied_clearing(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
+    _seed_registry(root, [
+        {"id": "loc-hf", "lifecycle": registry.PROJECT_ACTIVE,
+         "model_choice": {"kind": "model", "model": "openai/gpt-oss-20b", "use_local": True}},
+        {"id": "or-def", "lifecycle": registry.PROJECT_ACTIVE,
+         "model_choice": {"kind": "model", "model": "anthropic/claude-opus-5.5", "use_local": False},
+         "model_choice_copied": True},
+        {"id": "or-named", "lifecycle": registry.PROJECT_ACTIVE,
+         "model_choice": {"kind": "model", "model": "openrouter@work::anthropic/claude-opus-5.5", "use_local": False}},
+    ])
+
+    # Network filter MUST NOT match local HF-style room.
+    res_net = cc.update_projects_model_choice(root, "*", {"kind": "main"}, match_model="openai/")
+    assert res_net["updated_count"] == 0
+    assert cc.read_model_choice(root, "loc-hf")["use_local"] is True
+
+    # openrouter::anthropic prefix and openrouter@default match default OpenRouter room (and never named/local).
+    assert cc._room_choice_matches(cc.read_model_choice(root, "or-def"), "openrouter::anthropic") is True
+    assert cc._room_choice_matches(cc.read_model_choice(root, "or-def"), "openrouter@default") is True
+    assert cc._room_choice_matches(cc.read_model_choice(root, "or-named"), "openrouter@default") is False
+
+    # Re-confirming the same model clears model_choice_copied on disk even when previous == saved!
+    same = cc.update_projects_model_choice(
+        root, ["or-def"], {"kind": "model", "model": "anthropic/claude-opus-5.5", "use_local": False},
+    )
+    assert same["unchanged_count"] == 1
+    reloaded = registry._load(root, strict=True)["projects"]
+    row_def = next(p for p in reloaded if p["id"] == "or-def")
+    assert "model_choice_copied" not in row_def

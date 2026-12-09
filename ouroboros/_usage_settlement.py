@@ -207,8 +207,6 @@ def _provider_rejection(exc: BaseException, phrase: str, code: int) -> bool:
 
 def _is_pre_routing_rejection(exc: BaseException, *, payload: Any = None) -> bool:
     """True for free OpenRouter router-side 404 rejections (zero upstream attempts)."""
-    if _provider_rejection(exc, "no endpoints found", 404):
-        return True
     status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
     try:
         status = int(status) if status is not None else None
@@ -218,7 +216,7 @@ def _is_pre_routing_rejection(exc: BaseException, *, payload: Any = None) -> boo
     if status is None and isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
         raw_code = body["error"].get("code")
         status = raw_code if isinstance(raw_code, int) else None
-    if status != 404:
+    if status != 404 and not _provider_rejection(exc, "no endpoints found", 404):
         return False
     err_meta = (body.get("error") or {}).get("metadata") if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping) else None
     if isinstance(err_meta, Mapping) and err_meta.get("provider_name"):
@@ -226,11 +224,11 @@ def _is_pre_routing_rejection(exc: BaseException, *, payload: Any = None) -> boo
     or_meta = body.get("openrouter_metadata") if isinstance(body, Mapping) else None
     if isinstance(or_meta, Mapping):
         attempts = or_meta.get("attempts")
-        if isinstance(attempts, list) and len(attempts) > 0:
+        if (isinstance(attempts, list) and len(attempts) > 0) or or_meta.get("attempt"):
             return False
         if attempts == [] or "ineligibility_reasons" in or_meta:
             return True
-    return _provider_rejection(exc, "no endpoints available", 404)
+    return _provider_rejection(exc, "no endpoints found", 404) or _provider_rejection(exc, "no endpoints available", 404)
 
 
 def _is_tos_rejection(exc: BaseException) -> bool:
