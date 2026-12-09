@@ -294,12 +294,14 @@ def test_an_accepted_panic_in_this_process_stops_every_renewal_before_its_flag_l
     assert remote_deadline.renew_due(tmp_path, gateway_for=lambda _record: pytest.fail("no engine is asked")) == {}
 
 
-@pytest.mark.parametrize("case,panicked", [("received", False), ("unreceived", True), ("unreadable_input", True),
+@pytest.mark.parametrize("case,panicked", [("received", False), ("unreceived", True), ("unreadable_input", OSError),
                                            ("unreadable_receipt", True), ("none", False)])
 def test_the_remote_barrier_reads_panic_as_every_gate_does(tmp_path, case, panicked):
-    """#5015 O2: renewals and tunnels read Panic by ``installation_panic``: an input its receipt names (received, even
-    one boot could not empty) is none, so remote work goes on with the start that received it; an unreceived input,
-    or one or a receipt that cannot be read, is Panic (fail closed)."""
+    """#5015 O2: renewals and tunnels read Panic by ``installation_panic(strict=True)``: an input its receipt names
+    (received, even one boot could not empty) is none, so remote work goes on with the start that received it; an
+    unreceived input or an unreadable receipt is Panic (fail closed); an input that cannot be read raises its own
+    error, as upstream ``panic_input`` does, so the remote paths keep their typed no-send refusals
+    (``remote_permission_unwritten``, ``remote_start_control_unreadable``) and no renewal is made."""
     import json
 
     from ouroboros.installation_stop import PANIC_RECEIPT, panic_input, write_panic_input
@@ -314,7 +316,13 @@ def test_the_remote_barrier_reads_panic_as_every_gate_does(tmp_path, case, panic
         (state / "state.json").write_text(json.dumps({PANIC_RECEIPT: panic_input(tmp_path)}), encoding="utf-8")
     elif case == "unreadable_receipt":
         (state / "state.json").write_text("{not json", encoding="utf-8")
-    assert remote_deadline._panicked(tmp_path) is panicked and remote_deadline._stopped({}, tmp_path) is panicked
+    if panicked is OSError:  # a directory at the input's name: IsADirectoryError on POSIX, PermissionError on Windows
+        with pytest.raises(OSError):
+            remote_deadline._panicked(tmp_path)
+        with pytest.raises(OSError):
+            remote_deadline._stopped({}, tmp_path)
+    else:
+        assert remote_deadline._panicked(tmp_path) is panicked and remote_deadline._stopped({}, tmp_path) is panicked
 
 
 def test_only_panic_doors_latch_the_in_process_termination_a_renewal_reads():

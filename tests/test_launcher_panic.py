@@ -25,9 +25,15 @@ def no_native_process_effects(monkeypatch):
         calls.append((args, kwargs))
         raise AssertionError("native process operation in a fake-PID test")
 
-    for name in ("kill", "killpg", "_exit"):
+    def kill(pid, sig, *rest):
+        # A signal-0 liveness probe of this very process (a lock's stale check) sends nothing.
+        if pid == os.getpid() and sig == 0 and not rest:
+            return None
+        return refused(pid, sig, *rest)
+
+    for name, stub in (("kill", kill), ("killpg", refused), ("_exit", refused)):
         if hasattr(os, name):
-            monkeypatch.setattr(os, name, refused)
+            monkeypatch.setattr(os, name, stub)
     if hasattr(signal, "pidfd_send_signal"):
         monkeypatch.setattr(signal, "pidfd_send_signal", refused)
     monkeypatch.setattr(subprocess.Popen, "__init__", refused)

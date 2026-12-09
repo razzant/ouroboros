@@ -183,7 +183,7 @@ def import_legacy_restart(root: Any) -> str:
 
     row = active_restart_transaction(root)
     old_flag = pathlib.Path(root) / "state" / _LEGACY_RESTART_FLAG
-    old = _legacy_look(old_flag, os.lstat)
+    old = _legacy_look(old_flag, pathlib.Path.lstat)
     held = _legacy_look(panic_input_path(root), read_input)  # bytes, never waiting: as every reader of that file
     old_byte = held[1] if held and held[0] == _LEGACY_RESTART_BYTE.encode() else {}
     if old or old_byte:

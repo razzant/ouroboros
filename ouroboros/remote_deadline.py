@@ -1403,7 +1403,7 @@ def _panicked(root: Any = None) -> bool:
     from ouroboros import installation_stop
 
     return panic_termination_requested() or installation_stop.installation_panic(  # a received input is none (#5015)
-        root if root is not None else config.DATA_DIR)
+        root if root is not None else config.DATA_DIR, strict=True)
 
 
 def mark_owed(root: Any = None, connections: Optional[Iterable[str]] = None) -> int:
