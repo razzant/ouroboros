@@ -759,31 +759,35 @@ def _custody_root(record: Dict[str, Any]) -> pathlib.Path:
 
 
 def _left_attempt(record: Dict[str, Any], *, strict: bool = False) -> Any:
-    """The left wave's own attempt row, the whole roster its author left; ``LookupError`` when it is gone. A duty that
-    names its record matches no attempt bound to another record. ``strict`` (the final collection): a state file that
-    cannot be read raises ``OSError``, a read to retry, never an empty state."""
+    """The left wave's own attempt row, the whole roster its author left; ``LookupError`` when it is gone. A wave is its
+    panel record when it has one, else its attempt number: a duty naming a record matches the row bound to it (a row with
+    no record id only while no admitted root holds that row: a legacy row), never one bound to another record; a duty
+    naming none matches only a row with no record id, of its attempt number when it names one; the newest wins a tie.
+    ``strict`` (the final collection): a state file that cannot be read is remembered while the other root is searched
+    and raised (``OSError``, a read to retry, never an empty state) unless a row was matched positively there."""
     from ouroboros.review_state import _load_state_unlocked, load_state
 
-    def read(root: pathlib.Path) -> Any:
-        try:
-            return _load_state_unlocked(root) if strict else load_state(root)
-        except OSError:
-            raise
-        except Exception as exc:
-            raise OSError(f"its review state is unreadable: {exc}") from exc
     surface, task_id, retry_key = str(record["surface"]), _left_task_id(record), str(record["retry_key"])
-    attempt_no = int(record.get("attempt") or 0)
+    attempt_no, wanted = int(record.get("attempt") or 0), str(record.get("record_id") or "")
     # Change attempts moved to canonical custody; a pre-move legacy row is still read until this wave re-enters through its
     # author's context. A row already located by its record (an attach: ``attempt_record_id``) is that row on its drive alone.
     roots = (_left_review_root(record),) if record.get("attempt_root") else dict.fromkeys((_left_review_root(record), pathlib.Path(record["drive_root"])))
-    attempt = next((row for root in roots for row in reversed(read(root).attempts)
-                    if row.tool_name in _LEFT_TOOLS.get(surface, ()) and record.get("tool_name") in (None, row.tool_name)
-                    and row.task_id == task_id and record.get("attempt_record_id") in (None, row.review_record_id)
-                    and row.review_record_id in ("", record.get("record_id") or row.review_record_id)
-                    and row.review_retry_key == retry_key and attempt_no in (0, int(row.attempt or 0))), None)
-    if attempt is None:
-        raise LookupError("its attempt row is not in the review state")
-    return attempt
+    rows, failure = [], None
+    for root in roots:
+        try:
+            attempts = (_load_state_unlocked(root) if strict else load_state(root)).attempts
+        except Exception as exc:
+            failure = failure or (exc if isinstance(exc, OSError) else OSError(f"its review state is unreadable: {exc}"))
+            continue
+        rows += [row for row in reversed(attempts) if row.tool_name in _LEFT_TOOLS.get(surface, ())
+                 and record.get("tool_name") in (None, row.tool_name) and row.task_id == task_id
+                 and record.get("attempt_record_id") in (None, row.review_record_id) and row.review_retry_key == retry_key]
+    bound = [row for row in rows if wanted and row.review_record_id == wanted]
+    unbound = [row for row in rows if not row.review_record_id and attempt_no in (0, int(row.attempt or 0))]
+    found = bound or ([] if wanted and failure else unbound)
+    if not found:
+        raise failure or LookupError("its attempt row is not in the review state")
+    return found[0]
 
 
 def _left_task_id(record: Dict[str, Any]) -> str:

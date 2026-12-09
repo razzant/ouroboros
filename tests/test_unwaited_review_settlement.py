@@ -1212,14 +1212,15 @@ def test_the_mark_lands_before_the_row_closes_and_a_crash_between_converges_with
 
 
 def test_a_publication_kept_owed_names_its_wave_so_its_held_attempt_yields_one_mark(tmp_path, monkeypatch):
-    """The author's attempt-0 duty publishes into a store that cannot serve: its row becomes the frozen publication
-    and the attempt stays held. That frozen row still names the wave, so later passes derive no second duty under
-    the attempt's own number: when the store recovers, the wave has ONE mark and its row closes."""
+    """The author's duty (keyed by its attempt number, as a commit's author keys it) publishes into a store that cannot
+    serve: its row becomes the frozen publication and the attempt stays held. That frozen row still names the wave, so
+    later passes derive no second duty for it: when the store recovers, the wave has ONE mark and its row closes."""
     from ouroboros import late_review_marks
 
     world = _commit_world(tmp_path, monkeypatch)
     monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
-    assert review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1", record_id=world.record_id)
+    assert review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1", record_id=world.record_id,
+                                           attempt=1)
     _end(world)
     with monkeypatch.context() as busy:
         busy.setattr(late_review_marks, "_publish", lambda _root, mark_id, _facts: late_review_marks.LateReviewMark(
@@ -1235,9 +1236,11 @@ def test_a_publication_kept_owed_names_its_wave_so_its_held_attempt_yields_one_m
     assert len(_left_marks(world)) == 1 and not _held(world)
 
 
-def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path):
+@pytest.mark.parametrize("later", ["bound", "unbound"])
+def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path, later):
     """The same material bought again after a wave with no usable verdict is a new attempt under the same retry key;
-    the first purchase's duty (attempt 0, its record named) reads its own attempt, never the newer one's answers."""
+    the first purchase's duty (attempt 0, its record named) reads its own attempt, never the newer one's answers,
+    whether that one is bound to a record of its own or to none, and never closes the newer one under its record."""
     import json
 
     from ouroboros import review_state
@@ -1266,7 +1269,8 @@ def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path
                                                                                      "first paid answer")))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=TASK)
     assert review_pause.owe_unwaited_review(ctx, surface="change", retry_key="same-round", record_id=old.record_id)
-    review_state.update_state(tmp_path, lambda state: state.record_attempt(purchase(2, newer.record_id, "new-op", "reviewing",
+    second = newer.record_id if later == "bound" else ""
+    review_state.update_state(tmp_path, lambda state: state.record_attempt(purchase(2, second, "new-op", "reviewing",
                                                                                      "second paid answer")))
     write_task_result(tmp_path, TASK, "completed", chat_id=1)
     replay_owed_late_reviews(tmp_path)
@@ -1276,6 +1280,8 @@ def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path
               and m["review"]["subject"]["record_id"] == old.record_id]
     source = json.loads(read_actor_source_bytes(tmp_path, TASK, mark["target_ref"]))
     assert source["attempt_row"]["attempt"] == 1 and source["seats"][0]["raw_text"] == "first paid answer"
+    newer_row = next(row for row in review_state.load_state(tmp_path).attempts if row.attempt == 2)
+    assert newer_row.review_record_id == second and (later == "bound" or newer_row.status != "reviewed"), newer_row
 
 
 def test_a_wave_its_author_collects_while_the_pass_runs_is_left_as_its_author_closed_it(tmp_path, monkeypatch):
