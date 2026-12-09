@@ -169,7 +169,7 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
         assert run["evidence"] == ctx._preflight_test_evidence and run["terminal"] == "read"
         assert "test_red" in run["diagnosis"] and "assert False" in run["diagnosis"]
         assert "FAILED: a lane exited red, on the bytes of this candidate" in section
-        assert "NOT_RUN names the missing proof only; the runs and checks below did happen." in section
+        assert "NOT_RUN names the missing proof only; the runs and checks below were recorded." in section
         assert "test_red" in section and "never proof" in section
 
 

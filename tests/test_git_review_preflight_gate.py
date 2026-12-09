@@ -1057,35 +1057,46 @@ def test_a_run_is_shown_by_what_its_record_states(candidate, monkeypatch):
 
 
 def test_a_command_keeps_its_arguments_and_hides_a_secret_flags_value(candidate, monkeypatch):
-    """A command is shown element by element: an ordinary ``tests/test_x.py -k name`` and a flag after an
-    ordinary one reach the seats; a ``--password VALUE``, ``--token=VALUE``, the value after two secret-named
-    flags in a row, and an element ``NAME=value`` with a secret's name (however short) never do; a path under the
-    data root or the user's home is a marker, in the command and in the run's diagnosis, where a secret-named
-    assignment is hidden too. The author's reason passes the same path markers."""
+    """A command is shown element by element: an ordinary ``tests/test_x.py -k name``, a flag after an
+    ordinary one, a long or one-letter option after a secret-named flag (``--token --verbose``, ``--token -v``),
+    the operand after a negated switch (``--no-token tests/test_y.py``) and a longer sibling of a private root
+    reach the seats; a ``--password VALUE`` (a VALUE that starts with a dash too), ``--token=VALUE``, the value
+    after two secret-named flags in a row, and an element ``NAME=value`` with a secret's name (however short)
+    never do; a path under the data root or the user's home is a marker, attached to an option too
+    (``-I<home>/include``), in the command and in the run's diagnosis, where a secret-named assignment (after
+    dashes, or quoted with a space) is hidden too. The author's reason passes the same path markers."""
     import pathlib
+    import shlex
 
     _suite(monkeypatch, [])
     interpreter = str(candidate.drive_root / "venv" / "bin" / "python")
     private = str(pathlib.Path.home() / "Downloads" / "case.py")
+    sibling = f"-I{pathlib.Path.home()}sibling/include"  # not the home directory: shown as it is
     command = [interpreter, "scripts/run_tests.py", "--password", "plainvalue42", "--token=othervalue42",
                "--token", "--password", "pairedvalue42", "EXAMPLE_TOKEN=zqv1", "-k", "token=zqv2", "--verbose", "keep_me",
-               private, "tests/test_x.py", "-k", "name"]
+               "--token", "--verbose", "--password", "-dashzqv4", "--token", "-v", "--no-token", "tests/test_y.py",
+               f"-I{pathlib.Path.home() / 'include'}", sibling, private, "tests/test_x.py", "-k", "name"]
     _recorded_run(candidate, command, at=1_000, result={
         "command": command, "returncode": 2, "execution": "executed", "stopped": "", "launch_error": "",
-        "containment_error": f"left {private} with API_TOKEN=zqs3", "scratch": "/nowhere"})
+        "containment_error": f'left {private} with API_TOKEN=zqs3 API_KEY="zqs5 tailzq5" --password=zqs6',
+        "scratch": "/nowhere"})
     candidate._commit_test_words = {"extra_tests": [], "full_tests": False,
                                       "test_reason": f"ran {candidate.repo_dir}/tests/test_x.py and {private}"}
     _gate(candidate, skip_tests=True, staged=_staged(candidate.repo_dir))
     exhibit = candidate._preflight_execution
     [run] = exhibit["observed"]
-    for value in ("plainvalue42", "othervalue42", "pairedvalue42", "zqv1", "zqv2", "zqs3"):
+    for value in ("plainvalue42", "othervalue42", "pairedvalue42", "zqv1", "zqv2", "zqs3", "zqv4", "zqs5", "tailzq5",
+                  "zqs6"):
         assert value not in json.dumps(exhibit), value
     assert run["command"].startswith("'<data root>/venv/bin/python' scripts/run_tests.py --password ")
     assert " --token --password " in run["command"] and "EXAMPLE_TOKEN=" in run["command"]
-    assert " -k 'token=***REDACTED***' --verbose keep_me '<home>/Downloads/case.py' " in run["command"]
+    assert (" -k 'token=***REDACTED***' --verbose keep_me --token --verbose --password '***REDACTED***' --token -v"
+            " --no-token tests/test_y.py '-I<home>/include' " + shlex.quote(sibling) + " '<home>/Downloads/case.py' "
+            ) in run["command"]
     assert run["command"].endswith(" tests/test_x.py -k name")
     assert {"<data root>", "<home>"} <= set(run["masked_locations"])
-    assert run["containment"] == "left <home>/Downloads/case.py with API_TOKEN=***REDACTED***"
+    assert run["containment"] == ("left <home>/Downloads/case.py with API_TOKEN=***REDACTED*** API_KEY=***REDACTED***"
+                                  " --password=***REDACTED***")
     assert exhibit["author_request"]["test_reason"] == "ran <repository>/tests/test_x.py and <home>/Downloads/case.py"
     assert str(candidate.repo_dir) not in json.dumps(exhibit) and private not in json.dumps(exhibit)
 
@@ -1115,8 +1126,10 @@ def test_a_record_of_an_unexpected_shape_is_counted_and_never_hides_the_others(c
 
 def test_runs_with_no_exit_are_counted_as_such_and_one_unreadable_store_keeps_the_others(candidate, monkeypatch):
     """A run killed with its supervisor (its owner record and no result) on other bytes is counted as having no
-    exit, never under the known non-zero exits; an unreadable run is one of the runs in all. A task's evidence that
-    cannot be listed is a gap named by its task while the other task's runs stay; a gap is never counted as a run."""
+    exit, never under the known non-zero exits; an unreadable run is one of the runs in all; a red run whose source
+    record cannot be read keeps its known exit and is counted once, its relation not established. A task's evidence
+    that cannot be listed is a gap named by its task while the other task's runs stay; a gap is never counted as a
+    run."""
     from ouroboros.preflight_receipts import execution_section, exhibit_summary
 
     _suite(monkeypatch, [])
@@ -1128,6 +1141,8 @@ def test_runs_with_no_exit_are_counted_as_such_and_one_unreadable_store_keeps_th
     red = _recorded_run(candidate, command, at=3_000, task="root-task", returncode=1)
     unreadable = _recorded_run(candidate, command, at=4_000, task="root-task")
     (unreadable / "result.json").write_text("{", encoding="utf-8")
+    sourceless = _recorded_run(candidate, command, at=5_000, task="root-task", returncode=7)
+    (sourceless / "source" / "source.json").write_text("{", encoding="utf-8")
     for run in (killed, red):  # both ran on other bytes: their working tree differs from the staged one
         source = json.loads((run / "source" / "source.json").read_text(encoding="utf-8"))
         source["worktree"]["tree"] = "0" * 40
@@ -1141,32 +1156,57 @@ def test_runs_with_no_exit_are_counted_as_such_and_one_unreadable_store_keeps_th
     shown, counted, gap = candidate._preflight_execution["observed"]
     assert shown["relation"] == "same_bytes"
     assert {key: counted[key] for key in ("runs", "nonzero_exit", "no_exit", "unrelated", "unreadable")} == {
-        "runs": 3, "nonzero_exit": 1, "no_exit": 1, "unrelated": 0, "unreadable": 1}
+        "runs": 4, "nonzero_exit": 2, "no_exit": 1, "unrelated": 1, "unreadable": 1}
     assert (gap["outcome"], gap["task"]) == ("unreadable", "inline-task")
     section = execution_section(candidate._preflight_execution)
-    assert "1 with a known non-zero exit; 1 recorded no exit" in section and '"inline-task"' in section
-    assert exhibit_summary(candidate._preflight_execution)["observed_runs"] == 4
+    assert "2 with a known non-zero exit; 1 recorded no exit" in section and '"inline-task"' in section
+    assert exhibit_summary(candidate._preflight_execution)["observed_runs"] == 5
     # A counted entry read back without a number is unknown, in the author summary as for the seats.
     malformed = {"status": "not_run", "observed": [{"source": "host_test_runs", "outcome": "counted", "runs": None}]}
     assert exhibit_summary(malformed)["observed_runs"] == "unknown"
     assert "an unknown number in all" in execution_section(malformed)
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="mode 0 denies a folder only to a POSIX non-root")
+def test_a_run_folder_the_filesystem_denies_is_one_unreadable_run_beside_a_sound_one(candidate, monkeypatch):
+    """A run folder whose ``owner.json`` cannot be examined for a reason other than absence is one unreadable run,
+    never dropped and never attributed, and the sound run beside it is still shown; a folder with no owner record
+    is no ``safe_test`` run and is not read."""
+    from ouroboros import test_evidence
+
+    _suite(monkeypatch, [])
+    command = ["python", "-m", "pytest"]
+    _recorded_run(candidate, command, at=1_000)
+    denied = _recorded_run(candidate, command, at=2_000)
+    (denied.parent / "run-of-another-owner").mkdir()
+    denied.chmod(0)
+    try:
+        runs = test_evidence.recorded_runs(denied.parent)
+        assert _gate(candidate, skip_tests=True, staged=_staged(candidate.repo_dir)) is None
+    finally:
+        denied.chmod(0o700)
+    assert len(runs) == 2 and [run["run"] for run in runs if "unreadable" in run] == [denied]
+    shown, counted = candidate._preflight_execution["observed"]
+    assert shown["relation"] == "same_bytes"
+    assert (counted["runs"], counted["unreadable"]) == (1, 1)
+
+
 def test_what_this_calls_tests_did_is_decided_after_the_runner_returns(candidate, monkeypatch):
     """``tests_this_call``: the real runner disabled ran nothing; a skip is the author's; a runner that started a
-    run of its own (a new evidence folder) ran, also when forced on a managed resolution; a process-held proof
-    reused ran nothing; a deterministic refusal started no tests."""
+    run of its own (a new evidence folder) ran, also when forced on a managed resolution; a process-held proof or
+    an unsigned durable receipt reused ran nothing; a deterministic refusal started no tests."""
     monkeypatch.setenv("OUROBOROS_PRE_PUSH_TESTS", "0")  # review_helpers' own disabled branch, before any lane
     assert _gate(candidate) is None
     assert candidate._commit_tests_this_call == "not run: the suite is disabled or no lane applies"
     assert _gate(candidate, skip_tests=True) is None
     assert candidate._commit_tests_this_call == "skipped by the author"
 
-    def runner(action, red=None):
+    def runner(action, red=None, receipt=None):
         def run(ctx, **kw):
             ctx._preflight_test_evidence = str(candidate.drive_root / f"run-{action}-{red}")
             ctx._preflight_tests_passed = not red
-            ctx._preflight_test_disclosure = {"action": action, "evidence": ctx._preflight_test_evidence}
+            ctx._preflight_test_disclosure = {"action": action, "evidence": ctx._preflight_test_evidence,
+                                              **({"receipt": receipt} if receipt else {})}
             return red
         return run
 
@@ -1175,6 +1215,9 @@ def test_what_this_calls_tests_did_is_decided_after_the_runner_returns(candidate
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused"))
     assert _gate(candidate) is None
     assert candidate._commit_tests_this_call == "not run: a passing run of this process already covers the candidate"
+    monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused", receipt={"status": "reused"}))
+    assert _gate(candidate) is None
+    assert candidate._commit_tests_this_call == "not run: an unsigned durable receipt already covers the candidate"
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("created"))
     monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda ctx: True)
     assert _gate(candidate, skip_tests=True) is None
@@ -1188,7 +1231,8 @@ def test_what_this_calls_tests_did_is_decided_after_the_runner_returns(candidate
 
 def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
     """A replayed or collected wave's handback summarizes the exhibit frozen in its record, never this call's
-    context; a record without one says unobserved; a malformed optional seat row is left out while the exhibit
+    context; a record without one says unobserved; a task's evidence the seats were told could not be listed is
+    in ``gaps`` (only when there is one), never a run; a malformed optional seat row is left out while the exhibit
     and the rest stay; a read-only readback says this call ran no tests."""
     from ouroboros import review_ledger
     from ouroboros.preflight_receipts import exhibit_handback
@@ -1207,13 +1251,45 @@ def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
     assert "seat_verdicts" not in replayed
     assert replayed["tests_exhibit"] == {
         "status": "not_run", "reason": "skipped by the author (skip_tests)", "observed_runs": 4,
-        "tests_this_call": "skipped by the author", "observed": [
+        "tests_this_call": "skipped by the author", "gaps": [frozen["observed"][2]], "observed": [
             {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 1},
             {"source": "host_test_runs", "outcome": "counted", "runs": 3, "nonzero_exit": 1, "no_exit": 1,
              "unrelated": 0, "unreadable": 1}]}
     assert commit_gate._recorded_review(candidate, "rl-legacy")["tests_exhibit"] == {
         "status": "unobserved", "observed_runs": 0, "observed": [], "tests_this_call": "skipped by the author"}
     assert exhibit_handback(records["rl-replayed"])["tests_exhibit"]["tests_this_call"] == "not run in this call"
+
+
+@pytest.mark.parametrize("observed, runs", [(5, "unknown"), ("not a list", "unknown"), ([
+    {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 0, "command": "x"}], 1)])
+def test_a_stored_exhibit_whose_observations_are_not_a_list_keeps_the_reference(candidate, monkeypatch, observed, runs):
+    """A settled record whose frozen ``observed`` is not a list reads back by reference and in the wave feedback
+    with its reference, status and reason and an unknown count of runs; a list is summarized as always."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger, review_waiting
+
+    frozen = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed": observed}
+    record = {"record_id": "rl-stored", "task_id": candidate.task_id, "surface": "change", "state": "settled",
+              "rows": [], "preflight_execution": frozen}
+    monkeypatch.setattr(review_ledger, "load_record", lambda _root, _record_id: record)
+    monkeypatch.setattr(review_ledger, "open_additional_seats", lambda _record: [])
+    monkeypatch.setattr(review_waiting, "shown_outcomes", lambda *_a: "shown")
+    monkeypatch.setattr(review_waiting, "publish_delivery", lambda _ctx, text, *_a, **_k: text)
+    monkeypatch.setattr(commit_gate, "allowance_field", lambda *_a, **_k: {})
+    monkeypatch.setattr(commit_gate, "_read_only_why", lambda *_a: "the index no longer holds the bytes it reviewed")
+    attempt = SimpleNamespace(task_id=candidate.task_id, tool_name="commit_reviewed", repo_key="k", attempt=1,
+                              pre_review_fingerprint="f")
+    text = commit_gate.commit_readback_text(candidate, attempt, record, {}, {"state": "settled", "rows": []}, "Read")
+    payload = json.loads(text[text.index("{"):])
+    summary = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed_runs": runs,
+               "observed": [] if runs == "unknown" else [
+                   {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 0}]}
+    assert payload["review_reference"]["review_record_id"] == "rl-stored"
+    assert payload["tests_exhibit"] == {**summary, "tests_this_call": "not run in this call"}
+    candidate._commit_tests_this_call = "skipped by the author"
+    assert commit_gate._recorded_review(candidate, "rl-stored")["tests_exhibit"] == {
+        **summary, "tests_this_call": "skipped by the author"}
 
 
 def test_extra_tests_of_a_wrong_type_is_an_argument_error_and_a_list_keeps_its_order(candidate):
@@ -1347,17 +1423,21 @@ def test_a_performed_preflight_of_the_same_tree_never_answers_the_commit_panel(c
 
 def test_the_panel_is_shown_the_recorded_runs_and_the_early_look_of_the_worktree_none(candidate, monkeypatch):
     """Host-recorded runs belong to the commit gate's panel, related to its staged candidate: the panel's frozen
-    exhibit lists a run recorded on these bytes, the named early look (another subject, the worktree) lists none."""
+    exhibit lists a run recorded on these bytes in full and the others counted, the named early look (another
+    subject, the worktree) lists neither."""
     from ouroboros import review_ledger as rl
 
     look, panel, run = _cycle_with_a_look(candidate, monkeypatch, None)
     _recorded_run(candidate, ["python", "-m", "pytest"], at=1_000)
+    # A run recorded once the candidate is staged (in place of the gate's runner) is on its bytes.
+    monkeypatch.setattr(git, "_run_review_preflight_tests", lambda ctx, **kw: _recorded_run(
+        candidate, ["python", "-m", "pytest", "-k", "staged"], at=2_000) and None)
     result = run()
     gate = rl.load_record(rl.ledger_root(candidate), result["review_reference"]["review_record_id"])
     early = rl.load_record(rl.ledger_root(candidate), candidate._commit_preflight["record_id"])
     sources = [[entry.get("source") for entry in record["preflight_execution"].get("observed") or ()]
                for record in (gate, early)]
-    assert any(str(source).startswith("host_test_run") for source in sources[0])
+    assert {"host_test_run", "host_test_runs"} <= set(sources[0])
     assert not any(str(source).startswith("host_test_run") for source in sources[1])
 
 

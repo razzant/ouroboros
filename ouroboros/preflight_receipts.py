@@ -575,14 +575,15 @@ def _spellings(root: Any) -> list:
 
 def _masker(roots: list) -> tuple[Callable[[str], str], set]:
     """``(mask, used)``: ``mask`` replaces each whole occurrence of a ``(root, marker)``
-    spelling by its marker, the longest first and never inside a longer name (a Windows
-    spelling in any case); ``used`` collects the markers it placed."""
+    spelling by its marker, the longest first and never inside a longer name, also where
+    a one-letter option is attached to it (``-I<root>/include``; a Windows spelling in any
+    case); ``used`` collects the markers it placed."""
     spelled = sorted({(spelling, windows, marker) for root, marker in roots for spelling, windows in _spellings(root)},
                      key=lambda item: (-len(item[0]), item))
     used: set = set()
     if not spelled:
         return (lambda text: text), used
-    pattern = re.compile(r"(?<![\w~.-])(?:" + "|".join(
+    pattern = re.compile(r"(?:(?<![\w~.-])|(?<=^-[A-Za-z])|(?<=\s-[A-Za-z]))(?:" + "|".join(
         "(" + (f"(?i:{re.escape(spelling)})" if windows else re.escape(spelling)) + ")"
         for spelling, windows, _marker in spelled) + r")(?![\w~-]|\.\w)")
 
@@ -695,7 +696,7 @@ def _latest_run(ctx: Any) -> Optional[dict]:
 
 
 def _host_runs(ctx: Any, staged: Optional[tuple]) -> list:
-    """The ``scripts/safe_test.py`` runs recorded in this task's or its copy owner's test evidence
+    """The ``scripts/safe_test.py`` runs recorded in this task's, its copy owner's or its root task's test evidence
     (``test_evidence.recorded_runs``), each related to the commit gate's ``staged`` candidate, its HEAD and tree
     (``test_evidence.run_relation``): observations, never proof. They are read from the test evidence of every task
     a run of this work records under: the task and, when it differs, the bound copy's owner (``body_candidate``: its
@@ -760,31 +761,37 @@ def _host_run(found: dict, staged: tuple, data_root: Any, others: dict) -> list:
 
 
 def _hidden_assignments(text: str) -> str:
-    """``NAME=value`` with a secret's name (``redaction._is_secret_key_name``) shown as ``NAME=***REDACTED***``,
-    whatever the value's length."""
+    """``NAME=value`` (``--NAME=value`` too) with a secret's name (``redaction._is_secret_key_name``) shown as
+    ``NAME=***REDACTED***``, whatever the value's length; a quoted value is hidden to its closing quote."""
     from ouroboros.redaction import _is_secret_key_name
 
-    return re.sub(r"(?<![\w-])([A-Za-z_][\w.-]*)=(\S+)", lambda match: f"{match[1]}=***REDACTED***"
-                  if _is_secret_key_name(match[1]) else match[0], text)
+    return re.sub(r"(?<![\w-])(-*[A-Za-z_][\w.-]*)=(\"[^\"]*\"?|'[^']*'?|\S+)", lambda match: f"{match[1]}=***REDACTED***"
+                  if _is_secret_key_name(match[1].lstrip("-")) else match[0], text)
 
 
 def _argv_text(argv: list, mask: Callable[[str], str]) -> str:
     """A command from its argv elements, boundaries kept (``shlex.join``): each element's private roots masked;
-    the element after a flag named like a secret (``--token VALUE``) hidden unless it is itself a flag (which keeps
-    its own obligation: ``--token --password VALUE`` hides VALUE); ``--token=VALUE`` and an element
-    ``NAME=value`` whose NAME is a secret's hidden whatever the value's length; then credentials redacted."""
+    the element after a flag named like a secret (``--token VALUE``) hidden unless it is itself a long option
+    (``--name``) or a one-letter option (``-v``), which keeps its own obligation (``--token --password VALUE``
+    hides VALUE); a negated switch (``--no-token``) takes no value; ``--token=VALUE`` and an element
+    ``NAME=value`` whose NAME is a secret's hidden whatever the value's length; then credentials redacted. Only
+    these shapes are hidden: an inline shell program (``sh -c "…"``) stays one element, and a diagnosis's
+    ``--password VALUE`` or JSON pair stays as written, with path markers and the generic redaction, since no
+    boundary can be established there (the command is the author's own text)."""
     import shlex
 
     from ouroboros.redaction import _is_secret_key_name
 
     words, hide = [], False
     for word in map(str, argv):
-        flag = word.startswith("-")
+        if hide and not re.fullmatch(r"--[A-Za-z].*|-[A-Za-z]", word, re.S):
+            words.append("***REDACTED***")
+            hide = False
+            continue
         name, equals, _value = word.lstrip("-").partition("=")
         secret = _is_secret_key_name(name)
-        words.append("***REDACTED***" if hide and not flag else f"{mask(word.partition('=')[0])}=***REDACTED***"
-                     if secret and equals else mask(word))
-        hide = flag and secret and not equals
+        words.append(f"{mask(word.partition('=')[0])}=***REDACTED***" if secret and equals else mask(word))
+        hide = word.startswith("-") and secret and not equals and not name.startswith("no-")
     return _redacted(shlex.join(words))
 
 
@@ -1026,17 +1033,21 @@ def with_author_request(exhibit: dict, ctx: Any, *, skip_tests: bool) -> dict:
 def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     """The exhibit a wave's seats were shown, in brief, for the author's ``commit_reviewed`` result: the gate's
     status and reason, the runs observed (a gap or a preparation finding is no run), each with its source,
-    relation, outcome and exit, the counted ones as their counts; a count a record does not hold as a number makes
-    ``observed_runs`` ``"unknown"``. ``tests_this_call`` (``tests_this_call``'s values, or ``"not run in this
-    call"`` for a collected wave) says what this call's tests did, which on a replayed or collected wave is not what
-    produced the exhibit."""
+    relation, outcome and exit, the counted ones as their counts; a count a record does not hold as a number, or
+    observations that are not a list, make ``observed_runs`` ``"unknown"``; ``gaps``, only when there is one, are
+    the tasks' evidence the seats were told could not be listed. ``tests_this_call`` (``tests_this_call``'s
+    values, or ``"not run in this call"`` for a collected wave) says what this call's tests did, which on a
+    replayed or collected wave is not what produced the exhibit."""
     exhibit = exhibit if isinstance(exhibit, dict) else {}
-    runs = [entry for entry in exhibit.get("observed") or () if isinstance(entry, dict)
-            and entry.get("source") in ("hermetic_tests", "host_test_run", "host_test_runs")
-            and entry.get("outcome") != "unreadable"]
+    observed = exhibit.get("observed", [])
+    entries = [entry for entry in (observed if isinstance(observed, list) else ()) if isinstance(entry, dict)
+               and entry.get("source") in ("hermetic_tests", "host_test_run", "host_test_runs")]
+    runs = [entry for entry in entries if entry.get("outcome") != "unreadable"]
+    gaps = [entry for entry in entries if entry.get("outcome") == "unreadable"]
     counts = [entry.get("runs") if entry.get("outcome") == "counted" else 1 for entry in runs]
-    summary = {"status": exhibit.get("status") or "unobserved",
-               "observed_runs": sum(counts) if all(type(count) is int for count in counts) else "unknown",
+    summary = {"status": exhibit.get("status") or "unobserved", **({"gaps": gaps} if gaps else {}),
+               "observed_runs": sum(counts) if isinstance(observed, list) and all(
+                   type(count) is int for count in counts) else "unknown",
                "observed": [{key: entry[key] for key in ("source", "relation", "outcome", "exit", "supervisor_status",
                                                          "runs", "nonzero_exit", "no_exit", "unrelated", "unreadable")
                              if key in entry} for entry in runs]}
@@ -1133,7 +1144,7 @@ def execution_section(exhibit: Any) -> str:
         text = ("## Preflight test execution (host fact)\n"
                 "No passing test result is claimed for this candidate (proof status NOT_RUN: "
                 f"{exhibit.get('reason') or 'no hermetic run covers this candidate'}). NOT_RUN names the missing "
-                "proof only; the runs and checks below did happen.")
+                "proof only; the runs and checks below were recorded.")
     elif observed or request:
         text = "## Preflight test execution (host fact)\nNo test execution was supplied for this subject."
     else:
@@ -1143,8 +1154,8 @@ def execution_section(exhibit: Any) -> str:
         text += "\nObserved (host facts, not verdicts, never proof):\n" + "\n".join(
             line for entry in observed if entry not in hosted for line in _observation_lines(entry))
     if hosted:
-        text += ("\nRecorded by scripts/safe_test.py runs in this task's or its copy owner's test evidence (written by "
-                 "those runs' own processes; observations, not verdicts, never proof):\n"
+        text += ("\nRecorded by scripts/safe_test.py runs in this task's, its copy owner's or its root task's test "
+                 "evidence (written by those runs' own processes; observations, not verdicts, never proof):\n"
                  + "\n".join(line for entry in hosted for line in _host_run_lines(entry)))
     return "\n".join([text, *request])
 

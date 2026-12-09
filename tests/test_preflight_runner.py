@@ -2151,25 +2151,29 @@ def test_a_timed_out_gate_command_is_named_as_the_gate_failing_not_as_a_test(
     tmp_path, two_pass_env, stub_passes, monkeypatch
 ):
     """A command of the gate's own that outruns its budget reaches the author as the gate
-    not completing, with that command named; no pass ran, so no test result is claimed."""
+    not completing, with that command's program, first sub-command and budget named and
+    never its arguments (the gate's private checkout path among them); no pass ran, so no
+    test result is claimed."""
     from ouroboros import preflight_runner
     from ouroboros.preflight_runner import run_hermetic_pytest
 
     repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n"})
     events = stub_passes([])
-
-    def _stuck(*_args, **_kwargs):
-        raise subprocess.TimeoutExpired(cmd=["git", "worktree", "prune"], timeout=30)
-
-    monkeypatch.setattr(preflight_runner, "run_node_tests", _stuck)
+    private = str(tmp_path / "gate-private" / "worktree")
     from ouroboros import preflight_inventory
     recorded = []
     monkeypatch.setattr(preflight_inventory, "record_failed_attempt", lambda *args: recorded.append(dict(args[-1])))
+    for command in (["git", "worktree", "prune"],
+                    ["git", "-c", "core.autocrlf=false", "worktree", "add", "--detach", private, "HEAD"]):
+        def _stuck(*_args, command=command, **_kwargs):
+            raise subprocess.TimeoutExpired(cmd=command, timeout=30)
 
-    result = run_hermetic_pytest(repo, timeout=120)
+        monkeypatch.setattr(preflight_runner, "run_node_tests", _stuck)
+        result = run_hermetic_pytest(repo, timeout=120)
 
+        assert result and "the gate could not complete: `git worktree` timed out after 30 seconds" in result
+        assert "the gate's own command, not a test" in result and private not in result and "--detach" not in result
     assert "gate_command_timeout" in [evidence.get("block_cause") for evidence in recorded]
-    assert result and "the gate could not complete" in result and "worktree" in result and "prune" in result
     assert [event[0] for event in events].count("pass") == 0
 
 
