@@ -163,14 +163,15 @@ def _read_catalog(key: str | tuple[str, str], route_model: str, allow_live_fetch
     ``require_fresh``) or ``(provider, slug)`` (one model's endpoints, never answered stale). A caller that may read
     and meets a read of ``key`` in flight waits for it, at most one request's own timeout, and decides on what is
     stored when its wait ends (a row published just as it times out answers too): never an empty answer for a read it
-    could have joined, and past that deadline no read of its own."""
+    could have joined, and past that deadline (by the clock, whatever woke it) no read of its own."""
     deadline, timed_out = time.monotonic() + _FETCH_TIMEOUT_SEC, False
     with _pricing_lock:
         while True:
             fresh, retry_later = _freshness(key)
             cached, flying = _cached_pricing.get(key, {}), key in _pricing_fetch_in_progress
             if flying and allow_live_fetch and not (force_refresh or fresh or retry_later or timed_out):
-                timed_out = not _pricing_lock.wait(max(0.0, deadline - time.monotonic()))
+                woken = _pricing_lock.wait(max(0.0, deadline - time.monotonic()))
+                timed_out = not woken or time.monotonic() >= deadline  # a wake-up regained past it is expiry too
                 continue  # woken or timed out: look again at the entry under the reacquired lock
             if not force_refresh and (not allow_live_fetch or fresh or retry_later or flying or timed_out):
                 return {} if (route_model or require_fresh) and not fresh else cached

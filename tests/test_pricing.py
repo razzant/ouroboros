@@ -767,6 +767,75 @@ def test_a_joiner_decides_on_what_is_stored_when_its_wait_ends(monkeypatch, publ
     assert answers == ((True, True) if published else (True, None))
 
 
+def test_a_joiner_back_on_the_lock_past_its_deadline_starts_no_read_of_its_own(monkeypatch):
+    """J (#5062, third review): a pricing-warm thread that fails to start releases its claim and wakes the joiners of
+    its read with no retry cooldown. A joiner woken in time that gets the lock back only past its deadline (the clock
+    passes it while the waker still holds the lock) starts no read of its own and answers as a timed-out joiner: a
+    provider's cached rows, nothing under ``require_fresh`` or for an endpoint list. Woken before its deadline, the
+    same joiner still reads once."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Condition, Event
+    from types import SimpleNamespace
+    import ouroboros.pricing as pricing
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+
+    clock, reads, waiting = [100.0], [], Event()
+    stale, current = {"vendor/model": (1.0, None, None, 2.0)}, {"vendor/model": (0.0, None, None, 0.0)}
+
+    class Waker(Condition):
+        late = False  # the clock passes the joiner's deadline before the waker lets the lock go
+
+        def wait(self, timeout=None):
+            waiting.set()  # set under the lock: the waker can wake this joiner only once it waits
+            return super().wait(timeout)
+
+        def notify_all(self):
+            super().notify_all()
+            if self.late:
+                clock[0] += 2 * pricing._FETCH_TIMEOUT_SEC
+
+    def fetch(provider, route_model=""):
+        reads.append(route_model or provider)
+        return {"vendor": _tariff(_FREE)} if route_model else dict(current)
+
+    def joined(read, *, late, processing_mode=""):
+        """``read``'s answer as the joiner of a warm read whose thread fails to start, and the reads it started."""
+        _forget_prices()
+        for key, rows in (("openrouter", stale), (("openrouter", openrouter_endpoint_slug("vendor/model")),
+                                                  {"vendor": _tariff(_FREE)})):
+            pricing._cached_pricing[key], pricing._pricing_fetched_at[key] = rows, time.time() - 7 * 86400  # expired
+        reads.clear()
+        waiting.clear()
+        lock.late, answers = late, []
+
+        class FailsToStart:  # the warm read's thread, refused by the platform once a joiner waits for its read
+            def __init__(self, **_kwargs):
+                pass
+
+            def start(self):
+                answers.append(pool.submit(read))
+                waiting.wait(5)
+                raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(pricing, "threading", SimpleNamespace(Thread=FailsToStart))
+        assert pricing.tariff_read_pending("vendor/model", provider="openrouter", processing_mode=processing_mode,
+                                           warm=True) is False
+        assert waiting.is_set()  # it joined the read in flight
+        return answers[0].result(timeout=10), list(reads)
+
+    lock = Waker()
+    monkeypatch.setattr(pricing, "_pricing_lock", lock)
+    monkeypatch.setattr(pricing, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    monkeypatch.setattr(pricing, "_fetch_live_rows", fetch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert [joined(lambda: get_pricing(provider="openrouter"), late=True),
+                joined(lambda: get_pricing(provider="openrouter", require_fresh=True), late=True),
+                joined(lambda: get_pricing(provider="openrouter", model="vendor/model"), late=True,
+                       processing_mode="ordinary")] == [(stale, []), ({}, []), ({}, [])]
+        assert joined(lambda: get_pricing(provider="openrouter"), late=False) == (current, ["openrouter"])
+
+
 def _hold_endpoints(model, rows):
     """This process holds ``model``'s endpoint list fresh (``rows``: tag -> schedule), as a completed read leaves it."""
     import time
