@@ -521,6 +521,13 @@ def test_a_history_import_under_an_older_long_title_never_raises_the_bound(tmp_p
             build(drive, route_at("synthetic", None, window))
         return raised.value
 
+    # Every build stores its checkpoints in the task's sources.sqlite, and the Runtime section's storage fact names the
+    # drive's write-amplification record from the first such write on (#5160): an install's steady state, here before
+    # the first measured build, sized so the builds' own writes change none of its widths.
+    from ouroboros import task_source_store
+
+    task_source_store.record_write_amp(drive, logical_bytes=10**9 + 7, stored_bytes=461_234_567,
+                                       category="context_checkpoints", writes=10**6)
     with monkeypatch.context() as patch:
         patch.setattr(context, "_capture_memory_view", lambda *_a, **_kw: pytest.fail("the memory capture ran"))
         unfit_bound = refusal(25_000, bounded=True)

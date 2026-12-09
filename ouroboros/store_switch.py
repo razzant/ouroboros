@@ -215,11 +215,12 @@ _MISSING_OBJ_MARKERS = (
 
 
 def _target_file_bytes_probe(repo_dir: Any, sha: str, rel: str) -> Tuple[str, Optional[bytes]]:
-    """Return ``('present', bytes) | ('absent', None) | ('unknown', None)`` for ``sha:rel``."""
+    """Return ``('present', bytes) | ('absent', None) | ('unknown', None)`` for ``sha:rel``; a Git that cannot start
+    raises, so a door's own probe failing is its unfinished switch, never a target that lacks the file (#2671)."""
     try:
         result = subprocess.run([selected_git(), "cat-file", "-p", f"{sha}:{rel}"], cwd=str(repo_dir), capture_output=True,
                                 env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired:
         return "unknown", None
     if result.returncode == 0:
         return "present", result.stdout
@@ -263,7 +264,10 @@ def lacks_bindings_reader(repo_dir: Any, target_sha: str) -> bool:
 
 
 def _source_container_reader_state(repo_dir: Any, target_sha: str) -> str:
-    return _target_file_bytes_probe(repo_dir, target_sha, "ouroboros/task_source_store.py")[0]
+    try:
+        return _target_file_bytes_probe(repo_dir, target_sha, "ouroboros/task_source_store.py")[0]
+    except OSError:
+        return "unknown"
 
 
 def lacks_source_container_reader(repo_dir: Any, target_sha: str) -> bool:
