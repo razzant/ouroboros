@@ -46,7 +46,7 @@ LOCAL = "local"  # this Mac's engine, said explicitly
 PLACEMENT_KEYS = (COMPUTERS_KEY, NEW_SESSIONS_KEY)
 # What a remote engine refuses of a new session (``remote_engines.RemoteEngineGateway``).
 REMOTE_SESSION_LIMITS = ("plan turns and other thread sessions", "workspace='in_place'",
-                         "a folder that is not a Git project")
+                         "a folder that is not a Git project, except a No-folder Project's evidence-only investigation")
 ORDER_SENTENCE = "Who decides where it runs: a request in chat first, then the agent, then Settings."
 
 
