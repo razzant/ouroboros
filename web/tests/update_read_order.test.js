@@ -925,6 +925,7 @@ for (const how of ['a page read already out fails', 'the reads asked after it fa
         app.close();
         seen.closed = [app.row(), app.pill()];
         await app.open();
+        assert.equal(app.asked.length, 1, 'the page opened again asks the server once');
         while (app.asked.length) await app.answer(app.asked.shift(), offer('qa', holds));
         seen.durable = [app.action(), app.summary(), app.pill()];
         const asks = await app.cue();
@@ -938,6 +939,41 @@ for (const how of ['a page read already out fails', 'the reads asked after it fa
             durable: restart, done: ['Up to date · 7.14.0', false, 'Up to date · 7.14.0', ''] });
         assert.deepEqual([app.posts('/api/update/apply'), app.posts('/api/command')], [1, 0], 'one apply, and no restart asked by anything but its button');
     });
+}
+
+// The answer is this window's own, and the restart may be made from elsewhere (another window, the terminal, the app
+// reopened) with no cue reaching this page: a page shown again asks the server, whose answer is asked after the restart was owed.
+for (const server of ['still owes the restart', 'was restarted from elsewhere']) {
+    for (const showing of ['returned to beside its list', 'opened again by its row']) {
+        test(`Apply answered "restart required", then the page is ${showing} and the server ${server}: that showing asks the server once, and ${server === 'still owes the restart' ? 'Restart now stays' : 'the page says what the server holds now'}`, async (t) => {
+            const app = start(t);
+            await app.boot(offer('qa', { check_ok: true }));
+            app.routes.set('/api/update/preflight', response({ merge_plan: { available: true, kind: 'clean', base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40), local_dirty_count: 0 } }));
+            app.routes.set('/api/update/apply', response({ status: 'restart_required' }));
+            const pressed = app.press();
+            await settle();
+            await app.confirm();
+            await pressed;
+            await settle();
+            const restart = ['restart', `${RESTART}.`, 'Restart needed'];
+            assert.deepEqual([[app.action(), app.summary(), app.pill()], app.asked.length], [restart, 0], 'told at once, with no read out');
+            if (showing === 'opened again by its row') { app.close(); await app.open(); } else { await app.go('settings'); await app.go('dashboard'); }
+            assert.equal(app.asked.length, 1, 'the page shown again asks the server once');
+            // gateway/update_progress.py: the record ends `restart_required` for the generation that serves, until a boot concludes it.
+            const ended = { operation_id: 'op-9', active: false, stage: 'applying', current_generation: true, tx_attempt_id: 'tx-9', result: 'restart_required',
+                restart_required: true, started_at: '2026-12-06T12:30:00Z', stage_started_at: '2026-12-06T12:30:10Z' };
+            if (server === 'still owes the restart') {
+                await app.answer(app.asked.shift(), offer('qa', { update_progress: ended,
+                    update_tx: { active: true, phase: 'pending_boot_smoke', task_id: '', restart_required: true, attempt_id: 'tx-9', pre_restart_smoke: 'passed' } }));
+                assert.deepEqual([[app.action(), app.summary(), app.pill()], app.row()], [restart, RESTART]);
+            } else {
+                await app.answer(app.asked.shift(), current('qa', { current_version: '7.14.0', checked_at: '2026-12-06T12:45:00Z', update_progress:
+                    { ...ended, restart_required: false, outcome: 'applied', outcome_at: '2026-12-06T12:44:00Z', concluded_by: 'boot', current_generation: false } }));
+                assert.deepEqual([app.summary(), app.action().startsWith('restart'), app.row(), app.pill()], ['Up to date · 7.14.0', false, 'Up to date · 7.14.0', '']);
+            }
+            assert.deepEqual([app.asked.length, app.posts('/api/update/apply'), app.posts('/api/command')], [0, 1, 0], 'one apply, no restart asked by anything but its button, and no further read');
+        });
+    }
 }
 
 // An attempt concluded before the offer: its card offers Restore while the status is read.

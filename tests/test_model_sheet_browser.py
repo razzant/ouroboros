@@ -54,11 +54,14 @@ MARK = "ROOM_WIRE_TIER"
 _SEG = '.ui-popup.model-sheet .model-tier-seg[data-tier="{}"]'
 _LEGACY_OFFERED = ["economy", "standard", "fast"]
 _PINNED = "() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-row[data-pinned=\"true\"]')].map((row) => row.dataset.row)"
-# The tier words after a work's model on its card: the words alone. The line's separator rides at their end, and after
-# the words of why or what comes next (`this room's initial model`) one leads them (card_model.js paintCardModel).
-_CARD_TIER = """(sel) => { const node = document.querySelector(sel + ' .card-model-tier');
-    return node && !node.hidden ? node.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim()
-        .replace(/^· /, '') : ''; }"""
+# The tier words on a card: compact tier inside the pill (non-fallback) joined with served-receipt words outside.
+_CARD_TIER = """(sel) => {
+    const pill = document.querySelector(sel + ' .card-model-pill-tier');
+    const out = document.querySelector(sel + ' .card-model-tier');
+    const pText = pill && !pill.hidden ? pill.innerText.replace(/\\s+/g, ' ').trim().replace(/^· /, '') : '';
+    const oText = out && !out.hidden ? out.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim().replace(/^· /, '') : '';
+    return [pText, oText].filter(Boolean).join(' · ');
+}"""
 # The card's whole model line as it reads, kept when a check fails.
 _CARD_LINE = "(sel) => document.querySelector(sel + ' .card-model')?.innerText ?? null"
 _PINS = """() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-pin')].filter((pin) => pin.getClientRects().length)

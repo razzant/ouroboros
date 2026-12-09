@@ -594,7 +594,7 @@ def test_a_fresh_remote_start_with_linked_words_rechecks_them_after_staging(tmp_
 @pytest.mark.parametrize("carrier", ["", "auto", "packet"])
 def test_session_heads_and_linked_words_follow_one_snapshot_after_document_preparation(tmp_path, monkeypatch,
                                                                                      carrier, record_property):
-    from ouroboros import knowledge
+    from ouroboros import knowledge, subagent_work_order
     from ouroboros.tools import delegate
     from tests.test_held_note_relay import LINK, ROUTE, _connect, _note, _said
 
@@ -618,7 +618,7 @@ def test_session_heads_and_linked_words_follow_one_snapshot_after_document_prepa
         kwargs = {"continue_from": "run-before", "continue_carrier": carrier}
 
     attach = delegate.attach_selected_documents
-    refs = delegate.session_host_references
+    refs = subagent_work_order.session_host_references  # the start's host text is composed there
     scan = knowledge.inventory_knowledge
     global_scans = []
 
@@ -644,7 +644,7 @@ def test_session_heads_and_linked_words_follow_one_snapshot_after_document_prepa
 
     monkeypatch.setattr(knowledge, "inventory_knowledge", inventory)
     monkeypatch.setattr(delegate, "attach_selected_documents", attach_while_rebinding)
-    monkeypatch.setattr(delegate, "session_host_references", refs_while_revoking)
+    monkeypatch.setattr(subagent_work_order, "session_host_references", refs_while_revoking)
     request, result, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-final",
                                            prompt="Read the current source.", prepare=prepare, start_kwargs=kwargs)
     assert result["status"] == "started"

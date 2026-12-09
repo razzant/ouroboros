@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-sakVi27xd0A0pAJNVMxy62M5rg8w1BwSJAfUVYGPzuc='; style-src 'sha256-mQZIvFjxfMTWnLNMOVgRGxgQAEhXsd6C7pfQ1UwBaaw='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+mVh4o6hEnRWB0anIrBfSNDbLBQNi2/j0F6xORsECZs='; style-src 'sha256-mQZIvFjxfMTWnLNMOVgRGxgQAEhXsd6C7pfQ1UwBaaw='; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Beautiful Context</title><style>
@@ -473,11 +473,15 @@ function showBuild(facts) {
     if (cause) write('Why the view changed', cause);
     write('Sizing basis', FIT_BASIS.get(fit.measurement_basis) || 'Not recorded');
     write('Total capacity used for planning', tokenWords(fit.capacity_total_tokens));
-    if (knownCount(fit.target_total_tokens)) {
+    if (knownCount(fit.target_input_tokens)) {
+      write('Mode input target', tokenWords(fit.target_input_tokens) + (fit.context_target_miss === true ? ' · exceeded' : ''));
+    } else if (knownCount(fit.target_total_tokens)) {
       write('Mode target', tokenWords(fit.target_total_tokens) + (fit.context_target_miss === true ? ' · exceeded' : ''));
     }
     if (knownCount(fit.response_reserve_tokens)) write('Reply reserve', tokenWords(fit.response_reserve_tokens));
-    if (knownCount(fit.no_memory_tokens)) write('Start without memory (with reply reserve)', tokenWords(fit.no_memory_tokens));
+    if (knownCount(fit.no_memory_tokens)) {
+      write(knownCount(fit.target_input_tokens) ? 'Start without memory (input only)' : 'Start without memory (with reply reserve)', tokenWords(fit.no_memory_tokens));
+    }
     if (fit.window_witness_bound === true && knownCount(fit.capacity_total_tokens)) {
       write('Window evidence', 'The planner had a bound window observation');
     }

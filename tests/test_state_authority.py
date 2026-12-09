@@ -126,7 +126,7 @@ def test_evolution_after_a_recovery_waits_for_the_owner_then_resumes(root, monke
     state.update_state(lambda live: live.__setitem__("last_owner_message_at", "now"))  # the recovery write
     pending = []
     queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(queue, "send_with_budget", lambda *a, **k: None)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     queue.enqueue_evolution_task_if_needed()

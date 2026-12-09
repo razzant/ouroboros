@@ -44,7 +44,7 @@ test('a managed deployment is one verdict for its page and its row, before any c
         assert.deepEqual([verdict.headline, verdict.hint, verdict.action], ['Managed by your organization', why, null]);
         const row = { text: 'Managed by your organization', owner: false };
         assert.deepEqual(updateRowAnswer(verdict), row, 'the open page\'s answer');
-        assert.deepEqual(homeAnswers({ update: status(facts) })['dashboard:updates'], row, 'the answer of the header\'s reading');
+        assert.deepEqual(homeAnswers({ update: status(facts) }).updates, row, 'the answer of the header\'s reading');
     }
     const restart = updateVerdict(status(offer), 'restart_needed');
     assert.deepEqual([restart.headline, restart.action.id, updateRowAnswer(restart).text],

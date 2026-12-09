@@ -247,21 +247,333 @@ def test_worker_death_after_a_consumed_grant_is_not_reopened(tmp_path, monkeypat
 
 # --------------------------------------------------------------------------- supervisor: resume
 
-def test_a_reached_limit_refuses_resume_only_for_work_that_needs_paid_admission(monkeypatch):
-    """A money pause named a refused paid send and still refuses; a $0 route's other pauses resume."""
+def test_a_reached_limit_refuses_resume_only_for_work_that_needs_paid_admission(tmp_path, monkeypatch):
+    """Every Resume asks the one question of what it starts, a money pause's too (#5062): a $0 route's pauses resume
+    at the reached limit and a paid one stays refused. A supervisor-loop caller answers ``tariff_reading`` while a
+    cold tariff is read off its thread; the owner's own door reads it on its request's thread."""
     from types import SimpleNamespace
+    from ouroboros.control_actor import owner_door
     from supervisor import budget_resume
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
 
-    q, zero = SimpleNamespace(load_state=lambda: {}), (lambda *_a, **_k: 0.0)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    q = SimpleNamespace(load_state=lambda: pytest.fail("a Resume reads no state file"), DRIVE_ROOT=tmp_path)
+    zero = lambda *_a, **_k: 0.0  # noqa: E731
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
-    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}]) is None
-    assert budget_resume._global_money_refusal(q, zero)["error"] == "budget_still_exhausted"
-    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
-    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}])["error"] == "budget_still_exhausted"
+    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path) is None
+    assert budget_resume._global_money_refusal(q, zero, [], tmp_path) is None  # it starts nothing that needs money
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # an API route no catalog prices
+    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path)["error"] == "budget_still_exhausted"
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    tariffs.gate.clear()
+    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path)["error"] == "tariff_reading"
+    tariffs.gate.set()
+    assert tariffs.settled() and budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path) is None
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/paid-model")
+    with owner_door("api_task_resume"):
+        assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path)["error"] == "budget_still_exhausted"
+    assert [(model, thread == "pricing-warm") for model, thread, _q in tariffs.reads] == [
+        ("vendor/free-model", True), ("vendor/paid-model", False)]
+
+
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_a_resume_reads_the_money_of_its_payer_root(tmp_path, monkeypatch, spent):
+    """A grant charges its payer (the task's ``budget_drive_root``: the grant's ``result_root``), so its Resume reads
+    that ledger, never the supervisor's own root: spent there, a paid route stays refused; spent only on the
+    supervisor's root, it resumes."""
+    from ouroboros import usage_store
+    from supervisor import budget_resume, state
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    payer, own = tmp_path / "payer", tmp_path / "supervisor"
+    for root in (payer, own):
+        (root / "state").mkdir(parents=True)
+        usage_store.migrate_from_journal(root)
+    monkeypatch.setattr(state, "DRIVE_ROOT", own)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(own))
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # an API route no catalog prices: paid
+    fresh_tariff_reads(monkeypatch)
+    _charge_elsewhere(payer if spent == "payer" else own, 5.0)
+    q = SimpleNamespace(load_state=lambda: pytest.fail("a Resume reads no state file"), DRIVE_ROOT=own)
+    task = {"id": "t", "budget_drive_root": str(payer)}
+    refusal = budget_resume._global_money_refusal(q, state.budget_remaining, [task], payer)
+    assert (refusal or {}).get("error") == ("budget_still_exhausted" if spent == "payer" else None)
+
+
+def _roots(tmp_path, monkeypatch, model):
+    """A supervisor whose own data root is ``own`` and a payer root beside it (a split-root row's
+    ``budget_drive_root``), a $5 total budget from the environment and ``model`` as Main."""
+    from ouroboros import usage_store
+
+    own = tmp_path / "supervisor"
+    payer = own / "payer"
+    payer.mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(own))
+    queue, _state, workers = _install_queue(own, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", own / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    for root in (own, payer):
+        (root / "state").mkdir(exist_ok=True)
+        usage_store.migrate_from_journal(root)
+    return queue, workers, own, payer
+
+
+def _named(payer, carried):
+    """A row's payer as its producer names it: on the row, or only in its metadata (``usage_origin.payer_root``)."""
+    named = {"budget_drive_root": str(payer)}
+    return named if carried == "row" else {"metadata": named}
+
+
+def _two_roots(tmp_path, monkeypatch, model, carried="row"):
+    """``_roots`` and the payer's exact pause of a row naming that payer as ``carried`` says."""
+    queue, workers, own, payer = _roots(tmp_path, monkeypatch, model)
+    task, _row = _parked(payer, monkeypatch, extra=_named(payer, carried))
+    return queue, workers, own, payer, task
+
+
+def _restored_at_start(monkeypatch, drive, task):
+    """The saved continuation a pooled worker on ``drive`` restores as it starts ``task``: its context's first read
+    (``agent._load_start_continuation`` in ``OuroborosAgent._prepare_task_context``), the start stopped right after."""
+    from ouroboros import agent
+
+    real, restored = agent._load_start_continuation, []
+
+    class Restored(Exception):
+        pass
+
+    def read(ctx, row):
+        restored.append(real(ctx, row))
+        raise Restored
+
+    monkeypatch.setattr(agent, "_load_start_continuation", read)
+    worker = SimpleNamespace(env=agent.Env(repo_dir=drive, drive_root=drive))
+    with pytest.raises(Restored):
+        agent.OuroborosAgent._prepare_task_context(worker, task, authority_refusal={})
+    return restored[0]
+
+
+@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_an_exact_resume_reads_a_tariff_only_where_its_payer_is_spent(tmp_path, monkeypatch, spent, carried):
+    """B2 (#5062): the owner's exact Resume reads, off the queue lock and on its request's thread, the tariff of what it
+    starts only at its payer's reached limit, the ledger its grant decides on: a $0 route spent on the payer is granted
+    at the first press from that read, never answered ``tariff_reading``; a funded payer reads no tariff, whatever the
+    supervisor's own root has spent. P1: a payer the row names only in its metadata is the same payer, as its worker
+    reads it: the Resume finds its saved pause and its money there."""
+    import threading
+
+    from ouroboros.control_actor import owner_door
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    queue, _workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/free-model", carried)
+    _charge_elsewhere(payer if spent == "payer" else own, 5)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    with owner_door("api_task_resume"):
+        answer = queue.resume_budget_paused_task(task["id"])
+    assert tariffs.settled()
+    assert answer.get("ok") is True, answer
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == (
+        [("vendor/free-model", threading.current_thread().name)] if spent == "payer" else [])
+
+
+@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("spent", ["supervisor_root", "payer_after_grant"])
+def test_the_queue_decides_a_granted_resume_on_its_payer_root(tmp_path, monkeypatch, spent, carried):
+    """B3 (#5062): the queue's at-limit pass decides each row on its own payer root: an exact Resume granted on a funded
+    payer keeps its grant through assignment though the supervisor's own root is spent, and a payer whose money is
+    spent after the grant returns it to its exact pause though the supervisor's root is funded. P1: the same for a
+    payer the row names only in its metadata (the grant, the pass and the revocation read one payer), and the worker
+    that receives the dispatched row restores the saved task from that payer's checkpoint in either form."""
+    from ouroboros import budget_pause
+    from ouroboros.control_actor import owner_door
+    from tests._budget_pause_exact_helpers import _idle_worker
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    queue, workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/paid-model", carried)
+    if spent == "supervisor_root":
+        _charge_elsewhere(own, 5)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    with owner_door("api_task_resume"):
+        assert queue.resume_budget_paused_task(task["id"]).get("ok") is True
+    if spent == "payer_after_grant":
+        _charge_elsewhere(payer, 5)
+    sent = []
+    _idle_worker(workers, sent)
+    for _ in range(2):  # a cold tariff is warmed by the first tick and answers the second
+        workers.assign_tasks()
+        assert tariffs.settled()
+    pause = budget_pause.budget_pause_row(payer, task["id"])
+    if spent == "supervisor_root":
+        assert pause["state"] in (budget_pause.STATE_RESUME_GRANTED, budget_pause.STATE_RESUMED), pause
+        dispatched, = (row for row in sent if row.get("id") == task["id"])
+        restored = _restored_at_start(monkeypatch, own, dispatched)  # a pooled worker on the supervisor's own drive
+        assert (restored["task_id"], restored["pause_id"]) == (task["id"], pause["pause_id"])
+    else:
+        assert pause["state"] == budget_pause.STATE_PAUSED, pause
+        assert (pause.get("grant") or {}).get("revoke_reason") == "budget_exhausted_before_dispatch", pause
+
+
+@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_a_queued_row_is_decided_on_its_payer_however_its_producer_names_it(tmp_path, monkeypatch, spent, carried):
+    """P1 (#5062): the queue reads a row's payer as its worker does (``usage_origin.payer_root``: the row's
+    ``budget_drive_root``, else its metadata's), so a paid row is decided on that payer's ledger in either form: spent
+    only on the supervisor's own root, it is dispatched; spent on its payer, it is paused before dispatch on that
+    payer's record, and the owner's Resume releases it on that same record, nothing written to the supervisor's root."""
+    from ouroboros.control_actor import owner_door
+    from ouroboros.task_results import load_task_result
+    from tests._budget_pause_exact_helpers import _idle_worker
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    queue, workers, own, payer = _roots(tmp_path, monkeypatch, "vendor/paid-model")
+    _charge_elsewhere(payer if spent == "payer" else own, 5)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    row = {"id": "split", "type": "task", "chat_id": 0, "admitted_dispatch": "none", "priority": 1,
+           **_named(payer, carried)}
+    workers.PENDING.append(row)
+    sent = []
+    _idle_worker(workers, sent)
+    for _ in range(2):  # a cold tariff is warmed by the first tick and answers the second
+        workers.assign_tasks()
+        assert tariffs.settled()
+    if spent == "supervisor_root":
+        assert [task["id"] for task in sent] == ["split"] and workers.PENDING == []
+        return
+    assert sent == [] and row["_budget_pause"]["status"] == "paused_before_dispatch"
+    assert load_task_result(payer, "split")["resource_limit"]["status"] == "paused_before_dispatch"
+    with owner_door("api_task_resume"):
+        assert queue.resume_budget_paused_task("split").get("ok") is True
+    assert load_task_result(payer, "split")["resource_limit"]["status"] == "resumed"
+    assert load_task_result(own, "split") is None, "the supervisor's own root holds none of this row's money"
+
+
+@pytest.mark.parametrize("carried", ["row", "metadata"])
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_the_one_question_about_a_row_with_no_root_reads_its_payer(tmp_path, monkeypatch, spent, carried):
+    """P1 (#5062): ``usage_admission.needs_paid_admission`` asked about a task row without a root reads that row's payer
+    as every door does (``usage_origin.payer_root``: the row's, else its metadata's): spent there, a paid route needs
+    paid admission; spent only on the process's own root, it does not."""
+    from ouroboros.usage_admission import needs_paid_admission
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    _queue, _workers, own, payer = _roots(tmp_path, monkeypatch, "openai::gpt-5.2")  # no catalog prices it: paid
+    fresh_tariff_reads(monkeypatch)
+    _charge_elsewhere(payer if spent == "payer" else own, 5)
+    assert needs_paid_admission({"id": "t", "type": "task", **_named(payer, carried)}) is (spent == "payer")
+
+
+@pytest.mark.parametrize("ledger", ["readable", "held"])
+def test_a_payer_whose_ledger_cannot_answer_holds_back_only_its_own_rows(tmp_path, monkeypatch, caplog, ledger):
+    """P2 (#5062): the tick's pre-pass asks each payer root apart: an exclusive writer held on another payer's ledger
+    leaves only that payer's row waiting (unanswered, never paused) while the row the pool pays beside it is
+    dispatched, and that payer's read on the supervisor loop is bounded by the display wait, never by the exact read's
+    deadline; the next tick against the same held ledger says so at debug only (one warning per root and error in
+    this process); with that ledger readable both rows run and nothing is said."""
+    import logging
+    from ouroboros import usage_admission, usage_store
+    from supervisor import worker_assignment
+    from tests._store_journal_shared import exclusive_hold
+
+    _queue, workers, _own, payer = _roots(tmp_path, monkeypatch, "vendor/paid-model")
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", 8.0)  # long enough to tell a wait to it apart
+    monkeypatch.setattr(worker_assignment, "_UNANSWERED_LOGGED", set())
+    for task_id, named in (("pool", {}), ("split", _named(payer, "row"))):
+        workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "admitted_dispatch": "none",
+                                "priority": 1, **named})
+    sent = []
+    for wid in (0, 1):
+        workers.WORKERS[wid] = affirm_ready(SimpleNamespace(wid=wid, busy_task_id=None, reaping=False,
+                                                            in_q=SimpleNamespace(put=lambda t: sent.append(dict(t)))))
+    hold = exclusive_hold(payer / usage_store.STORE_REL) if ledger == "held" else None
+    try:
+        with caplog.at_level(logging.DEBUG, logger=worker_assignment.__name__):
+            started = time.monotonic()
+            workers.assign_tasks()
+            elapsed = time.monotonic() - started
+            if hold is not None:
+                workers.assign_tasks()  # the next tick, the same ledger still held
+    finally:
+        if hold is not None:
+            hold.rollback()
+            hold.close()
+    dispatched = [task["id"] for task in sent if task.get("id")]  # an idle surplus slot gets a quiescence probe
+    said = [record.levelno for record in caplog.records if "Queued rows paying from" in record.getMessage()]
+    if ledger == "readable":
+        assert sorted(dispatched) == ["pool", "split"] and said == []
+        return
+    assert dispatched == ["pool"] and elapsed < 4.0, (sent, elapsed)
+    [waiting] = workers.PENDING
+    assert waiting["id"] == "split" and "_budget_pause" not in waiting
+    assert said == [logging.WARNING, logging.DEBUG], [record.getMessage() for record in caplog.records]
+
+
+def test_the_pass_warns_once_per_payer_and_error_whatever_wait_a_lock_measured(tmp_path, monkeypatch, caplog):
+    """P2 (#5062): the pass's warning for a payer whose ledger did not answer is kept once per root and error, a lock
+    by its kind: two ticks whose contention differs only in the wait the busy store measured warn once, then at debug,
+    while two other errors of one type on that root are two errors and warn each."""
+    import logging
+    from ouroboros import usage_admission
+    from ouroboros.usage_ledger import UsageAccountingError, UsageLockUnavailable
+    from supervisor import worker_assignment
+
+    _queue, workers, _own, payer = _roots(tmp_path, monkeypatch, "vendor/paid-model")
+    monkeypatch.setattr(worker_assignment, "_UNANSWERED_LOGGED", set())
+    workers.PENDING.append({"id": "split", "type": "task", "chat_id": 0, "priority": 1, **_named(payer, "row")})
+    busy = "usage store busy: database is locked [acquire: elapsed {} s, busy_timeout 0.25 s]"  # usage_store._typed
+    errors = [UsageLockUnavailable(busy.format(wait), reason="contention") for wait in ("0.251", "0.263")]
+    errors += [UsageAccountingError(f"usage store unavailable: {cause}") for cause in ("permission denied", "I/O")]
+
+    def unanswered(works, *, root, read, wait=None):
+        raise errors.pop(0)
+
+    monkeypatch.setattr(usage_admission, "global_limit_refusals", unanswered)
+    with caplog.at_level(logging.DEBUG, logger=worker_assignment.__name__):
+        for _ in range(4):
+            assert worker_assignment._price_queue_at_limit(5.0) is True  # the pool's own root has room: no read of it
+    said = [record.levelno for record in caplog.records if "Queued rows paying from" in record.getMessage()]
+    assert errors == [] and said == [logging.WARNING, logging.DEBUG, logging.WARNING, logging.WARNING], said
+
+
+def test_a_funded_pools_pass_builds_no_path_and_reads_nothing_for_the_rows_it_pays(tmp_path, monkeypatch):
+    """P2 (#5062): with the pool's own root funded the tick's pre-pass walks the queued rows that pool pays (naming no
+    payer, or naming its root, on the row or in metadata) building no path for any of them and reading no ledger, as
+    the pass before split payers did; a row naming another payer is still asked, on that payer's root."""
+    import pathlib as paths
+
+    from ouroboros import usage_admission
+    from supervisor import worker_assignment
+
+    _queue, workers, own, payer = _roots(tmp_path, monkeypatch, "vendor/paid-model")
+    workers.PENDING.extend([{"id": f"pool-{index}", "type": "task"} for index in range(40)]
+                           + [{"id": f"named-{carried}", **_named(own, carried)} for carried in ("row", "metadata")])
+    made, asked, real = [], [], paths.Path
+
+    def path(*parts):
+        made.append(parts)
+        return real(*parts)
+
+    def question(works, *, root, read, wait=None):
+        asked.append((real(root), sorted(works)))
+        return dict.fromkeys(works, False)
+
+    monkeypatch.setattr(worker_assignment, "pathlib", SimpleNamespace(Path=path))
+    monkeypatch.setattr(usage_admission, "global_limit_refusals", question)
+    assert worker_assignment._price_queue_at_limit(5.0) is True
+    assert asked == [] and len(made) <= 1, made  # the pool's own root, once a pass
+    workers.PENDING.append({"id": "split", "type": "task", **_named(payer, "row")})
+    assert worker_assignment._price_queue_at_limit(5.0) is True
+    assert asked == [(payer, ["split"])] and worker_assignment._PAID_AT_LIMIT == {"split": False}
 
 
 def test_resume_refuses_while_money_is_still_exhausted(tmp_path, monkeypatch):
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # a paid route: unknown price on an API provider
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
     task, _row = _parked(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
     result = queue.resume_budget_paused_task(task["id"])
@@ -426,10 +738,13 @@ def test_owner_resume_renews_a_child_first_allowance_without_releasing_the_child
     ("unavailable", "consciousness_allowance_unknown"), ("off", "consciousness_disabled"),
     ("both", "root_hard_cap_exhausted"), ("wallet", "budget_still_exhausted")])
 def test_owner_resume_leaves_the_wake_parked_without_authorized_room(tmp_path, monkeypatch, case, error):
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     from ouroboros import budget_pause, consciousness_allowance
     from ouroboros.gateway.tasks import api_task_resume
     from ouroboros.pause_notices import RESUME_REFUSAL_WORDS
-    from supervisor import state
     from tests.test_continue_blocker_diagnostics import _http
 
     queue, task, _ = _daily_wake_pause(tmp_path, monkeypatch, source="both" if case == "both" else "allowance",
@@ -445,7 +760,6 @@ def test_owner_resume_leaves_the_wake_parked_without_authorized_room(tmp_path, m
         monkeypatch.setattr(queue, "load_state", lambda: {"bg_consciousness_enabled": False})
     elif case == "wallet":
         monkeypatch.setenv("TOTAL_BUDGET", "15")
-        monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 15.0)
     status, refusal = _http(api_task_resume, "own-wake")
     assert (status, refusal["error"]) == (409, error)
     # The real 409 carries the one sentence every door says (``work_stop.resume_outcome`` from ``RESUME_REFUSAL_WORDS``).
@@ -588,6 +902,8 @@ def test_grant_is_revoked_when_money_vanishes_before_dispatch(tmp_path, monkeypa
     assert queue.resume_budget_paused_task("revoke-1")["ok"] is True
     assert task["_budget_pause_resume"]["grant_generation"] == 1
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     sent = []
     workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
                                          in_q=SimpleNamespace(put=lambda t: sent.append(t))))

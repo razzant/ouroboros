@@ -72,6 +72,15 @@ EVIDENCE_DIRNAME = ".review-evidence"
 # so a tool's default location can turn this output into a durable payload.
 CHECK_BYPRODUCTS = ("build or dependency output that only serves your checks (environments, dependency "
                     "installs, compiled output, tool caches)")
+# What of an evidence-only copy of a Project's prepared folder becomes its task's files
+# (``delegate_folder_results._selected``), and where the rest stays: a rule-named path (``remote_returns._rule``; a
+# dotenv name only in a mode that keeps that rule) never leaves a remote engine's host (``RemoteReturn.kept``).
+FOLDER_RESULTS = ("Each file you create or change at an ordinary path of this copy also becomes one of this run's "
+                  "result files under its own name, which your parent can open and select again. A hidden path (a "
+                  "dotfile or anything under a dot folder, .review-evidence/ among them) stays in the run's record "
+                  "only. An environment, cache or build-junk path (.venv, node_modules, __pycache__, *.pyc and the "
+                  "like) and, where this installation's mode excludes it, a dotenv file (*.env) become no result "
+                  "either, and a remote engine's host never sends them back.")
 # What the host declares about the scratch it made for one run, before the run uses it.
 # Purpose and ownership, never a promise that the contents come back byte for byte.
 DISPOSABLE_SCRATCH = (
@@ -84,7 +93,7 @@ DISPOSABLE_SCRATCH = (
     "tree; a later session rebuilds its environment")
 
 
-def scratch_fact(*, launcher: bool = False, granted: str = "") -> str:
+def scratch_fact(*, launcher: bool = False, granted: str = "", remote: bool = False) -> str:
     """Where disposable process state may go on this host: safe_test's own default parent,
     judged by the launcher's own predicate, so the instruction and its guard cannot disagree.
 
@@ -95,6 +104,9 @@ def scratch_fact(*, launcher: bool = False, granted: str = "") -> str:
     engine or, at full access, merely named: then it is the one place named."""
     if granted:
         return f"{'pass --temp-parent ' if launcher else 'in '}{granted}, this run's disposable scratch"
+    if remote:  # a remote engine's host has none of this computer's folders
+        return ("pass safe_test --temp-parent with a remote temp directory outside every Git working tree"
+                if launcher else "choose a temp directory on the remote host outside every Git working tree")
     from pathlib import Path
 
     from ouroboros.test_environment import default_temp_parent, git_ancestor
@@ -153,7 +165,8 @@ def scratch_ancestry(granted: str) -> str:
     return ""
 
 
-def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, granted: str = "") -> str:
+def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, granted: str = "",
+                                 remote: bool = False, results: bool = False) -> str:
     """Where a session's own checks put scratch and evidence (#2070).
 
     Work product stays in the private copy; disposable process state is the
@@ -164,15 +177,17 @@ def disposable_state_instruction(evidence_root: str, *, investigation: bool = Fa
     may stay only as new files Git ignores (tracking overrides ignore rules),
     never in the evidence folder, whose retention applies no such filter. ``evidence_root`` "" is a copy
     captured whole: a payload or folder product retains no evidence folder, while an
-    evidence-only investigation's copy is itself retained (its PURPOSE line names the
-    folder), so it learns to keep that output out and where outside scratch goes. Project-neutral: the body's
+    evidence-only investigation's copy is itself retained, so it learns to keep that output out and where outside
+    scratch goes; ``results``, a copy of a Project's prepared folder, also learns which of its files become the
+    task's (``FOLDER_RESULTS``). Project-neutral: the body's
     own launcher is named in its environment facts. ``granted`` is the engine-granted
     scratch, named instead of the host's default temp parent (``scratch_fact``).
     """
-    scratch = scratch_fact(granted=granted)
+    scratch = scratch_fact(granted=granted, remote=remote)
     if not evidence_root and investigation:
         return (f"This copy is itself your retained evidence, so keep {CHECK_BYPRODUCTS} out of it; disposable "
-                f"process state you keep outside this copy goes outside every Git working tree ({scratch}).")
+                f"process state you keep outside this copy goes outside every Git working tree ({scratch})."
+                + (f" {FOLDER_RESULTS}" if results else ""))
     if not evidence_root:
         return ("This copy is itself the result: every file you leave in it becomes part of what is "
                 f"captured, so keep test scratch, {CHECK_BYPRODUCTS} and evidence outside it and outside every "
@@ -236,8 +251,8 @@ ACCESS_INSTRUCTIONS = {
 INVESTIGATION_INSTRUCTION = (
     " PURPOSE: this is an evidence-only investigation. Your private copy exists so you can run the "
     "checks you judge useful (tests, scripts, fixtures, temporary files); nothing in it is applied to "
-    "the reviewed or researched tree or creates an obligation to apply it. Put any file worth returning "
-    "under .review-evidence/. Evidence is retained indefinitely and the receipt names its byte size. "
+    "the reviewed or researched tree or creates an obligation to apply it. Your copy's binding names where a "
+    "file worth returning goes. Evidence is retained indefinitely and the receipt names its byte size. "
     "Describe large reproducible files by address, byte size and hash."
 )
 
@@ -275,7 +290,7 @@ def execution_binding_fingerprint(execution_root: str, authority_root: str,
 
 def execution_binding_text(execution_root: str, authority_root: str,
                            binding_sha256: str = "", *, evidence_root: str | None = None,
-                           granted_scratch: str = "") -> str:
+                           granted_scratch: str = "", gateway: Any = None) -> str:
     """The binding names one work-product root, never every process write.
 
     The contract's stable authority/project root remains the integration identity.
@@ -284,7 +299,8 @@ def execution_binding_text(execution_root: str, authority_root: str,
     that order, so an owner-facing absolute path cannot silently win by omission or by appearing earlier.
     ``evidence_root`` defaults to the copy's retained evidence folder; "" (a skill
     payload copy, whose every file is payload) says no folder is retained.
-    ``granted_scratch`` is the scratch the run's request grants, the place it names.
+    ``granted_scratch`` is the scratch the run's request grants, the place it names; ``gateway`` the serving engine's,
+    whose own host a remote one's tools run on (``stages_workspace``).
     """
     execution = str(execution_root or "").strip()
     authority = str(authority_root or "").strip()
@@ -301,7 +317,9 @@ def execution_binding_text(execution_root: str, authority_root: str,
            "are the author's, so create no branch or tag, do not stash and change no Git config. Files Git "
            "ignores here, and what Git repositories or submodules inside the copy hold, are not part of what is "
            "captured: `git add -f` an ignored file you must deliver. " if evidence_root is None else "")
-        + disposable_state_instruction(evidence, granted=granted_scratch) + " The stable authority/project root "
+        + disposable_state_instruction(evidence, granted=granted_scratch,
+                                       remote=bool(getattr(gateway, "stages_workspace", False)))
+        + " The stable authority/project root "
         f"{authority or '(unknown)'} is a read-only identity/reference until the "
         "parent explicitly integrates the captured result. Do not write, patch, "
         "stage, reset, clean, or commit the authority root, another checkout or the operator's "
@@ -313,8 +331,10 @@ def execution_binding_text(execution_root: str, authority_root: str,
 
 
 def directory_copy_binding_instruction(authority_root: str, binding_sha256: str = "", *,
-                                       investigation: bool = False) -> str:
-    """Tell a directory-copy child that the engine creates its write root later."""
+                                       investigation: bool = False, gateway: Any = None, results: bool = False) -> str:
+    """Tell a directory-copy child that the engine creates its write root later (``results``: the copy of a Project's
+    prepared folder, whose created or changed files become its task's files, ``FOLDER_RESULTS``; ``gateway``: the
+    serving engine's, as for ``execution_binding_text``)."""
     authority = str(authority_root or "").strip() or "(unknown)"
     digest = binding_sha256 or execution_binding_fingerprint("", authority, "directory_copy")
     return (
@@ -323,8 +343,30 @@ def directory_copy_binding_instruction(authority_root: str, binding_sha256: str 
         "execution copy for this run. Use only the engine-provided working "
         "directory/cwd for your work product; the selected authority folder "
         f"{authority} is a read-only source reference. Do not write to that "
-        "authority folder directly. " + disposable_state_instruction("", investigation=investigation)
+        "authority folder directly. " + disposable_state_instruction(
+            "", investigation=investigation, remote=bool(getattr(gateway, "stages_workspace", False)), results=results)
     )
+
+
+def start_copy_binding(authority: Any, execution_root: str, authority_root: str, snapshot: Any = None,
+                       directory_options: Any = None, reference: Any = None, *, payload: bool = False,
+                       service: Any = None, gateway: Any = None) -> tuple[str, str] | None:
+    """A new start's copy binding, ``(fingerprint, text)``: custody keeps the fingerprint, the text follows its work
+    order. A private copy (``snapshot``) gets ``execution_binding_text``, where a skill ``payload``'s copy keeps no
+    evidence folder and ``service`` names the scratch the request grants. An engine directory copy (``envelope``
+    ``directory_options``) gets ``directory_copy_binding_instruction``; its files become the run's results where its
+    ``reference`` records the folder the host prepared as its source (``delegate_directory.prepare_directory_execution``).
+    None where the run has no copy to bind (an in-place writer's binding is ``in_place_binding_instruction``'s).
+    ``gateway`` is the serving engine, whose tools may run on another host."""
+    if snapshot is not None:
+        digest = execution_binding_fingerprint(execution_root, authority_root)
+        return digest, execution_binding_text(execution_root, authority_root, digest, evidence_root="" if payload else None,
+                                              granted_scratch=getattr(service, "scratch", ""), gateway=gateway)
+    if (directory_options or {}).get("isolation") != "envelope":
+        return None
+    digest = execution_binding_fingerprint("", authority_root, "directory_copy")
+    return digest, directory_copy_binding_instruction(authority_root, digest, investigation=authority.investigation,
+                                                      gateway=gateway, results=bool((reference or {}).get("source_root")))
 
 
 def in_place_binding_instruction(root: str, service: Any = None) -> str:

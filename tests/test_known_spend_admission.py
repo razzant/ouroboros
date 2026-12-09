@@ -177,13 +177,12 @@ def test_remaining_known_usd_is_one_number_at_every_producer(data_root, monkeypa
     import json
 
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
-    from supervisor import state as supervisor_state
 
     scope = ua.UsageScope(drive_root=data_root, task_id="t", root_task_id="t", global_limit_usd=10.0,
                           root_limit_usd=10.0)
     _settled(scope, 2.0)
     _unresolved(scope, 20.0)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 10.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     global_view = ua.usage_projection(data_root, global_limit_usd=10.0)
     root_view = ua.usage_projection(data_root, root_task_id="t")
     costs = json.loads(asyncio.run(make_cost_breakdown_endpoint(data_root)(None)).body)["accounting"]

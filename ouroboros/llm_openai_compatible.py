@@ -26,7 +26,6 @@ from ouroboros.llm_messages import (
     normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
     strip_empty_sdk_fields, system_spans,
 )
-from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.local_request_pages import paged_route_system
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
@@ -482,13 +481,13 @@ class _OpenAICompatibleLaneMixin:
         # OpenRouter cannot echo direct-provider ``reasoning_content`` (DeepSeek
         # and MiniMax), even when empty: upstreams reject it, and malformed values
         # would also pin same-model failover below. Only change the physical copy.
-        messages = [dict(m) if isinstance(m, dict) else m for m in messages]
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            message.pop("reasoning_content", None)
-            if redundant_reasoning_text(message):
-                message.pop("reasoning")
+        from ouroboros.reasoning_artifacts import project_wire_reasoning
+
+        messages = [
+            dict(projected) if isinstance(projected := project_wire_reasoning(m, provider="openrouter"), dict)
+            else projected
+            for m in messages
+        ]
         effort = normalize_reasoning_effort(reasoning_effort)
         public_openrouter = provider == "openrouter" and is_public_openrouter_api(target.get("base_url"))
         wire_effort = normalize_openrouter_reasoning_effort(effort) if public_openrouter else effort

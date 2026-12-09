@@ -436,14 +436,18 @@ def measure_session_wire(host, plan, messages, schemas, factory, options, *, _ro
     capacity = window.total_equivalent if window.usable is not None else None
     deficit = max(0, measured + reserve - capacity) if capacity is not None else None
     target = fit.measurement.target_total_tokens
-    target_deficit = max(0, measured + reserve - target) if target is not None else None
-    largest_deficit = max(target_deficit or 0, deficit or 0)
+    target_input = (min(target, window.usable) if window.usable is not None else target) if (
+        fit.measurement.profile == "owner_low" and target is not None) else None
+    target_deficit = (max(0, measured - target_input) if target_input is not None
+                      else max(0, measured + reserve - target) if target is not None else None)
+    largest_deficit = max(0 if target_input is not None else (target_deficit or 0), deficit or 0)
     margin = reclaim_low_water_margin(target, window.boundary) if largest_deficit else 0
     measurement = replace(fit.measurement, estimated_input_tokens=measured, raw_input_tokens=raw,
         measurement_density=ratio, measurement_basis=basis, response_reserve_tokens=reserve,
         window=window_projection(window), window_boundary_tokens=window.boundary, window_record=replace(window, floor=None),
         capacity_total_tokens=capacity, capacity_deficit_tokens=deficit,
         required_book_tokens=book, reply_allowance_tokens=selected.output_allowance_tokens,
+        target_input_tokens=target_input,
         target_deficit_tokens=target_deficit, low_water_margin_tokens=margin, reclaim_goal_tokens=largest_deficit + margin)
     fit = replace(fit, measurement=measurement, predicted_capacity_miss=bool(deficit),
                   action='send_target_miss' if target_deficit else 'send')

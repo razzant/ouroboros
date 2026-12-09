@@ -107,7 +107,8 @@ def _bridge(tmp_path, monkeypatch):
     from supervisor import message_bus, state
 
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    state.init(tmp_path, 100)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     frames, events = [], []
     bridge = message_bus.LocalChatBridge({})
     bridge._broadcast_fn = frames.append

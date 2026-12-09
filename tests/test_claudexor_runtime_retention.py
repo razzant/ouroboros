@@ -1,12 +1,13 @@
 """Old managed engine program copies are retired on the custody pass (owner Q6 = A).
 
-Kept: the pinned install, every tree of the version the owned daemon proved serving, the Node trees
-and the pinned archive. Removed: other version trees and archives, and an interrupted install's
-staging once older than an hour. Nothing is removed while the serving version is unproven or while
-an install holds the lock.
+Kept: the pinned install, every tree of the version the owned daemon proved serving, the exact tree of
+the release recorded as having served this data, the Node trees and the pinned archive. Removed: other
+version trees and archives, and an interrupted install's staging once older than an hour. Nothing is
+removed while the serving version is unproven, the record cannot be read or an install holds the lock.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from types import SimpleNamespace
@@ -111,3 +112,36 @@ def test_unreadable_or_empty_runtime_passes_rest_and_a_normal_pass_does_not(cx, 
     monkeypatch.setattr(claudexor_runtime, "managed_runtime_root", lambda: cx)
     normal = retention.prune_unpinned_runtimes()
     assert normal.get("rested") is None
+
+
+def _served(tmp_path, version, build):
+    path = tmp_path / "claudexor" / "ouroboros-served-engine.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"_schema_version": 1, "version": version, "build_sha": build, "protocol_major": 3,
+                                "recorded_at": "2026-12-08T00:00:00+00:00"}), encoding="utf-8")
+
+
+def test_the_recorded_build_keeps_its_exact_tree_beside_the_pin_and_the_serving_version(cx, tmp_path):
+    """Three different versions: the pin 4.2.0, this process's proven serving 4.1.1 and the record 4.0.0 (the copy a
+    cold start under a lower pin runs). The record spares its exact tree only; an unrelated tree still goes."""
+    _served(tmp_path, "4.0.0", "e" * 40)
+    (cx / "4.0.0-eeeeeeeeeeef" / "lib").mkdir(parents=True)  # the same release, another build: not the record's
+    report = retention.prune_unpinned_runtimes()
+    assert sorted(report["removed"]) == ["3.9.0-dddddddddddd", "4.0.0-eeeeeeeeeeef", "claudexor-3.9.0.tar.gz"], report
+    assert (cx / "4.0.0-eeeeeeeeeeee" / "lib" / "index.js").is_file()
+    assert (cx / PINNED / "lib").is_dir() and (cx / "4.1.1-bbbbbbbbbbbb" / "lib").is_dir()
+
+
+def test_a_record_that_cannot_be_read_removes_nothing(cx, monkeypatch):
+    from ouroboros import claudexor_served_runtime as served
+
+    before = _names(cx)
+
+    def unreadable(*, strict=False):
+        assert strict, "retention reads the record strictly"
+        raise PermissionError("the record could not be read")
+
+    monkeypatch.setattr(served, "read_served", unreadable)
+    report = retention.prune_unpinned_runtimes(now=time.time() + 7200)
+    assert report["skipped"] == "served_engine_unreadable: PermissionError" and report["rested"] is True
+    assert not report["removed"] and _names(cx) == before

@@ -280,6 +280,7 @@ def test_group_press_keeps_independent_authority(gateway, monkeypatch, case, err
         row.update(execution_timeout_sec=5, _execution_handoff_sec=6)
     elif case == "money":
         monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 0.0)
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     else:
         request_cancel(gateway.root, row["id"], reason="fixture Stop", source="http", requested_by="owner")
     prior = copy.deepcopy(row)
@@ -353,8 +354,8 @@ def test_owner_panic_return_reads_current_money_outside_queue_and_launch_locks(g
         with launch_lock(gateway.root, row["id"], wait=False):
             reads.append(name)
 
-    def global_money(_state, *, strict, allow_stale):
-        assert strict and not allow_stale
+    def global_money(_state, *, strict, allow_stale, drive_root):
+        assert strict and not allow_stale and drive_root == gateway.root  # the payer's own ledger
         observe("global")
         return 1.0
 

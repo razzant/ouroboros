@@ -355,7 +355,8 @@ def test_a_warm_paused_moved_turn_keeps_its_lifecycle_so_activity_offers_resume_
 
     _live_turn(root, scenario)
     row, work = found["working"]
-    assert row["presence_pause"] is True and _actions(work) == ["pause", "stop"]
+    assert row["presence_pause"] is True and _actions(work) == ["model", "pause", "stop"]
+    assert any(c == {"action": "model", "target": row["activity_id"], "can_wait": False} for c in work["controls"])
     row, work, complete = found["paused"]
     assert complete is True and row["phase"] == "budget_paused" and row["presence_pause"] is True
     assert work["activity"] == "paused" and _actions(work) == ["resume", "stop"]

@@ -485,7 +485,9 @@ def test_the_owned_engine_spawn_hands_its_breakaway_request_unchanged_to_the_sup
     monkeypatch.setattr(custody, "spawn_supervised",
                         lambda command, **kwargs: spawned.update(kwargs) or _UnpublishedChild(424242))
     manager = claudexor_daemon.OwnedClaudexorDaemon()
-    manager._spawn([sys.executable], SimpleNamespace(status=dict), manager._generation)
+    from ouroboros.claudexor_served_runtime import SelectedRuntime
+
+    manager._spawn(SelectedRuntime([sys.executable], "external"), manager._generation)
     assert asked == [{"breakaway_from_job": True}]
     assert spawned["creationflags"] == 0x01000200 and spawned["scope"] == "daemon"
 

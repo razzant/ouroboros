@@ -496,7 +496,10 @@ def test_a_live_inline_turn_is_seen_moved_addressed_and_stopped_in_the_real_spa(
                 problems.check(row.get("chat_id") == c.place_chat and not row.get("project_id"),
                                f"2: it works in room {row.get('chat_id')}, project {row.get('project_id')!r}")
             problems.check(work is not None, "2: the work projection does not list it")
-            problems.check(_actions(work) == ["stop"], f"2: its controls are {_actions(work)}, expected Stop alone")
+            problems.check(_actions(work) == ["model", "stop"], f"2: its controls are {_actions(work)}, expected model and Stop")
+            model_ctrl = [c for c in (work or {}).get("controls") or [] if c.get("action") == "model"]
+            problems.check(model_ctrl == [{"action": "model", "target": tid, "can_wait": False}],
+                           f"2: unmoved Presence model control is {model_ctrl}")
             problems.check(state.get("active_chat_activities_complete") is True and state.get("works_complete") is not False,
                            "2: the census is not complete while a turn is live")
             problems.check(tid not in {str(x.get("activity_id")) for x in state.get("active_direct_turns") or []},
@@ -534,7 +537,7 @@ def test_a_live_inline_turn_is_seen_moved_addressed_and_stopped_in_the_real_spa(
             problems.check((pause["status"], pause["body"].get("reason_code")) == (409, "presence_pause_unsupported"),
                            f"2: the owner's Pause of an unmoved live inline author did not refuse it as unsupported: {pause}")
             state = c.state()
-            problems.check((_row(state, tid) or {}).get("phase") == "working" and _actions(_work(state, tid)) == ["stop"],
+            problems.check((_row(state, tid) or {}).get("phase") == "working" and _actions(_work(state, tid)) == ["model", "stop"],
                            "2: a refused Pause changed the author's census row or its controls")
             # The mind's own view (an ordinary Main head asks nothing of the author): unmoved, known to every mind
             # as live place work, never an addressable root.
@@ -553,7 +556,7 @@ def test_a_live_inline_turn_is_seen_moved_addressed_and_stopped_in_the_real_spa(
             row, work = _row(state, tid), _work(state, tid)
             problems.check(row is not None and (row.get("chat_id"), row.get("project_id")) == (project_chat, PROJECT),
                            f"3: after the move the census row says {row and (row.get('chat_id'), row.get('project_id'))}")
-            problems.check(work is not None and work.get("room") == project_chat and _actions(work) == ["pause", "stop"],
+            problems.check(work is not None and work.get("room") == project_chat and _actions(work) == ["model", "pause", "stop"],
                            f"3: after the move its work says room {work and work.get('room')}, controls {_actions(work)}")
             homes = [str(w.get("room")) for w in state.get("works") or [] if (w.get("episode") or {}).get("task_id") == tid]
             problems.check(homes == [str(project_chat)], f"3: the work is listed in rooms {homes}")

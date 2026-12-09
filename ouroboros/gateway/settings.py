@@ -1054,11 +1054,8 @@ def _apply_settings_save_side_effects(
     from supervisor.git_ops_remotes import follow_settings_save
     side_effect_warnings.extend(follow_settings_save(current, old_effective_settings, all_changed))
 
-    try:
-        from supervisor.state import refresh_budget_from_settings
-        refresh_budget_from_settings(current)
-    except Exception:
-        pass
+    # TOTAL_BUDGET needs no refresh: every process reads the saved document through
+    # ``resolve_total_budget_usd`` (re-parsed when its stat stamp moves), and no copy is held.
     try:
         from supervisor.queue import refresh_timeouts_from_settings
         refresh_timeouts_from_settings(current)

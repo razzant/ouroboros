@@ -196,8 +196,13 @@ def enqueue_evolution_task_if_needed() -> None:
         q.send_with_budget(int(owner_chat_id), block, role="system", system_type="evolution_notice")
         return
 
+    from ouroboros.usage_admission import global_limit_refuses
+
     try:  # on the supervisor loop: ride the snapshot; an exhausted answer is decided on the exact read
         remaining = q.budget_remaining(st, strict=True, allow_stale=True)
+        # Owner 2A's one question for a task that opens on Main: cached tariffs only, a cold one read in the
+        # background (None while it is read: asked again next tick).
+        refused = remaining <= 0 and global_limit_refuses({"metadata": {}}, root=q.DRIVE_ROOT, read="warm")
     except Exception:
         log.error("Evolution scheduling deferred: cost accounting unavailable", exc_info=True)
         q.append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl", {
@@ -205,9 +210,7 @@ def enqueue_evolution_task_if_needed() -> None:
             "action": "dispatch_deferred", "owner_visible": True,
         })
         return
-    from supervisor.worker_assignment import needs_paid_admission
-
-    if remaining <= 0 and needs_paid_admission({"metadata": {}}):  # an evolution task opens on Main
+    if refused is not False:
         return  # the limit refuses new paid admission; the campaign and its switch stay as they are
     cycle = int(st.get("evolution_cycle") or 0) + 1
     from ouroboros.task_results import new_task_id

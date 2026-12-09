@@ -443,6 +443,50 @@ def test_async_cancellation_has_no_orphan_ticket(monkeypatch, isolated_queue):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("unsent", [True, False], ids=["accounted sender", "other caller"])
+def test_only_the_accounted_sender_turns_a_cancellation_in_line_into_unsent(monkeypatch, isolated_queue, unsent):
+    """A cancellation while the async queue waits proves only that the send after the wait never began. The attempt
+    its context last dispatched is that send's own for the accounted sender alone (``unsent``: ``limit_physical_send``,
+    whose attempt is dispatched just before its send), which rises as ``_usage_wait.PresendReadCancelled`` naming it,
+    for accounting to release. Any other caller keeps the plain cancellation: inside a sender whose bytes already left,
+    the dispatched attempt is that sent one (Astra, hf-fu1b), and it must not be recorded as unsent."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros._usage_wait import PresendReadCancelled
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    seen = []
+
+    async def run():
+        async def wait():
+            ua.adopt_physical_attempt_capture(
+                ua.PhysicalAttemptCapture("dispatched-attempt", "model", "test", "dispatched", "opaque"))
+            try:
+                async with mc.model_call_slot_async("model", route=ROUTE, unsent=unsent):
+                    pytest.fail("a cancelled waiter entered its slot")
+            except asyncio.CancelledError as error:
+                seen.append(error)
+                raise
+
+        with mc.model_call_slot("model", route=ROUTE):  # another call holds the model's one slot
+            task = asyncio.create_task(wait())
+            for _ in range(500):
+                if _records(isolated_queue, "ticket"):
+                    break
+                await asyncio.sleep(0.01)
+            assert _records(isolated_queue, "ticket")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not _records(isolated_queue, "ticket")
+
+    asyncio.run(run())
+    [error] = seen
+    if unsent:
+        assert isinstance(error, PresendReadCancelled) and error.attempt_id == "dispatched-attempt"
+    else:
+        assert type(error) is asyncio.CancelledError
+
+
 def test_scope_and_backoff_hold_no_slot_and_each_physical_attempt_does(monkeypatch, isolated_queue):
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     from ouroboros import llm_attempt
@@ -678,6 +722,91 @@ def test_a_best_effort_count_declines_a_busy_slot_and_opens_nothing(monkeypatch,
         assert len(_records(isolated_queue, "slot")) == 1 and not _records(isolated_queue, "ticket")
     with mc.measurement_slot(BUILTIN, wait=False) as admitted:
         assert admitted is True and len(_records(isolated_queue, "slot")) == 1
+    assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
+
+
+@pytest.mark.parametrize("document", [{}, {KEY: 1, "_model_cap_format": 1}], ids=["blank", "number-1"])
+@pytest.mark.parametrize("confirmed", [False, True, "at the admission", "while sealing"],
+                         ids=["unconfirmed", "confirmed", "confirmed-after-the-build", "confirmed-while-sealing"])
+def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypatch, isolated_queue, no_controls,
+                                                                        document, confirmed):
+    """The built-in sender's own count (``llm_local._prepared_local_candidate``) opens its connection only to a server
+    whose window is confirmed on the endpoint it names (``local_model.measure_prepared_input``). With none, no count is
+    sent and it takes no ticket or slot, so a background holder of the built-in model is not asked to give way for it:
+    the live run's second yield came from a count slot left with no request, which a waiting background call took
+    before the send. Confirmed, on a blank limit and on the owner's one, the count queues as before: it waits for the
+    slot the background holder gives up for the owner's call and counts holding it. A server that publishes its window
+    after the request's build read it (a start or restart the request crossed) is confirmed at the admission, read there
+    again: its count takes the slot and is sent as on a server confirmed all along (Astra, hf-fu1b). One that publishes
+    it while the request is sealed with no count (``llm_local._finalize_local_candidate``, tens of ms on a long history)
+    is read once more after that sealing, where a count reads it: the request takes the slot and is sealed again, its
+    count sent once (Astra, hf-fu2)."""
+    from types import SimpleNamespace
+
+    from ouroboros import llm_local, local_model
+    from ouroboros.llm import LLMClient
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.delenv(KEY)
+    atomic_write_json(isolated_queue / "settings.json", document)
+    port, counted, waiters, reads, sealing = 8766, [], [], [], []
+    window = {"context_window": 16384, "confirmed": True, "process_id": 123, "source": "published_server_arguments",
+              "port": port}
+
+    def evidence(**_kwargs):  # the server's serving evidence; "at the admission": published after the build's read
+        reads.append(1)
+        if confirmed is True or (confirmed == "at the admission" and len(reads) > 1) or sealing:
+            return window
+        return {"context_window": None, "confirmed": False, "source": "serving_window_unobserved", "process_id": None}
+
+    if confirmed == "while sealing":  # published once the request's sealing began, after the admission read it
+        seal = llm_local._finalized_physical_candidate
+        monkeypatch.setattr(llm_local, "_finalized_physical_candidate",
+                            lambda *args, **kwargs: sealing.append(1) or seal(*args, **kwargs))
+
+    def measure(payload, **_kwargs):  # the count's request: the slots held while it opens its connection
+        counted.append(len(_records(isolated_queue, "slot")))
+        return {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
+
+    monkeypatch.setattr(local_model, "get_manager", lambda **_kw: SimpleNamespace(
+        serving_context_evidence=evidence, measure_prepared_input=measure))
+    route = mc.built_in_route(port)
+
+    class Cut:  # ``net_transport.SendCut`` as the queue sees it: the holder's send ends once it is cut
+        def __init__(self):
+            self.asked, self.done = threading.Event(), threading.Event()
+
+        def cut(self):
+            self.asked.set()
+            self.done.set()
+
+    cut, holding = Cut(), threading.Event()
+
+    def background():  # a background generation holding the built-in model's one slot, its send cuttable
+        with mc.model_call_slot("local-model", True, route=route, cut=cut):
+            holding.set()
+            cut.done.wait(30)
+
+    holder = threading.Thread(target=background, name="background")
+    holder.start()
+    try:
+        assert holding.wait(30)
+        waiter = mc._Waiter
+        monkeypatch.setattr(mc, "_Waiter", lambda *args, **kwargs: waiters.append(args[0]) or waiter(*args, **kwargs))
+        with mc.owner_action_calls():  # a call the owner awaits prepares its send
+            target, _candidate = LLMClient.__new__(LLMClient)._prepared_local_candidate(
+                [{"role": "user", "content": "How many days are in a week?"}], None, 64, "auto", None, "auto",
+                queued=True, base_url=route["base_url"])
+        assert target["context_window_confirmed"] is (confirmed is True)  # the build's read
+        if confirmed:
+            assert waiters == ["local-model"] and counted == [1] and cut.asked.is_set()
+        else:
+            time.sleep(0.3)  # several polls of the holder's watch
+            assert waiters == [] and counted == [] and not cut.asked.is_set()
+            assert len(_records(isolated_queue, "slot")) == 1 and not _records(isolated_queue, "ticket")
+    finally:
+        cut.done.set()
+        holder.join(30)
     assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
 
 
@@ -1437,12 +1566,58 @@ def test_one_strict_send_is_never_cut_and_a_send_no_cut_reached_keeps_its_error(
         cut.record(near)  # a connection opened after the cut is shut at once: the send's error is the cut's
         error = ConnectionError("cut")
         error._physical_timing = {"attempt_id": "a1", "duration_ms": 1234}  # its dispatch's own time, for the record
-        yielded = mc._yielded(cut, error)
+        yielded = mc._yielded(cut, error, time.monotonic() - 60)  # the sender's own time wins over its send's start
         assert cut.severed and type(yielded).__name__ == "YieldedToOwnerTurn"
         assert yielded._physical_timing is error._physical_timing and yielded.cut_error == "ConnectionError"
     finally:
         near.close()
         far.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_yield_carries_the_time_since_its_send_began(monkeypatch, isolated_queue, asynchronous):
+    """A cut send whose sender measures no time of its own (the built-in model's, native Ollama's) carries on its yield
+    the time since its send began: ``limit_physical_send`` stamps the start, ``_yielded`` gives it to
+    ``_usage_response.stamp_physical_timing``. On one clock both read, a send cut 250 ms after it began records 250. The
+    real-path tests accept 0, which Windows' 15.6 ms clock can measure; a stamp that always wrote 0, or one that ignored
+    the start, would pass them (Astra, hf-fu2), never this."""
+    from ouroboros import _usage_response, llm_attempt, net_transport
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    class Clock:  # the monotonic clock of the start stamp and of the yield's timing, moved by hand; the rest is ``time``
+        now = 500.0
+
+        def monotonic(self):
+            return self.now
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    clock = Clock()
+    for module in (mc, _usage_response):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    near, far = socket.socketpair()
+
+    def send():  # a background send to the built-in model whose cut shuts its connection 250 ms after it began
+        cut = net_transport._SEND_CUT.get()
+        cut.record(near)
+        clock.now += 0.25
+        cut.cut()
+        raise ConnectionError("the connection its cut shut")
+
+    async def send_async():
+        send()
+
+    try:
+        sender = mc.limit_physical_send(ENGINE, send_async if asynchronous else send)
+        with pytest.raises(YieldedToOwnerTurn) as raised:
+            asyncio.run(sender()) if asynchronous else sender()
+    finally:
+        near.close()
+        far.close()
+    timing = getattr(raised.value, "_physical_timing", None)
+    assert timing is not None and timing["duration_ms"] == 250, timing
 
 
 def test_a_cut_after_the_connection_closed_severs_nothing_and_an_answer_stays_its_own():
