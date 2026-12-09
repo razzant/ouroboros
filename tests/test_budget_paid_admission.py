@@ -1001,10 +1001,9 @@ def _at_the_update_door(data_root, monkeypatch):
     """The assisted update's money door at the reached $1 limit, its resolver opening on the subscription Main."""
     import supervisor.state as state
 
-    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("TOTAL_BUDGET", "1")  # the one live limit: Main's room and each seat's question read it
     _reach_global_limit(data_root)
     monkeypatch.setattr(state, "DRIVE_ROOT", data_root)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1.0)
     monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
