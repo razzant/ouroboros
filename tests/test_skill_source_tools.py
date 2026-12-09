@@ -523,13 +523,16 @@ def test_ranked_search_matches_when_to_use_pitch_compounds_partial_fallback_and_
     prose_pool = [
         {"id": "s/draw", "name": "draw", "title": "Draw", "description": "Create diagrams and raw strings in python."},
         {"id": "s/flag", "name": "flag", "title": "Flag", "description": "Flag it and log items with a plugin."},
-        {"id": "s/go_kit", "name": "go_kit", "title": "Go Kit", "description": "Build Go services."},
+        {"id": "s/go_kit", "name": "go_kit", "title": "Go Kit", "description": "Build Go, Rust, and AI. services (AI)."},
+        {"id": "s/a-b", "name": "a-b", "title": "A-B", "description": "Two-letter hyphenated skill."},
     ]
     assert not any(matches_words(it, "aws") for it in prose_pool)
     assert not any(matches_words(it, "git") for it in prose_pool)
     assert not any(matches_words(it, "sand") for it in prose_pool)
     assert not any(matches_words(it, "in") for it in prose_pool[1:])  # "plugin" must not match 2-char "in"
     assert [it["id"] for it in rank_items(prose_pool, "go")[0]] == ["s/go_kit"]
+    assert [it["id"] for it in rank_items(prose_pool, "ai")[0]] == ["s/go_kit"]  # punctuation-adjacent AI. / (AI)
+    assert [it["id"] for it in rank_items(prose_pool, "a-b")[0]] == ["s/a-b"]  # 2-char hyphenated identity
 
     dup_pool = [{"id": f"s/d{i}", "name": f"d{i}", "title": f"D{i}", "description": "sync to cloud"} for i in range(10)]
     dup_pool.append({"id": "s/to_title", "name": "to_title", "title": "To", "description": "exact title"})

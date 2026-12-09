@@ -46,7 +46,13 @@ from ouroboros.skill_source_git import (
     update_clone,
     view_cache_dir,
 )
-from ouroboros.skill_source_search import _name_form, format_available_sources_index, manifest_setup_facts
+from ouroboros.skill_source_search import (
+    _DEFAULT_MAX_SOURCE_BYTES,
+    _DEFAULT_MAX_TOTAL_BYTES,
+    _name_form,
+    format_available_sources_index,
+    manifest_setup_facts,
+)
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -1230,8 +1236,8 @@ def render_available_sources_index(
     *,
     repo_dir: Optional[pathlib.Path] = None,
     installed_names: Iterable[str] = (),
-    max_source_bytes: int = 3_600,
-    max_total_bytes: int = 8_192,
+    max_source_bytes: int = _DEFAULT_MAX_SOURCE_BYTES,
+    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
 ) -> tuple[str, str]:
     """Passive Turn-0 projection of uninstalled skills across connected sources (zero network/threads)."""
     from ouroboros.skill_sources import load_sources

@@ -14,6 +14,7 @@ import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 _NAME_BREAKS = re.compile(r"[\s_-]+")  # one break in a skill's title or name for the text search
+_WORD_RE = re.compile(r"\w+")  # whole-word tokens for short (1-2 char) queries without punctuation noise
 _DEFAULT_MAX_SOURCE_BYTES = 3_600
 _DEFAULT_MAX_TOTAL_BYTES = 8_192
 _MAX_CATEGORY_OUTLINE = 25
@@ -74,7 +75,7 @@ def _prepare_item(item: Dict[str, Any]) -> Dict[str, Any]:
         raw_joined = " ".join(fields).lower()
         forms = [f for f in map(_name_form, fields) if f]
         compacts = [c for c in map(_compact_form, fields) if c]
-        word_set = {w for f in forms for w in f.split()}
+        word_set = {w for f in forms for w in _WORD_RE.findall(f)}
         prepared.append((raw_joined, forms, compacts, word_set))
     identity_compacts = set(prepared[0][2]) | set(prepared[1][2])
     return {"buckets": prepared, "identity_compacts": identity_compacts}
@@ -98,8 +99,8 @@ def _token_weight(prepared: Dict[str, Any], word: str) -> float:
                 return _BUCKET_WEIGHTS[idx]
         return 0.0
     if len(compact) < 3:
-        for idx, (_raw_joined, _forms, _compacts, word_set) in enumerate(prepared["buckets"]):
-            if form in word_set:
+        for idx, (_raw_joined, forms, _compacts, word_set) in enumerate(prepared["buckets"]):
+            if form in word_set or form in forms:
                 return _BUCKET_WEIGHTS[idx]
         return 0.0
     for idx, (raw_joined, forms, compacts, _word_set) in enumerate(prepared["buckets"]):
