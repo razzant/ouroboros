@@ -637,7 +637,6 @@ def _continuation_ended(invocation: Any, end: Optional[float], request: Dict[str
     from ouroboros.review_custody import review_retry_cancelled
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import current_review_operation
-    from ouroboros.review_substrate import review_usage_category
     from ouroboros.tools.review_helpers import review_wave_binding_fence, review_wave_budget_gate
 
     operation = current_review_operation()
@@ -646,10 +645,9 @@ def _continuation_ended(invocation: Any, end: Optional[float], request: Dict[str
                                or review_retry_cancelled(author)):
         raise ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
                                      code="review_continuation_author_fenced")
-    admission = review_wave_budget_gate(
-        SimpleNamespace(task_id=invocation.task_id), surface=invocation.surface, models=[model],
-        prompt_chars=[len(str(request.get("prompt") or ""))], categories=[review_usage_category(invocation.surface)],
-        slot_ids=[invocation.slot_id], extra={"continuation": True, "at_send": True})
+    admission = review_wave_budget_gate(  # a continuation's seat is a session seat: counted as one, never priced
+        SimpleNamespace(task_id=invocation.task_id), surface=invocation.surface, models=[], prompt_chars=[],
+        session_slots=1, extra={"continuation": True, "at_send": True, "seats": [invocation.slot_id]})
     if admission is not None:
         fence, remedy = review_wave_binding_fence(admission)
         if admission.get("reason") == "billing_authority_unavailable":
