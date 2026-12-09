@@ -325,7 +325,8 @@ def _remove_checkout(entry: pathlib.Path) -> str:
             rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", str(repo)])
             err_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err)
             from ouroboros.workspace_residual import is_initializing_worktree_lock
-            if rc and is_initializing_worktree_lock(repo, err_text):
+            # An add Git never finished is forced out, unless the marker says a preparation may still be writing.
+            if rc and is_initializing_worktree_lock(repo, err_text) and not _preparation_left(entry):
                 rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
                 if rc:
                     _git_bytes(common, ["--git-dir", str(common), "worktree", "unlock", str(repo)])
