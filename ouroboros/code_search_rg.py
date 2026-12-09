@@ -442,7 +442,8 @@ def format_search_result(
         # Surface the file-scan cap, the deadline, AND the filter receipt here: a
         # capped/timed-out/filtered huge-root search with zero matches must never
         # look like a clean "no matches" (the misleading case).
-        return f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_path} ({engine}).{selection_note}{cap_note}{deadline_note}{dropped_note}"
+        return (f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_path} ({engine})."
+                f"{selection_note}{cap_note}{deadline_note}{dropped_note}")
     header = f"Found {len(rendered)} match{'es' if len(rendered) != 1 else ''} in {display_path} ({engine})"
     header += selection_note
     if truncated:
