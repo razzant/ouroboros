@@ -14,7 +14,7 @@ owned descendant's drive, selected through the caller's lineage), ``canonical``
 resolves to live data; ``plane=canonical`` selects the installation's own logs (a
 fork's drive keeps its own). The owner's default queue files, its money ledger, those
 logs and the owner fallback of a blob read need the same actor's existing resource
-read admission of each exact file opened (loose, pack or log segment); tool
+read admission of each exact file opened (loose, call container, pack or log segment); tool
 availability is separate. Refusal grants nothing. Task documents, review
 records, skill state and retained runs are read from the owner's state without
 that check.
@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 
 from ouroboros import query_data_sql as sql, store
 from ouroboros.knowledge_versions import is_claim_commit
@@ -229,6 +230,35 @@ def _plane_path(ctx, plane, root, relative, local):
     if root != local and (refusal := _read_refusal(ctx, path)):
         raise PermissionError(f"the {plane} plane is not readable by this actor ({refusal}); no grant is inferred")
     return path
+
+
+def _call_container_blob(plane_root, ref, admit):
+    """The bytes of a digest-only ``ref`` from the first of this plane's private call containers that holds them;
+    ``None`` when none does. A digest names no task, so each task's container is asked in turn, each through
+    ``admit`` (its refusal propagates). One that cannot answer is passed over; when no other answers, its error is
+    raised, so a container that could not be read is never taken for a proven absence."""
+    from ouroboros.observability import container_blob_bytes
+
+    try:
+        with os.scandir(Path(plane_root) / "observability" / "call_containers") as entries:
+            names = sorted(entry.name[:-len(".sqlite")] for entry in entries if entry.name.endswith(".sqlite"))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    error = None
+    for task_id in names:
+        try:
+            raw = container_blob_bytes(plane_root, ref, expected_kind=ref["kind"], max_bytes=sql.MAX_BYTES,
+                                       admit=admit, task_id=task_id)
+        except PermissionError:
+            raise
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            error = error or exc
+            continue
+        if raw is not None:
+            return raw
+    if error is not None:
+        raise error
+    return None
 
 
 def _holds_a_sidecar(directory):
@@ -651,23 +681,41 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
             if not re.fullmatch(r"[0-9a-f]{64}", sha256) or blob_kind not in {"json", "txt", "bin"}:
                 raise ValueError("blob requires a lowercase sha256 and blob_kind=json|txt|bin")
             # Local (caller or selected child) bytes first; the owner plane only when they are proven
-            # absent there, never after a denied, corrupt or not-yet-locatable read. Each loose or pack file
-            # opened stays in its plane; an owner-plane file is itself admitted, not the digest's logical name.
+            # absent there, never after a denied, corrupt or not-yet-locatable read. Each loose, call container
+            # or pack file opened stays in its plane; an owner-plane file is itself admitted, not the digest's
+            # logical name. A digest names no task: after the plane's loose and packed copies miss or cannot be
+            # located now, that plane's call containers are asked (``_call_container_blob``).
             missed = []
             for plane, plane_root in [(plane, root), *([(owner, canonical)] if canonical != root else [])]:
+                ref, unavailable = dict(sha256=sha256, kind=blob_kind, encoding="gzip"), None
                 try:
-                    raw = read_blob_ref(plane_root, dict(sha256=sha256, kind=blob_kind, encoding="gzip"),
-                                        expected_kind=blob_kind, max_bytes=sql.MAX_BYTES, raw_bytes=True,
+                    raw = read_blob_ref(plane_root, ref, expected_kind=blob_kind, max_bytes=sql.MAX_BYTES,
+                                        raw_bytes=True,
                                         admit=lambda physical: _plane_path(ctx, plane, plane_root, physical, root))
                     break
                 except FileNotFoundError:
-                    missed.append(plane)
+                    pass
                 except PermissionError as exc:
                     raise PermissionError("".join(f"blob not found in the {p} plane; " for p in missed) + str(exc)) from None
                 except EvidenceUnavailable as exc:  # where the bytes lie is unknown now; the address stays good
-                    result = {"status": "unavailable", "code": "evidence_unavailable", "reason": exc.reason,
-                              "message": f"{exc}; the same call may be asked again", "source": source}
+                    unavailable = exc
+                try:
+                    raw = _call_container_blob(plane_root, ref, lambda physical: _plane_path(ctx, plane, plane_root,
+                                                                                              physical, root))
+                except PermissionError as exc:
+                    raise PermissionError("".join(f"blob not found in the {p} plane; " for p in missed)
+                                          + str(exc)) from None
+                except (OSError, ValueError, sqlite3.Error):
+                    if unavailable is None:
+                        raise
+                    raw = None
+                if raw is not None:
                     break
+                if unavailable is not None:  # never another plane after an unknown local answer
+                    result = {"status": "unavailable", "code": "evidence_unavailable", "reason": unavailable.reason,
+                              "message": f"{unavailable}; the same call may be asked again", "source": source}
+                    break
+                missed.append(plane)
             else:
                 raise FileNotFoundError("blob not found in the " + " or ".join(missed) + " plane" + _BLOB_KIND_HINT)
             source.update(sha256=sha256, blob_kind=blob_kind)
