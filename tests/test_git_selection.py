@@ -744,8 +744,8 @@ def test_update_store_compatibility_uses_selected_git(monkeypatch, update_git_ex
 
     seen = []
 
-    def run(argv, *, cwd, capture_output, env):
-        assert cwd == "test repo" and capture_output is True
+    def run(argv, *, cwd, capture_output, env, timeout):
+        assert cwd == "test repo" and capture_output is True and timeout > 0
         assert env["LC_ALL"] == env["LANG"] == "C"
         seen.append(argv)
         return SimpleNamespace(returncode=0, stdout=THREAD_FORMAT.encode("ascii"))
@@ -766,9 +766,9 @@ def test_update_store_head_uses_selected_git(monkeypatch, update_git_executable)
 
     sha = "c" * 40
 
-    def run(argv, *, cwd, capture_output, text, env):
+    def run(argv, *, cwd, capture_output, text, env, timeout):
         assert argv == [update_git_executable, "rev-parse", "--verify", "HEAD^{commit}"]
-        assert cwd == "test repo" and capture_output is True and text is True
+        assert cwd == "test repo" and capture_output is True and text is True and timeout > 0
         assert env["LC_ALL"] == env["LANG"] == "C"
         return SimpleNamespace(returncode=0, stdout=f"{sha}\n")
 
