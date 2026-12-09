@@ -59,6 +59,15 @@ def _file(root, task_id="pause-task", attempt=1):
     return wc.checkpoint_path(root, task_id, attempt)
 
 
+def _lose_part(root, digest, task_id="pause-task"):
+    """Nothing holds the part any more: its row in the task's call container and any loose file are gone."""
+    from ouroboros import task_source_store as tss
+
+    name = obs.call_body_name(digest, "json")
+    (root / "observability" / "blobs" / f"{name}.gz").unlink(missing_ok=True)
+    tss.delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
+
+
 @pytest.fixture(autouse=True)
 def _clean():
     packs._READERS.clear()
@@ -164,7 +173,7 @@ def test_restore_at_every_boundary_yields_the_same_continuation_state(tmp_path, 
     frozen = read_actor_source_bytes(tmp_path, "pause-task", task["_working_recovery"]["source_ref"])
     assert frozen == data and json.loads(frozen)["messages"] == limit_ctx.messages
     for part in _manifest(tmp_path)["shared_parts"]:
-        (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()
+        _lose_part(tmp_path, part["sha256"])
     consumer = SimpleNamespace(task_id="pause-task", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
     loaded = wc.load_recovery(consumer, task["_working_recovery"])
     assert loaded["messages"] == limit_ctx.messages and loaded["trace"] == limit_ctx.llm_trace
@@ -272,8 +281,9 @@ def test_the_manifest_union_survives_a_resume_in_a_new_process_and_a_dropped_ele
     assert first < listed and manifest["created_at"] == created, "a part an earlier state named stays listed; the manifest keeps its birth"
     dropped = first - set(token_digests(_file(tmp_path).read_bytes()))
     assert dropped, "the compacted transcript no longer names the old rounds"
-    for digest in dropped:  # still reachable: listed by the attempt's manifest, retired with the task by the packer
-        assert (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").is_file()
+    parts = {p["sha256"]: p for p in manifest["shared_parts"]}
+    for digest in dropped:  # still reachable: listed by the attempt's manifest, kept with the task's call bodies
+        assert hashlib.sha256(packs.blob_bytes(tmp_path, parts[digest])).hexdigest() == digest
     assert set(token_digests(_file(tmp_path).read_bytes())) <= listed
     assert {sha for _kind, sha, _size in packs.manifest_blob_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
@@ -281,17 +291,27 @@ def test_the_manifest_union_survives_a_resume_in_a_new_process_and_a_dropped_ele
 @pytest.mark.parametrize("failure", ["part", "manifest"])
 def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(tmp_path, monkeypatch, failure):
     """A part counts as listed only once a manifest naming it landed: the save that retries after a failed
-    manifest write (``save_or_log``'s next boundary, ``_hold_until``'s next try) lists it before its file names it."""
+    manifest write (``save_or_log``'s next boundary, ``_hold_until``'s next try) lists it before its file names it.
+    A part write fails only when the call container and its loose fallback both refuse it."""
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
+
     _ctx, limit_ctx = _state_fixture(tmp_path, rounds=4)
     real, calls = obs.write_call_manifest, []
-    publish = obs.replace_atomic
+    publish, put = obs.replace_atomic, tss.put_sources
     part_attempts = []
 
     def part_fails_once(source, target):
         part_attempts.append(target)
-        if failure == "part" and len(part_attempts) == 2:
+        if failure == "part" and len(part_attempts) == 1:
             raise OSError("the disk refused a part")
         return publish(source, target)
+
+    def container_refuses_first(*args, **kwargs):
+        if failure == "part" and not part_attempts:
+            raise sqlite3.OperationalError("disk I/O error")
+        return put(*args, **kwargs)
 
     def fails_once(*args, **kwargs):
         calls.append(kwargs.get("call_id"))
@@ -301,6 +321,7 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
 
     monkeypatch.setattr(obs, "write_call_manifest", fails_once)
     monkeypatch.setattr(obs, "replace_atomic", part_fails_once)
+    monkeypatch.setattr(tss, "put_sources", container_refuses_first)
     with pytest.raises(OSError):
         wc.save_round(limit_ctx, "post_batch")
     assert not _file(tmp_path).exists() and _manifest(tmp_path) == {}, "no file names a part no manifest lists"
@@ -328,7 +349,7 @@ def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed
         older_read_working(tmp_path, "pause-task", 1)
     # This body: a part nothing holds is a typed refusal; recovery keeps the original-prompt path, the file stays.
     part = _manifest(tmp_path)["shared_parts"][0]
-    (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()
+    _lose_part(tmp_path, part["sha256"])
     with pytest.raises(SharedValueMissing, match=part["sha256"]):
         wc.read_working(tmp_path, "pause-task", 1)
     task: dict = {"id": "pause-task"}
@@ -394,7 +415,7 @@ def test_either_unavailable_reason_keeps_the_exact_digest_and_a_missing_part_doe
     handoff = retained["_working_recovery"]
     assert handoff["pending_rolling_sha256"] == hashlib.sha256(data).hexdigest() and "source_ref" not in handoff
     assert "_working_recovery" not in deferred and _file(tmp_path).read_bytes() == data
-    (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()  # now nothing holds it
+    _lose_part(tmp_path, part["sha256"])  # now nothing holds it
     with pytest.raises(SharedValueMissing, match=part["sha256"]):
         wc.read_working(tmp_path, "pause-task", 1, retain_unavailable=True)
 
