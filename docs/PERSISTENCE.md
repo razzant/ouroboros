@@ -430,8 +430,10 @@ new departure replaces it, and the enclosing continuation's existing retirement 
 frame folds onto one RUNNING/direct activity record and disappears with that record; readers add `pending`
 without persistence.
 
-`owner_model.admit` writes `metadata.lead` and task-document `owner_model` under the queue lock and mirrors them
-on the queue row. Recents and their completion patch run outside that lock. In `cited`, an `owner_words` lead retains
+`owner_model.admit` writes `metadata.lead` and task-document `owner_model` under the queue lock and mirrors only route
+metadata keys (`lead`, `started_recipient`, plus additive primary-identity keys `model_role`, `model`, `use_local_model`
+when present on the durable document; `admit_processing` mirrors only `processing`), never copying large
+focus blobs or overwriting `presence_request_waits`. Recents and their completion patch run outside that lock. In `cited`, an `owner_words` lead retains
 the whole verified span and an `owner_press` lead retains the complete pressed label. A mind-chosen primary uses
 source `mind`. `owner_model` holds the latest `request_id`/`action`, a `recent_recorded` completion bit
 for the existing preferences writer, and `receipts` indexed by every accepted request id. A repeat, including an
@@ -442,8 +444,9 @@ They live with the task document, including terminal history; no independent rem
 or expiry drops idempotency. Existing task-document retention/archiving owns their lifetime. A tier act
 (`admit_processing`) writes `metadata.processing` (`{source, tier}` or the decided Default `{source:"default"}`,
 under 80 B) and its own `owner_processing` `{request_id, receipts}` beside it, never `owner_model`; admission stamps
-the carrier once, Continue copies it (work admitted before tiers continues on Default), terminal merges keep it and its absence after a stale copy.
-An older reader ignores both; rolling back loses only the tiers chosen since.
+the carrier once, Continue copies it (work admitted before tiers continues on Default), moved Presence `saved_turn_record`
+/ `adopt_saved_records` (`presence_carrier.py`) and terminal merges keep both carriers and explicit resets across stale copies.
+An older reader ignores `owner_processing` / `metadata.processing` (rolling back loses only the tiers chosen since); for a role-named root (such as a Consciousness wake) switched via `action: "follow"` (`lead: {source: "main"}` with preserved `model_role`), an older server that does not honor explicit Main leads before `model_role` falls back to `model_role` on Continue — set an explicit route before rolling back if that turn must stay pinned to Main's model.
 
 `KIND_OWNER_MODEL` (`owner_model`) adds a typed mailbox wake with the internal text `owner_model`, no route value
 or owner prose. Each append is normally under 300 bytes, plus its acknowledgement; exact retries may append the

@@ -477,7 +477,7 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
     captures another task's ambient wait or turns an observed Auto account into a pin.
     Owner work carrying a lead uses Auto, never Main's pin.
     """
-    from ouroboros.route_choice import LEAD_ROLE, task_lead
+    from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, lead_snapshot
     from ouroboros.supervisor_route import supervisor_binding
 
     cognitive, supervisor_role = supervisor_binding(task)
@@ -488,7 +488,8 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
     route = actor.get("route") or {}
     actor_id = str(actor.get("selected_subagent_id") or "")
     actor_role = supervisor_role or (f"subagent:{actor_id}" if actor_id and route.get("kind") == "api_model" else "main")
-    lead_role = LEAD_ROLE if actor_role == "main" and task_lead(metadata) else ""
+    lead_snap = lead_snapshot(metadata.get(LEAD_KEY)) if actor_role == "main" else None
+    lead_role = ("main" if lead_snap["source"] == "main" else LEAD_ROLE) if lead_snap else ""
     actor_role = lead_role or actor_role
     metadata_role = metadata.get("model_role") if metadata.get("model_role") != LEAD_ROLE else ""
     role = str(task.get("model_role") or getattr(context_fit_plan, "model_role", "")
@@ -532,7 +533,7 @@ def route_binding(model: str, use_local: bool, role: str, *,
 
 
 def task_processing_preference(task: dict, *, model_role: str = "", override: str | None = None,
-                              route: object = None) -> str:
+                              route: object = None, primary_role: str = "") -> str:
     """Capture the actor's intent; an unconfigured fallback keeps it (a lead uses the default, never Main's).
 
     A root's own tier (``metadata.processing``: its room's, or the owner's card act) answers for its own
@@ -562,7 +563,7 @@ def task_processing_preference(task: dict, *, model_role: str = "", override: st
             return resolve_processing_preference(override=str(explicit))
         # The acting fallback is not the admitted role. A wake still follows Consciousness, for example.
         origin = {**task, "model_role": ""} if str(task.get("model_role") or "").startswith("fallback:") else task
-        role = frozen_role or task_model_binding(origin)[0]
+        role = frozen_role or primary_role or task_model_binding(origin)[0]
         if role.startswith("fallback:"):  # legacy record with no separate primary role
             role = "main"
     if supervisor_role and role == supervisor_role:
