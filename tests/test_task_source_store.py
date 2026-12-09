@@ -1238,6 +1238,91 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
     assert len(errors) == 1 and isinstance(errors[0], tss.ContainerLockBusy)
 
 
+def test_several_sources_land_in_one_transaction_and_an_identical_row_is_reused(tmp_path, monkeypatch):
+    import hashlib
+
+    from ouroboros import store
+
+    data, tid = tmp_path / "data", "task-batch"
+    tss.put_source(data, tid, "delegated_runs/r1/after-0", b"one", category="delegated_capture", source_id="r1")
+    rows = [{"path": f"delegated_runs/r2/after-{index}", "data": f"two-{index}".encode(),
+             "category": "delegated_capture", "source_id": "r2"} for index in range(3)]
+    rows.append({"path": "delegated_runs/r1/after-0", "data": b"one", "category": "delegated_capture",
+                 "source_id": "r1"})
+    opens: list = []
+    real_connect = store.counted_connect
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "counted_connect", lambda *a, **k: (opens.append(a[1]), real_connect(*a, **k))[1])
+        out = tss.put_sources(data, tid, rows)
+    assert len(opens) == 1
+    assert [row["stored_delta"] > 0 for row in out] == [True, True, True, False]  # the identical row is reused
+    assert [tss.get_source_bytes(data, tid, row["path"]) for row in rows] == [row["data"] for row in rows]
+
+    calls: list = []
+    real_store = tss._store_chunk_iter
+
+    def second_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise ValueError("the second source fails")
+        return real_store(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "_store_chunk_iter", second_fails)
+        with pytest.raises(ValueError, match="second source"):
+            tss.put_sources(data, tid, [{**rows[0], "path": f"delegated_runs/r3/after-{index}"} for index in range(2)])
+    assert tss.get_source_info(data, tid, "delegated_runs/r3/after-0") is None  # one transaction: none of them landed
+
+    count = len(tss.list_sources(data, tid))
+    held = tss.reuse_source_by_sha(data, tid, "delegated_runs/r4/before-0", hashlib.sha256(b"one").hexdigest(), 3,
+                                   category="delegated_capture", source_id="r4")
+    assert held["reused_from"] == "delegated_runs/r1/after-0" and held["stored_delta"] == 0, held
+    assert tss.get_source_bytes(data, tid, "delegated_runs/r4/before-0") == b"one"
+    assert len(tss.list_sources(data, tid)) == count + 1
+    assert tss.reuse_source_by_sha(data, tid, "delegated_runs/r4/before-1", hashlib.sha256(b"new").hexdigest(), 3,
+                                   category="delegated_capture", source_id="r4") is None
+    assert tss.get_source_info(data, tid, "delegated_runs/r4/before-1") is None
+    assert tss.reuse_source_by_sha(data, "task-none", "delegated_runs/r/after-0", hashlib.sha256(b"one").hexdigest(),
+                                   3, category="delegated_capture", source_id="r") is None
+    assert not tss.container_path_for_task(data, "task-none").parent.exists()
+
+
+def test_a_tasks_private_call_container_stores_and_reads_outside_every_public_view(tmp_path):
+    import hashlib
+
+    from ouroboros import task_source_views as tsv
+
+    data, tid = tmp_path / "data", "task-calls"
+    calls_dir = data / "observability" / "calls" / tid
+    calls_dir.mkdir(parents=True)
+    (calls_dir / "c1.json").write_text("{}", encoding="utf-8")
+    calls_before = (sorted(path.name for path in calls_dir.iterdir()), calls_dir.stat().st_mtime_ns)
+    call_db = tss.call_container_path(data, tid)
+    assert call_db.is_relative_to(data / "observability") and not call_db.is_relative_to(calls_dir)
+    assert not call_db.is_relative_to(data / "task_results")
+    body = b'{"response":"private needle"}'
+    rel = "calls/c1/response.json"
+    tss.put_source(data, tid, rel, body, category=tss.OBSERVABILITY_BLOB_CATEGORY, source_id="c1",
+                   container_path=call_db)
+    request = {"path": "calls/c1/request.json", "data": b'{"request":1}', "category": tss.OBSERVABILITY_BLOB_CATEGORY,
+               "source_id": "c1"}
+    tss.put_sources(data, tid, [request], container_path=call_db)
+    assert tss.get_source_bytes(data, tid, rel, container_path=call_db) == body
+    assert [row["path"] for row in tss.list_sources(data, tid, container_path=call_db)] == [
+        "calls/c1/request.json", rel]
+    assert tss.verify_source_sha256(data, tid, rel, hashlib.sha256(body).hexdigest(), len(body), container_path=call_db)
+    assert (sorted(path.name for path in calls_dir.iterdir()), calls_dir.stat().st_mtime_ns) == calls_before
+
+    task_dir = data / "task_results" / "artifacts" / tid
+    tss.put_source(data, tid, "source_handles/context_checkpoints/a.json", b'{"public":1}',
+                   category=tss.CHECKPOINT_CATEGORY, source_id="a")
+    assert tsv.read_virtual_handle_bytes(task_dir / rel) is None
+    assert tsv.virtual_entries_at(task_dir) == [("source_handles", True)]
+    for root in (data, task_dir):
+        matches, *_rest = tsv.search_container_sources(root, "private needle", regex=False)
+        assert matches == [], matches
+
+
 def test_the_container_family_is_reserved_under_source_handles_and_nowhere_else():
     """One predicate, whatever the runtime mode: the container, its journal, lock and any sibling whose name starts
     with the container's name, under a task's ``source_handles/`` (task- or drive-relative); never an ordinary file

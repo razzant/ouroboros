@@ -222,6 +222,14 @@ def is_reserved_container_rel_path(relative: Any) -> bool:
             and parts[-1].casefold().startswith(SOURCE_CONTAINER_NAME))
 
 
+def call_container_path(drive_root: Any, task_id: str) -> pathlib.Path:
+    """The private call-body container of ``task_id`` on ``drive_root``,
+    ``observability/call_containers/<task>.sqlite``: beside the call manifests but outside ``observability/calls/``
+    and outside ``task_results/`` (no public view, folder grant or input selection reaches it). Not created here;
+    every store function takes it as ``container_path=`` with ``drive_root`` for the storage tier."""
+    return pathlib.Path(drive_root) / "observability" / "call_containers" / f"{validate_task_id(task_id)}.sqlite"
+
+
 def _resolve_db_path(drive_root: Any, task_id: str, container_path: Any = None) -> pathlib.Path:
     return pathlib.Path(container_path) if container_path is not None else container_path_for_task(drive_root, task_id)
 
@@ -499,13 +507,49 @@ def _store_chunk_iter(
             close_it()
     if seen_size != size or hasher.hexdigest() != digest:
         raise ValueError(f"source bytes changed during write for {norm_rel}")
+    _upsert_source(conn, norm_rel, digest=digest, size=size, category=category, source_id=source_id, now=now)
+    return stored_delta
+
+
+def _upsert_source(
+    conn: sqlite3.Connection, norm_rel: str, *, digest: str, size: int, category: str, source_id: str, now: str,
+) -> None:
+    """The ``source`` row of ``norm_rel`` (active again if it was retired), its spans already in place."""
     conn.execute(
         "INSERT INTO source(rel_path, category, source_id, sha256, size, stored_at, retired_at, retired_reason, retired_note) "
         "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL) ON CONFLICT(rel_path) DO UPDATE SET category=excluded.category, "
         "source_id=excluded.source_id, sha256=excluded.sha256, size=excluded.size, stored_at=excluded.stored_at, "
         "retired_at=NULL, retired_reason=NULL, retired_note=NULL", (norm_rel, str(category), str(source_id), digest, size, now))
     conn.execute("DELETE FROM meta WHERE key = 'unlink_pending'")
-    return stored_delta
+
+
+def _write_row(
+    conn: sqlite3.Connection, db_path: pathlib.Path, norm_rel: str, chunks_factory: Any, *,
+    digest: str, size: int, category: str, source_id: str, now: str,
+    preserve_retired: bool = False, conflict_on_diff: bool = False,
+) -> Dict[str, Any]:
+    """One source inside the caller's write transaction; an identical active row is reused without reading it back."""
+    from ouroboros.task_custody import fence_publication
+
+    result = {"path": norm_rel, "category": str(category), "source_id": str(source_id), "sha256": digest, "size": size,
+              "stored_delta": 0, "container": str(db_path)}
+    existing = conn.execute("SELECT sha256, size, retired_at FROM source WHERE rel_path = ?", (norm_rel,)).fetchone()
+    if existing is not None:
+        same_payload = existing["sha256"] == digest and int(existing["size"]) == size
+        is_retired = existing["retired_at"] is not None
+        if is_retired and preserve_retired and same_payload:
+            return {**result, "preserved_retired": True}
+        if conflict_on_diff and (not same_payload or (is_retired and not preserve_retired)):
+            raise SourcePathConflict(f"conflicting source already exists at {norm_rel}")
+        if same_payload and not is_retired:
+            return result
+    fence_publication()
+    result["stored_delta"] = _store_chunk_iter(conn, norm_rel, chunks_factory(), digest=digest, size=size,
+                                               category=category, source_id=source_id, now=now)
+    if existing:
+        _delete_orphan_pieces(conn)
+    fence_publication()
+    return result
 
 
 def _put_with_chunks(
@@ -517,35 +561,14 @@ def _put_with_chunks(
     """Write one source under the container lock; an identical active row is reused without reading it back."""
     from ouroboros.task_custody import fence_publication
     db_path = _resolve_db_path(drive_root, task_id, container_path)
-    now = _utc_now_iso()
-    stored_delta = 0
     with _container_lock(db_path, create_parent=True):
         fence_publication()
         with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
             assert conn is not None
             with _rollback_on_error(conn):
-                existing = conn.execute("SELECT sha256, size, retired_at FROM source WHERE rel_path = ?", (norm_rel,)).fetchone()
-                if existing is not None:
-                    same_payload = existing["sha256"] == digest and int(existing["size"]) == size
-                    is_retired = existing["retired_at"] is not None
-                    if is_retired and preserve_retired and same_payload:
-                        conn.execute("ROLLBACK")
-                        return {"path": norm_rel, "category": str(category), "source_id": str(source_id),
-                                "sha256": digest, "size": size, "stored_delta": 0, "container": str(db_path), "preserved_retired": True}
-                    if conflict_on_diff and (not same_payload or (is_retired and not preserve_retired)):
-                        raise SourcePathConflict(f"conflicting source already exists at {norm_rel}")
-                reuse = bool(existing and existing["sha256"] == digest and int(existing["size"]) == size and existing["retired_at"] is None)
-                if reuse:
-                    conn.execute("ROLLBACK")
-                else:
-                    fence_publication()
-                    stored_delta = _store_chunk_iter(conn, norm_rel, chunks_factory(), digest=digest, size=size,
-                                                     category=category, source_id=source_id, now=now)
-                    if existing:
-                        _delete_orphan_pieces(conn)
-                    fence_publication()
-    return {"path": norm_rel, "category": str(category), "source_id": str(source_id), "sha256": digest, "size": size,
-            "stored_delta": stored_delta, "container": str(db_path)}
+                return _write_row(conn, db_path, norm_rel, chunks_factory, digest=digest, size=size,
+                                  category=category, source_id=source_id, now=_utc_now_iso(),
+                                  preserve_retired=preserve_retired, conflict_on_diff=conflict_on_diff)
 
 
 def put_source(
@@ -582,6 +605,65 @@ def put_source_file(
         digest = hasher.hexdigest()
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_file_chunks(src), digest=digest, size=int(size),
                             category=category, source_id=source_id, container_path=container_path)
+
+
+def put_sources(
+    drive_root: Any, task_id: str, rows: Iterable[Dict[str, Any]], *, container_path: Any = None,
+) -> List[Dict[str, Any]]:
+    """Store several sources (each ``{"path", "data", "category", "source_id"}``) under one container lock, in one
+    transaction and one commit: all of them land or none. Each identical active row is reused as ``put_source``
+    reuses it. Returns one ``put_source`` result per row, in order."""
+    from ouroboros.task_custody import fence_publication
+
+    items = [(_normalize_rel_path(row["path"]), bytes(row["data"]), row) for row in rows]
+    db_path = _resolve_db_path(drive_root, task_id, container_path)
+    now = _utc_now_iso()
+    with _container_lock(db_path, create_parent=True):
+        fence_publication()
+        with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
+            assert conn is not None
+            with _rollback_on_error(conn):
+                return [_write_row(conn, db_path, norm_rel, lambda raw=raw: _chunk_bytes(raw),
+                                   digest=hashlib.sha256(raw).hexdigest(), size=len(raw), category=row["category"],
+                                   source_id=row["source_id"], now=now) for norm_rel, raw, row in items]
+
+
+def reuse_source_by_sha(
+    drive_root: Any, task_id: str, rel_path: Any, sha256: str, size: int, *, category: str, source_id: str,
+    container_path: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Add ``rel_path`` as a copy of an active row that already holds exactly ``(sha256, size)``: its spans are copied
+    in one transaction and no byte is read or stored again (``stored_delta`` 0, ``reused_from`` names that row).
+    ``None`` when the container holds no such row (an absent container included, which is not created): the caller
+    then writes the bytes."""
+    from ouroboros.task_custody import fence_publication
+
+    norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
+    if not os.path.lexists(db_path):
+        return None
+    with _container_lock(db_path, create_parent=False) as locked:
+        if not locked:
+            return None
+        fence_publication()
+        conn = _connect(db_path, create=False, drive_root=drive_root)
+        if conn is None:
+            return None
+        with contextlib.closing(conn), _rollback_on_error(conn):
+            held = conn.execute("SELECT rel_path FROM source WHERE sha256 = ? AND size = ? AND retired_at IS NULL "
+                                "ORDER BY rel_path LIMIT 1", (str(sha256), int(size))).fetchone()
+            if held is None:
+                return None
+            if held["rel_path"] != norm_rel:
+                replaced = conn.execute("SELECT 1 FROM source WHERE rel_path = ?", (norm_rel,)).fetchone()
+                conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
+                conn.execute("INSERT INTO span(rel_path, seq, piece_sha) "
+                             "SELECT ?, seq, piece_sha FROM span WHERE rel_path = ?", (norm_rel, held["rel_path"]))
+                _upsert_source(conn, norm_rel, digest=str(sha256), size=int(size), category=category,
+                               source_id=source_id, now=_utc_now_iso())
+                if replaced:
+                    _delete_orphan_pieces(conn)
+    return {"path": norm_rel, "category": str(category), "source_id": str(source_id), "sha256": str(sha256),
+            "size": int(size), "stored_delta": 0, "container": str(db_path), "reused_from": held["rel_path"]}
 
 
 def _row_to_info(row: sqlite3.Row, db_path: pathlib.Path) -> Dict[str, Any]:
