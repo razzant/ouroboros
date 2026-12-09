@@ -29,6 +29,7 @@ def test_a_link_key_from_this_computer_is_the_peer_on_its_letters_only(tmp_path,
     with receiver_client(pair, monkeypatch, routes=_spy_routes(seen)) as client:
         assert client.post("/api/letters", json={}, headers=pair.headers()).status_code == 200
         assert seen == [("/api/letters", {"kind": "peer", "link_id": pair.link_id, "place_id": pair.place_b,
+                                          "admission": (1, "url", ""),  # the link's shape, for the door check
                                           "peer_label": "Laptop", "peer_install_id": seen[0][1]["peer_install_id"],
                                           "own_install_id": seen[0][1]["own_install_id"], "code_confirmed": True})]
         for method, path in (("GET", NEUTRAL[0]), ("POST", NEUTRAL[0]), ("POST", NEUTRAL[1])):
