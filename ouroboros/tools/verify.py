@@ -98,6 +98,13 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
     return why, output, facts
 
 
+def _criterion_source_note(receipt: dict) -> str:
+    """Format criterion_source provenance for recorded verification verdicts."""
+    c_src = str(receipt.get("criterion_source") or "")
+    return ("; criterion_source=agent_defined (self-authored check)" if c_src == "agent_defined"
+            else (f"; criterion_source={c_src}" if c_src else ""))
+
+
 def _publish_verification(ctx: ToolContext, text: str, receipt: dict, *, compared: bool, detail: str = "") -> str:
     """Publish the recorded criterion verdict beside the call's own outcome (#1585).
 
@@ -856,9 +863,10 @@ def _verify_and_record(
             receipt.update({k: v for k, v in _facts.items() if k in _RECEIPT_PROCESS_KEYS})
             if not append_verification_receipt(drive_root, task_id, redact_process_data(receipt)):
                 return _receipt_custody_failure(kind, why) + f"\n\n{shown}"  # the source may already be durable: keep its address
+            src_note = _criterion_source_note(receipt)
             return _publish_verification(ctx, (
                 f"verify_and_record [{kind}] FAIL: {why}. "
-                f"root={binding.root}, cwd={binding.target_path}. Receipt recorded."
+                f"root={binding.root}, cwd={binding.target_path}{src_note}. Receipt recorded."
             ) + f"\n\n{shown}", receipt, compared=False, detail=receipt["summary"])
         except Exception as refused:  # refused before any argv ran: no verdict, no receipt; anything else propagates
             return start_refused_result(ctx, refused, tool="verify_and_record", where=f"root={binding.root}, cwd={binding.target_path}", started_ts=_check_started_ts)
@@ -922,10 +930,7 @@ def _verify_and_record(
             ) + f"\n\n{shown}"
         verdict = "PASS" if passed else "FAIL"
         exp_note = f" expected={expected_s!r}" if expected_s else ""
-        src_note = (
-            "; criterion_source=agent_defined"
-            if passed and receipt.get("criterion_source") == "agent_defined" else ""
-        )
+        src_note = _criterion_source_note(receipt)
         mask_note = f"\n\n{exit_masking_note(_mask_reasons)}" if _masked and rc == 0 else ""
         return _publish_verification(ctx, (
             f"verify_and_record [{kind}] {verdict}: exit={rc}{exp_note}; "
@@ -949,7 +954,8 @@ def _verify_and_record(
                 "the active profile can read). Receipt recorded."
             )
         verdict = "OBSERVED" if obs_status == "observed" else "FAIL"
-        text = f"verify_and_record [artifact_observation] {verdict}: {detail}. Host-attested receipt recorded."
+        src_note = _criterion_source_note(receipt) if obs_status == "fail" else ""
+        text = f"verify_and_record [artifact_observation] {verdict}: {detail}{src_note}. Host-attested receipt recorded."
         return _publish_verification(ctx, text, receipt, compared=False, detail=detail) if obs_status == "fail" else text
 
     # no_visible_machine_contract: an honest escape hatch — no host run, the agent's
@@ -989,8 +995,8 @@ def get_tools() -> List[ToolEntry]:
                 "zero_run_basis": {"type": "string", "description": "Required for delegation_zero_run: concise host-visible evidence/blocker, never inferred from final prose."},
                 "check": {"description": "Command as argv (['pytest','-q']) or shell one-liner. Required for visible_verifier/explicit_command/explicit_metric.", "type": ["array", "string"], "items": {"type": "string"}},
                 "expected": {"type": "string", "default": "", "description": "Expected output substring/metric for explicit_command/explicit_metric."},
-                "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Match expected as substring (default), exact (whole stripped output), exact_line (one stripped output line), or json_equals (parsed JSON equality, ignoring key order). bytes_equal compares artifact_paths=[a, b] byte-for-byte after check, recording a bounded hexdump of the first divergence (golden files/migration parity). Prefer stricter matching for worked examples/exact output."},
-                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "Deliverable paths. artifact_observation checks existence/size, never content, in the active workspace and the ACTIVE profile's readable resource roots. Orchestrating parents include subagent_projects/deliverables and can confirm child deliverables; child/readonly profiles lack those roots. Outside paths return non-fatal refused_out_of_scope. Run kinds (visible_verifier/explicit_command/explicit_metric) also check after execution that paths RELATIVE to cwd still exist; advisory artifact_lifecycle flags expose checks that delete their deliverables."},
+                "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": 'Compare expected as substring (default), exact stripped output, exact_line (one stripped line), or json_equals (parsed equality ignoring key order). bytes_equal compares artifact_paths=[a,b] after check and records a bounded first-divergence hexdump for golden/migration parity. Prefer strict matching for exact outputs and worked examples.'},
+                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "artifact_observation checks existence/size only in active_workspace and this profile's readable roots. Orchestrating parents can confirm subagent_projects/deliverables. Child/readonly profiles lack these roots. Outside returns non-fatal refused_out_of_scope. After visible_verifier/explicit_command/explicit_metric also check cwd-relative paths still exist. Advisory artifact_lifecycle identifies checks that deleted deliverables."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: environment variable → saved setting key mapping; existing Settings-selection authority and secret masking apply."},
                 SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
                 "cwd": {

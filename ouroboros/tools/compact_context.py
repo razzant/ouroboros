@@ -855,7 +855,10 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                      " It holds every remaining unit; there is no next page."))
 
 
-def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = False, offset: int = 0,
+_UNSET = object()
+
+
+def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False, offset: int = 0,
                      expected_view_revision: str = "", working_note: str | None = None,
                      keep_unit_ids: List[str] | None = None, replace_note_ids: List[str] | None = None,
                      restore_unit_refs: List[dict] | None = None,
@@ -885,12 +888,19 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
                 text="Context view unavailable: this actor has no recorded model-send observation yet."))
         ctx._inspected_context_view = observed
-        carried = (("working_note", working_note), ("keep_last_n", keep_last_n), ("keep_unit_ids", keep_unit_ids),
-                   ("replace_note_ids", replace_note_ids), ("restore_unit_refs", restore_unit_refs),
-                   ("schema_names", schema_names), ("review_transfers", review_transfers),
-                   ("review_notes", review_notes), ("view_address", view_address), ("fold_last_n", fold_last_n),
+        carried = (("working_note", working_note), ("keep_last_n", None if keep_last_n is _UNSET else keep_last_n),
+                   ("keep_unit_ids", keep_unit_ids), ("replace_note_ids", replace_note_ids),
+                   ("restore_unit_refs", restore_unit_refs), ("schema_names", schema_names),
+                   ("review_transfers", review_transfers), ("review_notes", review_notes),
+                   ("view_address", view_address), ("fold_last_n", fold_last_n),
                    ("expected_view_revision", expected_view_revision or None))  # it lists the producing send's view
         return _inspect(ctx, observed, offset=offset, not_applied=[name for name, value in carried if value is not None])
+    if keep_last_n is None:
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "keep_last_n is a whole number from 0 to 20 (0 folds all eligible non-standing tool units). "
+            "Current context is unchanged.")))
+    if keep_last_n is _UNSET:
+        keep_last_n = None
     if working_note is None and restore_unit_refs:
         if (any(value is not None for value in (keep_last_n, keep_unit_ids, replace_note_ids, schema_names, fold_last_n))
                 or review_transfers or review_notes):
@@ -959,6 +969,11 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
             f"fold_last_n and {'keep_unit_ids' if keep_unit_ids is not None else 'keep_last_n'} both select: "
             "fold_last_n folds the newest tool units, the others name what stays raw; use one.")
             + " Current context is unchanged."))
+    if keep_last_n is not None and (isinstance(keep_last_n, bool) or not isinstance(keep_last_n, int)
+                                    or keep_last_n < 0 or keep_last_n > 20):
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "keep_last_n is a whole number from 0 to 20 (0 folds all eligible non-standing tool units). "
+            "Current context is unchanged.")))
     rows, literal = observed["messages"], bool(keep_unit_ids)  # an explicit non-empty list is the mind's whole choice
     units = context_units(rows, scope="dialogue")
     whole, named_at = standing_rows(rows), {unit.start for unit in units if unit.unit_id in named}
@@ -980,9 +995,12 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
         # keep_last_n counts completed tool units; everything from the N-th most recent
         # tool unit onward (prose rows between and after them included) stays raw. Earlier
         # capsules (notes and host sources) stay wherever they sit unless named.
-        count = max(2, min(keep_last_n, 20))
-        tool_units = [unit for unit in units if unit_kind(rows, unit) == "tool"]
-        anchor = tool_units[-count].start if len(tool_units) >= count else 0
+        # keep_last_n == 0 keeps no recent tool units raw (anchor = len(rows)).
+        if keep_last_n == 0:
+            anchor = len(rows)
+        else:
+            tool_units = [unit for unit in units if unit_kind(rows, unit) == "tool"]
+            anchor = tool_units[-keep_last_n].start if len(tool_units) >= keep_last_n else 0
         keep_unit_ids = [unit.unit_id for unit in units if unit.unit_id not in named
                          and (unit.start >= anchor or unit_kind(rows, unit) == "capsule")]
     elif keep_unit_ids is None and named:
@@ -1030,19 +1048,19 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "compact_context",
                 "description": (
-                    "Fold context under your working_note; no helper summarizes for you. Inspect needs no note; "
-                    "native restoration takes an empty one. Core, assignment, owner words, typed "
-                    "owner-directed dialogue and newer tail stay whole. Each older call is atomic with its result; "
-                    "exact bytes are checkpointed with CAS provenance before replacement, so raw evidence remains "
-                    "retrievable. Notes stay unless replace_note_ids names them; restored sources and emergency "
-                    "records follow keep selection. A rewrite loses signed reasoning from the earliest change. "
-                    "Through folds on Main stand first-request host rows and each clean fold's call, "
-                    "result, receipt, facts and clock, unless a "
-                    "handed-over account or roster note arrived; a typed mark-change arrival ends what stands "
-                    "where it lands; later clean folds can still stand. Replacing a note releases its rows. "
-                    "Native review keeps no fold rows of its own and ignores schema_names, review_notes and "
-                    "review_transfers; it reports window evidence, serialized chars and previous input, "
-                    "never free tokens."
+                    (
+                        'Fold context under your working_note; no helper summarizes for you. Inspect needs no note; native '
+                        'restoration takes an empty one. Core, assignment, owner words, typed owner-directed dialogue and '
+                        'newer tail stay whole. Older call/result pairs are atomic. Exact bytes are checkpointed with CAS '
+                        'provenance before replacement so raw evidence remains retrievable. Notes stay unless '
+                        'replace_note_ids names them; restored sources and emergency records follow keep selection. A '
+                        'rewrite loses signed reasoning from the earliest change. Through folds on Main stand first-request '
+                        "host rows and each clean fold's call, result, receipt, facts and clock, unless a handed-over "
+                        'account or roster note arrived; a typed mark-change arrival ends what stands where it lands; later '
+                        'clean folds can still stand. Replacing a note releases its rows. Native review keeps no fold rows '
+                        'of its own and ignores schema_names, review_notes and review_transfers; it reports window evidence, '
+                        'serialized chars and previous input, never free tokens.'
+                    )
                 ),
                 "parameters": {
                     "type": "object",
@@ -1072,7 +1090,7 @@ def get_tools() -> List[ToolEntry]:
                             "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; stale ones stay whole."},
                         "keep_last_n": {
                             "type": "integer",
-                            "description": "With working_note, no keep_unit_ids: recent completed tool units kept raw (2-20).",
+                            "description": "With working_note, no keep_unit_ids: recent tool units kept raw (0-20; 0 folds all eligible).",
                         },
                         "fold_last_n": {"type": "integer", "minimum": 1, "description": "With nonblank working_note, alone: fold the newest N completed tool units and everything after the first."},
                     },

@@ -654,9 +654,13 @@ def test_ordinary_unasked_outputs_are_the_same_beside_the_book_on_a_roomy_route(
     assert bool(held.get("result_partial")) is bool(plain.get("result_partial")) is (chars == 400_000)
     # The same form: a partial view may differ only by the estimator's rounding on the larger request.
     assert abs(len(held["result"].split("RESULT_VIEW_JSON=")[0]) - len(plain["result"].split("RESULT_VIEW_JSON=")[0])) <= 64
-    # The distinguishing control: the same batch with the book inside the target loses its body to an address.
+    # Under 1A, economic target never blinds fresh unasked outputs on a roomy route (even with the book charged);
+    # the distinguishing control is target_excess_tokens when projected (0 when the book is exempt, >0 when charged).
     charged, charged_receipt = _batch(required, text, exempt=False)
-    assert charged_receipt["unsolicited_allowance_tokens"] == 0 and charged.get("result_partial")
+    assert charged_receipt["unsolicited_allowance_tokens"] == held_receipt["unsolicited_allowance_tokens"] > 0
+    assert bool(charged.get("result_partial")) is (chars == 400_000)
+    if chars == 400_000:
+        assert held_receipt["target_excess_tokens"] == 0 and charged_receipt["target_excess_tokens"] > 0
 
 
 def test_a_tight_route_delivers_the_ordinary_output_and_the_admission_charges_the_book(tmp_path, fixed_density):
@@ -2130,7 +2134,7 @@ def test_the_facts_row_sizes_the_ordinary_target_without_repeating_the_book_note
     ctx = SimpleNamespace(accumulated_usage=usage, active_context_mode="low", active_model="m", messages=[],
                           context_fit_plan=None, round_idx=1, tools=None, tool_schemas=[])
     line = context_facts_line(ctx, measured=True)
-    assert "target 250,000" in line and "target room 4,464" in line
+    assert "target 250,000" in line and "target room 70,000" in line
     assert "required handbook" not in line  # another explanation must not itself shrink later results
 
 
