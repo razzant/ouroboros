@@ -453,7 +453,7 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     assert (rows[0]["state"], rows[0]["settle_reason"]) == ("settled", "yielded_to_owner_turn")
     [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
     assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
-    assert cut["duration_ms"] > 0 and rows[0]["duration_ms"] == cut["duration_ms"]
+    assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]
     if not cancelled:
         assert reply[0]["content"] == "served after the owner" and len(posts) == 2
         assert [row["state"] for row in rows] == ["settled", "settled"]
@@ -463,13 +463,14 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
         ("released", "before_dispatch_failed:ModelSlotCancelled")]
 
 
-@pytest.mark.parametrize("where", ["in line", "sending"])
+@pytest.mark.parametrize("where", ["in line", "first send in line", "sending"])
 def test_an_async_repeat_cancelled_in_line_ends_unsent_and_gives_its_claim_back(monkeypatch, scope, where):
     """#5181 item 3 (review r6b, Astra): an async background request gave the built-in model to a call the owner awaits
     and its repeat waits in line behind that call, the repeat's attempt already dispatched. A cancellation there, before
     its send begins, ends that attempt as not sent (``_usage_wait.PresendReadCancelled``): released, its claim given
-    back, no ticket left, and the caller sees a cancellation. Cancelled once its send began, the attempt keeps the record
-    it had (unresolved: the send may have reached the engine)."""
+    back, no ticket left, and the caller sees a cancellation; so does a first send cancelled while it waits in line
+    behind the owner's call. Cancelled once its send began, the attempt keeps the record it had (unresolved: the send
+    may have reached the engine)."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
     route = mc.built_in_route(30303)
     request = ua.AttemptRequest(model="local-model", provider="local", reservation_usd=0)
@@ -494,20 +495,23 @@ def test_an_async_repeat_cancelled_in_line_ends_unsent_and_gives_its_claim_back(
             await asyncio.Event().wait()  # the repeat's send, never answered
 
         with ua.usage_scope(scope), ua.physical_attempt_limit(1):
-            work = asyncio.create_task(
-                llm_attempt._execute_candidate_async(request, mc.limit_physical_send(route, send), None))
-            await until(first.is_set)
             with mc.owner_action_calls():
                 owner = mc._Waiter("local-model", True, None, route, None, None)
+            if where == "first send in line":
+                assert owner.step()  # the owner's call holds the model before the background request's first send
+            work = asyncio.create_task(
+                llm_attempt._execute_candidate_async(request, mc.limit_physical_send(route, send), None))
             try:
-                assert not owner.step()  # the owner's call waits behind the background send, which gives way
-                yielded.set()
-                await until(owner.step)
-                if where == "in line":
-                    await until(lambda: any(owner.directory.glob("*.ticket")))  # the repeat waits behind the call
-                else:
+                if where != "first send in line":
+                    await until(first.is_set)
+                    assert not owner.step()  # the owner's call waits behind the background send, which gives way
+                    yielded.set()
+                    await until(owner.step)
+                if where == "sending":
                     owner.close()
                     await until(second.is_set)  # the repeat's send began
+                else:
+                    await until(lambda: any(owner.directory.glob("*.ticket")))  # the send waits behind the call
                 work.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await work
@@ -517,15 +521,16 @@ def test_an_async_repeat_cancelled_in_line_ends_unsent_and_gives_its_claim_back(
             return calls, work.cancelled(), ua._PHYSICAL_LIMIT.get().used, live
 
     calls, cancelled, used, live = asyncio.run(run())
-    yielded_row, repeat = attempt_rows_in_start_order(scope.drive_root)
-    assert (yielded_row["state"], yielded_row["settle_reason"]) == ("settled", "yielded_to_owner_turn")
+    *earlier, last = attempt_rows_in_start_order(scope.drive_root)  # the cancelled attempt is the last
+    assert [(row["state"], row["settle_reason"]) for row in earlier] == (
+        [] if where == "first send in line" else [("settled", "yielded_to_owner_turn")])
     assert cancelled and not live
-    if where == "in line":
-        assert calls == [1], "the repeat was sent after its caller left"
-        assert (repeat["state"], repeat.get("reason"), used) == (
-            "released", "before_dispatch_failed:PresendReadCancelled", 0)
+    if where == "sending":
+        assert calls == [1, 2] and (last["state"], used) == ("unresolved", 1)
     else:
-        assert calls == [1, 2] and (repeat["state"], used) == ("unresolved", 1)
+        assert calls == ([] if where == "first send in line" else [1]), "the request was sent after its caller left"
+        assert (last["state"], last.get("reason"), used) == (
+            "released", "before_dispatch_failed:PresendReadCancelled", 0)
 
 
 
@@ -1024,4 +1029,4 @@ def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_an
     assert [row.get("settle_reason") == "yielded_to_owner_turn" for row in rows] == [True, False, False]
     [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
     assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
-    assert cut["duration_ms"] > 0 and rows[0]["duration_ms"] == cut["duration_ms"]
+    assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]

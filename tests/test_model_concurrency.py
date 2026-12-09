@@ -1514,7 +1514,7 @@ def test_one_strict_send_is_never_cut_and_a_send_no_cut_reached_keeps_its_error(
         cut.record(near)  # a connection opened after the cut is shut at once: the send's error is the cut's
         error = ConnectionError("cut")
         error._physical_timing = {"attempt_id": "a1", "duration_ms": 1234}  # its dispatch's own time, for the record
-        yielded = mc._yielded(cut, error)
+        yielded = mc._yielded(cut, error, time.monotonic() - 60)  # the sender's own time wins over its send's start
         assert cut.severed and type(yielded).__name__ == "YieldedToOwnerTurn"
         assert yielded._physical_timing is error._physical_timing and yielded.cut_error == "ConnectionError"
     finally:
