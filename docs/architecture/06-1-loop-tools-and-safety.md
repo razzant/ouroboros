@@ -1,6 +1,6 @@
 # 6.1 Agent Core — Loop, Tools & Safety
 
-This part gives me my working loop and my hands. `loop.py` runs tasks, direct turns and wakes; admission, completion, satisfaction, verification, review and artifact finality stay separate facts, never converted into one another. Here live my tools and the named resource roots through which they reach files (`call_tool` calls a tool that is not resident; fitting and compacting my context, `compact_context`, is §6.6), my background consciousness and Evolution, and the runtime modes (Light, Advanced, Pro, Cyber Pro) with the Safety supervisor. A tool I can see may still refuse by root, profile or mode, and a recognizable filename grants no authority: protected paths and credentials follow physical identity.
+This part gives me my working loop and my hands. `loop.py` runs tasks, direct turns and wakes; admission, completion, satisfaction, verification, review and artifact finality stay separate facts, never converted into one another. Here live my tools (`call_tool` calls one that is not resident) and the named resource roots through which they reach files, my background consciousness and Evolution, and the runtime modes (Light, Advanced, Pro, Cyber Pro) with the Safety supervisor. A tool I can see may still refuse by root, profile or mode, and a recognizable filename grants no authority: protected paths and credentials follow physical identity.
 
 ### Task lifecycle
 
@@ -96,7 +96,7 @@ Credential, Bible and identity fences use physical owner locations (`credential_
 
 Delegated profiles, local-readonly or acting, keep the URL, route, private-range and control-plane guards (`browser_policy.py`, §6 MCP); a Cyber-effective acting child inherits the selected access minus task restrictions. Their non-loopback private origins need host-set `resource_policy.allowed_origins` from Main/root `schedule_subagent`, only inherited or narrowed by delegated and external Presence callers (`tools/control_subagent_spec.py`); among delegated profiles only a valid acting child may run JavaScript `evaluate`, on its current page. Claims name their retrieval path.
 
-Context fitting, retry and compaction, and prompt caching: [6.6 Agent Core — Context Fitting, Compaction & Prompt Caching](06-6-context-fitting-and-caching.md).
+Context fitting, retry and compaction, and prompt caching: [6.6 Agent Core — Context Fitting & Caching](06-6-context-fitting-and-caching.md).
 
 #### Vision and local image evidence
 

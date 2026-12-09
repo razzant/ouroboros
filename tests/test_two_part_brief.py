@@ -276,36 +276,36 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # Re-measured again 9 Dec 2026 on the storage step 2 branch (development title): the context fitting, compaction and
 # prompt caching sections left chapter 6.1 for a chapter 6.6 of their own, text unchanged, which gives every body
 # packet one more chapter in the Body Map and the navigation (title, path and opening) while 6.1 keeps a one-line
-# pointer; the same grid on ded7a76fbc gives every earlier row. The whole design bible now holds through 236 (was
-# 239), the last reviewed size is 546 (was 548), the last whole source 242 (was 245).
+# pointer and a shorter opening; the same grid on ded7a76fbc gives every earlier row. The whole design bible now holds
+# through 238 (was 239), the last reviewed size is 547 (was 548), the last whole source 244 (was 245).
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 235, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
+    (150, 237, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
                                      # ca7009c149c1: 280; d94d2b0788: 281; 1e8e05a7d8: 277; 998836bfc2: 276;
                                      # 87c17e8df8: 274; 121f4a75bf before row 26's paragraph: 272; 9cb38a83a7: 264;
                                      # ded7a76fbc: 238)
-    (150, 236, 100_000, "diff"),     # the last size that does: one line more than 235, still the whole design section
-    (150, 237, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
-                                     # The pair 236/237 moves with any inlined text (the 06-1 preamble lost 3
+    (150, 238, 100_000, "diff"),     # the last size that does: one line more than 237, still the whole design section
+    (150, 239, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+                                     # The pair 238/239 moves with any inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
                                      # were measured on both the development and the release title, as were 582/583,
                                      # 279/280 and the history windows below; the re-measures of 8 and 9 Dec 2026 are
                                      # on the development title only.
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 546, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+    (150, 547, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
                                      # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
                                      # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8; 582 at
                                      # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at ded7a76fbc)
-    (150, 547, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
-    (242, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
+    (150, 548, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (244, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
                                      # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282;
                                      # 87c17e8df8: 280; 121f4a75bf before row 26's paragraph: 279; 9cb38a83a7: 272;
-                                     # ded7a76fbc: 245; 243 gives the diff)
+                                     # ded7a76fbc: 245; 245 gives the diff)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -313,14 +313,14 @@ _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
-    (150, 235): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 236): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 237): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 237): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 238): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 239): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
-    (150, 546): _RULES,
+    (150, 547): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 235): None, (150, 400): None, (150, 546): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 237): None, (150, 400): None, (150, 547): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -592,11 +592,11 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 # 101,700 to 101,800, its contracts without the rows from 102,100 to 102,200, and both from 102,250 (through 103,500);
 # the second carries the rows alone up to 103,150, its contracts without them from 103,200 to 103,300, and both from
 # 103,350 (through 104,500). Re-measured 9 Dec 2026 on the storage step 2 branch: chapter 6.6, split out of 6.1
-# (``MEASURED_DELIVERY``'s comment). Scanned in 50-token steps from 101,000 to 105,000: the first change carries the
-# rows alone up to 101,750 and from 102,000 to 102,200, neither unit from 101,800 to 101,950, its contracts without the
-# rows from 102,250 to 102,350, and both from 102,400; the second carries the rows alone up to 103,250, its contracts
-# without them from 103,300 to 103,400, and both from 103,450. At 99,900 to 100,050 the settle step leaves the rows out
-# of the second change's packet and names them as left out; they ride again from 100,100.
+# (``MEASURED_DELIVERY``'s comment). Scanned in 50-token steps: the first change carries the rows alone up to 101,700
+# and from 101,950 to 102,150, neither unit from 101,750 to 101,900, its contracts without the rows from 102,200 to
+# 102,250, and both from 102,300; the second carries the rows alone up to 103,200, its contracts without them from
+# 103,250 to 103,350, and both from 103,400; at 100,000 its rows still ride (the settle step leaves them out from
+# 99,850 to 99,950).
 UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
 DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
 CI_TOPOLOGY = "docs/architecture/08-git-branching-ci-and-build.md#CI topology"
@@ -611,15 +611,15 @@ CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/c
              "tests/test_context_start_bound.py": (1, 1, 32_393), "tests/test_nano_connections.py": (0, 383, 24_504),
              "tests/test_tool_connections.py": (4, 6, 42_846)}
 HISTORY = [
-    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 102_400, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
+    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 102_300, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 103_450, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 103_400, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
-    # the same change at 100,100, where no rendering holds all the share selected: its units return in its order, each
+    # the same change at 100,000, where no rendering holds all the share selected: its units return in its order, each
     # against the packet's measured size, so the directory's rows (108 tokens) ride; a sum of standalone prices had
     # left them out. The contracts (1,538, never the share's own here) do not fit beside them and are named as left out.
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 100_100, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 100_000, "diff",
      (DIRECTORY_ROWS,)),
     (CI_CHANGE, 340_892, "diff", (CI_TOPOLOGY,)),
     (CI_CHANGE, 344_811, "diff", (CI_TOPOLOGY,)),
@@ -739,7 +739,7 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
         trust = [row for row in _delivered_unit(text, CI_TOPOLOGY).splitlines()
                  if row.startswith(("| Context PRs", "| Read-only checks", "| Trusted skill matrix"))]
         assert len(trust) == 3, trust
-    if window == 100_100:
+    if window == 100_000:
         from ouroboros.tools.governance_context import PACKET_LEFT_OUT
 
         [told] = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]

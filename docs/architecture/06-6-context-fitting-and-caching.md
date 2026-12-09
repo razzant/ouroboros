@@ -1,6 +1,6 @@
-# 6.6 Agent Core — Context Fitting, Compaction & Prompt Caching
+# 6.6 Agent Core — Context Fitting & Caching
 
-This part fits my context to each call: pricing, retry and compaction (`compact_context`), and prompt caching.
+This part fits my context to each call, compacts it (`compact_context`) and caches the prompt.
 
 #### Context fitting, retry, and compaction
 
