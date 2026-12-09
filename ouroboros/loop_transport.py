@@ -1581,7 +1581,8 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
         from ouroboros.route_health import api_connection_recovery_hint, is_connection_refusal_episode
         if is_connection_refusal_episode(status_code=failure.get("status_code"), error_kind=kind,
                                          code=str(failure.get("provider_code") or "")):
-            return api_connection_recovery_hint(failure)
+            if hint := api_connection_recovery_hint(failure):
+                return hint
     detail = str(accumulated_usage.get("_last_llm_error") or "").lower()
     if "prefill" in detail or "conversation must end with a user message" in detail:
         return (

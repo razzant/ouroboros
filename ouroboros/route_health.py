@@ -28,6 +28,7 @@ from ouroboros.provider_connections import (
     connection_id,
     connection_rows,
     live_connection_account,
+    settings_snapshot,
 )
 from ouroboros.provider_models import parse_model_route
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
@@ -111,14 +112,9 @@ def live_connection_revision_key(model: str, *, use_local: bool = False) -> str:
         account = ""
     doc = ""
     if not account:
-        try:
-            from ouroboros.config import settings_snapshot
-
-            snap = settings_snapshot()
-            if snap:
-                doc = "document:" + ":".join(str(part) for part in snap[1:])
-        except Exception:
-            doc = ""
+        snap = settings_snapshot()
+        if snap:
+            doc = "document:" + ":".join(str(part) for part in snap[1:])
     return connection_revision_key(
         str(model or ""),
         dispatch_account=account,
@@ -633,6 +629,50 @@ def api_connection_recovery_hint(failure: Mapping[str, Any]) -> str:
     disp = connection_display_for_route(model, use_local=False) or cid
     where = "managed by your organization (contact your administrator)" if is_org_fixed_connection(cid) else "Settings → Accounts and keys"
     return f" Connection: {disp} ({where})."
+
+
+def terminal_connection_refusal_fact(
+    drive_root: Any,
+    model: str,
+    failure: Optional[Mapping[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Compact non-secret refusal fact for a failed task card's ``completion_notice``."""
+    if not model:
+        return None
+    fail = dict(failure or {})
+    if fail.get("use_local") is True:
+        return None
+    parsed = parse_model_route(str(model or ""), use_local=False)
+    if not parsed.valid or parsed.kind not in PROVIDER_KINDS:
+        return None
+    cid = connection_id(parsed.kind, parsed.connection)
+    ep = active_connection_refusal(drive_root, parsed.kind, parsed.connection) if drive_root else None
+    status = ep.get("status_code") if isinstance(ep, dict) else fail.get("status_code")
+    code = str((ep or {}).get("code") or fail.get("provider_code") or "").strip()
+    err_kind = str(fail.get("failure_code") or "").strip()
+    words = str((ep or {}).get("words") or "").strip()
+    if not words:
+        raw_disp = fail.get("provider_display")
+        if isinstance(raw_disp, Mapping):
+            words = str(raw_disp.get("_last_llm_provider_message") or "").strip()
+        if not words:
+            words = extract_provider_words(payload={"error": {"message": str(fail.get("error") or "")}}, limit=200)
+    if ep is None and not is_connection_refusal_episode(
+        status_code=status if isinstance(status, int) else None,
+        error_kind=err_kind,
+        code=code,
+        provider_code=code,
+        words=words,
+        is_in_flight_budget=(code.lower() == "openrouter_in_flight_budget"),
+    ):
+        return None
+    return {
+        "connection_id": cid,
+        "connection_display": connection_display_for_id(parsed.kind, parsed.connection) or cid,
+        "status_code": status if isinstance(status, int) else None,
+        "words": " ".join(words.split()).strip()[:200],
+        "org_fixed": is_org_fixed_connection(cid),
+    }
 
 
 def observe_connection_unavailable(

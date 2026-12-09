@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { keyHeadChip, keyRefusalBannerHtml } from '../modules/connection_server_check.js';
 import { routePreferencesPresentation } from '../modules/costs.js';
+import { connectionSettingsPath, createModelWaitController } from '../modules/model_wait.js';
 import { connectionRowFacts, keyHeads } from '../modules/settings_connections.js';
 
 test('keyHeads surfaces active refusal_episode on both owner and fixed org-managed keys without breaking door anatomy', () => {
@@ -92,4 +93,91 @@ test('routePreferencesPresentation surfaces active observed_refusal inside prefe
     assert.equal(rows[0].refusalStatus, 'Yielding · HTTP 404');
     assert.equal(rows[0].refusalWords, 'No endpoints available matching your guardrail');
     assert.equal('refusalStatus' in rows[1], false);
+});
+
+test('connectionSettingsPath and failed task card render deep-linking Open Accounts and keys button (and org-fixed variant)', () => {
+    assert.equal(connectionSettingsPath('openrouter'), 'accounts/key/openrouter');
+    assert.equal(connectionSettingsPath('openrouter@or-anth'), 'accounts/key/openrouter/or-anth');
+    assert.equal(connectionSettingsPath('claudexor::codex'), '');
+
+    // Minimal DOM stub for failed task card terminal refusal paint.
+    const makeEl = (tag) => {
+        const listeners = {};
+        const el = {
+            tagName: tag.toUpperCase(),
+            className: '',
+            textContent: '',
+            dataset: {},
+            children: [],
+            parentElement: null,
+            attrs: {},
+            setAttribute(k, v) { this.attrs[k] = v; },
+            addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+            click() { (listeners.click || []).forEach((fn) => fn()); },
+            append(...nodes) { for (const n of nodes) { n.parentElement = this; this.children.push(n); } },
+            replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+            before(node) { if (this.parentElement) { node.parentElement = this.parentElement; this.parentElement.children.unshift(node); } },
+            remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((c) => c !== this); this.parentElement = null; } },
+        };
+        return el;
+    };
+    const origDoc = globalThis.document;
+    globalThis.document = { createElement: makeEl, activeElement: null, body: null };
+    try {
+        const opened = [];
+        const root = makeEl('div');
+        const timelineEl = makeEl('div');
+        root.append(timelineEl);
+        const record = { root, timelineEl, finished: true };
+        const ctrl = createModelWaitController({
+            getRecord: () => record,
+            openSettings: (path) => { opened.push(path); },
+            onDomWrite: (fn) => fn(),
+        });
+        ctrl.observe('t-fail', {
+            type: 'task_done',
+            status: 'failed',
+            reason_code: 'provider_unavailable',
+            completion_notice: {
+                connection_refusal: {
+                    connection_id: 'openrouter@or-anth',
+                    connection_display: 'OpenRouter · Claude credits',
+                    status_code: 404,
+                    words: 'No endpoints available matching your guardrail',
+                    org_fixed: false,
+                },
+            },
+        });
+        const host = root.children.find((c) => c.dataset.terminalConnectionRefusal === '1');
+        assert.ok(host, 'failed card should mount terminal connection refusal host');
+        const row = host.children[0];
+        const btn = row.children.flatMap((c) => c.children).find((c) => c.dataset.terminalRefusalSettings);
+        assert.ok(btn, 'owner key refusal should render Open Accounts and keys button');
+        assert.equal(btn.textContent, 'Open Accounts and keys');
+        btn.click();
+        assert.deepEqual(opened, ['accounts/key/openrouter/or-anth']);
+
+        // Org-managed fixed key omits the edit/open button and shows admin guidance instead.
+        ctrl.observe('t-fail', {
+            type: 'task_done',
+            status: 'failed',
+            reason_code: 'provider_unavailable',
+            completion_notice: {
+                connection_refusal: {
+                    connection_id: 'openrouter',
+                    connection_display: 'OpenRouter',
+                    status_code: 402,
+                    words: 'Insufficient credits',
+                    org_fixed: true,
+                },
+            },
+        });
+        const orgRow = host.children[0];
+        const orgBtn = orgRow.children.flatMap((c) => c.children).find((c) => c.dataset.terminalRefusalSettings);
+        assert.equal(orgBtn, undefined);
+        assert.ok(orgRow.children.some((c) => /contact your administrator/.test(c.textContent)));
+        ctrl.destroy();
+    } finally {
+        globalThis.document = origDoc;
+    }
 });

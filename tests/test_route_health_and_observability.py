@@ -296,3 +296,30 @@ def test_proc_session_id_sharing_document_invalidation_provider_test_isolation_a
         status_code=403, code="403", provider_code="403",
         codes=["403", "content_policy_violation"], words="Blocked by safety policy",
     ) is False
+
+    # 5. Real on-disk settings.json without connection_revisions.json: dispatch document revision MUST match live_connection_revision_key
+    # and editing settings.json MUST invalidate the episode!
+    from ouroboros import config as _cfg, llm_routing
+
+    settings_file = isolated_root / "settings.json"
+    settings_file.write_text(json.dumps({"OPENROUTER_API_KEY": "sk-or-hand-edited-1"}), encoding="utf-8")
+    monkeypatch.setattr(_cfg, "SETTINGS_PATH", settings_file)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(settings_file))
+    target = llm_routing.resolve_target("anthropic/claude-opus-5.5")
+    dispatch_rev = route_health.connection_revision_key(
+        "anthropic/claude-opus-5.5",
+        dispatch_account=str(target.get("dispatch_account") or ""),
+        connection_document=str(target.get("connection_document") or ""),
+    )
+    assert ":document:" in dispatch_rev
+    assert route_health.live_connection_revision_key("anthropic/claude-opus-5.5") == dispatch_rev
+    route_health.record_connection_refusal(
+        isolated_root, provider="openrouter", connection="", connection_revision=dispatch_rev,
+        status_code=404, words="No endpoints available matching your guardrail",
+    )
+    active = route_health.active_connection_refusal(isolated_root, "openrouter", "")
+    assert active is not None and active["status_code"] == 404
+    # Editing settings.json changes its stat tuple -> old document refusal is immediately invalidated!
+    settings_file.write_text(json.dumps({"OPENROUTER_API_KEY": "sk-or-hand-edited-2", "EXTRA": 1}), encoding="utf-8")
+    assert route_health.live_connection_revision_key("anthropic/claude-opus-5.5") != dispatch_rev
+    assert route_health.active_connection_refusal(isolated_root, "openrouter", "") is None

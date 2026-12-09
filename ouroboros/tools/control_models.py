@@ -416,6 +416,8 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
                 result = _write_main_route(None, choice, origin=origin)
             if choice["kind"] == "model" and (not batch_rooms or int((result or {}).get("updated_count") or 0) > 0):
                 record_model_recent(root, choice["model"], choice["use_local"])
+    except BindingRefused as exc:
+        return refused(str(exc))
     except ValueError as exc:
         if result is None:
             return refused(f"{exc} Nothing was saved.")
@@ -423,8 +425,6 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
         return SwitchOutcome(_publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
                                                                   text=f"{detail} (ValueError)")),
                              "applied", **target)
-    except BindingRefused as exc:
-        return refused(str(exc))
     except RecipientsUnconfirmed as exc:  # cited words never confirm what goes to a server engine
         return refused(f"{exc} Your human confirms it where they choose that model: the room's or Main chat's model "
                        "sheet, or Settings for Main the role; a request in chat cannot confirm it.")

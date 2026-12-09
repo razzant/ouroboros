@@ -459,6 +459,7 @@ def _provider_unavailable_result(
             if not show_overflow and not is_deadline_exhausted and not control_reason and not unknown_outcome:
                 from ouroboros.llm_substitution import announce_api_connection_refusal
                 from ouroboros.loop_transport import deciding_failure
+                from ouroboros.route_health import terminal_connection_refusal_fact
 
                 owner_ctx = getattr(ctx.tools, "_ctx", None)
                 root = getattr(owner_ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
@@ -466,22 +467,27 @@ def _provider_unavailable_result(
                 deciding = deciding_failure(usage)
                 failed_model = str(deciding.get("model") or getattr(ctx, "active_model", "") or "")
                 emitted = False
+                refusal_fact = None
                 if failed_model:
+                    deciding_fail = {**deciding, "use_local": deciding.get("use_local", active_local)}
+                    refusal_fact = terminal_connection_refusal_fact(root, failed_model, deciding_fail)
                     emitted = announce_api_connection_refusal(
-                        root, model=failed_model,
-                        failure={**deciding, "use_local": deciding.get("use_local", active_local)},
+                        root, model=failed_model, failure=deciding_fail,
                         event_queue=getattr(ctx, "event_queue", None),
                         task_id=str(getattr(ctx, "task_id", "") or ""),
                     )
                 if not emitted and isinstance(acting := usage.get("_acting_route_failure"), dict):
                     acting_model = str(acting.get("model") or "")
                     if acting_model and acting_model != failed_model:
+                        acting_fail = {**acting, "use_local": acting.get("use_local", active_local)}
+                        refusal_fact = refusal_fact or terminal_connection_refusal_fact(root, acting_model, acting_fail)
                         announce_api_connection_refusal(
-                            root, model=acting_model,
-                            failure={**acting, "use_local": acting.get("use_local", active_local)},
+                            root, model=acting_model, failure=acting_fail,
                             event_queue=getattr(ctx, "event_queue", None),
                             task_id=str(getattr(ctx, "task_id", "") or ""),
                         )
+                if refusal_fact:
+                    usage["terminal_connection_refusal"] = refusal_fact
         usage.pop(ROUND_REFUSALS_KEY, None)  # the round ended: its record of content refusals goes with it
         return text, usage, trace
 

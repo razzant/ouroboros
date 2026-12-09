@@ -180,7 +180,7 @@ def test_provider_unavailable_result_emits_notice_on_multi_round_salvage_and_ski
             fallback_text, {**c.accumulated_usage, "reason_code": reason_code}, c.llm_trace
         ),
     )
-    loop._provider_unavailable_result(ctx, error_kind="provider_unavailable")
+    _text, res_usage, _trace = loop._provider_unavailable_result(ctx, error_kind="provider_unavailable")
     assert len(emitted) == 1
     assert emitted[0][1]["model"] == "openrouter@or-anth::anthropic/claude-opus-5.5"
     assert emitted[0][1]["failure"]["use_local"] is False
@@ -191,5 +191,19 @@ def test_provider_unavailable_result_emits_notice_on_multi_round_salvage_and_ski
         **{**ctx.__dict__, "active_model": "qwen3.gguf", "active_use_local": True,
            "accumulated_usage": {"_last_llm_error_kind": "provider_error", "_last_llm_failure": {"model": "qwen3.gguf", "status_code": 404}}}
     )
-    loop._provider_unavailable_result(ctx_local, error_kind="provider_unavailable")
+    _text_l, res_usage_local, _trace_l = loop._provider_unavailable_result(ctx_local, error_kind="provider_unavailable")
     assert len(emitted) == 1 and emitted[0][1]["failure"]["use_local"] is True
+    assert "terminal_connection_refusal" not in res_usage_local
+
+    # Failed API refusal stamps terminal_connection_refusal -> completion_notice.connection_refusal for task card button!
+    from ouroboros import terminal_projection
+
+    assert res_usage["terminal_connection_refusal"]["connection_id"] == "openrouter@or-anth"
+    assert res_usage["terminal_connection_refusal"]["status_code"] == 404
+    fields = terminal_projection.provider_completion_fields({
+        "status": "failed",
+        "reason_code": "provider_unavailable",
+        "terminal_connection_refusal": res_usage["terminal_connection_refusal"],
+    })
+    assert fields["completion_notice"]["connection_refusal"]["connection_id"] == "openrouter@or-anth"
+    assert fields["completion_notice"]["connection_refusal"]["org_fixed"] is False
