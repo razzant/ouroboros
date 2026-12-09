@@ -23,6 +23,7 @@ import pytest
 
 from ouroboros import (artifacts, headless, history_retention, maintenance, maintenance_jobs,
                        observability, source_retention, store, subagent_worktrees, task_custody, test_evidence)
+from ouroboros import artifact_storage
 from ouroboros.artifacts import store_actor_source_bytes
 from ouroboros.history_retention import retention_summary
 from ouroboros.task_results import load_task_result, write_task_result
@@ -377,7 +378,7 @@ def test_an_unreadable_file_is_a_reported_gap_the_rest_arrives_and_a_restore_con
             if denial == "mode":
                 denied.chmod(0)
             else:  # the path a filesystem without clones takes (a clone never opens the source by name)
-                held.setattr(artifacts, "clone_file", lambda *_args, **_kwargs: False)
+                held.setattr(artifact_storage, "clone_file", lambda *_args, **_kwargs: False)
                 held.setattr(store, "open_for_read", refuse)
             copied = _complete(world)
             assert copied["status"] == "completed" and copied["child_ref_promotion"]["status"] == "incomplete"

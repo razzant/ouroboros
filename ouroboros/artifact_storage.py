@@ -21,9 +21,13 @@ import stat
 import subprocess
 import sys
 import zlib
-from typing import Any, Callable, Optional
+from contextlib import nullcontext
+from hashlib import sha256
+from typing import Any, Callable, Dict, Optional
 
+from ouroboros.platform_file_rename import publish_exclusive
 from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling, is_atomic_temp
+from ouroboros.utils import file_identity
 
 _FICLONE = 0x40049409  # _IOW(0x94, 9, int), <linux/fs.h>
 FLOOR_BYTES = 64 * 1024  # under it a file gains little and costs one rewrite (decmpfs blocks, FSEvents)
@@ -264,7 +268,6 @@ def _extended_attribute(path: pathlib.Path, attribute: int, layout: str) -> Opti
 
 def _compress_macos(path: pathlib.Path, before: os.stat_result, owned: Optional[Callable[[], bool]],
                     background: bool = False, serial: Optional[Callable[[], Any]] = None) -> str:
-    from ouroboros.artifacts import stream_artifact_file
     from ouroboros.config import ARTIFACT_COMPRESSION_TIMEOUT_SEC
     from ouroboros.store import fsync_directory
 
@@ -311,8 +314,6 @@ def _compress_ntfs(path: pathlib.Path, owned: Optional[Callable[[], bool]]) -> s
     from ctypes import wintypes
     import msvcrt
 
-    from ouroboros.artifacts import stream_artifact_file
-
     expected = stream_artifact_file(path)
     if owned is not None and not owned():
         return "not_owned"
@@ -328,3 +329,99 @@ def _compress_ntfs(path: pathlib.Path, owned: Optional[Callable[[], bool]]) -> s
         return "failed"
     stream_artifact_file(path, expected=expected)  # the filesystem compressed in place: the bytes are unchanged
     return "compressed"
+
+
+class ArtifactIdentityError(OSError):
+    """Stable captured identity mismatch after a complete, unchanged file read."""
+    def __init__(self, message: str, *, source_path: Any, source_stamp: tuple):
+        super().__init__(message)
+        self.source_path, self.source_stamp = source_path, source_stamp
+
+
+def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -> Dict[str, Any]:
+    """Hash/copy regular bytes in bounded chunks; prove descriptor/path stability
+    through EOF and ``expected`` identity before publication. Missing/changing bytes
+    fail. Borrowed binary regular handles (completed spools included) read from zero,
+    stay open and prove only their descriptor; network/pipe streams are not inputs.
+    """
+    source_path = pathlib.Path(path) if isinstance(path, (str, os.PathLike)) else None
+    digest, size = sha256(), 0
+    from ouroboros.store import open_for_read  # a held store file keeps its locks (no new descriptor to close)
+
+    # Reject pipes/devices before opening: the descriptor check alone comes too
+    # late for a FIFO with no writer. Keep the post-open checks for path changes.
+    if source_path is not None and not stat.S_ISREG(source_path.stat().st_mode):
+        raise OSError(f"artifact source is not a regular file: {path}")
+    with open_for_read(source_path) if source_path is not None else nullcontext(path) as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError(f"artifact source is not a regular file: {path}")
+        if not isinstance(handle.read(0), bytes):
+            raise OSError("artifact source must be a binary file")
+        handle.seek(0)
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if sink is not None:
+                sink.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+            if size > before.st_size:
+                raise OSError(f"artifact source size changed during read: {path}")
+        if (file_identity(before) != file_identity(os.fstat(handle.fileno()))
+                or (source_path is not None and file_identity(before) != file_identity(source_path.stat()))):
+            raise OSError(f"artifact source changed during read: {path}")
+    result = {"size": size, "sha256": digest.hexdigest()}
+    if size != before.st_size:
+        raise OSError(f"artifact source size changed during read: {path}")
+    expected = expected if isinstance(expected, dict) else {}
+    if expected.get("immutable") and (not isinstance(expected.get("size"), int) or not expected.get("sha256")):
+        raise ArtifactIdentityError(f"immutable artifact is missing its capture identity: {path}",
+                                    source_path=source_path, source_stamp=file_identity(before))
+    for key in ("size", "sha256"):
+        if expected.get(key) not in (None, "") and expected[key] != result[key]:
+            raise ArtifactIdentityError(f"artifact source failed {key} verification: {path}",
+                                        source_path=source_path, source_stamp=file_identity(before))
+    return result
+
+
+def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any = None, clone: bool = True,
+                       mode: Optional[int] = None, exclusive: bool = False) -> Dict[str, Any]:
+    """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
+    ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
+    (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
+    in bounded chunks. ``clone=False`` always streams (a file a later compression must find unshared). An
+    int ``mode`` stands in for ``shutil.copystat``: these permission bits and the copy's own times, never the
+    source's; a clone keeps only harmless flags and extended attributes (compression included), as
+    ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
+    ``destination`` only while no entry has it (``FileExistsError`` otherwise: ``publish_exclusive``). A volume with
+    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one."""
+    source_path, destination = (pathlib.Path(source) if isinstance(source, (str, os.PathLike)) else None), pathlib.Path(destination)
+    if source_path is not None and not destination.is_symlink() and source_path.resolve(strict=False) == destination.resolve(strict=False):
+        return stream_artifact_file(source, expected=expected)
+    from ouroboros.task_custody import fence_publication  # task_custody imports this module (record_compression)
+
+    fence_publication()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
+    from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
+
+    try:
+        if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
+                and clone_file(source_path, temporary)):
+            try:
+                measured = stream_artifact_file(temporary, expected=expected)
+            except ArtifactIdentityError:
+                # Retention watches the source's stable failure, never a disposable clone's inode.
+                stream_artifact_file(source_path, expected=expected)
+                raise
+        else:
+            with temporary.open("xb") as sink:
+                measured = stream_artifact_file(source, sink, expected=expected)
+        if mode is not None:
+            os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
+        elif source_path is not None:
+            shutil.copystat(source_path, temporary)
+        if not exclusive or publish_exclusive(temporary, destination):
+            temporary.replace(destination)
+        return measured
+    finally:
+        temporary.unlink(missing_ok=True)

@@ -27,14 +27,14 @@ def _measured(path):
 def test_copy_clones_on_this_filesystem_and_the_copy_is_its_own_inode(tmp_path, monkeypatch):
     source, destination = tmp_path / "result.bin", tmp_path / "artifacts" / "result.bin"
     source.write_bytes(os.urandom(1 << 20) * 24)  # 24 MiB of incompressible bytes
-    seen, original = [], artifacts.clone_file
+    seen, original = [], artifact_storage.clone_file
 
     def observed(src, dst):
         outcome = original(src, dst)
         seen.append(outcome)
         return outcome
 
-    monkeypatch.setattr(artifacts, "clone_file", observed)  # the name the copy seam binds
+    monkeypatch.setattr(artifact_storage, "clone_file", observed)  # the name the copy seam binds
     free_before = shutil.disk_usage(tmp_path).free
     measured = artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     free_after = shutil.disk_usage(tmp_path).free
@@ -66,7 +66,7 @@ def test_a_later_write_to_the_source_never_changes_the_copy(tmp_path):
 def test_an_unavailable_clone_falls_back_to_the_streamed_copy_with_the_same_identity(tmp_path, monkeypatch, refusal):
     source, destination = tmp_path / "result.bin", tmp_path / "out" / "result.bin"
     source.write_bytes(os.urandom(300_000))
-    streamed, original = [], artifacts.stream_artifact_file
+    streamed, original = [], artifact_storage.stream_artifact_file
 
     def observed(path, sink=None, **kwargs):
         streamed.append(sink is not None)
@@ -79,7 +79,7 @@ def test_an_unavailable_clone_falls_back_to_the_streamed_copy_with_the_same_iden
 
     monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(artifact_storage, "_clonefile", refused)
-    monkeypatch.setattr(artifacts, "stream_artifact_file", observed)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", observed)
     measured = artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     assert streamed == [True] and measured == _measured(destination) == _measured(source)
     assert list(destination.parent.iterdir()) == [destination]
@@ -118,7 +118,7 @@ def test_a_cloned_temporary_of_an_old_source_is_in_flight_for_the_temp_sweep(tmp
     orphan = atomic_temp_path(destination.parent / "earlier.bin")  # a hard kill's leftover, genuinely old
     orphan.write_bytes(b"half a copy")
     os.utime(orphan, (aged, aged))
-    swept, original = {}, artifacts.stream_artifact_file
+    swept, original = {}, artifact_storage.stream_artifact_file
 
     def sweep_while_the_temporary_is_in_flight(path, sink=None, **kwargs):
         temporary = pathlib.Path(sink.name if sink is not None else path)  # streamed into, or cloned then verified
@@ -128,7 +128,7 @@ def test_a_cloned_temporary_of_an_old_source_is_in_flight_for_the_temp_sweep(tmp
             swept["kept"] = temporary.exists()
         return original(path, sink, **kwargs)
 
-    monkeypatch.setattr(artifacts, "stream_artifact_file", sweep_while_the_temporary_is_in_flight)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", sweep_while_the_temporary_is_in_flight)
     measured = artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     assert swept["temporary"].startswith(".result.bin.tmp.") and (swept["removed"], swept["kept"]) == (1, True)
     assert not orphan.exists() and list(destination.parent.iterdir()) == [destination]
@@ -183,7 +183,7 @@ def test_clone_identity_failure_keeps_source_provenance_and_previous_destination
         dst.write_bytes(b"damaged clone" if damaged == "clone" else src.read_bytes())
         return True
 
-    monkeypatch.setattr(artifacts, "clone_file", cloned)
+    monkeypatch.setattr(artifact_storage, "clone_file", cloned)
     with pytest.raises(artifacts.ArtifactIdentityError) as failure:
         artifacts.copy_artifact_file(source, destination, expected=expected)
     if damaged == "source":
@@ -252,7 +252,7 @@ def test_the_copy_temporary_carries_the_signature_the_temp_sweep_reaps(tmp_path,
     source, destination = tmp_path / "source.bin", tmp_path / "out" / "source.bin"
     source.write_bytes(b"x" * 4096)
     names = []
-    monkeypatch.setattr(artifacts, "clone_file", lambda src, dst: names.append(dst.name) or False)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda src, dst: names.append(dst.name) or False)
     artifacts.copy_artifact_file(source, destination, expected=_measured(source))
     [name] = names
     assert name.startswith(".source.bin.tmp.") and not set(name.rsplit(".tmp.", 1)[1]) - set("0123456789abcdef.")
@@ -458,8 +458,9 @@ def test_a_byte_only_copy_takes_the_given_mode_and_its_own_times_and_a_read_only
     source.chmod(0o444)
     aged = os.lstat(source).st_mtime_ns  # as stored: NTFS keeps the requested ns time in 100-ns ticks
     assert aged // 100 == _AGED[1] // 100, "the source holds its aged time"
-    outcomes, real = [], artifacts.clone_file
-    monkeypatch.setattr(artifacts, "clone_file", lambda src, dst: outcomes.append(real(src, dst)) or outcomes[-1])
+    outcomes, real = [], artifact_storage.clone_file
+    monkeypatch.setattr(artifact_storage, "clone_file",
+                        lambda src, dst: outcomes.append(real(src, dst)) or outcomes[-1])
     copied, started = tmp_path / "copy" / "pack-1.pack", time.time()
     measured = artifacts.copy_artifact_file(source, copied, clone=clone, mode=0o640)
     assert measured == _measured(source) == _measured(copied) and copied.read_bytes() == _BYTES
