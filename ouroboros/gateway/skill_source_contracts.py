@@ -162,6 +162,7 @@ class SkillCatalogItem(TypedDict, total=False):
     # that copy's own folder's publication of exactly this release.
     search_names: List[str]
     description: str
+    when_to_use: str  # task-intent guidance from SKILL.md / hub entry ("" or absent when none)
     pitch: str  # the catalog's one line for people ("" when it has none)
     needs: Optional[str]  # the prerequisite in words ("Needs a Telegram bot token"); "" none, null the catalog says nothing
     mark: str  # ``needs`` in a few words ("bot token"); "" when the catalog gives none
@@ -214,11 +215,14 @@ class SkillCatalogSearchResponse(TypedDict, total=False):
 class SkillCatalogItemDetailResponse(TypedDict, total=False):
     """``GET /api/skill-catalog/item/{source_id}/{name}``: the detail sheet. ``uses`` lists what the skill
     can use ({kind: permission|key, id, label}); ``about`` is its SKILL.md text (``about_error`` when the
-    files could not be read)."""
+    files could not be read; ``about_truncated`` when clipped at the preview limit)."""
 
     item: Required[SkillCatalogItem]
     about: str
     about_error: str
+    about_truncated: bool
+    secret_fields: List[str]
+    sign_ins: List[str]
     uses: List[Dict[str, str]]
     versions: List[Dict[str, Any]]
     links: Dict[str, str]

@@ -248,7 +248,8 @@ async def api_skill_catalog(request: Request) -> JSONResponse:
 
 def _search(drive_root: pathlib.Path, repo_dir: pathlib.Path, query: str, source: str, *, sort: str = "",
             cursor: str = "") -> Dict[str, Any]:
-    from ouroboros.skill_source_catalog import catalog_view, matches_words, registry_browse, registry_items
+    from ouroboros.skill_source_catalog import catalog_view, registry_browse, registry_items
+    from ouroboros.skill_source_search import rank_items
     from ouroboros.skill_sources import load_sources
 
     rows = load_sources()
@@ -260,7 +261,8 @@ def _search(drive_root: pathlib.Path, repo_dir: pathlib.Path, query: str, source
             return {"items": [], "registry_error": f"{named_registry['name']}: {exc}"[:300]}
         return {"items": page["items"], **({"next_cursor": page["next_cursor"]} if page["next_cursor"] else {})}
     view = catalog_view(drive_root, rows=rows, refresh=True, repo_dir=repo_dir)
-    items = [item for item in view["items"] if (not source or item["source_id"] == source) and matches_words(item, query)]
+    scoped = [item for item in view["items"] if not source or item["source_id"] == source]
+    items, _mode = rank_items(scoped, query, allow_partial=False)
     out: Dict[str, Any] = {"items": items}
     for row in rows:
         if row["kind"] == "registry" and query.strip() and (not source or source == row["id"]):

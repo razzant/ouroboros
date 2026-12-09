@@ -865,3 +865,32 @@ def test_a_wake_starts_fresh_work_with_no_predecessor_and_needs_no_manifest(tmp_
     promoted = _wake_routing_ctx(tmp_path)
     _start_task(promoted, "audit the logs", title="Log audit", workspace="none")
     assert "predecessor_task_id" not in promoted.pending_events[0]
+
+
+def test_skill_sources_lists_in_observe_and_act_but_mutations_require_full(tmp_path, monkeypatch):
+    """skill_sources is argument-narrowed: read-only list works at Observe and Act, while add/trust/remove
+    edit Settings and are refused below Full — even on a Cyber Pro install."""
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    assert "skill_sources" in ca.OBSERVE_ARGUMENT_NARROWED
+    assert "skill_sources" not in ca.disabled_tools_for("observe")
+    assert "skill_sources" not in ca.disabled_tools_for("act")
+    folder = tmp_path / "src_folder"
+    folder.mkdir()
+
+    for level in ("observe", "act"):
+        reg = _registry(tmp_path, _wake_task(level)["metadata"])
+        listed = reg.execute("skill_sources", {"action": "list"})
+        assert "RESOURCE_CONSTRAINT_BLOCKED" not in listed and '"sources"' in listed, (level, listed[:200])
+        for action, extra in (
+            ("add", {"path": str(folder), "name": "Mine"}),
+            ("trust", {"source_id": "ouroboros-community", "trust": "trusted"}),
+            ("remove", {"source_id": "ouroboros-community"}),
+        ):
+            refused = reg.execute("skill_sources", {"action": action, **extra})
+            assert "RESOURCE_CONSTRAINT_BLOCKED" in refused and "Full" in refused, (level, action, refused[:200])
+
+    # Full on Cyber Pro is not blocked by observe_argument_refusal.
+    full_meta = _wake_task("full")["metadata"]
+    assert ca.observe_argument_refusal(full_meta, "skill_sources", {"action": "add", "path": str(folder)}) == ""
+    assert ca.observe_argument_refusal(_wake_task("observe")["metadata"], "skill_sources", {"action": "list"}) == ""

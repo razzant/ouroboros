@@ -917,6 +917,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/skill_source_catalog.py" = "D14"
 "ouroboros/skill_source_git.py" = "D14"
 "ouroboros/skill_source_install.py" = "D14"
+"ouroboros/skill_source_search.py" = "D14"
 "ouroboros/skill_sources.py" = "D14"
 "ouroboros/skill_starter.py" = "D14"
 "ouroboros/onboarding_connections.py" = "D14"  # a built-in skill's setup card: its check, its keys at Finish, its one post

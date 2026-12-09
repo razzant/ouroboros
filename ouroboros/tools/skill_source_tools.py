@@ -27,6 +27,8 @@ _OWNER_SOURCE = {
     ),
 }
 _MAX_RESULTS = 40
+_MAX_LIMIT = 100
+_COLD_CACHE_WAIT_SEC = 15.0
 
 
 def _dump(payload: Dict[str, Any]) -> str:
@@ -46,8 +48,21 @@ def _cyber() -> bool:
     return mode_has_unrestricted_agency(get_runtime_mode())
 
 
+def _is_cyber(ctx: Any = None) -> bool:
+    """Effective Cyber Pro check respecting per-task ``runtime_mode_cap`` (e.g. Consciousness Act = light)."""
+    if not _cyber():
+        return False
+    meta = getattr(ctx, "task_metadata", None)
+    if not isinstance(meta, dict) or not meta.get("runtime_mode_cap"):
+        return True
+    from ouroboros.consciousness_authority import effective_runtime_mode
+    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+
+    return mode_has_unrestricted_agency(effective_runtime_mode("cyber_pro", meta))
+
+
 def _owner_instruction_error(ctx: ToolContext, owner_source: Any) -> str:
-    if _cyber():
+    if _is_cyber(ctx):
         return ""
     from ouroboros.owner_source import resolve_owner_source
 
@@ -116,9 +131,13 @@ def _compact(item: Dict[str, Any], drive: pathlib.Path) -> Dict[str, Any]:
     # The names people see it by (its card's title, its widget's, the others it is known by) come whole; actions
     # take the id.
     keep = ("id", "name", "title", "widget_title", "search_names", "source_name", "source_key", "registry_slug",
-            "trust", "official", "recommended", "category", "version", "withdrawn", "installed", "needs_keys", "type")
+            "trust", "official", "recommended", "category", "version", "withdrawn", "installed", "needs_keys",
+            "type", "pitch", "connects")
     out = {key: item.get(key) for key in keep if item.get(key) not in (None, "", [], False)}
     out["description"] = truncate_review_artifact(str(item.get("description") or ""), 240)
+    when = str(item.get("when_to_use") or "").strip()
+    if when:
+        out["when_to_use"] = truncate_review_artifact(when, 240)
     out.update(digest=item.get("digest", ""), needs_keys=list(item.get("needs_keys") or []),
                permissions=list(item.get("permissions") or []), type=item.get("type", ""))
     if (item.get("installed") or {}).get("state") == "installed":
@@ -131,35 +150,158 @@ def _compact(item: Dict[str, Any], drive: pathlib.Path) -> Dict[str, Any]:
     return out
 
 
-def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", category: str = "", **_kw: Any) -> str:
-    from ouroboros.skill_source_catalog import (
-        catalog_view,
-        matches_words,
-        name_rank,
-        read_snapshot,
-        refresh_source,
-        registry_browse,
-        registry_items,
-    )
-    from ouroboros.skill_sources import load_sources
+def _warm_cold_sources(drive: pathlib.Path, rows: List[Dict[str, Any]], source: str, *, network_ok: bool) -> None:
+    """Wait briefly for never-read git/hub sources without cancelling the background fetch on timeout."""
+    if not network_ok:
+        return
+    from ouroboros.skill_source_catalog import _stale, read_snapshot, refresh_source
+    from ouroboros.skill_source_git import read_meta, refresh_in_background, wait_for_refresh
 
+    waiting: List[Dict[str, Any]] = []
+    for row in rows:
+        if row["kind"] not in {"hub", "git"} or (source and row["id"] != source):
+            continue
+        if read_snapshot(drive, row) is not None:
+            continue
+        meta = read_meta(drive, row)
+        if meta.get("error") and not _stale(meta):
+            continue
+        refresh_in_background(drive, row, refresh_source)
+        waiting.append(row)
+    for row in waiting:
+        wait_for_refresh(drive, row, timeout=_COLD_CACHE_WAIT_SEC)
+
+
+def _offline_catalog_view(drive: pathlib.Path, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Read-only local catalog view when ``allowed_resources.network=false`` (no refresh, no network)."""
+    from ouroboros.skill_source_catalog import (
+        _join_installed,
+        _problems,
+        cached_snapshots,
+        installed_index,
+        items_for,
+        parse_plain_tree,
+    )
+    from ouroboros.skill_source_git import read_meta
+
+    snaps_map = cached_snapshots(drive, rows)
+    items: List[Dict[str, Any]] = []
+    categories: Dict[str, Dict[str, Any]] = {}
+    statuses: List[Dict[str, Any]] = []
+    snaps: Dict[str, Any] = {}
+    for row in rows:
+        kind = row["kind"]
+        if kind == "local":
+            snap = parse_plain_tree(pathlib.Path(row["path"]))
+            status: Dict[str, Any] = {"state": "ready", **_problems(snap)}
+        elif kind == "registry":
+            snap, status = None, {"state": "search"}
+        else:
+            _r, snap = snaps_map.get(row["id"], (row, None))
+            meta = read_meta(drive, row) if kind in {"hub", "git"} else {}
+            state = "ready" if snap else ("error" if meta.get("error") else "unread")
+            status = {"state": state, **({"error": str(meta["error"])} if meta.get("error") else {}), **_problems(snap)}
+        snaps[row["id"]] = snap
+        items.extend(items_for(row, snap))
+        for cat in (snap or {}).get("categories") or []:
+            categories.setdefault(cat["id"], cat)
+        statuses.append({"id": row["id"], "name": row["name"], "kind": kind, "trust": row["trust"],
+                         "confirmed": row["confirmed"], **status})
+    _join_installed(items, installed_index(drive), {row["id"]: row for row in rows}, snaps, drive_root=drive)
+    return {"items": items, "categories": list(categories.values()), "sources": statuses}
+
+
+def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict[str, Any]],
+                          item_id: str, *, network_ok: bool) -> str:
+    """Preview one catalog entry (``SKILL.md``, permissions, keys, secret fields, sign-ins)."""
+    from ouroboros.skill_source_catalog import catalog_view, item_detail
+    from ouroboros.skill_source_search import typed_zero_hit_recovery
+
+    target_id = item_id
+    if "/" in target_id:
+        source_id = target_id.partition("/")[0]
+        _warm_cold_sources(drive, rows, source_id, network_ok=network_ok)
+    else:
+        _warm_cold_sources(drive, rows, "", network_ok=network_ok)
+        view = catalog_view(drive, rows=rows, refresh=False) if network_ok else _offline_catalog_view(drive, rows)
+        matches = [it["id"] for it in view["items"] if it.get("name") == target_id]
+        if len(matches) > 1:
+            return _publish_tool_result(ctx, ToolResult(
+                status="error", code="TOOL_ARG_ERROR",
+                text=f"⚠️ SKILL_SEARCH_AMBIGUOUS: {target_id!r} exists in multiple sources: {', '.join(matches)}. "
+                     "Pass the full <source>/<name> id."))
+        if not matches:
+            recovery = typed_zero_hit_recovery(target_id, view["sources"], network_allowed=network_ok)
+            return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
+                "found": False, "id": target_id, "message": f"No connected local source has an entry named {target_id!r}.",
+                **recovery,
+            })))
+        target_id = matches[0]
+    try:
+        detail = item_detail(drive, target_id, rows=rows, network_allowed=network_ok)
+    except PermissionError as exc:
+        return _publish_tool_result(ctx, ToolResult(
+            status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED", text=f"⚠️ RESOURCE_CONSTRAINT_BLOCKED: {exc}"))
+    except LookupError as exc:
+        view = _offline_catalog_view(drive, rows)
+        recovery = typed_zero_hit_recovery(target_id, view["sources"], network_allowed=network_ok)
+        return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
+            "found": False, "id": target_id, "message": str(exc), **recovery,
+        })))
+    except Exception as exc:
+        return _publish_tool_result(ctx, ToolResult(
+            status="error", code="TOOL_ERROR", text=f"⚠️ SKILL_SEARCH_ERROR: {exc}"))
+    item = detail.get("item") or {}
+    if (item.get("installed") or {}).get("state") == "installed" and item.get("name"):
+        from ouroboros.config import get_skills_repo_path
+        from ouroboros.skill_loader import find_skill
+
+        loaded = find_skill(drive, item["name"], repo_path=get_skills_repo_path())
+        if loaded is not None:
+            detail["local_digest"] = loaded.content_hash
+    detail["found"] = True
+    detail["preview_note"] = (
+        "Documentation and manifest preview for fit/proposal decisions (not a full code audit of executable files)."
+    )
+    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump(detail)))
+
+
+def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", category: str = "",
+                         id: str = "", offset: int = 0, limit: int = _MAX_RESULTS, **_kw: Any) -> str:
+    from ouroboros.skill_source_catalog import catalog_view, registry_browse, registry_items
+    from ouroboros.skill_source_search import name_rank, rank_items, typed_zero_hit_recovery
+    from ouroboros.skill_sources import load_sources
+    from ouroboros.tools.registry_guards import _resource_allowed
+
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
+            text="⚠️ SKILL_SEARCH_ERROR: offset must be a nonnegative integer."))
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= _MAX_LIMIT):
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
+            text=f"⚠️ SKILL_SEARCH_ERROR: limit must be an integer between 1 and {_MAX_LIMIT}."))
     drive = _drive(ctx)
     rows = load_sources()
-    for row in rows:  # a source never read on this computer is read once now; others refresh in the background
-        if row["kind"] in {"hub", "git"} and (not source or row["id"] == source) and read_snapshot(drive, row) is None:
-            refresh_source(drive, row, wait_sec=120)
-    view = catalog_view(drive, rows=rows, refresh=True)
+    network_ok = _resource_allowed(ctx, "network")
+    if item_id := str(id or "").strip():
+        return _inspect_catalog_item(ctx, drive, rows, item_id, network_ok=network_ok)
+
+    _warm_cold_sources(drive, rows, source, network_ok=network_ok)
+    view = catalog_view(drive, rows=rows, refresh=True) if network_ok else _offline_catalog_view(drive, rows)
     words = [word for word in str(query or "").lower().split() if word]
-    items = [item for item in view["items"]
-             if (not source or item["source_id"] == source) and (not category or category in item.get("category", []))
-             and matches_words(item, query)]
+    scoped_local = [item for item in view["items"]
+                    if (not source or item["source_id"] == source)
+                    and (not category or category in item.get("category", []))]
+    local_items, match_mode = rank_items(scoped_local, query, allow_partial=True)
     notes = [f"{s['name']}: {s.get('error') or s.get('state')}" for s in view["sources"]
-             if s.get("state") not in {"ready", "search"}]
-    if words:
+             if (not source or s["id"] == source) and s.get("state") not in {"ready", "search"}]
+    if not network_ok:
+        notes.append("Network is disabled (allowed_resources.network=false): searched local cached snapshots only.")
+    reg_items: List[Dict[str, Any]] = []
+    if words and network_ok:
         for row in rows:
             if row["kind"] == "registry" and (not source or row["id"] == source):
                 try:
-                    items.extend(registry_items(row, " ".join(words)))
+                    reg_items.extend(registry_items(row, " ".join(words), enrich=False))
                 except Exception as exc:
                     notes.append(f"{row['name']}: {exc}")
     listing: Dict[str, str] = {}
@@ -167,21 +309,97 @@ def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", ca
     if registry is not None and not words:
         if category:
             notes.append(f"{registry['name']}: its skills have no categories here; search it with words instead.")
+        elif not network_ok:
+            notes.append(f"{registry['name']}: cannot browse registry while network is disabled.")
         else:
             try:
-                items.extend(registry_browse(registry)["items"])
+                reg_items.extend(registry_browse(registry)["items"])
                 listing = {"listing": f"{registry['name']}'s most downloaded skills, first page; "
                                       "query words search all of it."}
             except Exception as exc:
                 notes.append(f"{registry['name']}: {exc}")
-    if registry is None:  # a registry named alone keeps its own relevance and page order
-        # Its exact id first, then a whole name it is shown by, then the rest, each in source order: the cap never
-        # hides what was named.
-        items.sort(key=lambda item: name_rank(item, str(query or "")))
-    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
-        "count": len(items), **listing, "items": [_compact(item, drive) for item in items[:_MAX_RESULTS]],
-        "omitted": max(0, len(items) - _MAX_RESULTS), "notes": notes, "categories": view["categories"],
-        "hint": "Install with skill_install(id, reason); the id is <source>/<name>."})))
+    if registry is not None:  # a registry named alone keeps its own relevance and page order
+        items = reg_items
+    elif reg_items and local_items:
+        # Exact/whole identity matches first across both, keeping local ranked hits ahead of registry crowding.
+        tagged = [(name_rank(it, str(query or "")), 0, idx, it) for idx, it in enumerate(local_items)]
+        tagged += [(name_rank(it, str(query or "")), 1, idx, it) for idx, it in enumerate(reg_items)]
+        tagged.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+        items = [entry[3] for entry in tagged]
+    elif reg_items:
+        items = sorted(reg_items, key=lambda item: name_rank(item, str(query or "")))
+    else:
+        items = local_items
+    page = items[offset:offset + limit]
+    next_offset = offset + len(page) if offset + len(page) < len(items) else None
+    payload: Dict[str, Any] = {
+        "count": len(items), "offset": offset, "limit": limit, "next_offset": next_offset,
+        **listing,
+        **({"match_mode": match_mode} if match_mode == "partial" and local_items else {}),
+        "items": [_compact(item, drive) for item in page],
+        "omitted": max(0, len(items) - (offset + len(page))),
+        "notes": notes, "categories": view["categories"],
+        "hint": "Inspect a candidate with skill_search(id='<source>/<name>') before proposing or installing; "
+                "install with skill_install(id, reason).",
+    }
+    if not items:
+        scoped_sources = [s for s in view["sources"] if not source or s["id"] == source]
+        payload.update(typed_zero_hit_recovery(query, scoped_sources, network_allowed=network_ok))
+    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump(payload)))
+
+
+def _install_receipt_details(drive: pathlib.Path, name: str, *, needs_review: bool) -> Dict[str, Any]:
+    """Attach manifest address, registered tools, declared setup fields, and readiness facts after install."""
+    if not name:
+        return {}
+    try:
+        from ouroboros.config import get_skills_repo_path
+        from ouroboros.skill_catalogue import skill_status
+        from ouroboros.skill_loader import find_skill, summarize_skills
+        from ouroboros.skill_source_search import manifest_setup_facts
+
+        loaded = find_skill(drive, name, repo_path=get_skills_repo_path())
+        if loaded is None:
+            return {}
+        out: Dict[str, Any] = {}
+        manifest_file = "SKILL.md" if (loaded.skill_dir / "SKILL.md").is_file() else (
+            "skill.json" if (loaded.skill_dir / "skill.json").is_file() else ""
+        )
+        if loaded.location and manifest_file:
+            out["manifest_read"] = {
+                "tool": "read_file",
+                "arguments": {"root": "skill_payload", "bucket": loaded.location,
+                              "skill_name": loaded.name, "path": manifest_file},
+            }
+        secret_ids, sign_ins = manifest_setup_facts(getattr(loaded, "manifest", None))
+        if secret_ids:
+            out["secret_fields"] = secret_ids
+        if sign_ins:
+            out["sign_ins"] = sign_ins
+        if needs_review:
+            out["ready"] = False
+            out["review_pending"] = True
+            return out
+        summary = summarize_skills(drive, [loaded])
+        rows = summary.get("skills") or []
+        if not rows:
+            return out
+        row = rows[0]
+        status = skill_status(row)
+        out["ready"] = bool(status["ready"])
+        tool_names = [str(t.get("name") or "") for t in (row.get("tool_surfaces") or []) if isinstance(t, dict) and t.get("name")]
+        if not tool_names and row.get("runnable_via_skill_exec"):
+            tool_names = ["skill_exec"]
+        if tool_names:
+            out["tools"] = tool_names
+        if status["reasons"]:
+            out["not_ready_reasons"] = list(status["reasons"])
+        missing_keys = ((row.get("readiness") or {}).get("grant_status") or {}).get("missing_keys") or []
+        if missing_keys:
+            out["missing_keys"] = list(missing_keys)
+        return out
+    except Exception:
+        return {}
 
 
 def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", replace: bool = False,
@@ -210,10 +428,11 @@ def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", repl
     except ValueError as exc:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
             text=f"invalid review pool configuration blocks skill review: {exc}"))
+    cyber_cap = {"cyber": False} if _cyber() and not _is_cyber(ctx) else {}
     try:
         result = run_in_lane(drive, "install", item_id, lambda: install_item(
             drive, item_id, replace=bool(replace), actor="ouroboros", reason=str(reason), task_id=task_id,
-            turn_on_when_ready=True, check=check, check_notes=check_notes),
+            turn_on_when_ready=True, check=check, check_notes=check_notes, **cyber_cap),
             message=f"Ouroboros installs {item_id}: {str(reason)[:160]}",
             chat_id=int(getattr(ctx, "current_chat_id", 0) or 0))
     except SkillInstallError as exc:
@@ -226,8 +445,9 @@ def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", repl
     if result.get("needs_review"):
         start_review(drive, result["name"], digest=result.get("digest", ""), panel=panel, chosen_by="ouroboros", ctx=ctx,
                      expected_update=update)
-        result["next"] = ("The review runs now in the skill lifecycle lane; the skill turns on when it leaves no "
-                          "blockers. list_skills(name=...) shows its state.")
+        result["next"] = ("The review runs asynchronously in the skill lifecycle lane; tools and grants activate only "
+                          "after review leaves no blockers. list_skills(name=...) shows its state.")
+    result.update(_install_receipt_details(drive, str(result.get("name") or ""), needs_review=bool(result.get("needs_review"))))
     acceptance = result.get("acceptance") or {}
     basis_text = {"trusted": "installs without review", "self_check": "Ouroboros self-check recorded"}
     result["message"] = (f"Installed {result.get('name')} from {result['source'].get('name')} "
@@ -252,10 +472,11 @@ def _handle_skill_update(ctx: ToolContext, name: str = "", mode: str = "", diges
     except ValueError as exc:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR",
             text=f"invalid review pool configuration blocks skill review: {exc}"))
+    cyber_cap = {"cyber": False} if _cyber() and not _is_cyber(ctx) else {}
     try:
         result = run_in_lane(drive, "update", skill, lambda: update_installed(
             drive, skill, mode=mode, digest=str(digest or ""), local_digest=str(local_digest or ""), actor="ouroboros",
-            check=check, check_notes=check_notes,
+            check=check, check_notes=check_notes, **cyber_cap,
             task_id=str(getattr(ctx, "task_id", "") or "")), message=f"Ouroboros updates {skill} ({mode})",
             chat_id=int(getattr(ctx, "current_chat_id", 0) or 0))
     except SkillInstallError as exc:
@@ -311,24 +532,26 @@ _SCHEMAS = {
     },
     "skill_search": {
         "description": (
-            "Search the skills offered by the connected sources (ClawHub joins a text search; source=clawhub "
-            "with no query lists its most downloaded skills). Returns catalog ids "
-            "for skill_install with source, trust, digest, keys, permissions, type and installed state; "
-            "local_digest names an installed copy's current bytes. skill_install, skill_update and skill_sources "
-            "are callable via call_tool."
+            "Check connected sources before authoring a tool, integration or skill. Ranked search across names, "
+            "connects, when_to_use, pitch and descriptions (ClawHub joins text searches; source=clawhub lists "
+            "popular skills), or id='<source>/<name>' to preview SKILL.md, permissions, keys, secret_fields and "
+            "sign-ins. skill_install, skill_update and skill_sources are callable via call_tool."
         ),
         "properties": {
-            "query": {"type": "string", "description": "Words to match in titles, names and descriptions; empty lists the local catalogs."},
+            "query": {"type": "string", "description": "Ranked words (partial fallback on multi-word misses); empty lists local catalogs."},
+            "id": {"type": "string", "description": "Preview one entry (<source>/<name> or unique local name)."},
             "source": {"type": "string", "description": "Optional source id."},
             "category": {"type": "string", "description": "Optional category id."},
+            "offset": {"type": "integer", "description": "Pagination offset (default 0)."},
+            "limit": {"type": "integer", "description": "Page size 1..100 (default 40)."},
         },
     },
     "skill_install": {
         "description": (
-            "Install one skill by catalog id from skill_search (never a URL). From a trusted source it gets the keys "
-            "it asks for under the owner's auto-grant setting and turns on when ready; from a review source it "
-            "installs now and the configured review decides (in Cyber Pro you may record your own check instead). "
-            "After installing, tell the owner what you installed, why, and which keys it received."
+            "Install by catalog id from skill_search (never a URL). Preview with skill_search(id=...) first. "
+            "Offer to the owner (chat or escalate) when crossing owner stakes (review source with paid review, "
+            "keys/sign-ins, background/presence, unasked suggestion); install and report when asked or for a "
+            "keyless trusted utility. Trusted activates under auto-grant; review runs async review (Cyber Pro: self-check)."
         ),
         "properties": {
             "id": {"type": "string", "description": "Catalog id <source>/<name>."},

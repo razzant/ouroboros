@@ -1,5 +1,7 @@
 # Creating Skills for Ouroboros
 
+Before writing a new skill from scratch, check whether your connected sources already offer one with `skill_search` (and inspect candidates with `skill_search(id="<source>/<name>")`).
+
 This is the practical guide for **writing your own skills** that
 Ouroboros can install, review, enable, and execute. It is the
 single place where the manifest schema, the `PluginAPI`, the review

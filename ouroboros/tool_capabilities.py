@@ -124,7 +124,8 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     # This child's own callable catalog (the name-miss answer points here) and the loader
     # of a permitted schema a route's ceiling or Nano left out; neither grants a tool.
-    "list_available_tools", "enable_tools", "list_image_models",
+    # Installed and connected-source skill discovery (read-only; mutations stay with root).
+    "list_available_tools", "enable_tools", "list_image_models", "list_skills", "skill_search",
     TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
@@ -179,6 +180,7 @@ ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     "list_available_tools", "enable_tools", "list_image_models", "generate_image", "recover_image",
+    "list_skills", "skill_search",
     TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
@@ -575,7 +577,7 @@ OBSERVE_WORLD_MUTATION_TOOLS: frozenset[str] = frozenset({
     # the world beyond the repository: forms, skills, project notes, the owner's interface wording
     # and the update description shown to the owner
     "browser_action", "submit_skill_to_hub", "toggle_skill", "skill_owner_action",
-    "skill_install", "skill_update",
+    "skill_install", "skill_update", "skill_sources",
     "journal_write", "workpad_write", "pin_ui_translation", "record_update_description",
     "github_write", "pr_merge",
     "remote_mcp_sign_in",  # stores or revokes the owner's sign-in to a remote MCP server

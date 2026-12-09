@@ -1107,8 +1107,11 @@ def _capture_context_core(
     from ouroboros.contracts.task_constraint import normalize_task_constraint
 
     bound = normalize_task_constraint(task.get("task_constraint") or getattr(ctx, "task_constraint", None))
+    can_search_skills = bool(tool_registry is not None and "skill_search" in set(tool_registry.available_tools()))
     installed_skills = "" if declared else _build_installed_skills_section(
-        context_env, skills=skills, first_view=ctx, selected_skill=bound.skill_name if bound and bound.has_selected_skill else "")
+        context_env, skills=skills, first_view=ctx,
+        selected_skill=bound.skill_name if bound and bound.has_selected_skill else "",
+        include_available_sources=can_search_skills)
     if installed_skills:
         dynamic_parts.append(installed_skills)
     dynamic_parts.extend([
