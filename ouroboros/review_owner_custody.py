@@ -276,10 +276,10 @@ def _reconcile_review_owners(
 
 def _owe_closed_wave(root: pathlib.Path, attempt: Any) -> bool:
     """A paid wave its owner's death closes while a seat of it kept an answer or a saved outcome not read yet: its duty,
-    written before the save that drops its custody (after it, nothing would name the wave), the one a derived wave would
-    get (``_uncollected_duty``), kept beside any duty already owed (``replace=False``) under its dead owner. ``False``
-    when it could not be written (its record or the store unreadable); a wave still held, or with nothing kept, owes
-    nothing here."""
+    written before the save that drops its custody (after it, nothing would name the wave), keyed as a derived wave's
+    (``_uncollected_duty``) with what the death established (``owner_ended``; a pseudo-owner's ``buyer_ended``), kept
+    beside any duty already owed (``replace=False``) under its dead owner. ``False`` when it could not be written (its
+    record or the store unreadable); a wave still held, or with nothing kept, owes nothing here."""
     from ouroboros import review_pause, review_state
     from ouroboros.late_review_marks import owe_after_end  # D06->D15 is lazy-only
     from ouroboros.review_operation import attempt_owner_controller
@@ -291,7 +291,7 @@ def _owe_closed_wave(root: pathlib.Path, attempt: Any) -> bool:
     from ouroboros.review_checking_prune import _PSEUDO_SEAT_OWNERS
 
     try:
-        record = _uncollected_duty(root, attempt, surface, "buyer_ended" if attempt.task_id in _PSEUDO_SEAT_OWNERS else "task_ended")
+        record = _uncollected_duty(root, attempt, surface, "buyer_ended" if attempt.task_id in _PSEUDO_SEAT_OWNERS else "owner_ended")
         return owe_after_end(root, review_pause._left_mark_id(record), {"left_review": record,
                              "controller": attempt_owner_controller(attempt)}, replace=False)
     except Exception:

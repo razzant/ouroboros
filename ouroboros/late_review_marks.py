@@ -720,7 +720,7 @@ def _author_gone(drive_root: Any, duty: Dict[str, Any], row: Dict[str, Any]) -> 
     """Whether the author an after-end duty waits for can no longer collect: its task's terminal row is recorded; for
     a wave nobody collected (``left="uncollected"``, an owner's death wrote it), the derived pass's own rule and nothing
     else, under the duty's controller (``review_owner_custody._uncollected_reason``: a terminal task row, the end of its
-    recorded Continue chain, a task with no row), whose reason the mark then states."""
+    recorded Continue chain, a task with no row)."""
     task_id = str(duty.get("task_id") or "")
     if duty.get("left") != "uncollected":
         return ended_task_row(drive_root, task_id) is not None
@@ -728,9 +728,7 @@ def _author_gone(drive_root: Any, duty: Dict[str, Any], row: Dict[str, Any]) -> 
 
     from ouroboros.review_owner_custody import _uncollected_reason  # D15->D06 is lazy-only
 
-    if reason := _uncollected_reason(drive_root, SimpleNamespace(task_id=task_id), row.get("controller")):
-        duty["reason"] = reason
-    return bool(reason)
+    return bool(_uncollected_reason(drive_root, SimpleNamespace(task_id=task_id), row.get("controller")))
 
 
 def ended_task_row(drive_root: Any, task_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:

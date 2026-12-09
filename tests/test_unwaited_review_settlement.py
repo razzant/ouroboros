@@ -1140,7 +1140,8 @@ def test_a_held_paid_wave_no_row_names_is_marked_once_after_its_task_ended(tmp_p
     assert replay_owed_late_reviews(world.data) == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
     [mark] = _left_marks(world)
     assert mark["room_id"] == "1" and mark["review"]["outcome"]["verdict"] == "FAIL"
-    assert json.loads(read_actor_source_bytes(world.data, TASK, mark["target_ref"]))["left"] == "uncollected"
+    source = json.loads(read_actor_source_bytes(world.data, TASK, mark["target_ref"]))
+    assert (source["left"], source["reason"]) == ("uncollected", "task_ended"), "the derived rule's own reason"
     assert "started 2026-11-03T20:00:00+00:00" in mark["text"] and "Its record now reads FAIL" in mark["text"]
     assert not _held(world) and (_saved(world).status, _saved(world).phase) == ("reviewed", "review_only")
     assert _owed_rows(world.data) == {}

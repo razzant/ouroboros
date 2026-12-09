@@ -1131,8 +1131,9 @@ def _settle_left_attempt(record: Dict[str, Any], attempt: Any, seats: List[Dict[
         log.warning("left review %s: its attempt row keeps its custody as recorded", record.get("retry_key"), exc_info=True)
 
 
-# Why a held wave's author can no longer collect it (``review_owner_custody._uncollected_reason``), in the mark's words.
-_UNCOLLECTED = {"task_ended": "its author's task ended",
+# Why a held wave's author can no longer collect it, in the mark's words: what its duty's writer established
+# (``review_owner_custody``: the owner's death that closed it, or the derived rule, ``_uncollected_reason``).
+_UNCOLLECTED = {"task_ended": "its author's task ended", "owner_ended": "the process that bought it ended",
                 "buyer_ended": "the process that bought it ended and no task holds it"}
 
 
@@ -1152,7 +1153,7 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
     source = {"kind": "left_review_settlement", "gap": gap, "seats": seats, "merged_under_record": merged,
               **room_facts, "review_revision": revision,
               **{key: record.get(key) for key in ("surface", "task_id", "attempt", "record_id", "retry_key",
-                                                  "unknown_seats", "msg_id", "left")},
+                                                  "unknown_seats", "msg_id", "left", "reason")},
               "attempt_row": {key: getattr(attempt, key, None) for key in (
                   "repo_key", "tool_name", "attempt", "review_record_id", "pre_review_fingerprint", "phase",
                   "status", "block_reason")} if attempt is not None else None}

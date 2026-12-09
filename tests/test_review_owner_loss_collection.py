@@ -132,8 +132,9 @@ def _owed(root):
 
 def test_a_death_that_closes_a_paid_wave_with_a_kept_answer_owes_its_mark_before_the_save(tmp_path, monkeypatch):
     """The death closes the attempt (its custody drops, so no later pass derives a duty from it): its duty is written
-    first, under its dead owner; a refused write keeps the attempt held for the next pass. The mark follows the
-    task's end, once, and a second pass places nothing."""
+    first, under its dead owner, with what the death established (``owner_ended``); a refused write keeps the attempt
+    held for the next pass. The mark follows the task's end, once, still stating the death's own fact, and a second
+    pass places nothing."""
     from ouroboros import late_review_marks
     from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
     from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
@@ -150,7 +151,8 @@ def test_a_death_that_closes_a_paid_wave_with_a_kept_answer_owes_its_mark_before
     closed = load_state(tmp_path).attempts[-1]
     assert (closed.status, closed.phase) == ("failed", "infra") and not _attempt_has_active_review_custody(closed)
     [duty] = _owed(tmp_path).values()
-    assert duty["left_review"]["left"] == "uncollected" and duty["controller"]["pid"] == DEAD_OWNER
+    assert (duty["left_review"]["left"], duty["left_review"]["reason"]) == ("uncollected", "owner_ended")
+    assert duty["controller"]["pid"] == DEAD_OWNER
 
     write_task_result(tmp_path, "dead-author", "running", chat_id=1)
     assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0
@@ -158,7 +160,8 @@ def test_a_death_that_closes_a_paid_wave_with_a_kept_answer_owes_its_mark_before
     assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 1
     marks = [mark for mark in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(mark)]
     assert len(marks) == 1 and marks[0]["review"]["outcome"]["verdict"] == "QUORUM_FAILED", marks  # one seat was lost
-    assert _sources(tmp_path)[0]["left"] == "uncollected"
+    [source] = _sources(tmp_path)
+    assert (source["left"], source["reason"]) == ("uncollected", "owner_ended"), "the task's end rewrote no reason"
     assert _owed(tmp_path) == {} and late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0
     assert len([mark for mark in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(mark)]) == 1
 
@@ -167,8 +170,10 @@ def test_a_death_that_closes_a_paid_wave_with_a_kept_answer_owes_its_mark_before
 def test_a_death_closed_wave_whose_task_wrote_no_row_does_not_wait_for_one(tmp_path, monkeypatch, owner):
     """The duty an owner's death writes waits for its task's end; a wave whose task never wrote a row would wait for
     a terminal row forever. It follows the derived pass's rule: collected at $0 once the process that bought it is
-    proven gone, left owed while that is unknown (a living task's row keeps it waiting: the test above)."""
+    proven gone, left owed while that is unknown (a living task's row keeps it waiting: the test above). Its mark
+    states what the death established, not the rule's own reason."""
     from ouroboros import late_review_marks, review_operation, store
+    from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.late_review_marks import OWED_SET
     from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
 
@@ -181,7 +186,8 @@ def test_a_death_closed_wave_whose_task_wrote_no_row_does_not_wait_for_one(tmp_p
     if owner == "dead":  # collected: its frozen publication is what stays owed until a room is proven
         with store.open_store(tmp_path, write=False) as txn:
             [row] = txn.set_rows(OWED_SET).values()
-        assert "the process that bought it ended and no task holds it" in row["record"]["lines"][0]
+        source = json.loads(read_actor_source_bytes(tmp_path, "dead-author", row["record"]["source_ref"]))
+        assert (source["left"], source["reason"]) == ("uncollected", "owner_ended")
 
 
 def _late_marks(root):
