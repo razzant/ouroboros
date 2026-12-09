@@ -753,16 +753,18 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # forms do not move. Every form is this test's own computation on that change merged with origin/ouroboros f021e3a19.
 # Main's three Low/Max forms also take that target's two description changes, which its own record had not taken:
 # extract_pdf_text names a page without a text layer, extract_video_frames a review episode's scratch and its JPEGs.
+# Cold built-in description prose trims (3A static-prefix pass) shrink Main's three Low/Max maps only;
+# helper maps (names only), all six Nano maps, and all external MCP server instructions stay byte-identical.
 BASE_MAPS = {
-    "main": ("dcc869b7f7e7c92c1a29543b9e1f66d3d47d01f059c263213200057bdcf63607",
+    "main": ("8ea0ea48a32231e2caebae1fac9b77e7c44c5e0c4a138930af32acaaa0170907",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("aaa82bd3c493cf4088c1ee504b4fd32939912ed20c2e11f2a1de20c6023b07cd",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("d3fd96a82d5003be68f59b87563107ddea4d7e27f8cca18c9aab216125672705",
+    "main without list_available_tools": ("0a47d0588f07cbc519e0bca6d108f173179296c67ee4ce54db028b75a28dfa64",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("374038f1c384610b1b2b14cbec4f914ff1bcfe84445444f48e0ac2f27fcf6ad7",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("d433a03b1842070b0fa619722cfa77b04c56138de2719790ce9659f53b585c6d",
+    "main without enable_tools": ("3baacfc45dd9efd629fbc0fd1b8cc614f24922303e9034e016d07873fb4dc4f5",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("3f4726dfe217bb0072e241d3e89c765150dfc67589865cc6c327adc5d6463abf",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),

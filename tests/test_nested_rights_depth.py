@@ -1080,6 +1080,8 @@ def test_budget_pause_leaves_unresolved_invalid_depth_in_retry_custody(
     monkeypatch.setattr(workers, "WORKERS", {1: worker})
     monkeypatch.setattr(workers, "load_state", lambda: {"owner_chat_id": 0})
     monkeypatch.setattr(state, "budget_remaining", lambda *_args, **_kwargs: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": None)
     original_terminalize = workers._terminalize_invalid_pending_depth
     monkeypatch.setattr(

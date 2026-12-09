@@ -69,6 +69,23 @@ def shown_manifest(shown):
     return picked[0] if len(picked) == 1 else ""
 
 
+def saved_native_ollama(target) -> bool:
+    """Whether ``target`` is already recorded as a native Ollama server, read without the network."""
+    if not isinstance(target, dict) or str(target.get("provider") or "").strip().lower() != "openai-compatible":
+        return False
+    if isinstance(target.get("ollama_record"), dict) and target["ollama_record"].get("protocol") == "ollama":
+        return True
+    from ouroboros.server_window import private_host
+    if not private_host(target.get("base_url")):
+        return False
+    from ouroboros import capability_evidence as ce
+    key = native_target_key(target)
+    if key == "ollama:":
+        return False
+    record = (ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).get(key)
+    return isinstance(record, dict) and record.get("protocol") == "ollama"
+
+
 def held_without_tools(target):
     """Whether the route's saved native record states its model takes no tools (``tools_from_show``), read without the
     network: what a fit estimate prices for a call that may go without its catalogue (``loop_routes.priced_schemas``).

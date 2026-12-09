@@ -85,14 +85,14 @@ def _peer(request: Request) -> dict | None:
 
 
 def _known_budget_exhausted(root: Any) -> bool:
-    """A total budget known to be spent refuses new work that needs paid admission, asked of the route a new task
-    opens on (as ``gateway.control`` asks it): a subscription or local route is admitted at the limit. An unreadable
-    ledger is unknown, left to the queue's own admission."""
-    from ouroboros.usage_admission import global_limit_reached
-    from supervisor.worker_assignment import needs_paid_admission
+    """A total budget known to be spent refuses new work that needs paid admission: owner 2A's one question
+    (``usage_admission.global_limit_refuses``) asked of the route a new task opens on, read on this request's thread,
+    so work whose next call can still run free is admitted at the limit. An unreadable ledger is unknown, left to
+    the queue's own admission."""
+    from ouroboros.usage_admission import global_limit_refuses
 
     try:
-        return global_limit_reached(root) and needs_paid_admission({"metadata": {}})
+        return bool(global_limit_refuses({"metadata": {}}, root=root, read="fetch"))
     except Exception:
         return False
 

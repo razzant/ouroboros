@@ -69,6 +69,7 @@ class PhysicalAttemptContext:
     # The native Ollama load this send's plan asked for (0: Auto), None for every other route. A record field, so the
     # ledger row and a restored receipt carry it; last, so a positional caller of the fields above is unchanged.
     requested_load_window: Optional[int] = None
+    target_input_tokens: Optional[int] = None  # Low's 2A input-only target (disambiguates input-only vs historical total)
 
     bible_source: InitVar[Optional[Tuple[str, str, int, str]]] = None
     assembly_witnesses: InitVar[tuple] = ()
@@ -220,6 +221,7 @@ class ContextAttemptObservation(TypedDict, total=False):
     cause: Literal["", "memory", "request", "route", "window", "after_start"]  # why applied is lower than preferred_at_send; "" also when unknown
     target_missed: bool  # this send exceeded the owner's mode target (``context_target_miss``)
     no_memory_tokens: Optional[int]  # Low's missed target: the start's request with no memory at all, else None
+    target_input_tokens: Optional[int]  # Low's 2A input-only target when active, else None (historical total-budget rows)
     observed_at: str
     task_attempt: int
     llm_call_id: str
@@ -251,6 +253,7 @@ def attempt_fact(capture: Any, round_id: str = "") -> Optional[ContextAttemptFac
                 "preferred_at_send": preferred, "applied": applied, "books": books,
                 "profile": context.profile, "cause": context.mode_cause,
                 "target_missed": bool(context.context_target_miss), "no_memory_tokens": context.no_memory_tokens,
+                "target_input_tokens": context.target_input_tokens,
                 "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     except Exception:  # a projection, never the send's authority
         return None

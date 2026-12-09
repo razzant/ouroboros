@@ -1531,39 +1531,35 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "integrate_delegated_patch",
                 "description": (
-                    "EXPLICITLY apply or reject the captured result of ONE terminal delegated run. "
-                    "Its starter or host-confirmed retry successor may decide it; terminal-owner "
-                    "orphan recovery remains available to top-level tasks. Current target authority still applies. "
-                    "Git runs edit a private execution snapshot; apply verifies its complete result "
-                    "against the recorded baseline under the repository lock, applies and stages "
-                    "changed files into the recorded target, and never commits. A terminal owner's orphan "
-                    "may return to its original target inside the configured projects/worktrees roots, "
-                    "including manually placed folders, under current write authority; no workspace is rebound. Skill-payload runs "
-                    "apply LIVE apply into the non-Git payload with content-hash CAS (nothing is staged into your active root) and make its review "
-                    "stale before reuse. Ordinary-folder copies use the engine's complete file "
-                    "manifest and per-file baseline checks; paths may select files and remaining "
-                    "results stay retained; files a partial or refused apply delivered (wrote, or found already in place) "
-                    "stay and are never sent again, and a later apply is a new attempt for the rest. Kept for comparison "
-                    "instead: a change one may have left half made and what depends on it; a change under a folder an "
-                    "apply delivered or may have made that is not a folder just before sending; a change under a folder "
-                    "that replaced a file or link of the original, which the engine's check on a copy of the original "
-                    "cannot make. A delivered folder removed after that check may be made again. A copy an older "
-                    "Ouroboros applied without recording all it delivered sends no apply: compare its files, then reject. "
-                    "Direct ordinary-folder work has already changed the "
-                    "source: apply acknowledges those effects, reject cannot undo them, and no full "
-                    "rollback is promised. Unapplied copies can be explicitly rejected; conflicts "
-                    "retain their snapshot and results. A Git run whose private copy is gone with no usable capture "
-                    "and no pinned or Git-held result can only be rejected: that reject records the result as lost, "
-                    "keeps what a failed capture saved and applies nothing. A Git run's new .review-evidence/ files are retained "
-                    "beside its capture, never applied; while its surviving copy holds named evidence that "
-                    "could not be retained, apply and reject both refuse (INTEGRATE_DELEGATED_EVIDENCE_UNRETAINED) "
-                    "and keep the copy. Newly captured changes are shown before apply; reject can decide "
-                    "immediately, and eligible empty Git captures close as no_changes. An already ready "
-                    "capture can be applied; read it before deciding. "
-                    "Own-body protected-path changes require Pro or Cyber Pro runtime mode (in Pro, a nested acting "
-                    "parent also needs protected_paths_grant). "
-                    "Undisposed snapshots or directory-copy results remain custody debt; direct runs "
-                    "do not create that debt."
+                    (
+                        'EXPLICITLY apply or reject the captured result of ONE terminal delegated run. Its starter or '
+                        'host-confirmed retry successor may decide it; terminal-owner orphan recovery remains available to '
+                        'top-level tasks. Current target authority still applies. Git runs edit a private execution '
+                        'snapshot; apply verifies its complete result against the recorded baseline under the repository '
+                        'lock, applies and stages changed files into the recorded target, and never commits. A terminal '
+                        "owner's orphan may return to its original target inside the configured projects/worktrees roots, "
+                        'including manually placed folders, under current write authority; no workspace is rebound. '
+                        'Skill-payload runs do a LIVE apply into the non-Git payload with content-hash CAS (nothing is '
+                        'staged into your active root) and make its review stale before reuse. Ordinary-folder copies use '
+                        'the complete engine manifest and per-file baseline. Select files with paths; retain the rest. After '
+                        'partial/refused apply, keep files written or already present and retry only the rest as a new '
+                        'attempt. Compare instead when a change may be half-applied, depends on one, or sits under a '
+                        'delivered/possibly created folder that is no longer a folder just before send. Also compare under a '
+                        'folder that replaced an original file/link: the engine cannot reproduce it on the baseline copy. A '
+                        'delivered folder removed after the check may be recreated. If an older apply lacked complete '
+                        'delivery records, compare then reject. Direct-folder work already changed the source. Apply '
+                        'acknowledges it; reject cannot undo it or promise rollback. Reject unapplied copies explicitly. '
+                        'Conflicts retain snapshot and results. A Git run whose private copy is gone with no usable capture '
+                        'and no pinned or Git-held result can only be rejected: that reject records the result as lost, '
+                        "keeps what a failed capture saved and applies nothing. A Git run's new .review-evidence/ files are "
+                        'retained beside its capture, never applied; while its surviving copy holds named evidence that '
+                        'could not be retained, apply and reject both refuse (INTEGRATE_DELEGATED_EVIDENCE_UNRETAINED) and '
+                        'keep the copy. Newly captured changes are shown before apply; reject can decide immediately, and '
+                        'eligible empty Git captures close as no_changes. An already ready capture can be applied; read it '
+                        'before deciding. Own-body protected-path changes require Pro or Cyber Pro runtime mode (in Pro, a '
+                        'nested acting parent also needs protected_paths_grant). Undisposed snapshots or directory-copy '
+                        'results remain custody debt; direct runs do not create that debt.'
+                    )
                 ),
                 "parameters": {
                     "type": "object",

@@ -86,7 +86,7 @@ def compact_verification(fact: Any) -> Dict[str, Any]:
     evaluated match (absent when no comparison ran) and the claim it supports (#1585)."""
     if not isinstance(fact, Mapping):
         return {}
-    return {key: fact[key] for key in ("status", "contract_kind", "expected_match", "matched", "criterion_id")
+    return {key: fact[key] for key in ("status", "contract_kind", "expected_match", "matched", "criterion_id", "criterion_source")
             if key in fact}
 
 
@@ -430,6 +430,7 @@ def _measured_frame(
     whole = measure(full)
     boundary, reserve, eighth = frame_bounds(whole)
     target = _positive(whole.get("target_total_tokens"))
+    target_input = _positive(whole.get("target_input_tokens"))
     capacity = _positive(whole.get("capacity_total_tokens"))
     limiters = [set() for _ in rows]
 
@@ -484,9 +485,15 @@ def _measured_frame(
     p_min, p_whole = _tokens(minimum), _tokens(whole)
     # Stand-ins size allocation only; minimum_view_unfit is measured below
     # with actual source outcomes (a failed persistence has a shorter envelope).
-    free = boundary - reserve - p_min
+    # Owner-selected Low's input-only target (1A/2A) never blinds fresh tool outputs
+    # (only physical window capacity and the single-batch eighth bound them); Nano's
+    # total-budget target keeps its existing delivery rules untouched.
+    low_input_only = target_input is not None
     room = None if capacity is None else capacity - reserve - p_min  # what requested forms may use
-    unsolicited_allowance = max(0, min(free, eighth))
+    free = ((min(target_input, capacity - reserve) if capacity is not None else target_input) - p_min
+            if low_input_only else boundary - reserve - p_min)
+    unsolicited_allowance = ((eighth if room is None else max(0, min(room, eighth)))
+                             if low_input_only else max(0, min(free, eighth)))
     # Body chars beyond each minimum envelope.
     body_chars = [max(0, len(text) - len(envelopes[index])) for index, text in enumerate(texts)]
     # What each call asked to see: the whole produced form, or a head+tail view.
@@ -496,8 +503,9 @@ def _measured_frame(
                    requested_room_tokens=room, unsolicited_allowance_tokens=unsolicited_allowance)
     whole_fits = (room is None or p_whole + reserve <= capacity) and all(wants[i] >= len(texts[i]) for i in wants)
     complete = "complete" if room is not None else "capacity_unknown"
-    if whole_fits and p_whole + reserve <= boundary and p_whole - p_min <= unsolicited_allowance:
-        return rows, {**receipt, "status": complete}  # every body together inside the unasked share
+    if (whole_fits and p_whole - p_min <= unsolicited_allowance
+            and (low_input_only or p_whole + reserve <= boundary)):
+        return rows, {**receipt, "status": complete}  # every body together inside the unasked share and allowed room
     # Every chosen form whole beside the minimum unasked envelopes, as ONE request: the
     # measured cost of what the calls chose on THIS transcript, and so of the unasked rest.
     chosen_contents = [form(i, wants[i]) if i in wants else envelopes[i] for i in range(count)]
@@ -525,9 +533,9 @@ def _measured_frame(
     unsolicited_tokens = max(0.0, p_whole - p_chosen - requested_rate * sum(
         len(full[i]) - len(chosen_contents[i]) for i in wants if chosen_contents[i] is not full[i]))
     unsolicited_rate = max(unsolicited_tokens, 1) / max(sum(body_chars[i] for i in range(count) if i not in wants), 1)
-    # Unsolicited bodies stay inside their eighth AND inside the target room requested forms left.
+    # Unsolicited bodies stay inside their eighth and allowed room (physical window for Low; total target for Nano).
     if (whole_fits and unsolicited_tokens <= unsolicited_allowance
-            and (not unsolicited_tokens or p_whole + reserve <= boundary)):
+            and (low_input_only or not unsolicited_tokens or p_whole + reserve <= boundary)):
         return rows, {**receipt, "status": complete}
 
     allocation = [wants.get(i, 0) if i in protected else 0 for i in range(count)]
@@ -538,16 +546,15 @@ def _measured_frame(
         for index, chars in _water_fill({i: want for i, want in wants.items() if i not in protected},
                 int(max(0, room - sum(body_costs[i] for i in protected)) / requested_rate)).items():
             allocation[index] = chars
-        requested_tokens = sum(allocation[i] for i in wants) * requested_rate
-    left = min(free, float("inf") if room is None else room) - requested_tokens
+        requested_tokens = float(room) if low_input_only else sum(allocation[i] for i in wants) * requested_rate
+    left = ((float("inf") if room is None else room) if low_input_only
+            else min(free, float("inf") if room is None else room)) - requested_tokens
     pool = int(max(0.0, min(left, float(unsolicited_allowance))) / unsolicited_rate)
     for index, chars in _water_fill({i: body_chars[i] for i in range(count) if requests[i] is None}, pool).items():
         allocation[index] = chars
-    # Explain the bound that actually allocated this batch, not merely which
-    # window was selected. A known window can leave ample room while the target
-    # or the unsolicited eighth limits a view to nothing.
+    # Explain the bound that actually allocated this batch (Nano keeps target_pressure; Low uses eighth/physical only).
     unasked_bounds = {"unsolicited_share": float(eighth)}
-    if target is not None:
+    if target is not None and not low_input_only:
         unasked_bounds["target_pressure"] = target - reserve - p_min - requested_tokens
     if capacity is not None:
         unasked_bounds["physical_pressure"] = capacity - reserve - p_min - requested_tokens
@@ -592,10 +599,11 @@ def _measured_frame(
         receipt["measurements"] += 1
         body_tokens = max(0, _tokens(final) - _tokens(without_unsolicited))
         receipt["unsolicited_body_tokens"] = body_tokens
-        # Only the window shrinks a requested form; the target binds unsolicited bodies alone.
+        # Physical window capacity shrinks chosen and unasked bodies; Low's input-only target never shrinks unasked bodies.
         capacity_over = _tokens(final) + reserve - requested_capacity if capacity is not None else 0
-        economy_over = max(body_tokens - unsolicited_allowance,
-                           _tokens(final) + reserve - boundary if body_tokens else 0)
+        economy_over = (max(0, body_tokens - unsolicited_allowance) if low_input_only
+                        else max(body_tokens - unsolicited_allowance,
+                                 _tokens(final) + reserve - boundary if body_tokens else 0))
         over = max(capacity_over, economy_over)
         # An unasked overshoot cannot take space from chosen forms that fit
         # beside the minimum unasked envelopes. Both eligibility and cost use
@@ -615,11 +623,10 @@ def _measured_frame(
         for i in shrinking:
             if capacity_over > 0:
                 limiters[i].add("physical_pressure")
-            if requests[i] is None and economy_over > 0:
-                if body_tokens > unsolicited_allowance:
-                    limiters[i].update(name for name, value in unasked_bounds.items() if value == binding)
-                if _tokens(final) + reserve > boundary:
-                    limiters[i].add("target_pressure" if target == boundary else "physical_pressure")
+            if requests[i] is None and economy_over > 0 and body_tokens > unsolicited_allowance:
+                limiters[i].update(name for name, value in unasked_bounds.items() if value == binding)
+            if not low_input_only and requests[i] is None and economy_over > 0 and _tokens(final) + reserve > boundary:
+                limiters[i].add("target_pressure" if target == boundary else "physical_pressure")
         attempt += 1
         if attempt > _MAX_REMEASURES:
             for i in shrinking:  # last resort: the minimum view of every body still over
@@ -635,7 +642,10 @@ def _measured_frame(
     for i in wants:
         if allocation[i] < wants[i] and rows[i].get("result_partial"):
             rows[i]["result_source_view"]["cut_reason"] = "chosen_body_exceeds_usable_input"
-    receipt["target_excess_tokens"] = max(0, _tokens(final) + reserve - target) if target else None
+    receipt["target_excess_tokens"] = (
+        max(0, _tokens(final) - target_input) if target_input is not None
+        else max(0, _tokens(final) + reserve - target) if target else None
+    )
     receipt["partial"] = [{"tool_call_id": rows[i]["tool_call_id"], "tool": names[i],
                            "shown_ranges": rows[i]["result_source_view"]["shown_ranges"],
                            "complete_chars": len(texts[i]), "source_status": rows[i]["result_source_status"]}

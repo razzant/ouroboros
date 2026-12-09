@@ -1,6 +1,6 @@
 # 6.4 Agent Core — Self-Modification & Review Stack
 
-This part gives me safe self-change and my immune system. `prepare_self_change` gives me an isolated candidate worktree of my body (Cyber Pro may choose `in_place` explicitly); commits pass the Git and preflight gates; `review_change` sends one frozen change (index, worktree or a base..head range) to the review pool, which scores it under installed governance, and a result to its result review; its system surface (`/review`) runs one row (by default the direct Main row) that reads the whole system and writes a report asking no verdict; skills go to `skill_review` and plans to `plan_task`. Paid review cycles share `OUROBOROS_REVIEW_MAX_CYCLES`, and read coverage is diagnostic, never a veto.
+I prepare an isolated body candidate with `prepare_self_change` (explicit `in_place` in Cyber Pro). Commits pass Git and preflight gates. `review_change` sends the pool a frozen index, worktree or base..head change under installed governance, or sends a result for result review. Its system surface (`/review`) sends one row, direct Main by default, to read the whole system and report without verdict. Use `skill_review` for skills and `plan_task` for plans. Paid cycles share `OUROBOROS_REVIEW_MAX_CYCLES`. Read coverage informs judgment without veto.
 
 ### Review delivery
 
