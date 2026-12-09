@@ -541,7 +541,7 @@ class RetentionWalk:
             if placement:  # a skeleton verifies only as the whole it splices to, from this parent's parts
                 try:
                     return parent_whole()
-                except (OSError, ValueError, EOFError, zlib.error):
+                except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error):
                     return False
             digest, size = hashlib.sha256(), 0
             try:
@@ -555,7 +555,7 @@ class RetentionWalk:
             except (OSError, EOFError, zlib.error):
                 try:  # the parent itself may hold these bytes as a pack member (never a child placement)
                     return parent_whole()
-                except (OSError, ValueError, EOFError, zlib.error):
+                except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error):
                     return False
             return digest.hexdigest() == ref["sha256"] and size == int(ref["size"])
 
@@ -625,7 +625,7 @@ class RetentionWalk:
                     packs.blob_bytes(self.parent, part, expected_kind="json", task_id=task)
                 self.parent_proven.add((digest, "json"))
                 continue  # the parent already holds it
-            except (OSError, ValueError, EOFError, zlib.error):
+            except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error):
                 pass
             _check_open()
             obs.write_blob_bytes(self.parent, packs.blob_bytes(self.child, part, expected_kind="json", task_id=task),
@@ -747,7 +747,10 @@ class RetentionWalk:
             except packs.EvidenceUnavailable as exc:
                 self._owe(node, exc)  # where the bytes lie cannot be learned now: never an unavailable source
                 continue
-            except (OSError, ValueError, TypeError, KeyError, EOFError, zlib.error) as exc:
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, EOFError, zlib.error) as exc:
+                if isinstance(exc, sqlite3.Error) and store.busy(exc):
+                    self._owe(node, exc)  # a call container held past its timeout: read again later
+                    continue
                 reason = obs._task_source_failure_reason(exc) if node["kind"] == "source" else obs._promotion_source_error(exc).reason
                 obs._append_promotion_fact(self.state["unavailable_refs"],
                     obs._promotion_fact({**node["ref"], "owner_task_id": node["task_id"],

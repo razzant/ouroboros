@@ -785,3 +785,71 @@ def test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers(tmp_pat
         packs.ensure_index(child)
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
     assert packs.blob_bytes(parent, {**payload, "path": ""}) == exact
+
+
+def test_a_busy_or_damaged_child_call_container_degrades_its_bodies_and_never_breaks_promotion(tmp_path, monkeypatch):
+    import contextlib
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
+
+    parent, task = tmp_path / "canonical", "child-container-fault"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payloads = _calls(child, task, "container")
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    container = tss.call_container_path(child, task)
+    healthy = container.read_bytes()
+    with monkeypatch.context() as wait:
+        wait.setattr(tss, "_remaining_timeout", lambda _deadline: 0.05)  # only the wait is shortened
+        with contextlib.closing(sqlite3.connect(container, isolation_level=None)) as holder:
+            holder.execute("BEGIN EXCLUSIVE")
+            headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+            report = observability.retry_pending_child_ref_promotions(parent)
+            holder.execute("ROLLBACK")
+    assert report["pending"] == [task], (report, load_task_result(parent, task).get("child_ref_promotion"))
+    state = load_task_result(parent, task)["child_ref_promotion"]
+    assert state["pending_refs"] and not state["unavailable_refs"], "a busy container's bodies are owed, not lost"
+    container.write_bytes(b"not a database " * 64)
+    report = observability.retry_pending_child_ref_promotions(parent)
+    assert report["pending"] == [task], (report, load_task_result(parent, task).get("child_ref_promotion"))
+    state = load_task_result(parent, task)["child_ref_promotion"]
+    assert {row["source_error_type"] for row in state["unavailable_refs"]} == {"DatabaseError"}, state
+    unchanged = observability.retry_pending_child_ref_promotions(parent)["unchanged"]
+    assert unchanged == [task], "an unchanged damaged container is not walked again"
+    container.write_bytes(healthy)  # repaired: the container file changed
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    _parent_reads_every_body(parent, task, payloads)
+
+
+@pytest.mark.parametrize("fault", ["damaged", "busy"])
+def test_a_parent_call_container_that_cannot_be_probed_takes_the_childs_bodies_as_loose_files(tmp_path, monkeypatch,
+                                                                                              fault):
+    import contextlib
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
+
+    parent, task = tmp_path / "canonical", f"parent-container-{fault}"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payloads = _calls(child, task, "container")
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    container = tss.call_container_path(parent, task)
+    if fault == "damaged":
+        container.parent.mkdir(parents=True, exist_ok=True)
+        container.write_bytes(b"not a database " * 64)
+        holding = contextlib.nullcontext()
+    else:
+        observability.write_blob(parent, {"an": "earlier body of the parent"}, task_id=task)
+        monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.05)  # only the wait is shortened
+        holding = contextlib.closing(sqlite3.connect(container, isolation_level=None))
+    with holding as holder:
+        if holder is not None:
+            holder.execute("BEGIN EXCLUSIVE")
+        headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+        report = observability.retry_pending_child_ref_promotions(parent)
+        if holder is not None:
+            holder.execute("ROLLBACK")
+    assert report["completed"] == [task], (report, load_task_result(parent, task)["child_ref_promotion"])
+    assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    _parent_reads_every_body(parent, task, payloads)

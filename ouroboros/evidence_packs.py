@@ -780,7 +780,9 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         if container_refused:
                             raise
-                        if isinstance(exc, (OSError, sqlite3.Error)) and not isinstance(exc, FileNotFoundError):
+                        if isinstance(exc, EvidenceUnavailable):
+                            unavailable = unavailable or exc
+                        elif isinstance(exc, (OSError, sqlite3.Error)) and not isinstance(exc, FileNotFoundError):
                             unknown = unknown or exc  # the container cannot be read now: no verdict on the bytes
                         else:
                             failure = exc  # a damaged body or a part nothing holds names itself; a pack may answer
