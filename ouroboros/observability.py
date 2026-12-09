@@ -174,7 +174,7 @@ def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, byte
 
         container = tss.call_container_path(drive_root, task)
         try:
-            container.parent.mkdir(exist_ok=True)
+            container.parent.mkdir(parents=True, exist_ok=True)
             _chmod_private_dir(container.parent)
             stored = tss.put_sources(drive_root, task, [
                 {"path": name, "data": raw, "category": tss.OBSERVABILITY_BLOB_CATEGORY, "source_id": source_id}
@@ -187,7 +187,7 @@ def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, byte
                 log.warning("Call container %s refused a write (%s: %s); the bodies of its calls are written as "
                             "loose files until it takes them again", container, type(exc).__name__, exc)
     directory = root / "blobs"
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
     _chmod_private_dir(directory)
     return {name for name, raw in bodies.items() if _publish_blob_file(directory / f"{name}.gz", raw)}
 
