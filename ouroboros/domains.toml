@@ -946,6 +946,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/body_adoption.py" = "D10"  # restart-bound adoption of one exact candidate commit (authorize/arm/finalize)
 "ouroboros/body_switch.py" = "D10"  # the captured stdlib helper that moves an armed adoption into the checkout
 "ouroboros/delegate_directory.py" = "D07"
+"ouroboros/delegate_folder_delivery.py" = "D07"  # a folder copy's apply and discard through the engine's journaled delivery
 "ouroboros/delegate_folder_results.py" = "D07"  # an investigation's folder results: gaps, debts, task files
 "ouroboros/subagents.py" = "D07"
 "ouroboros/subagent_route_health.py" = "D07"
