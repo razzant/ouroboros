@@ -226,8 +226,7 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
     from tests._usage_store_testing import fresh_tariff_reads
 
     pending, notices, _ctx = _owner_campaign(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 5.0)
-    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads, the same $5
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads
     tariffs = fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff
     _settle(tmp_path, "earlier-work", settled)
     if case == "disabled":
@@ -355,7 +354,7 @@ def test_budget_remaining_uses_valid_projection_and_self_computes_on_limit_misma
     from ouroboros import usage_accounting as ua
     from supervisor import state
 
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 10.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     calls = {"projection": 0}
 
     def _projection(_root, **_kwargs):
@@ -390,7 +389,7 @@ def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_rerea
     from tests.test_evolution_redesign import _owner_campaign, _settle
 
     _owner_campaign(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 100 * (100 / 30))
+    monkeypatch.setenv("TOTAL_BUDGET", repr(100 * (100 / 30)))  # repr round-trips the exact float
     _settle(tmp_path, "earlier-work", 0.5)
     real, reads, handed = ua.usage_projection, [], []
     monkeypatch.setattr(ua, "usage_projection", lambda *a, **k: reads.append(k) or real(*a, **k))
@@ -411,6 +410,6 @@ def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_rerea
 
     own = remaining(None)
     assert own[0] > 0 and remaining(handed[0]) == (own[0], 0)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.5)  # a settings reload after the poll rendered
+    monkeypatch.setenv("TOTAL_BUDGET", "0.5")  # a settings reload after the poll rendered
     closer = real(tmp_path, global_limit_usd=0.5000001, include_roots=False, allow_stale=True)
     assert closer["remaining_known_usd"] > 0 and remaining(closer) == remaining(None) == (0.0, 2)

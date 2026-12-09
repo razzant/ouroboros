@@ -1003,15 +1003,16 @@ def _limit_may_be_reached(root: pathlib.Path) -> Optional[bool]:
 
 
 @_ledger_read
-def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any]) -> Any:
+def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any], wait: Optional[float] = None) -> Any:
     """One exact snapshot decides with the live limit, as the reservation does: ``decide(txn, reached)``. The limit is
     read before the snapshot is pinned and again inside it; a change (an owner's save between the two) pins again
-    within this read's one deadline, so a limit is never paired with spend from another moment. A limit that keeps
-    moving past that deadline is ``UsageLockUnavailable``, each door's typed retry (#5062, D2)."""
+    within this read's one deadline (``wait`` seconds when its caller narrows it, else the store's), so a limit is
+    never paired with spend from another moment. A limit that keeps moving past that deadline is
+    ``UsageLockUnavailable``, each door's typed retry (#5062, D2)."""
     from ouroboros import usage_store
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
 
-    deadline = time.monotonic() + USAGE_LOCK_TIMEOUT_SEC
+    deadline = time.monotonic() + (USAGE_LOCK_TIMEOUT_SEC if wait is None else wait)
     while time.monotonic() < deadline:
         before = resolve_total_budget_usd()
         with usage_store.hold(root, write=False, remaining_sec=lambda: max(0.0, deadline - time.monotonic())) as txn:
@@ -1111,7 +1112,8 @@ def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
     return request, None if zero is None else 0.0 if zero else math.inf
 
 
-def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: str = "cache") -> Dict[Any, Optional[bool]]:
+def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: str = "cache",
+                          wait: Optional[float] = None) -> Dict[Any, Optional[bool]]:
     """Owner 2A at a door, for each work (a task row, or a ``task_route`` tuple) by its key: True when the reached
     GLOBAL limit refuses its next call (the call needs paid admission, ``usage_accounting._paid_at_limit``), False
     when it runs (room left, or the call is free by the reservation's own evidence), None when its tariff is still
@@ -1122,18 +1124,21 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
     ledger, then one exact read (``_deciding_read``) decides the limit and each route's settled model cash together.
     ``read`` is what the caller may do for a tariff this process does not hold fresh: ``fetch`` reads it on this
     thread (joining a read in flight), ``warm`` starts one background read, ``cache`` (a display) reads nothing and
-    decides on one display read. An unreadable ledger raises; each door keeps its own typed outcome for it. A route
-    that does not resolve pays, its traceback logged once per work and error in this process (``_UNRESOLVED_LOGGED``)
-    and its repeats at debug: a loop door asks again every pass while the limit stays reached."""
+    decides on one display read. ``wait`` narrows the exact read's deadline: the queue's pass reads another payer's
+    ledger within the display wait, so one that cannot answer raises in time instead of holding the supervisor loop.
+    An unreadable ledger raises; each door keeps its own typed outcome for it. A route that does not resolve pays, its
+    traceback logged once per work and error in this process (``_UNRESOLVED_LOGGED``) and its repeats at debug: a
+    loop door asks again every pass while the limit stays reached."""
     from ouroboros import usage_accounting as ua
 
     if read not in READS:
         raise ValueError(f"unknown tariff read: {read!r}")
     root = ua._drive_root(root)
+    deciding = _deciding_read if wait is None else functools.partial(_deciding_read, wait=wait)
     if read != "cache":
         reached = _limit_may_be_reached(root)
         if reached is None:  # the quick read could not answer: the exact read decides the money before any tariff
-            reached = _deciding_read(root, lambda _txn, exact: exact)
+            reached = deciding(root, lambda _txn, exact: exact)
         if not reached:
             return dict.fromkeys(works, False)
     evidence: Dict[Any, Any] = {}
@@ -1156,7 +1161,7 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
                                   else ua._paid_at_limit(txn, evidence[key][0].provider, evidence[key][1],
                                                          evidence[key][0].model)) for key in works}
 
-    return (_display_read if read == "cache" else _deciding_read)(root, decide)
+    return (_display_read if read == "cache" else deciding)(root, decide)
 
 
 def global_limit_refuses(work: Any, *, root: Any = None, read: str = "cache") -> Optional[bool]:
@@ -1166,15 +1171,43 @@ def global_limit_refuses(work: Any, *, root: Any = None, read: str = "cache") ->
 
 def needs_paid_admission(work: Any, *, root: Any = None) -> bool:
     """The one question for one work (a task row, on its payer root, or a ``task_route`` tuple) on a thread that may
-    read its tariff: the worker's start gate (``agent._prepare_task_start``, through ``supervisor.worker_assignment``,
-    inside its before-start retry owner), the loop's next round, the assisted update. An unreadable ledger raises typed
-    (``UsageAccountingError``), never a spent budget: each caller keeps its own outcome for it (the start gate waits
-    out contention or ends on the error, the loop leaves it to the reservation every send meets, the update door says
-    its budget authority is unavailable). The supervisor loop's own doors never call it: they answer off the queue
-    lock and read no network."""
+    read its tariff: the worker's start gate (``start_gate_refuses``, inside its before-start retry owner), the loop's
+    next round, the assisted update. An unreadable ledger raises typed (``UsageAccountingError``), never a spent budget:
+    each caller keeps its own outcome for it (the start gate waits out contention or ends on the error, the loop leaves
+    it to the reservation every send meets, the update door says its budget authority is unavailable). The supervisor
+    loop's own doors never call it: they answer off the queue lock and read no network."""
     if root is None and isinstance(work, Mapping):
-        root = work.get("budget_drive_root")
+        from ouroboros.usage_origin import payer_root
+
+        root = payer_root(work)  # its payer as every door reads it: the row's, else its metadata's
     return global_limit_refuses(work, root=root, read="fetch") is not False
+
+
+def start_gate_refuses(task: Mapping[str, Any], root: Any, settings: Any) -> bool:
+    """The worker's start gate, which ``agent._prepare_task_start`` asks for a direct turn's fresh input only: whether
+    the spent total budget refuses the turn's opening call on its payer ``root``. It is the one question alone, its
+    route resolved under ``settings`` (the snapshot the turn starts with): its own first step is the funded read
+    (room: no tariff is read), and only at a reached limit its tariff is read on this thread. It runs in one wait of
+    the unstarted preparation (``retry_presend``): the store's typed contention waits and the turn starts once, so only
+    a route that needs paid admission reads as a spent budget."""
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.config import task_settings_scope
+
+    def refuses() -> bool:
+        with task_settings_scope(settings):
+            return needs_paid_admission(task, root=root)
+
+    return retry_presend(refuses, check=False, before_task_start=True)
+
+
+def start_gate_owns(task: Mapping[str, Any]) -> bool:
+    """Whether the queue leaves a row's money at a reached limit to its worker's start gate (``start_gate_refuses``),
+    neither pausing it nor holding it back: the owner's own fresh direct input (``owner_wait.fresh_input``: a message
+    saved for after Restart, a turn the owner paused before its body and then resumed), which that gate ends with the
+    spent-budget notice when its route pays (owner answer 1A). A place turn and every continuation keep the queue's."""
+    from ouroboros.owner_wait import fresh_input
+
+    return bool(task.get("_is_direct_chat")) and not task.get("_presence_turn") and fresh_input(task)
 
 
 def _task_money_snapshot_in_txn(txn: Any, fields: Dict[str, Any], root_id: str) -> Dict[str, Any]:

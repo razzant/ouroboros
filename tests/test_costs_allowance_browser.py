@@ -2,7 +2,8 @@
 
 Costs is the allowance's one editor, a setting row that saves when its field is left: a typed 0 and decimals save
 and read back after a reload, the posted body is that one limit, and an unrelated row written elsewhere keeps it: a
-row posts its own key and nothing else. Settings has no control for it, only the home's door to Costs.
+row posts its own key and nothing else. Settings has no second control for it: its Costs row opens the same page under
+Settings' list, where the one field stands while Settings shows it.
 Under the field stands the clock's own 24-hour window, from spend seeded through the ledger itself: what it leaves
 out, a reached limit with its conditional room time in the viewer's named zone. A wake held at the allowance it started
 with (and one whose host says the room a Resume would add beside what the total budget leaves of it), the Off switch and
@@ -206,28 +207,28 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             # Another unrelated row keeps the decimal too.
             stored = _write_unrelated(page, data_dir, posts, 11)
             assert float(stored[KEY]) == 12.75, stored
-            # It is edited in Costs alone: the page holds one control for it, Settings none, and the home's Costs row is
-            # the door to it, which leads back.
+            # It is edited in Costs alone: the page holds one control for it, and Settings none of its own. The home's
+            # Costs row opens that same page under Settings' list (owner 07.12.2026): the one field, the saved value, no
+            # door to the Dashboard and no return to another place.
             assert page.locator(f'[data-setting-row="{KEY}"]').count() == 1
             _nav(page, "settings")
             home = page.locator("#page-settings [data-settings-home]")
             expect(home).to_be_visible(timeout=30_000)
             assert page.locator(f'#page-settings [data-setting-row="{KEY}"], #page-settings #setting-{KEY}').count() == 0
-            door = home.locator('[data-settings-open="dashboard:costs"]')
-            door.scroll_into_view_if_needed()
+            assert home.locator('[data-settings-open="dashboard:costs"]').count() == 0
+            row = home.locator('[data-settings-open="costs"]')
+            row.scroll_into_view_if_needed()
             if (shot := _evidence(f"{engine}-settings-door.png")) is not None:
-                door.screenshot(path=str(shot))
-            door.click()
-            expect(page.locator(FIELD)).to_be_visible(timeout=30_000)
+                row.screenshot(path=str(shot))
+            row.click()
+            expect(page.locator(f"#page-settings {FIELD}")).to_be_visible(timeout=30_000)
             expect(allowance).to_have_value("12.75")
-            # Owner 14.11: a door from Settings keeps its return in the destination's header on every layout.
-            _shoot(page, f"{engine}-settings-costs-return")
-            back = page.locator('#page-dashboard > .app-page-header [data-shell-back]')
-            expect(back).to_be_visible()
-            expect(back).to_have_attribute('title', back.get_attribute('aria-label'))
-            assert back.get_attribute('aria-label').startswith('Back to Settings')
-            back.click()
+            assert page.locator(f'[data-setting-row="{KEY}"]').count() == 1, "the same one control, under Settings now"
+            _shoot(page, f"{engine}-settings-costs")
+            expect(page.locator("#page-settings.active")).to_be_visible()
             expect(home).to_be_visible()
+            assert page.evaluate("() => Boolean(window.__ouroLayers.returnPage())") is False, "opened in place: no return to another place"
+            assert page.locator("#page-settings > .app-page-header [data-shell-back]").count() == 0
             assert page.errors.unexpected() == [], page.errors.report()
         finally:
             browser.close()

@@ -1510,7 +1510,7 @@ test('a resolved POST that names another channel is not the pressing selection\'
 test('a saved channel selection invalidates the old selection\'s outcomes and in-flight answers', async () => {
     const channelSaved = () => globalThis.window.emit('ouro:settings-updated',
         { detail: { reason: 'setting saved', source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL',
-            page: 'dashboard:updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } });
+            page: 'updates', keys: ['OUROBOROS_UPDATE_CHANNEL'] } });
     // A standing offer of the old selection, then the accepted channel save: the offer, its words and every
     // outcome kind are invalidated at once, and the row reads the new selection's own state.
     await withIndicator(async ({ parts, show, world }) => {
@@ -1542,7 +1542,7 @@ test('a saved channel selection invalidates the old selection\'s outcomes and in
         parts().check.click();
         world.status = { managed: true, available: false, check_ok: true, checked_at: '', update_channel: 'development' };
         globalThis.window.emit('ouro:settings-updated',
-            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' } });
+            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' } });
         world.checks[0].resolve({ managed: true, available: true, check_ok: true, checked_at: 't9',
             update_channel: 'stable', local_changes: 'absent', latest_version: '7.2.0' });
         await settle();
@@ -1651,7 +1651,7 @@ test('after an accepted channel save the version is plain until the row\'s own r
         // The Dashboard card's save is one entry (row); the Settings page's is the other (keys). While the save's own
         // read is pending, no press can name a selection the row cannot vouch for: the stale channel keys no POST.
         check().focus();
-        saved({ row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' });
+        saved({ row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' });
         assert.deepEqual([check().hidden, $('nav-version').parentElement], [true, row],
             'the accepted save leaves the selection unknown: the version is the plain text it was');
         assert.equal(env.doc.activeElement, settings, 'the check that held the focus hands it to the row above the version');
@@ -1698,7 +1698,7 @@ test('a press the save overtakes completes with no outcome, and the next press i
         // The channel is saved while the press is in flight; the row reads the new selection before the answer lands.
         world.status = { managed: true, available: false, check_ok: null, update_channel: 'development' };
         globalThis.window.emit('ouro:settings-updated',
-            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' } });
+            { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' } });
         world.checks[0].resolve({ managed: true, available: true, check_ok: true, checked_at: 't9',
             latest_version: '7.2.0', local_changes: 'absent', update_channel: 'stable' });
         await settle();
@@ -1734,7 +1734,7 @@ test('the old selection\'s unanswered check neither blocks nor clears the new se
             // The channel is saved elsewhere while A is unanswered; the row stays plain until its own read names it.
             world.status = { managed: true, available: false, check_ok: null, update_channel: 'development' };
             globalThis.window.emit('ouro:settings-updated',
-                { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'dashboard:updates' } });
+                { detail: { source: 'settings-row', row: 'OUROBOROS_UPDATE_CHANNEL', page: 'updates' } });
             assert.equal(parts().check.hidden, true, 'the accepted save leaves the selection unknown');
             await settle();  // the save\'s own read names B
             assert.equal(parts().check.hidden, false, 'the read names B: the version is the check again');

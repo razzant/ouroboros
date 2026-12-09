@@ -278,8 +278,8 @@ def test_only_a_minted_first_attempt_gets_the_base_and_the_money_binding_is_unch
 
 def test_a_budget_refusal_of_a_minted_turn_writes_no_base(lane, monkeypatch):
     """The carrier's strict money gate refuses before the base's create-only write and the money pin: the
-    only row the turn leaves is the carrier's exception terminal (the schema's own default rollup, never
-    the preparation's base or binding)."""
+    only row the turn leaves is the carrier's typed terminal (the schema's own default rollup, never
+    the preparation's base or binding), returned as the turn's own end."""
     from ouroboros.host_notice import STEPS
     from ouroboros import usage_accounting as ua
     from tests._usage_store_testing import fresh_tariff_reads
@@ -293,10 +293,8 @@ def test_a_budget_refusal_of_a_minted_turn_writes_no_base(lane, monkeypatch):
     ua.mark_dispatched(reservation)
     ua.settle_attempt(reservation, cost_usd=10.0, cost_final=True)
     enter = _public_entry(lane, monkeypatch, _host(lane.root, lambda task: lane.body.append(task) or []))
-    assert enter() is False
+    assert enter() is True and lane.errors == [], "the refusal is returned, never raised"
     assert lane.body == [] and lane.replies == []
-    [error] = lane.errors
-    assert error.before_task_start is True and error.control_reason == "budget_exhausted"
     stored = load_task_result(lane.root, "S")
     assert stored["status"] == "failed" and stored["reason_code"] == "budget_exhausted"
     step = STEPS["raise_total_budget"]

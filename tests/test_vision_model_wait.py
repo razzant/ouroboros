@@ -445,6 +445,57 @@ def test_strict_child_receipt_preserves_the_optional_api_surface(terminal):
         vision_process._read_receipt(receipt, "theirs", terminal=terminal)
 
 
+@pytest.mark.parametrize("rank", ["owner action", "owner's turn", "background", "none written"])
+def test_the_childs_model_call_queues_with_its_parents_rank(tmp_path, monkeypatch, rank):
+    """The image call runs in a child Python, which holds none of its parent's turn: on a local engine busy with
+    background work a call or a Main turn reading an image would wait behind it (Astra, hf-fu1b). The parent writes its
+    own rank (``model_concurrency.owner_awaits``) into the payload, true for an action of the owner's or a turn they
+    await and false for background work, and the child makes its model call under it (``owner_action_calls``). A
+    payload with none written queues as background. The child is its entry run in a context holding none of the
+    parent's, as a new process does."""
+    import contextlib
+    import contextvars
+    import inspect
+    import io
+
+    from ouroboros import model_concurrency as mc
+    from ouroboros.llm import LLMClient
+    from ouroboros.model_wait import task_model_wait_scope
+    from ouroboros.tools import shell
+
+    payloads, seen, signature = [], [], inspect.signature(LLMClient.vision_query)
+
+    def vision_query(self, **kwargs):  # the child's model call, as the real one takes its arguments: its rank there
+        signature.bind(self, **kwargs)
+        seen.append(mc._owner_awaits())
+        return "one pixel", {}
+
+    def child(argv, **_kwargs):
+        payload = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
+        payloads.append(dict(payload))
+        if rank == "none written":
+            payload.pop("_owner_awaits")
+            Path(argv[-1]).write_text(json.dumps(payload), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            contextvars.Context().run(vision_process.child_main, argv[-1])
+        return SimpleNamespace(stdout=out.getvalue(), stderr="", returncode=0)
+
+    monkeypatch.setattr(LLMClient, "vision_query", vision_query)
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", child)
+    ref = {"chat_id": 1, "client_message_id": "c1", "ts": "2026-12-09T00:00:00+00:00"}
+    turn = {"id": "image-task", "_is_direct_chat": True, "metadata": {"origin_message_ref": ref}}
+    with (mc.owner_action_calls() if rank in ("owner action", "none written") else
+          task_model_wait_scope(task=turn, drive_root=tmp_path, event_queue=None, worker_slot_held=False)
+          if rank == "owner's turn" else contextlib.nullcontext()):
+        assert mc._owner_awaits() is (rank != "background")  # the parent's own rank
+        text, _usage = vision_process.run_vision_child(child_timeout=30, subscription=False, model=MODEL,
+                                                       prompt="one image", images=[])
+    assert text == "one pixel"
+    assert payloads[0]["_owner_awaits"] is (rank != "background")  # the parent's side of the boundary
+    assert seen == [rank in ("owner action", "owner's turn")]  # the child's
+
+
 def test_only_unsettled_image_call_retries_under_parent_wait(child_fixture, monkeypatch):
     from ouroboros.model_wait import task_model_wait_scope
 

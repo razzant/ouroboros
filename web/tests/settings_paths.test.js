@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import { EXTENSIONS_PAGES } from '../modules/extensions.js';
+import { LIVE_PAGES, isLivePage, mountLivePage } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { isDoorId } from '../modules/settings_home.js';
 import { extensionsPageOf, registerSettingsPage, settingsPageFor, settingsPagePrefixes } from '../modules/settings_pages.js';
@@ -18,7 +19,8 @@ import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from '../modules/settings
 import { Stub, settle, world } from './helpers/settings_dom.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const DOORS = new Set([...HOME_ROWS.map((row) => row.to).filter(isDoorId), 'main:context']);
+// A page both lists show (live_pages.js) keeps its Dashboard door for every caller outside Settings.
+const DOORS = new Set([...HOME_ROWS.map((row) => row.to).filter(isDoorId), 'main:context', ...LIVE_PAGES.map((name) => `dashboard:${name}`)]);
 const HOME_PAGES = HOME_ROWS.map((row) => row.to).filter((to) => !isDoorId(to));
 
 // Pages another lane registers and rows another lane describes: named here until that lane lands, then removed. A
@@ -29,11 +31,13 @@ const PENDING_ROWS = {};
 test('an empty Settings page band passes over its scroller; a named level retains its header row', () => {
     const css = readFileSync(new URL('../settings.css', import.meta.url), 'utf8');
     const wide = css.slice(css.indexOf('@container sectionplace (min-width: 40rem)'), css.indexOf('/* A phone keeps'));
-    assert.match(wide, /#page-settings:is\(\[data-settings-depth="0"\], \[data-settings-depth="1"\]\) > \.app-page-header:not\(\[data-return\]\) \{[^}]*position: absolute/);
+    // A band that holds a page's control (Costs' Refresh under Settings) is no empty band: it stands in flow.
+    assert.match(wide, /#page-settings:is\(\[data-settings-depth="0"\], \[data-settings-depth="1"\]\) > \.app-page-header:not\(\[data-return\]\):not\(\[data-controls\]\) \{[^}]*position: absolute/);
+    assert.doesNotMatch(wide, /\.app-page-header:not\(\[data-return\]\) [{+]/, 'no rule floats a band with a control over its page');
     assert.match(wide, /\.settings-home \{ margin-top: var\(--page-header-row-h\);/,
         'the list keeps its band in a native window and in a browser without a chrome token');
-    assert.match(wide, /\.settings-page \{ padding-top: calc\(var\(--page-header-row-h\) \+ var\(--section-top\)\);/,
-        'both hosts start the page below the band, before content scrolls beneath it, its first card on the list\'s first row');
+    assert.match(wide, /:is\(\.settings-page, \.settings-live-page > \.dashboard-body\) \{ padding-top: calc\(var\(--page-header-row-h\) \+ var\(--section-top\)\);/,
+        'both hosts start the page below the band, before content scrolls beneath it, its first card on the list\'s first row: a page of Settings\' own and the body of one both lists show');
     assert.match(css, /\.settings-page \{[^}]*padding: var\(--space-2\) var\(--page-header-padding-x\) 56px/,
         'a named band and one-column pages keep their ordinary inset');
     assert.doesNotMatch(css, /#page-settings > \.app-page-header\[data-lead\] \{ grid-template-columns/,
@@ -120,7 +124,7 @@ test('every address in web/ and skills/ is a living one', () => {
 test('every page the home opens is served, or is named as pending with its lane; no pending name outlives its page', () => {
     const prefixes = settingsPagePrefixes();
     for (const page of HOME_PAGES) {
-        assert.ok(prefixes.includes(page) || Object.hasOwn(PENDING_PAGES, page), `the home opens "${page}" and nothing serves it`);
+        assert.ok(prefixes.includes(page) || isLivePage(page) || Object.hasOwn(PENDING_PAGES, page), `the home opens "${page}" and nothing serves it`);
     }
     for (const [page, lane] of Object.entries(PENDING_PAGES)) {
         assert.ok(!prefixes.includes(page), `"${page}" is registered: take it off the pending list (${lane})`);
@@ -316,7 +320,7 @@ test('words the shell searched are spent by the first press on their results; wo
     assert.equal(field().value, 'budget');
     assert.ok(results().includes('home:costs'), String(results()));
     await press('home:costs');
-    assert.deepEqual(dashboard.at(-1), ['costs', { row: '' }], 'the door was pressed inside Settings: the tab leads back to the home');
+    assert.deepEqual([dashboard, state.settingsPath], [[], 'costs'], 'the row was pressed inside Settings: Costs opens here, and the Dashboard is not asked');
     // The search did its work: the field is empty and the home shows its rows again, so a return finds no stale results.
     assert.deepEqual([field().value, results()], ['', []]);
     assert.ok(content.querySelector('[data-settings-open="models"]'), 'the home\'s own rows are back');
@@ -491,6 +495,48 @@ test('returning to the overview keeps the rail passage; explicitly choosing its 
     assert.ok(home.scrollTop < 320 && row.getBoundingClientRect().top >= 0, 'an explicit choice still brings the row into view');
 });
 
+test('one column: a row pressed before the list\'s last scroll was said leaves the list where it stood, and what the hidden list says afterwards is no place', async (t) => {
+    const { content, state, showPage, layers } = world(t);
+    globalThis.requestAnimationFrame = fn => setImmediate(fn);
+    const observers = [];
+    const previous = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class { constructor(fn) { observers.push(this); this.fn = fn; this.seen = []; } observe(box) { this.seen.push(box); } disconnect() {} };
+    t.after(() => { globalThis.ResizeObserver = previous; });
+    registerSettingsPage('test-place', { title: 'Place', mount() {} });
+    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
+    const wide = { on: false };
+    layout(t, controls, content, wide);
+    await controls.open('');
+    await settle();
+    const home = content.querySelector('[data-settings-home]');
+    const shell = content.querySelector('.settings-shell');
+    // One column: the list has a box only while it is the view (settings.css), and a box without one reads 0.
+    home.getClientRects = () => (wide.on || shell.dataset.settingsView === 'home' ? [{ width: 1, height: 1 }] : []);
+    const row = new Stub('button');
+    row.setAttribute('data-settings-open', 'test-place');
+    home.querySelector('[data-settings-list]').appendChild(row);
+    const press = async () => { await home.fire('click', { target: row }); await settle(); home.scrollTop = 0; };
+    const back = async () => { controls.pressedAgain(); await settle(); return [shell.dataset.settingsView, home.scrollTop]; };
+    home.scrollTop = 200;
+    await shell.fire('scroll', { target: home });
+    // Moved on, and the row pressed before the engine said the move (its scroll event comes with the next frame).
+    home.scrollTop = 317;
+    await press();
+    assert.equal(shell.dataset.settingsView, 'page');
+    await shell.fire('scroll', { target: home });  // the engine says the hidden list's scroll now, as 0
+    assert.deepEqual(await back(), ['home', 317], 'Back returns where the row was pressed');
+    // A scroll said while the list is shown is its place, as ever.
+    home.scrollTop = 120;
+    await shell.fire('scroll', { target: home });
+    await press();
+    // Only a column the paint hides is asked: a wider window gives the list its box back before Settings repaints, and
+    // what that box reads then (0 in WebKit) is not its place.
+    wide.on = true;
+    observers.find((observer) => observer.seen.includes(shell)).fn([]);
+    await settle();
+    assert.deepEqual([shell.dataset.settingsView, home.scrollTop], ['page', 120], 'beside its page again, the list stands where it was left');
+});
+
 test('Settings pressed again in the sidebar: two panes keep a first-level page and return from a deeper one; one column shows the list', async (t) => {
     const { env, content, state, showPage, layers } = world(t);
     const drawn = { first: 0, deeper: 0 };
@@ -618,6 +664,66 @@ test('Settings chosen from the sidebar lands its page with the focus, as a place
     assert.equal(env.document.activeElement.dataset.settingsPage, 'models', 'a keyboard reaches the landed page at once');
 });
 
+test('a page both lists show takes the keyboard into its body, the page\'s scroller: at once where the body stands in the level, on its arrival otherwise, and never from a focus made meanwhile', async (t) => {
+    const { env, content, state, showPage, layers } = world(t);
+    registerSettingsPage('test-beside', { title: 'Beside', mount() {} });
+    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
+    layout(t, controls, content, { on: true });
+    // Costs' one body in its Dashboard panel; while `stop` is held something of the page must end before it may move.
+    const panel = new Stub('div'), body = new Stub('div');
+    panel.append(body);
+    content.append(panel);
+    let stop = null;
+    const hold = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); stop = { promise, release: () => { stop = null; release(); } }; };
+    const unmount = mountLivePage('costs', { state, body, settle: () => (stop ? stop.promise : null) });
+    t.after(() => {  // with the globals it was mounted with, which the fixture has given back by then
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { unmount(); } finally { Object.assign(globalThis, kept); }
+    });
+    const place = (page) => { state.activePage = page; env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const home = content.querySelector('[data-settings-home]');
+    const row = home.querySelector('[data-settings-open="costs"]');
+    const press = () => { row.focus(); home.fire('click', { target: row }); };
+    const inLevel = () => body.parentElement?.dataset.settingsPage === 'costs';  // Settings' level for the page holds the body
+    await controls.open('test-beside');
+    await settle();
+    // The body moves into the level in the press: the focus is in the scroller at once.
+    press();
+    assert.deepEqual([inLevel(), env.document.activeElement === body, body.tabIndex], [true, true, -1],
+        'the body, focusable from the page alone, holds the focus');
+    // What holds the focus says the page's name: a group labelled by its level, which stays the page's one named place.
+    const level = body.parentElement;
+    assert.deepEqual([body.getAttribute('role'), body.getAttribute('aria-labelledby'), level.getAttribute('aria-label')], ['group', level.id, 'Costs']);
+    assert.ok(level.id, 'the level can be named by reference');
+    // The Dashboard takes the page back and something of it must end before it moves again: the level is opened empty.
+    await controls.open('test-beside');
+    Object.assign(state, { dashboardActiveSubtab: 'costs' });
+    place('dashboard');
+    assert.equal(body.parentElement, panel);
+    assert.deepEqual(['role', 'aria-labelledby', 'tabindex'].map((name) => body.hasAttribute(name)), [false, false, false],
+        'the Dashboard holds the body as its module drew it: no role, name or focusability of Settings\'');
+    hold();
+    place('settings');
+    press();
+    assert.deepEqual([body.parentElement, env.document.activeElement.dataset.settingsPage], [panel, 'costs'], 'on its way: the level holds the focus meanwhile');
+    stop.release();
+    await settle();
+    assert.deepEqual([inLevel(), env.document.activeElement === body, body.getAttribute('role'), body.getAttribute('aria-labelledby')],
+        [true, true, 'group', level.id], 'arrived: the focus goes on into the scroller, named again');
+    // The same again, and the person focuses something else before the body arrives: that focus stays.
+    await controls.open('test-beside');
+    place('dashboard');
+    hold();
+    place('settings');
+    press();
+    const search = content.querySelector('#settings-search');
+    search.focus();
+    stop.release();
+    await settle();
+    assert.deepEqual([inLevel(), env.document.activeElement], [true, search], 'the body arrived and took no focus from where the person put it');
+});
+
 test('two panes land on the first-level page last opened on this device, or on Models when it is gone', async (t) => {
     const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
     const store = new Map();
@@ -668,6 +774,14 @@ test('two panes land on the first-level page last opened on this device, or on M
         assert.equal(state.settingsPath, 'agents/reviewer');
         assert.deepEqual(mounted, ['agents', 'agents/reviewer'], 'the remembered child keeps its named list page underneath');
         assert.equal(store.get('ouroboros.settings.last-page'), 'agents/reviewer');
+    });
+    await t.test('a remembered page that both lists show is landed on as any page of Settings', async (sub) => {
+        const { controls } = await land(sub);
+        await controls.open('storage');
+        await settle();
+        assert.equal(store.get('ouroboros.settings.last-page'), 'storage', 'opened under Settings, it is this device\'s last page');
+        const next = await land(sub);
+        assert.equal(next.state.settingsPath, 'storage');
     });
     await t.test('a remembered page that moved to Extensions (a skill\'s form, Tools) is not landed on here', async (sub) => {
         for (const moved of ['skill/one', 'tools', 'skill-sources']) {

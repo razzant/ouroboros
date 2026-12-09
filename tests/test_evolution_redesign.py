@@ -97,11 +97,9 @@ def _settle(tmp_path, task_id, cost):
     """One real physical attempt in the usage ledger, settled at ``cost`` (a late charge may
     exceed its small reservation, as a real one can)."""
     from ouroboros import usage_accounting as ua
-    from supervisor import state as supervisor_state
 
-    reservation = ua.reserve_attempt(ua.AttemptRequest(
+    reservation = ua.reserve_attempt(ua.AttemptRequest(  # no global_limit_usd: the live TOTAL_BUDGET, as admission
         model="openai/gpt-5.2", provider="openai", reservation_usd=0.01,
-        global_limit_usd=float(supervisor_state.TOTAL_BUDGET_LIMIT or 0) or None,
         drive_root=tmp_path, task_id=task_id, root_task_id=task_id, source="test"))
     ua.mark_dispatched(reservation)
     ua.settle_attempt(reservation, {"prompt_tokens": 5, "completion_tokens": 2}, cost_usd=cost, cost_final=True)
@@ -180,8 +178,7 @@ def test_known_money_below_two_dollars_admits_and_only_exhaustion_refuses(tmp_pa
     from tests._usage_store_testing import fresh_tariff_reads
 
     pending, notices, ctx = _owner_campaign(tmp_path, monkeypatch)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 5.0)
-    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads, the same $5
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads
     tariffs = fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid
     _settle(tmp_path, "earlier-work", 3.50)
     assert supervisor_state.budget_remaining({}, strict=True) == pytest.approx(1.50)
@@ -197,7 +194,6 @@ def test_known_money_below_two_dollars_admits_and_only_exhaustion_refuses(tmp_pa
 
     assert tariffs.settled() and all(thread == "pricing-warm" for _model, thread, _q in tariffs.reads)  # off the tick
 
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 6.0)
     monkeypatch.setenv("TOTAL_BUDGET", "6")
     queue.enqueue_evolution_task_if_needed()
     assert [row["metadata"]["evolution_transaction"]["cycle"] for row in pending] == [2]
@@ -1075,7 +1071,7 @@ def test_enqueue_evolution_omits_duplicate_cycle_message(tmp_path, monkeypatch):
 
     supervisor_state.init(tmp_path)
     supervisor_state.save_state({})  # an initialized install (#1307)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 100.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     sent = []
     monkeypatch.setattr(queue, "send_with_budget", lambda chat_id, text, *a, **k: sent.append(text))
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
@@ -1154,7 +1150,7 @@ def test_assign_tasks_cancels_pending_evolution_in_light_mode(tmp_path, monkeypa
     from ouroboros.terminal_time import terminal_time_fact
 
     supervisor_state.init(tmp_path)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 100.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     st = supervisor_state.load_state()
     st["spent_usd"] = 0.0
     supervisor_state.save_state(st)
@@ -1203,7 +1199,7 @@ def test_light_mode_cancel_states_its_own_cause_over_the_pause_a_row_still_carri
     from ouroboros.task_results import load_task_result, write_task_result
 
     supervisor_state.init(tmp_path)
-    monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 100.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     st = supervisor_state.load_state()
     st["spent_usd"] = 0.0
     supervisor_state.save_state(st)
