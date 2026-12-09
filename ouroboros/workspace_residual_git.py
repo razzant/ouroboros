@@ -135,11 +135,13 @@ def safe_checkout_work(path: pathlib.Path, git: Optional[Mapping[str, Any]] = No
         status, inv = status_run.stdout, inv_run.stdout
         held_gitlinks = find_changed_gitlinks(path, op_env)
     # Git exits zero for a directory it cannot open. Its diagnostic locale is pinned, so a partial inventory keeps
-    # the copy while unrelated warnings do not.
+    # the copy, named by that folder ("warning: could not open directory '<folder>/': <reason>"), while unrelated
+    # warnings do not.
+    prefix = "warning: could not open directory "
     for listing in (status_run, inv_run):
         for line in (listing.stderr or b"").decode("utf-8", "replace").splitlines():
-            if line.startswith("warning: could not open directory "):
-                raise ResidualCaptureRefused("capture_unproven", f"the copy could not be fully listed: {line}")
+            if line.startswith(prefix):
+                raise ResidualCaptureRefused("unlistable_directory", line[len(prefix):].rsplit(": ", 1)[0].strip("'"))
     tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0") if chunk and not chunk.startswith(b"??")]
     for rel in held_gitlinks:
         if rel not in tracked:

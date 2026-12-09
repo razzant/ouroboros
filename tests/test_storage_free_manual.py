@@ -415,22 +415,46 @@ def test_a_detached_head_with_its_own_commits_is_not_offered(copies):  # noqa: F
     assert _page(_ready(copies), copies)["total"] == 0
 
 
-def test_a_nested_repository_is_not_offered(copies):  # noqa: F811
-    handle = _copy(copies)
-    nested = git_repository(Path(handle.path) / "vendor", unborn=True)
+def test_a_nested_repository_is_offered_by_name_and_size_and_goes_only_at_the_owners_discard(copies):  # noqa: F811
+    """No capture saves a repository inside a copy: the automatic pass keeps holding it, and the owner's discard names
+    it, untracked or under an ignored folder, with the bytes it holds."""
+    beside = Path(_copy(copies).path)
+    nested = git_repository(beside / "vendor", unborn=True)
     (nested / "f").write_text("x", encoding="utf-8")
     subprocess.run(["git", "add", "f"], cwd=nested, check=True)
     subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=nested, check=True)
-    assert _page(_ready(copies), copies)["total"] == 0
     under_ignored = Path(_copy(copies, "ignored-nested").path)
     (under_ignored / ".gitignore").write_text("build/\n", encoding="utf-8")
     inner = git_repository(under_ignored / "build" / "dep", unborn=True)
     (inner / "f").write_text("x", encoding="utf-8")
     subprocess.run(["git", "add", "f"], cwd=inner, check=True)
     subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=inner, check=True)
+    assert _prune(copies)["removed"] == 0
     owner = _ready(copies, {"ignored-nested": False})
-    assert _page(owner, copies)["total"] == 0 and any(
-        row["reason"] == "capture_unproven" and row["path"] == str(under_ignored) for row in _page(owner, copies, "excluded")["items"])
+    named = {row["path"]: {entry["path"].rstrip("/"): entry["bytes"] for entry in row["manual"]["not_proven_saved"]}
+             for row in _page(owner, copies)["items"]}
+    assert set(named) == {str(beside), str(under_ignored)}, named
+    assert "vendor" in named[str(beside)] and "build/dep" in named[str(under_ignored)], named
+    assert named[str(beside)]["vendor"] > 0 and named[str(under_ignored)]["build/dep"] > 0, named
+    assert _discard(owner, copies)["started"] and not beside.exists() and not under_ignored.exists()
+
+
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX directory modes; root lists every directory")
+def test_a_folder_git_cannot_list_is_named_as_what_holds_the_copy(copies):  # noqa: F811
+    path = Path(_copy(copies).path)
+    inbox = path / "outputs" / "inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "report.txt").write_bytes(b"the only report\n")
+    inbox.chmod(0o300)
+    try:
+        owner = _ready(copies)
+        [row] = [row for row in _page(owner, copies, "excluded")["items"] if row["path"] == str(path)]
+    finally:
+        inbox.chmod(0o700)
+    assert (row["reason"], row["cause"], row["cause_path"].rstrip("/")) == (
+        "capture_unproven", "unlistable_directory", "outputs/inbox"), row
+    assert row["availability"] == "none"
 
 
 def test_a_bare_repository_under_an_ignored_folder_is_held_and_a_lone_head_file_is_released(copies):  # noqa: F811

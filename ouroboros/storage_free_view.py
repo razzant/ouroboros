@@ -54,6 +54,7 @@ class StorageFreeEntry(TypedDict):
     eligible_after: Optional[str]  # null = never
     reason: Optional[str]  # view=excluded and kept outcomes.
     cause: NotRequired[str]  # exact retirer code, shown even when unknown; reason remains the compatible category
+    cause_path: NotRequired[str]  # the folder inside the item its cause names (``unlistable_directory``)
     outcome: Optional[str]  # view=outcomes only: one of OUTCOME_ORDER
     # how it can go: the pool, only a saved group, by hand (listed in view=excluded with its reason AND
     # in view=manual), or not now. On view=outcomes it describes the preview, not the result: read
@@ -110,6 +111,7 @@ def entry(item: Any, *, reason: Optional[str] = None, outcome: Optional[str] = N
         "task_id": item.task or None, "bytes": item.bytes, "bytes_complete": item.bytes is not None and not item.unreadable,
         "eligible_after": item.eligible_after, "reason": reason, "outcome": outcome, "availability": _availability(item),
         **({"cause": item.cause} if getattr(item, "cause", None) else {}),
+        **({"cause_path": item.cause_path} if getattr(item, "cause_path", None) else {}),
     }
 
 

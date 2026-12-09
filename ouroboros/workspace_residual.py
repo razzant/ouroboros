@@ -237,8 +237,10 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         c_base = "__root__" if (has_commits and not base) else (base if has_commits else "")
         capture = capture_workspace_to_container(resolved_data, str(row.get("task_id") or ""), path, work, ignored, source_tag=f"copy-{tag}", commit_base=c_base)
         return {"remove": True, "keep_branch": kb, "reason": "auto_captured_residual", "capture": capture}
-    except Exception:
+    except Exception as exc:
         log.debug("Work of copy %s could not be auto-captured or verified", path, exc_info=True)
+        if getattr(exc, "reason", "") == "unlistable_directory":  # the folder Git could not list is what holds it
+            return {**keep, "unlistable_directory": str(exc)}
         return keep
 
 
@@ -327,17 +329,22 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
 
 
 def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root: pathlib.Path) -> Dict[str, Any]:
-    """Free-page discard offer for held copies (zero persistent task writes; matching ``storage_free_view`` keys)."""
+    """Free-page discard offer for held copies (zero persistent task writes; matching ``storage_free_view`` keys). A
+    repository inside the copy is named with the bytes it holds (no capture saves it); a bare repository's own layout
+    is refused."""
+    from ouroboros.storage import size_paths
+
     path = pathlib.Path(str(row.get("path") or ""))
     if refusal := _discard_refusal(row, path, data_dir, live, root):
         return {"refusal": refusal}
     keep_branch, commits_alone = False, False
     try:
         work = safe_checkout_work(path)
-        if work.get("held_gitlinks") or any(is_nested_repository_entry(path, rel) for rel in work["ignored"]):
+        nested = [rel for rel in work["ignored"] if is_nested_repository_entry(path, rel)]
+        if any(not (path / rel).is_dir() for rel in nested):
             return {"refusal": "nested_repository"}
         base = str(row.get("base_sha") or "")
-        unsaved = sorted({*work["tracked"], *work["untracked"], *safe_staged_diverging_paths(path)})
+        unsaved = sorted({*work["tracked"], *work["untracked"], *nested, *safe_staged_diverging_paths(path)})
         keep_branch = _branch_may_hold_commits(row, base)
         commits_alone = bool(not base or work["tip"] != base)
         if not unsaved and not commits_alone:
@@ -348,9 +355,10 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
                 seen_lstat = (path / rel).lstat()
             except OSError:
                 seen_lstat = None
-            if seen_lstat is not None and stat.S_ISDIR(seen_lstat.st_mode):
-                return {"refusal": "nested_repository"}
-            sizes[rel] = int(seen_lstat.st_size) if seen_lstat is not None else 0
+            if seen_lstat is not None and stat.S_ISDIR(seen_lstat.st_mode):  # a repository inside it: what it holds
+                sizes[rel] = int(size_paths([str(path / rel)])[0]["bytes"] or 0)
+            else:
+                sizes[rel] = int(seen_lstat.st_size) if seen_lstat is not None else 0
         index = safe_index_path(path)
         sig = hashlib.sha256(json.dumps([work["tip"], _stat_of(path), _stat_of(index), [
             (rel, _stat_of(path / rel)) for rel in sorted({*work["tracked"], *work["untracked"], *work["ignored"]}, key=os.fsencode)

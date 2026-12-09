@@ -1107,7 +1107,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     data = tmp_path / "data"
     data.mkdir()
 
-    # 1. 160000 gitlink replaced by regular file and symlink holds checkout as nested_repository.
+    # 1. 160000 gitlink replaced by regular file and symlink holds the checkout; the owner's discard names it.
     sub_repo = tmp_path / "r9_sub_repo"
     sub_repo.mkdir()
     _git(sub_repo, "init", "-q")
@@ -1138,7 +1138,8 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     gl_file_row = {"path": str(wt_file), "branch": "gl-file", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-gl-file"}
     assert wr.plain_copy_verdict(gl_file_row, data, prepare=False)["reason"] == wr.CAPTURE_UNPROVEN
     assert wr.plain_copy_verdict(gl_file_row, data, prepare=True)["reason"] == wr.CAPTURE_UNPROVEN
-    assert wr.discard_offer(gl_file_row, data, lambda *_a: False, tmp_path)["refusal"] == "nested_repository"
+    gl_file_offer = wr.discard_offer(gl_file_row, data, lambda *_a: False, tmp_path)
+    assert gl_file_offer["refusal"] == "" and "vendor_sub" in dict(gl_file_offer["unsaved"])
 
     if hasattr(_os, "symlink"):
         wt_sym = tmp_path / "wt_sym"
@@ -1148,7 +1149,8 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
         (wt_sym / "vendor_sub").symlink_to(tmp_path)
         gl_sym_row = {"path": str(wt_sym), "branch": "gl-sym", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-gl-file"}
         assert wr.plain_copy_verdict(gl_sym_row, data, prepare=True)["reason"] == wr.CAPTURE_UNPROVEN
-        assert wr.discard_offer(gl_sym_row, data, lambda *_a: False, tmp_path)["refusal"] == "nested_repository"
+        gl_sym_offer = wr.discard_offer(gl_sym_row, data, lambda *_a: False, tmp_path)
+        assert gl_sym_offer["refusal"] == "" and "vendor_sub" in dict(gl_sym_offer["unsaved"])
 
     # 2. Staged deletion with live disk file (git rm --cached -> D ) is caught by safe_staged_diverging_paths & auto-captured.
     wt_del = tmp_path / "wt_rm_cached"
