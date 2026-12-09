@@ -403,7 +403,7 @@ def _bind_pytest_runtime_roots() -> None:
 
     config.DATA_DIR = root
     config.SETTINGS_PATH = root / "settings.json"
-    state.init(root, state.TOTAL_BUDGET_LIMIT)
+    state.init(root)
     queue.init(root)
     # git_ops has no env fallback: keep every rescue/log writer on the disposable
     # data root without init(), which would also overwrite branch/remote authority.
@@ -1198,13 +1198,20 @@ def engine_left_at_the_shared_root(root: pathlib.Path | None) -> dict | None:
     or a port). A marker with no such row is a stale file: reported, no PID authority.
     After a confirmed stop (or with nothing live) the engine home is removed so the later
     tests of this worker see no provisioned daemon; an unconfirmed stop keeps everything
-    and is reported. Plain function so the contract is testable without pytest plumbing."""
+    and is reported. A record of the engine that served the root
+    (``claudexor_served_runtime``: a normal handshake writes it into an existing home) left
+    without a marker is reported and removed too: every later cold start would read it.
+    Plain function so the contract is testable without pytest plumbing."""
     if root is None:
         return None
     home = pathlib.Path(root) / "claudexor"
     marker_path = home / "ouroboros-owned.json"
     if not marker_path.exists():
-        return None
+        record = home / "ouroboros-served-engine.json"
+        if not record.exists():
+            return None
+        record.unlink()
+        return {"marker": {}, "stopped": [], "unconfirmed": [], "stale": True, "foreign": False, "record": True}
     try:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1261,8 +1268,8 @@ def _no_engine_left_at_the_shared_root():
             "this test left an owned Claudexor engine home at the worker-shared pytest data root "
             f"({_PYTEST_DATA_DIR / 'claudexor'}): stopped pids {report['stopped']}, unconfirmed "
             f"{report['unconfirmed']}, stale marker only: {report['stale']}, foreign marker: "
-            f"{report['foreign']}; a release or terminal path must attach only (read_owned_gateway), "
-            "and a test that needs a real engine binds its own data root"
+            f"{report['foreign']}, served-engine record only: {report.get('record', False)}; a release or terminal "
+            "path must attach only (read_owned_gateway), and a test that needs a real engine binds its own data root"
         )
 
 

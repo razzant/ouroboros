@@ -451,6 +451,20 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     assert not [e for e in events if e["type"] == "managed_update_wave_floor_refused"]
 
 
+def _reach_the_global_limit(root, monkeypatch):
+    """$1 known against a $1 TOTAL_BUDGET: the reached global limit at which only paid seats are refused."""
+    from ouroboros import usage_accounting as ua, usage_store
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    (root / "state").mkdir(parents=True, exist_ok=True)
+    usage_store.migrate_from_journal(root)
+    spent = ua.reserve_attempt(ua.AttemptRequest(model="openai/gpt-5.2", provider="openai", reservation_usd=1.0,
+                                                 drive_root=root, task_id="spender", root_task_id="spender",
+                                                 source="test", global_limit_usd=1.0))
+    ua.mark_dispatched(spent)
+    ua.settle_attempt(spent, {}, cost_usd=1.0, cost_final=True)
+
+
 _PRICED_ROW = {"kind": "api_model", "target_id": "openai/gpt-test"}
 _UNPRICED_ROW = {"kind": "api_model", "target_id": "openai/gpt-unpriced"}
 _SESSION_ROW = {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol"}
@@ -473,8 +487,6 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
 
     monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", lambda *_a, **_k: False)
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
-    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
     monkeypatch.delenv("OUROBOROS_REVIEW_MAX_TOKENS", raising=False)
     slots = [ReviewSlot("session", "codex=fixture", route=ReviewRouteKind.AGENT_SESSION),
@@ -488,6 +500,7 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
     monkeypatch.setattr(pricing, "_cached_pricing", {key: rows})
     monkeypatch.setattr(pricing, "_pricing_fetched_at", {key: time.time()})
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail(f"unexpected fetch {args}"))
+    _reach_the_global_limit(tmp_path, monkeypatch)  # a reached limit asks which seats need paid admission
 
     assert control._assisted_update_pays() is pays
     event = managed_update_wave_estimate(0.0)
@@ -507,8 +520,8 @@ def test_assisted_update_reads_a_cold_seat_tariff_on_its_request_thread(monkeypa
 
     tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)  # the wave's own global axis: reached
-    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit
+    # The one live limit, read by Main's question and the wave's global axis alike: a zero allowance, reached.
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")  # Main, its resolver, runs free
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
     monkeypatch.setattr(reviewer_slot_config, "review_pool_slots",

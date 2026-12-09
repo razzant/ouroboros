@@ -104,8 +104,9 @@ def capacity_refusal(usage: object) -> bool:
 def owner_action_calls():
     """Rank the calls made in this context as a turn the owner awaits: an action the owner took and waits for the
     answer of outside a turn (the Settings Test, of the built-in model ``local_model_probe`` and of a provider or the
-    owner's own server ``llm_probe.probe_provider_readiness``). It queues with the owner's turns in arrival order, a
-    background holder gives it the slot, and it is never cut for another."""
+    owner's own server ``llm_probe.probe_provider_readiness``), or a call of such a turn or action carried to another
+    process (``owner_awaits``). It queues with the owner's turns in arrival order, a background holder gives it the
+    slot, and it is never cut for another."""
     token = _AWAITED.set(True)
     try:
         yield
@@ -124,6 +125,13 @@ def _owner_awaits() -> bool:
         return owner_awaits_current_call()
     except Exception:
         return False
+
+
+def owner_awaits() -> bool:
+    """The rank of this context, for a call carried to another process: that process holds none of this one's turn,
+    so the call takes this rank with it and is made there under ``owner_action_calls`` when it is true
+    (``tools.vision_process``)."""
+    return _owner_awaits()
 
 
 class _LocalRoute:
@@ -545,8 +553,15 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
 @contextlib.asynccontextmanager
 async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts: float | None = None,
                                 *, route: dict | None = None, check: Callable | None = None, cut=None,
-                                waited: bool = False):
-    """Same queue with cancellable async waits, with no orphan acquiring thread."""
+                                waited: bool = False, unsent: bool = False):
+    """Same queue with cancellable async waits, with no orphan acquiring thread. ``unsent``: the caller is the accounted
+    sender of the attempt its context dispatched, whose send has not begun (``limit_physical_send``), so a cancellation
+    in line ends that attempt unsent (``_usage_wait.presend_gate``). Any other caller's stays the plain cancellation:
+    the attempt its context last dispatched can be one whose bytes already left. In the sync sender only a repeat's wait
+    watches its caller (``cancel_event``) and ends unsent (``ModelSlotCancelled``) once that caller left; a first send's
+    sync wait does not watch its caller."""
+    from ouroboros._usage_wait import presend_gate
+
     engine = not _managed(route) and _local_engine(use_local, route)
     if _managed(route) or not enabled(engine):
         yield check if waited else None
@@ -555,10 +570,11 @@ async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts
     watch = None
     try:
         try:
-            while not waiter.step():
-                waited = True
-                waiter.note()
-                await asyncio.sleep(min(_POLL_SEC, waiter.remaining()))
+            with presend_gate() if unsent else contextlib.nullcontext():
+                while not waiter.step():
+                    waited = True
+                    waiter.note()
+                    await asyncio.sleep(min(_POLL_SEC, waiter.remaining()))
         except ModelSlotUnavailable:
             raise
         except OSError as error:
@@ -598,18 +614,23 @@ def _answered(error: Exception) -> bool:
     return type(status) is int or getattr(error, "stream_rejected", False) is True
 
 
-def _yielded(cut, error: Exception) -> Exception:
+def _yielded(cut, error: Exception, started: float | None = None) -> Exception:
     """The error of a send the cut reached as what it is (``YieldedToOwnerTurn``, raised ``from None``: the cut
     stream's own facts, a stream cut after its first token among them, would read through ``__cause__`` as an unknown
     outcome); any other error stays its own, and so does an answer the server gave, whenever the cut came
     (``_answered``). The cut send's error type stays on it for diagnostics, and the time its dispatch measured
-    (``_usage_response.stamp_physical_timing``) for its record."""
+    (``_usage_response.stamp_physical_timing``) for its record: its sender's own, else the time since ``started``, the
+    moment its send began (a sender that measures none: the built-in model's, native Ollama's)."""
     if cut is None or not cut.severed or isinstance(error, YieldedToOwnerTurn) or _answered(error):
         return error
     yielded = YieldedToOwnerTurn("Gave the model on this computer to a turn the owner awaits; this request goes again "
                                  "after it (sent, no answer)", cut_error=type(error).__name__)
     if (timing := getattr(error, "_physical_timing", None)) is not None:
         yielded._physical_timing = timing
+    elif started is not None:
+        from ouroboros._usage_response import stamp_physical_timing
+
+        stamp_physical_timing(yielded, started)
     return yielded
 
 
@@ -638,8 +659,8 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     def own_cut(cut):  # the send's own facts, read again at its slot: a route that is no local engine's now (a tag
         return cut if cut is not None and _local_engine(local, route) else None  # gone to a cloud model) is never cut
 
-    def yielded_or_own(cut, error):
-        yielded = _yielded(cut, error)
+    def yielded_or_own(cut, error, started):
+        yielded = _yielded(cut, error, started)
         if isinstance(yielded, YieldedToOwnerTurn):
             gave_way.append(True)
         return yielded
@@ -654,10 +675,11 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
                 check_queued_send()  # Pause may have arrived during the metadata read.
             require_physical_dispatch_window()
             with send_cut_scope(own_cut(cut)):
+                started = time.monotonic()
                 try:
                     return send()
                 except Exception as error:
-                    yielded = yielded_or_own(cut, error)
+                    yielded = yielded_or_own(cut, error, started)
                     if yielded is error:
                         raise
                     raise yielded from None
@@ -665,17 +687,18 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     async def dispatch_async():
         cut = None if single_physical_send_active() else SendCut()
         async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window,
-                                         cut=cut, waited=bool(gave_way)) as check_queued_send:
+                                         cut=cut, waited=bool(gave_way), unsent=True) as check_queued_send:
             if check_queued_send and (after_wait or queue_wait_admission()):
                 from ouroboros._usage_wait import presend_read_off_loop
                 await presend_read_off_loop(lambda admission=queue_wait_admission(): _after_queue(after_wait, admission))
                 check_queued_send()
             require_physical_dispatch_window()
             with send_cut_scope(own_cut(cut)):
+                started = time.monotonic()
                 try:
                     return await send()
                 except Exception as error:
-                    yielded = yielded_or_own(cut, error)
+                    yielded = yielded_or_own(cut, error, started)
                     if yielded is error:
                         raise
                     raise yielded from None

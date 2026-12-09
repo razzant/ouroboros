@@ -453,8 +453,7 @@ def test_real_immediate_consumers_remain_live():
                       MCP_TOOL_TIMEOUT_SEC=73)
         save_owner(values)
         config.apply_settings_to_env(config.load_settings())
-        state.refresh_budget_from_settings(config.runtime_settings())
-        assert state.budget_remaining({}) == 300
+        assert state.budget_remaining({}) == 300  # the saved document answers: no refresh step
         tools = SimpleNamespace(get_timeout=lambda _name: 30)
         assert _get_tool_timeout(tools, "repo_read") == 700
         assert github_token_from_env_or_settings() == "test-github-new"

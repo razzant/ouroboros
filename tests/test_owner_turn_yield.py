@@ -7,6 +7,7 @@ import contextvars
 import functools
 import http.server
 import json
+import os
 import socket
 import threading
 import time
@@ -21,6 +22,7 @@ from ouroboros.transport_custody import (
 from tests._ollama import TARGET, OllamaHTTP, chat, completed
 from tests._ollama import install_http as install_http  # noqa: F401 - fixture
 from tests._usage_store_testing import attempt_rows_in_start_order
+from tests._live_world import host_world as host_world  # noqa: F401 - a real call host over its own installation
 from tests.test_pause_model_receiver import _extract, scope as scope  # noqa: F401 - the ledger's task scope fixture
 
 
@@ -270,6 +272,158 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
         rows[0]["attempt_id"]]
 
 
+def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, monkeypatch):
+    """A call is a turn the owner awaits (``model_wait.owner_awaits_current_call``: Main, a project room, a call). In
+    through its door: the call-open handler (``gateway/call_ws.py``) writes the opening message, the supervisor routes
+    it (``server._process_bridge_updates``) and admits it on the call's own thread (``inline_call``), the real task
+    entry (``OuroborosAgent.handle_task``) runs the call (``LiveConversationTurn.run``) with a test voice session, and
+    its ordinary tool batch (``host.tool_batch``) runs a tool that asks the built-in model through the public
+    ``LLMClient.chat(use_local=True)``. With no number chosen, a background call holding the engine is cut soon after the
+    call's ticket appears in the engine's queue, the call's request is answered and recorded under the call's own task,
+    and the background call goes again after it and is answered too (Astra's door probe, hf-fu1b).
+    The realtime voice session itself never meets this queue (``realtime_turn``: ``use_local=False``)."""
+    import copy
+    import queue as call_bus
+
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    import server
+    from ouroboros import call_protocol as cp, model_wait, subagent_runtime
+    from ouroboros.call_peers import close_hub, get_hub
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.gateway.call_ws import call_routes
+    from ouroboros.llm import LLMClient
+    from ouroboros.settings_integrity import task_settings_snapshot
+    from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, carrier_executor
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.tool_context import ToolContext
+    from supervisor import message_bus, queue, state, worker_chat_lane, workers
+    from tests._agent_entry_helpers import task_entry_agent
+    from tests.conversation_carrier_support import isolate_lane_pool, join_host_lane_carriers
+    from tests.test_live_tool_continuity import invocation
+
+    world, seen, errors, done = host_world, {}, {}, threading.Event()
+    root = world.env.drive_root
+    engine, held, holding = _engine()
+    monkeypatch.setenv("LOCAL_MODEL_PORT", str(engine.server_address[1]))  # the built-in model is the loopback engine
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # no number chosen: the built-in model, one at a time
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
+    monkeypatch.setattr("ouroboros.agent_startup_checks.check_stray_server_processes",
+                        lambda _env: ({"status": "ok"}, 0))  # no process census of this machine
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))  # no light-model check
+    monkeypatch.setattr("ouroboros.live_usage.get_catalog_quote", lambda *_a, **_k: None)  # no live price
+    isolate_lane_pool(monkeypatch, root, event_q=call_bus.Queue())
+    monkeypatch.setattr(queue, "INITIALIZED", True)  # this process owns the supervisor queue, as the server does
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+    monkeypatch.setattr(workers, "REPO_DIR", world.env.repo_dir)
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
+    monkeypatch.setattr(workers, "send_with_budget", lambda *_a, **_k: True)
+    monkeypatch.setattr(subagent_runtime, "apply_task_start_settings_or_disclose",
+                        lambda *_a, **_k: task_settings_snapshot({}, os.environ))
+    monkeypatch.setattr(state, "load_state", lambda **_k: {})  # the direct turn's prestart money gate: money left
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 1000.0)
+
+    def ask(text):  # the public call to the built-in model
+        return LLMClient().chat(messages=[{"role": "user", "content": text}], model="local-model", use_local=True,
+                                max_tokens=32, timeout=24)[0]["content"]
+
+    def tool(_ctx, **_kwargs):  # an ordinary tool of the call that asks the built-in model
+        seen["tool_awaited"] = model_wait.owner_awaits_current_call()
+        return ask("How many days are in a week?")
+
+    async def feature(host):  # the call's feature, its voice session the test's: one ordinary tool batch
+        seen["host_awaited"] = model_wait.owner_awaits_current_call()
+
+        async def consume(session):
+            seen["voice_open"] = session.opened
+            await host.tool_batch([invocation("call-tool", "get_task_result", task_id="probe")])
+            seen["tool_answer"] = next(row["content"] for row in host.messages
+                                       if row.get("tool_call_id") == "call-tool")
+
+        await host.session(consume, LiveOptions())
+
+    monkeypatch.setitem(world.feature, "handler", feature)
+
+    def body(task):  # the call's run, as the agent's task body starts it
+        try:
+            seen.update(task=task, usage_category=ua.current_usage_scope().category)
+            ctx = ToolContext(repo_dir=world.env.repo_dir, drive_root=root, branch_dev="fixture", task_id=task["id"],
+                              current_chat_id=1, is_direct_chat=task["_is_direct_chat"],
+                              task_metadata=task["metadata"], task_contract={})
+            ctx.context_fit_plan, ctx.emit_progress_fn = world.ctx.context_fit_plan, lambda *_a, **_k: None
+            ctx.model_wait_context = model_wait.current_model_wait()
+            ctx.model_wait_context.tool_context = ctx
+            tools = world.host.tools.copy_for(ctx)
+            tools.override_handler("get_task_result", tool)
+            agent._realtime_turn.run(ctx, copy.deepcopy(world.host.messages), tools, task=task, initial_effort="high")
+            return []
+        except BaseException as error:  # pragma: no cover - reported to the test
+            errors["call"] = repr(error)
+            raise
+        finally:
+            done.set()
+
+    agent = task_entry_agent(root, body)
+    monkeypatch.setattr(workers, "_get_chat_agent", lambda: agent)
+
+    def background():  # a background call: no turn of the owner's is bound on its thread
+        try:
+            with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="background", root_task_id="background")):
+                seen["background_awaited"] = model_wait.owner_awaits_current_call()
+                seen["background_answer"] = ask("hold this long read")
+        except BaseException as error:  # pragma: no cover - reported to the test
+            errors["background"] = repr(error)
+
+    step, ticket = mc._Waiter.step, []
+
+    def stepped(waiter):  # the moment the call's ticket appears in the engine's queue, behind the background holder
+        taken = step(waiter)
+        if waiter.awaited and waiter.queued and not ticket:
+            ticket.append(time.monotonic())
+        return taken
+
+    monkeypatch.setattr(mc._Waiter, "step", stepped)
+    write_task_result(root, "background", "running", root_task_id="background")
+    holder = threading.Thread(target=background, name="background")
+    holder.start()
+    supervisor = SimpleNamespace(DRIVE_ROOT=root, PENDING=workers.PENDING, RUNNING=workers.RUNNING,
+                                 load_state=lambda: {"owner_id": 1, "owner_chat_id": 1},
+                                 update_state=lambda mutate: mutate({"owner_id": 1, "owner_chat_id": 1}),
+                                 handle_chat_direct=worker_chat_lane.handle_chat_direct)
+    call_id = ""
+    try:
+        assert holding.wait(25), errors
+        hold_began = time.monotonic()  # the engine computes for the background request from here (``_until_gone``)
+        with TestClient(Starlette(routes=call_routes())) as web:
+            opened = web.post("/api/call/open", json={"chat_id": 1, "client_message_id": "start",
+                                                       "feature": "fixture:call"})
+            assert opened.status_code == 200, opened.text
+            call_id = opened.json()["call_id"]
+            get_hub(call_id).join(cp.PeerInfo("owner", cp.PEER_OWNER, True, True), 24000)
+            server._process_bridge_updates(message_bus.get_bridge(), 0, supervisor, timeout=0)  # the opening, routed
+        assert done.wait(35), (errors, seen)
+    finally:
+        holder.join(28)
+        if call_id:
+            close_hub(call_id, "fixture_done")
+        join_host_lane_carriers()
+        engine.shutdown()
+        engine.server_close()
+    assert (seen.get("host_awaited"), seen.get("tool_awaited"), seen.get("background_awaited")) == (
+        True, True, False), (seen, errors)  # ranked by the call's own binding
+    task = seen["task"]
+    assert not errors and carrier_executor(task) == EXECUTOR_INLINE_CALL and task["metadata"]["work_kind"] == "owner"
+    assert task["origin_message_ref"].get("row_sha256") and seen["usage_category"] == "task"  # the door's own message
+    assert seen["voice_open"] and seen["tool_answer"] == seen["background_answer"] == "answer"
+    assert held and held[0] is not None and ticket  # the engine saw the background client leave: its send was cut
+    assert hold_began + held[0] - ticket[0] < 10, (held, ticket, hold_began)  # within 10 s of the call's ticket
+    rows = attempt_rows_in_start_order(root)
+    assert [(row["task_id"], row["state"], row.get("settle_reason")) for row in rows] == [
+        ("background", "settled", "yielded_to_owner_turn"), (task["id"], "settled", None),
+        ("background", "settled", None)], rows  # the call's own request, answered between the background's two
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_left(tmp_path, monkeypatch, scope,
                                                                                     cancelled):
@@ -348,6 +502,9 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
         reply = asyncio.run(run())
     rows = attempt_rows_in_start_order(tmp_path)
     assert (rows[0]["state"], rows[0]["settle_reason"]) == ("settled", "yielded_to_owner_turn")
+    [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
+    assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
+    assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]
     if not cancelled:
         assert reply[0]["content"] == "served after the owner" and len(posts) == 2
         assert [row["state"] for row in rows] == ["settled", "settled"]
@@ -355,6 +512,76 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     assert posts == ["/v1/chat/completions"], "the worker sent again after its caller left"
     assert [(row["state"], row["reason"]) for row in rows[1:]] == [  # it ended in line, nothing sent
         ("released", "before_dispatch_failed:ModelSlotCancelled")]
+
+
+@pytest.mark.parametrize("where", ["in line", "first send in line", "sending"])
+def test_an_async_repeat_cancelled_in_line_ends_unsent_and_gives_its_claim_back(monkeypatch, scope, where):
+    """#5181 item 3 (review r6b, Astra): an async background request gave the built-in model to a call the owner awaits
+    and its repeat waits in line behind that call, the repeat's attempt already dispatched. A cancellation there, before
+    its send begins, ends that attempt as not sent (``_usage_wait.PresendReadCancelled``): released, its claim given
+    back, no ticket left, and the caller sees a cancellation; so does a first send cancelled while it waits in line
+    behind the owner's call. Cancelled once its send began, the attempt keeps the record it had (unresolved: the send
+    may have reached the engine)."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
+    route = mc.built_in_route(30303)
+    request = ua.AttemptRequest(model="local-model", provider="local", reservation_usd=0)
+
+    async def until(predicate):
+        for _ in range(2000):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out")
+
+    async def run():
+        first, yielded, second, calls = asyncio.Event(), asyncio.Event(), asyncio.Event(), []
+
+        async def send():
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:  # the background send computes until a call the owner awaits arrives
+                first.set()
+                await yielded.wait()
+                raise YieldedToOwnerTurn("gave way", cut_error="ReadError")
+            second.set()
+            await asyncio.Event().wait()  # the repeat's send, never answered
+
+        with ua.usage_scope(scope), ua.physical_attempt_limit(1):
+            with mc.owner_action_calls():
+                owner = mc._Waiter("local-model", True, None, route, None, None)
+            if where == "first send in line":
+                assert owner.step()  # the owner's call holds the model before the background request's first send
+            work = asyncio.create_task(
+                llm_attempt._execute_candidate_async(request, mc.limit_physical_send(route, send), None))
+            try:
+                if where != "first send in line":
+                    await until(first.is_set)
+                    assert not owner.step()  # the owner's call waits behind the background send, which gives way
+                    yielded.set()
+                    await until(owner.step)
+                if where == "sending":
+                    owner.close()
+                    await until(second.is_set)  # the repeat's send began
+                else:
+                    await until(lambda: any(owner.directory.glob("*.ticket")))  # the send waits behind the call
+                work.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await work
+            finally:
+                owner.close()
+            live = [path.suffix for path in owner.directory.iterdir() if path.suffix in (".ticket", ".slot", ".held")]
+            return calls, work.cancelled(), ua._PHYSICAL_LIMIT.get().used, live
+
+    calls, cancelled, used, live = asyncio.run(run())
+    *earlier, last = attempt_rows_in_start_order(scope.drive_root)  # the cancelled attempt is the last
+    assert [(row["state"], row["settle_reason"]) for row in earlier] == (
+        [] if where == "first send in line" else [("settled", "yielded_to_owner_turn")])
+    assert cancelled and not live
+    if where == "sending":
+        assert calls == [1, 2] and (last["state"], used) == ("unresolved", 1)
+    else:
+        assert calls == ([] if where == "first send in line" else [1]), "the request was sent after its caller left"
+        assert (last["state"], last.get("reason"), used) == (
+            "released", "before_dispatch_failed:PresendReadCancelled", 0)
 
 
 
@@ -851,5 +1078,6 @@ def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_an
     rows = attempt_rows_in_start_order(tmp_path)
     assert [row["state"] for row in rows] == ["settled"] * 3 and not any(row.get("physical_failure") for row in rows)
     assert [row.get("settle_reason") == "yielded_to_owner_turn" for row in rows] == [True, False, False]
-    assert [event["physical_attempt_id"] for event in _events(tmp_path) if event["type"] == "llm_call_yielded"] == [
-        rows[0]["attempt_id"]]
+    [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
+    assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
+    assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]

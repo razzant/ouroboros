@@ -1392,9 +1392,9 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         "last_task_at": str(st.get("last_evolution_task_at") or ""),
         "consecutive_failures": consecutive_failures,
         "cost_accounting_status": "available" if accounting_available else "unavailable",
-        # Unbounded budget (supervisor not initialized / TOTAL_BUDGET<=0)
+        # No global limit (the owner's non-positive TOTAL_BUDGET: the resolver's None)
         # is float('inf'), which strict JSON cannot carry — surface None so
-        # /api/state stays serializable on onboarding installs.
+        # /api/state stays serializable.
         "budget_remaining_usd": remaining if remaining is not None and math.isfinite(remaining) else None,
         "budget_reserve_usd": 0.0,  # frozen field: Evolution keeps no reserve of its own (owner, 2026-11-02)
         "pending_count": len(PENDING),

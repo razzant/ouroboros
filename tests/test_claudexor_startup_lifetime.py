@@ -79,7 +79,7 @@ def prepare():
     wait(root / (name + ".release"))
     return [sys.executable, engine]
 claudexor_runtime.get_runtime_manager = lambda: SimpleNamespace(
-    ensure=prepare, status=lambda: {"source": "fixture", "version": "9.9.9", "build_sha": "c" * 40})
+    ensure=prepare, pin=SimpleNamespace(version="9.9.9", build_sha="c" * 40))
 manager = owned.OwnedClaudexorDaemon()
 try:
     endpoint = manager.ensure_running(startup_wait_sec=.2)
@@ -125,7 +125,7 @@ def startup(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", root)
     monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(
         ensure=lambda: [sys.executable, str(engine)],
-        status=lambda: {"source": "fixture", "version": "9.9.9", "build_sha": "c" * 40},
+        pin=SimpleNamespace(version="9.9.9", build_sha="c" * 40),  # the attempt names the selected managed pin
     ))
     consumers = []
 

@@ -1,6 +1,8 @@
 /** Settings: the shell (docs/DESIGN.md "Settings"). The home (settings_home.js) holds Ouroboros's card, search and six
  * groups of rows; a row opens a page, which its module draws into the body the shell gives it (settings_pages.js), or
- * leaves Settings by its door. Every row saves itself (settings_controls.js): nothing here keeps a draft or a Save.
+ * leaves Settings by its door. Consciousness, Evolution, Costs, Updates and Storage are pages both lists show
+ * (live_pages.js): a level here holds the one body while its row is open, and the Dashboard takes it back when it shows
+ * the page. Every row saves itself (settings_controls.js): nothing here keeps a draft or a Save.
  *
  * What Settings shows is `state.settingsPath` ('' is the home), in memory only: no URL is written and a reload starts
  * at the home (in two panes beside the first-level page last opened on this device, kept in localStorage). An address no page registers (a skill written for the tabs Settings had) never shows an empty page:
@@ -20,6 +22,7 @@
  * path; the row helper never rewrites a field that holds focus or typed text. */
 
 import { currentLayout, sectionHoldsTwoPanes } from './layout.js';
+import { hostLivePage, isLivePage, landLivePages, settingsShows, watchLivePage } from './live_pages.js';
 import { renderPageHeader } from './page_header.js';
 import { revealPastFade, bindScrollFade } from './scroll_fade.js';
 import { readSettings } from './settings_controls.js';
@@ -91,8 +94,37 @@ export function initSettings(ctx = {}) {
     const beside = () => levels.length > 0 && visible(homeEl);
     const pageCtx = { openSettings: (path, options) => go(path, options), openDashboardTab, showPage, layers, ws, state, readSettings,
         onScreen: (path) => sectionLevels.onScreen(path) };
+    // A page both lists show is a level Settings holds and never draws: its one body stands in it while Settings shows it.
+    const liveLevels = new Map();
+    function liveLevel(path) {
+        if (!isLivePage(path)) return null;
+        if (!liveLevels.has(path)) {
+            const el = document.createElement('section');
+            el.className = 'settings-live-page';
+            el.id = `settings-live-${path}`;
+            el.dataset.settingsPage = path;
+            el.tabIndex = -1;
+            el.setAttribute('aria-label', settingsTitle(path));
+            hostLivePage(path, el);
+            // The page's body is its scroller, where the keyboard stands in the page (`paint`). While Settings shows the
+            // page, the body takes the focus as a group that says the level's name, in whatever language the level says
+            // it, and the level stays the page's one landmark; shown here no longer, the body is the plain box its
+            // Dashboard panel holds, as its module drew it.
+            const nameBody = (on) => {
+                const body = el.firstElementChild;
+                if (!body) return;
+                if (on) { body.tabIndex = -1; body.setAttribute('role', 'group'); body.setAttribute('aria-labelledby', el.id); }
+                else ['tabindex', 'role', 'aria-labelledby'].forEach((each) => body.removeAttribute(each));
+            };
+            liveLevels.set(path, { el, off: watchLivePage(path, null, { shown: () => nameBody(true), hidden: () => nameBody(false) }) });
+        }
+        return liveLevels.get(path);
+    }
     const sectionLevels = createSectionLevels({ place: 'settings', pane: levelsEl, layers, shown, ctx: pageCtx,
-        title: settingsTitle, onTitled: () => paintLead() });
+        title: settingsTitle, own: liveLevel, onTitled: () => paintLead() });
+    // Which level stands on screen, said whenever it may have changed (the levels change without an event of their own),
+    // and whether it was opened now or is returned to: Settings shown again, a level over it closed.
+    const tellLive = (how) => settingsShows(shown() ? state.settingsPath : '', how);
     const { levels, top, arrive, revealRow } = sectionLevels;
     // Landing (owner 13.11, "1. C"): from 40rem the list and an open page always stand together, never an empty pane;
     // a second press of the chosen row keeps its page when that page is on top, and returns to it from a deeper level
@@ -104,6 +136,7 @@ export function initSettings(ctx = {}) {
         const at = path && !options.row && beside() ? levels.findIndex((level) => level.path === path) : -1;
         if (at >= 0) {
             if (levels.length > at + 1) closeLevels(at + 1);
+            else landLivePages(levels[at].el, null);  // it names no row: an earlier door's row, still on its way, is withdrawn
             return true;
         }
         if (path === 'page:skills'
@@ -162,7 +195,7 @@ export function initSettings(ctx = {}) {
         const saved = lastFirst;
         let target = 'models';
         try {
-            const registered = !isDoorId(saved) && !extensionsPageOf(saved) && settingsPageFor(saved);
+            const registered = !isDoorId(saved) && !extensionsPageOf(saved) && (isLivePage(saved) ? {} : settingsPageFor(saved));
             if (registered && (!registered.exists || await registered.exists(saved))) target = saved;
         } catch { /* An unread registry cannot establish that the stored page still exists. */ }
         landing = false;
@@ -207,11 +240,13 @@ export function initSettings(ctx = {}) {
     }
 
     // `view` is what a door asks its page to show first (Permissions' Reviewers: the Agents list on its reviewers).
+    // A row of Settings that names a page both lists show by its Dashboard door (`dashboard:costs`) opens it here.
     function go(path = '', { row = '', fresh = false, opener = null, view = '' } = {}) {
-        const target = settingsTarget(path, row);
+        const asked = settingsTarget(path, row);
+        const target = asked.startsWith('dashboard:') && isLivePage(asked.slice(10)) ? asked.slice(10) : asked;
         if (isDoorId(target)) return leave(target, { row });
         if (extensionsPageOf(target)) return openExtensions?.(target, { row });
-        if (target && !settingsPageFor(target)) {
+        if (target && !settingsPageFor(target) && !isLivePage(target)) {
             ownChosen = true; // an explicit unknown address keeps its search, rather than re-entering landing
             closeLevels(0);
             home.search((target.split('/').filter(Boolean).pop() || '').replace(/[-_]+/g, ' ').trim());
@@ -264,12 +299,15 @@ export function initSettings(ctx = {}) {
     function paint({ row = '', opened = null, returned = null, quiet = false } = {}) {
         const level = top();
         state.settingsPath = level?.path || '';
+        // A column this paint hides is asked its place first: its last scroll may not have been said yet (onScroll).
+        const before = [homeEl, overviewEl, ...levels.map((each) => each.el)].filter(visible).map((box) => [box, box.scrollTop]);
         const overview = placeOverview(level);
         placeSearch();
         shell.dataset.settingsView = shell.dataset.sectionView = level || overview ? 'page' : 'home';
         if (!level) queueMicrotask(ensurePage);
         paintLead();
         sectionLevels.showTop();
+        before.forEach(([box, at]) => { if (!visible(box)) places.set(box, at); });
         const column = level ? level.el : overview ? overviewEl : homeEl;
         column.scrollTop = places.get(column) || 0;
         if (beside() || overview || !level) homeEl.scrollTop = places.get(homeEl) || 0;
@@ -278,10 +316,24 @@ export function initSettings(ctx = {}) {
         // A chosen row is revealed; a quiet layout change (including a section shown again) keeps the rail's passage.
         if ((opened && beside()) || (overview && !quiet)) revealInRail();
         syncLayers();
+        // A page both lists show is put back where Settings left it before a row of it is revealed: the reveal has the
+        // last word on the page's place, as under the Dashboard (dashboard.js showTab), and waits for a page still on its
+        // way to this level (live_pages.js).
+        tellLive(opened ? 'opened' : 'returned');
         if (!quiet) {
-            if (row && level) revealRow(level, row);
-            else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
+            if (level && !row) landLivePages(level.el, null);  // a door that names no row drops an earlier door's row
+            if (row && level) {
+                if (!landLivePages(level.el, () => revealRow(level, row))) revealRow(level, row);
+            } else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
                 opened.el.focus({ preventScroll: true });
+                // A page both lists show scrolls in its body, not in its level: the keyboard goes on into the body (named
+                // and focusable while Settings shows it, `liveLevel`), so Page Down reads the page down. A body still on
+                // its way takes the focus when it has arrived, and only from the level: a focus the person made
+                // meanwhile stays.
+                const body = () => {
+                    if (document.activeElement === opened.el) opened.el.firstElementChild?.focus({ preventScroll: true });
+                };
+                if (opened.own && !landLivePages(opened.el, body)) body();
             } else if (returned) {
                 const to = visible(returned.opener) ? returned.opener
                     : level ? level.el
@@ -348,9 +400,10 @@ export function initSettings(ctx = {}) {
         return true;
     }
 
+    // A column that is not shown says no place: an engine says a box's scroll with a later frame, for a box hidden by then as 0.
     const onScroll = (event) => {
         const box = event.target;
-        if (box === homeEl || (overviewEl && box === overviewEl) || levels.some((level) => level.el === box)) places.set(box, box.scrollTop);
+        if ((box === homeEl || (overviewEl && box === overviewEl) || levels.some((level) => level.el === box)) && visible(box)) places.set(box, box.scrollTop);
     };
     const onPageShown = (event) => {
         // Settings opened from outside syncs its layers once its landing is known (openFromOutside's `enter`).
@@ -358,6 +411,7 @@ export function initSettings(ctx = {}) {
         syncLayers();
         if (event.detail?.page !== 'settings') look();
         else { announce(); ensurePage(); }
+        tellLive('returned');
     };
     const onVisible = () => (document.hidden ? look() : announce());
     const offReconnect = ws?.on?.('open', (event) => {
@@ -408,6 +462,7 @@ export function initSettings(ctx = {}) {
         disposeOverviewFade?.();
         offReconnect?.();
         sectionLevels.destroy();
+        liveLevels.forEach((level) => level.off());
         window.removeEventListener('ouro:page-shown', onPageShown);
         document.removeEventListener('visibilitychange', onVisible);
         home.dispose();

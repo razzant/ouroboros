@@ -1,10 +1,14 @@
-"""Settings save budget hot-reload regression tests."""
+"""Settings save regression tests, and the one holder of the live budget limit."""
 
 from __future__ import annotations
 
+import pytest
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
+
+from tests.test_owner_settings_write_seam import isolated_settings as isolated_settings  # pytest fixture
+from tests.test_owner_settings_write_seam import row_client as row_client  # pytest fixture
 
 
 def _settings_client(monkeypatch, tmp_path, current: dict):
@@ -33,20 +37,38 @@ def _settings_client(monkeypatch, tmp_path, current: dict):
 
 
 def test_settings_post_updates_budget_limits_and_per_task_threshold(monkeypatch, tmp_path):
-    import supervisor.state as state_mod
+    import json
 
+    import ouroboros.gateway.settings as gateway_settings
+    import server as srv
+    from ouroboros import config
     from ouroboros.config import SETTINGS_DEFAULTS as _defaults
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.utils import write_text_atomic
+
     current = dict(_defaults)
     current["TOTAL_BUDGET"] = 10.0
-    monkeypatch.setattr(state_mod, "TOTAL_BUDGET_LIMIT", 10.0)
+    document = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", document)
+    write_text_atomic(document, json.dumps(current))
+    assert resolve_total_budget_usd() == 10.0
 
     client = _settings_client(monkeypatch, tmp_path, current)
+
+    def write_document(settings, *args, **kwargs):  # replaced whole, as the owner writer replaces it
+        current.clear()
+        current.update(settings)
+        write_text_atomic(document, json.dumps(current))
+
+    monkeypatch.setattr(srv, "save_settings", write_document)
+    monkeypatch.setattr(gateway_settings, "_owner_write_settings", write_document)
 
     resp = client.post("/api/settings", json={"TOTAL_BUDGET": 25.0})
 
     assert resp.status_code == 200, resp.text
     assert resp.json().get("immediate_changed") is True
-    assert state_mod.TOTAL_BUDGET_LIMIT == 25.0
+    # The saved document is the one holder: this process reads the new value with no refresh step.
+    assert resolve_total_budget_usd() == 25.0
 
     resp = client.post("/api/settings", json={"OUROBOROS_PER_TASK_COST_USD": "7.5"})
 
@@ -451,18 +473,14 @@ def test_auto_low_source_inventory_has_no_true_writer_or_ghost_reader():
     assert "SWITCH_BLOCKED" not in control_source
 
 
-def test_the_worker_pool_carries_no_third_budget_limit_copy():
-    """Owner batch #6 item 3=A, second SSOT fix.
+def test_no_process_holds_a_copy_of_the_budget_limit():
+    """Owner batch #6 item 3=A, finished by #5062.
 
-    ``supervisor/workers.py`` declared its own ``TOTAL_BUDGET_LIMIT`` and
-    ``workers.init`` took a ``total_budget_limit`` to write it, and NOTHING in
-    the module or outside it ever read the result. A module-global spelled like
-    the live limit, hot-reloaded by nobody, reads as a live tunable to anyone
-    grepping for the budget — the same misleading-surface class the retired
-    timeout pair was. The two copies that ARE read stay: ``supervisor.state``
-    (the authority every budget decision reads through ``budget_remaining``)
-    and ``supervisor.message_bus`` (the reporting plane), both fed by the save
-    endpoint above.
+    ``supervisor/workers.py`` once declared its own copy of the limit that nothing read.
+    ``supervisor.state`` kept the last copy: set at boot and refreshed by the settings save,
+    both in the server alone, so a pooled worker read 0.0 (no limit) and a startup ``/restart``
+    zeroed it. Every reader now asks ``resolve_total_budget_usd`` (an isolated review's run cap,
+    else the saved document, the environment, the product default) in whatever process it runs.
     """
     import inspect
 
@@ -471,8 +489,59 @@ def test_the_worker_pool_carries_no_third_budget_limit_copy():
     assert not hasattr(workers, "TOTAL_BUDGET_LIMIT")
     assert "total_budget_limit" not in inspect.signature(workers.init).parameters
     assert "TOTAL_BUDGET_LIMIT" not in inspect.getsource(workers)
-    # The live limit still has exactly one authority, and it is the one the
-    # dispatch gate reads.
-    state.set_budget_limit(41.0)
-    assert state.TOTAL_BUDGET_LIMIT == 41.0
-    assert "TOTAL_BUDGET_LIMIT" in inspect.getsource(state.budget_remaining)
+    for name in ("TOTAL_BUDGET_LIMIT", "set_budget_limit", "refresh_budget_from_settings"):
+        assert not hasattr(state, name), name
+    assert list(inspect.signature(state.init).parameters) == ["drive_root", "stop_requested"]
+    assert "resolve_total_budget_usd" in inspect.getsource(state.budget_remaining)
+
+
+@pytest.mark.parametrize("launch", ["", "50"], ids=["undone_save", "launch_value"])
+def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row_client, monkeypatch, launch):
+    """B4 (#5062): a worker gets the owner's saved ``TOTAL_BUDGET`` as a settings projection in its environment, and that
+    projection is no launch value of its own. Once the save is undone (the verified document has no key) the worker,
+    after its next task's settings reload, reads what the server reads -- the product default -- never the undone
+    save's number. An operator's own launch value (an environment-only Docker or headless install) still answers,
+    in the worker as in the server, through a real save of another setting."""
+    import json
+    import os
+
+    from ouroboros import config
+    from ouroboros.gateway import settings
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.subagent_runtime import apply_task_start_settings
+
+    client, path, _app = row_client
+    for key in (PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV, "TOTAL_BUDGET"):
+        monkeypatch.delenv(key, raising=False)
+    if launch:
+        monkeypatch.setenv("TOTAL_BUDGET", launch)  # the operator's own variable at launch
+    document = json.loads(path.read_text(encoding="utf-8"))
+    del document["TOTAL_BUDGET"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    config.apply_settings_to_env(config.load_settings())  # the server's boot projection
+    monkeypatch.setattr(settings, "_apply_settings_to_env", config.apply_settings_to_env)  # and every save's
+    expected = float(launch) if launch else 200.0  # the product default
+    assert resolve_total_budget_usd() == expected
+    if launch:
+        assert client.post("/api/settings", json={"OUROBOROS_PER_TASK_COST_USD": 7.5}).status_code == 200
+    else:
+        save = client.post("/api/settings", json={"TOTAL_BUDGET": 1})
+        assert save.status_code == 200 and resolve_total_budget_usd() == 1.0
+    worker = dict(os.environ)  # a worker started now inherits this projection
+    if not launch:
+        token = save.json()["changes"]["TOTAL_BUDGET"]["token"]
+        undo = client.post("/api/settings", json={"unset": ["TOTAL_BUDGET"], "if_unchanged": {"TOTAL_BUDGET": token}})
+        assert undo.status_code == 200 and "TOTAL_BUDGET" not in json.loads(path.read_text(encoding="utf-8"))
+        assert float(worker["TOTAL_BUDGET"]) == 1.0, "the worker's environment holds the undone save's projection"
+    server = resolve_total_budget_usd()
+    before = dict(os.environ)
+    try:  # that worker's own environment, then its next task's settings reload
+        os.environ.clear()
+        os.environ.update(worker)
+        apply_task_start_settings()
+        reloaded = resolve_total_budget_usd()
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+    assert reloaded == server == expected

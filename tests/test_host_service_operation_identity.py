@@ -24,19 +24,24 @@ def direct_budget_refusal(tmp_path, monkeypatch):
 
     agent = task_entry_agent(tmp_path, lambda _task: pytest.fail("exhausted budget entered the task body"))
     agent.env.drive_path = lambda name: tmp_path / name
-    [spare] = isolate_lane_pool(monkeypatch, tmp_path, event_q=SimpleQueue())
+    bus = SimpleQueue()
+    [spare] = isolate_lane_pool(monkeypatch, tmp_path, event_q=bus)
     monkeypatch.setattr(state, "load_state", lambda: {})
-    monkeypatch.setattr(state, "budget_remaining", lambda _state, *, strict: 0)
-    monkeypatch.setattr("supervisor.worker_assignment.needs_paid_admission", lambda _task: True)  # the gate's answer
-    return SimpleNamespace(agent=agent, spare=spare)
+    monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", lambda *_a, **_k: True)  # the gate's answer
+    return SimpleNamespace(agent=agent, spare=spare, bus=bus)
 
 
 def _carried_refusal(workers, world):
-    """Run the admitted turn's body in its carrier: the pre-start refusal unwinds it before any model work."""
+    """Run the admitted turn's body in its carrier: the pre-start refusal ends it before any model work, and the
+    carrier returns that end (its ``task_done``) instead of raising, so it stays alive."""
     from tests.conversation_carrier_support import carry
 
-    with pytest.raises(Exception, match="budget_exhausted"):
-        carry(workers, world.spare, world.agent)
+    carry(workers, world.spare, world.agent)
+    frames = []
+    while not world.bus.empty():
+        frames.append(world.bus.get())
+    assert [frame["reason_code"] for frame in frames
+            if isinstance(frame, dict) and frame.get("type") == "task_done"] == ["budget_exhausted"]
 
 
 def test_atomic_acceptance_before_dequeue_and_exact_source_consumption(tmp_path, monkeypatch):
