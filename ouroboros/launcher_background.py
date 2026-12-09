@@ -47,6 +47,7 @@ from ouroboros.desktop_autostart import BACKGROUND_ENV, keep_running_choice, set
 from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_notifier, platform_name, refused
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
+from ouroboros.launcher_server_reaper import yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.platform_layer import request_native_attention, signal_pid
 
@@ -57,6 +58,7 @@ CONSENT_TITLE = "Keep Ouroboros running?"
 CONSENT_MESSAGE = ("Ouroboros will keep working in the background: tasks, schedules, Telegram. "
                    "Keep it running in the background, or quit?")
 INDICATOR_WAIT_SEC = 3.0
+CAPTURED_STOP_WAIT_SEC = 3.5  # Panic's coordinator waits this long for the captured walk (``ps``: 3 s)
 # Every first-party ``webview.start`` passes ``private_mode=False`` (launcher.py, launcher_onboarding.py):
 # pywebview's private mode erases the WebView's website data each time a window opens (ARCHITECTURE §3).
 PERSISTENT_WEBVIEW_STORAGE = True
@@ -426,7 +428,7 @@ class Background:
     """The desktop window's close policy, its indicator (None where there is none) and the way back."""
 
     def __init__(self, exit_launcher, read_port, shutdown_event, *, panic_child=lambda: (None, None),
-                 owner_exit=None) -> None:
+                 owner_exit=None, panic_exiting=None) -> None:
         cls = indicator_class()
         self._close = exit_launcher  # the launcher's close body: stop the agent, clean up, ``leave``
         self._closing = False  # that body runs now, on the one closer thread
@@ -436,6 +438,13 @@ class Background:
         self._closer_lock = threading.Lock()
         self._setup_notice = None  # exact two-404 window and its readiness-bound close request
         self._terminal = threading.Lock()  # orders the ordinary exit against an accepted Panic; held for no I/O
+        try:  # the data folder's real path, pinned now: never resolved on Panic's path (#5015)
+            from ouroboros.config import DATA_DIR
+            from ouroboros.server_control import pin_panic_root
+
+            pin_panic_root(DATA_DIR)
+        except Exception:
+            log.debug("Panic data folder unresolved at start", exc_info=True)
         self.read_port = read_port
         self.panic_child = panic_child  # snapshot of this launcher's Popen and optional Job, not a PID scan
         self.shutdown = shutdown_event
@@ -443,6 +452,7 @@ class Background:
         self.app_quit = threading.Event()  # AppKit's terminate before the main window waits for this process's exit
         self.owner_exit = owner_exit or threading.Event()  # set when an owner gesture, not a lost UI, exits
         self.panic = threading.Event()
+        self.panic_exiting = panic_exiting or threading.Event()  # the lifecycle's Panic exit owns the process (#5015)
         self.window = None
         self.native_ready = False
         self.indicator = cls(self) if cls is not None else None
@@ -629,6 +639,13 @@ class Background:
                 with self._closer_lock:
                     self._closing = self._owner_late = False
 
+    def panic_owns_exit(self) -> bool:
+        """True once this launcher's own Panic was accepted: its non-daemon coordinator persists and exits, so the
+        caller returns. The lifecycle's Panic exit owns the process too: this thread never returns over it
+        (``yield_to_panic_exit``)."""
+        yield_to_panic_exit(self.panic_exiting, self)
+        return self.panic.is_set()
+
     def leave(self, release_lock, code: int = 0, *, decide=lambda: None) -> None:
         """The close body's terminal exit: make the Quit decision (``decide``: Quit's engine stop, ``"not_requested"``
         without one) while the icon and its Panic stay, remove the icon, release the lock, then exit, unless an accepted
@@ -639,7 +656,7 @@ class Background:
         made = []  # this exit's decisions, True for a stop
 
         def decided(removed: bool) -> None:
-            while not self.panic.is_set():
+            while not self.panic_owns_exit():
                 with self._closer_lock:
                     owed = not made or (self._owner_late and not made[-1] and len(made) < 2)
                     self._owner_late = False
@@ -655,15 +672,18 @@ class Background:
         decided(removed=False)
         stop_tray_before_exit(last_decision_then_release)
         with self._terminal:
-            if not self.panic.is_set():
+            if not (self.panic.is_set() or self.panic_exiting.is_set()):
                 os._exit(code)
+        yield_to_panic_exit(self.panic_exiting, self)  # no wait under the lock Panic's acceptance takes
         with self._closer_lock:  # Panic owns the exit: this one did not leave, so admission is no longer closed
             self._sealed = False
 
     def ended_before_main(self, decide) -> None:
         """A pre-main window whose close ends the app returned its loop: with no exit admitted, the owner closed it,
         a Quit by ``closing``'s rule without close hooks (unless keep-running is saved), then ``decide`` (Quit's engine
-        stop). An admitted exit's body decided already; an accepted Panic owns the exit, so nothing waits here."""
+        stop). An admitted exit's body decided already; an accepted Panic owns the exit, so nothing waits here, and
+        the lifecycle's Panic exit is never returned over."""
+        yield_to_panic_exit(self.panic_exiting, self)
         owner = keep_running_choice() != "true"
         with self._closer_lock:
             if self._admitted or self.panic.is_set():
@@ -692,61 +712,77 @@ class Background:
         self.exit_launcher()
 
     def request_panic(self, ingress="launcher_tray") -> None:
-        """Latch this launcher closed, request captured stops, then persist and exit.
+        """Latch this launcher closed, start the stop's coordinator, start saving the stop for the next start, request
+        captured stops, then record and log; the coordinator persists and exits.
 
         No callback registration, server port, HTTP request or reconnect is needed.
         The upstream emergency coordinator owns installation custody and hard exit.
-        Accepted under the terminal lock: an ordinary exit either already committed or never will.
+        Accepted under the terminal lock, the one every exit decides under (``leave``, ``end_process``), and refused
+        once a POSIX handoff's exec was decided (``_SourceHandoff.commit``): an accepted Panic is never cut or replaced.
+        Between the latch and the coordinator (or its inline run) nothing logs or waits on disk or a lock; it waits
+        for the captured stop requests, bounded; the log lines come last, bounded: a stalled log holds no stop (#5015).
         """
         from ouroboros.launcher_bootstrap import source_handoff
 
-        with self._terminal:
-            if self.panic.is_set():
+        with self._terminal:  # the handoff's claim: never with Popen; refused once an exec of the checkout's launcher
+            if self.panic.is_set() or not source_handoff.claim_stop():  # was decided: that launcher's Panic stops it
                 return
-            source_handoff.claim_stop()  # serialize with normal handoff exit, never with Popen
             self.panic.set()
         self.shutdown.set()
         self.quit.set()
-        request_tray_cleanup()
+        walked, notes = threading.Event(), []  # notes: (line, exception), logged last
+        from ouroboros.config import DATA_DIR
+
+        def stop() -> None:  # after the captured stops: the census could end the server before its tree is captured
+            walked.wait(CAPTURED_STOP_WAIT_SEC)
+            from ouroboros.server_control import execute_panic_stop
+
+            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
+
+        try:  # A main() returning at the shutdown latch must not lose the stop marker.
+            threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()
+            inline = None
+        except RuntimeError:  # run below, after the stop requests: with no thread its own requests start nothing
+            inline = stop
+        from ouroboros.server_control import _bounded, publish_panic_input
+
+        try:  # on its own thread; nothing here waits for it, a second press waits for this one (#5015)
+            publish_panic_input(DATA_DIR)
+        except Exception as exc:
+            notes.append(("Panic input publication unavailable; installation Panic continues.", exc))
         try:
             proc, job = self.panic_child()
             if proc is not None and proc.poll() is None:
                 from ouroboros.platform_layer import IS_WINDOWS, kill_process_tree, request_process_tree_kill
 
                 if IS_WINDOWS:
-                    log.error("Panic captured server stop: %s", request_process_tree_kill(proc, job_handle=job))
+                    stopped = request_process_tree_kill(proc, job_handle=job)
+                    notes.append((f"Panic captured server stop: {stopped}", None))
                 else:
                     # Capture descendants before server exit orphans workers' separate-session children.
                     kill_process_tree(proc)
-        except Exception:
-            log.exception("Captured server stop request failed; installation Panic continues.")
-        try:
-            from ouroboros.launcher_bootstrap import stop_bootstrap_commands
-
-            log.error("Bootstrap stop requests: %s", stop_bootstrap_commands())
-        except Exception:
-            log.exception("Bootstrap stop request failed; installation Panic continues.")
-
-        def stop() -> None:
-            from ouroboros.config import DATA_DIR
-            from ouroboros.server_control import execute_panic_stop
-
+        except Exception as exc:
+            notes.append(("Captured server stop request failed; installation Panic continues.", exc))
+        finally:  # the bootstrap requests too, before the coordinator: a frozen POSIX child has no guardian (#5015)
             try:
-                from ouroboros.panic_source import record_source
+                from ouroboros.launcher_bootstrap import stop_bootstrap_commands
 
-                record_source(DATA_DIR, ingress=ingress, owner_surface="owner", receiver_is_server=False,
-                              peer={"pid": os.getpid(), "ppid": os.getppid(),
-                                    "executable": sys.executable[:2048], "command": str(sys.argv)[:2048]})
-            except Exception:
-                log.exception("Launcher Panic source evidence unavailable")
-            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
+                notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
+            except Exception as exc:
+                notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
+            walked.set()
+        if inline is not None:
+            inline()  # never returns: thread admission failure cannot turn the owner gesture into a no-op
+        request_tray_cleanup()
+        try:  # its own sidecar records it, a thread start that never waits (#5015)
+            from ouroboros.panic_source import record_source
 
-        # A main() returning at the shutdown latch must not lose the stop marker.
-        try:
-            threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()
-        except RuntimeError:
-            stop()  # thread admission failure cannot turn the owner gesture into a no-op
-
+            record_source(DATA_DIR, ingress=ingress, owner_surface="owner", receiver_is_server=False,
+                          peer={"pid": os.getpid(), "ppid": os.getppid(),
+                                "executable": sys.executable[:2048], "command": str(sys.argv)[:2048]})
+        except Exception as exc:
+            notes.append(("Launcher Panic source evidence unavailable", exc))
+        _bounded(lambda: [log.error(line, exc_info=exc) for line, exc in notes], 0.5)
 
     def show_window(self) -> None:
         """Open the window: the icon or its Open, a banner, the Dock, a second launch.
@@ -898,9 +934,16 @@ class DesktopApi:
     _shell_facts = {}  # installed seed and loaded source, supplied by launcher.MainApi
 
     def panic_stop(self) -> dict:
-        """Independent desktop emergency door; no server or reconnect dependency."""
+        """Independent desktop emergency door; no server or reconnect dependency. ``stopping`` with ``persisted``
+        once the stop is saved for the next start, else ``unconfirmed``: the stop runs either way. A page treats a
+        ``stopping`` without ``persisted`` (an older launcher's) as unconfirmed (#5015)."""
         self._background.request_panic("desktop_bridge")
-        return {"status": "stopping"}
+        from ouroboros.config import DATA_DIR
+        from ouroboros.server_control import PANIC_ACK_BOUND_SEC, panic_input_written
+
+        if panic_input_written(PANIC_ACK_BOUND_SEC, DATA_DIR):
+            return {"status": "stopping", "persisted": True}
+        return {"status": "unconfirmed"}
 
     def request_attention(self, sound: bool = True, title: str = "", body: str = "", cue_when_visible: bool = True) -> dict:
         return self._background.attention(bool(sound), str(title or ""), str(body or ""), bool(cue_when_visible))

@@ -124,6 +124,8 @@ _FILE_ROOT_DESCRIPTION = (
     "When omitted, relative paths use active_workspace; absolute paths select the permitted "
     "physical root (including user_files for home paths). Explicit roots remain explicit."
 )
+# Reference for sibling file tools co-resident with read_file (standing in every mode, Nano included).
+_FILE_ROOT_REF = "Resource root (same rules when omitted as read_file.root)."
 
 
 # ---------------------------------------------------------------------------
@@ -1565,7 +1567,7 @@ def get_tools() -> List[ToolEntry]:
             ),
             "parameters": {"type": "object", "properties": {
                 "patch": {"type": "string", "description": "The full patch text (envelope lines optional)."},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller); required to delete a file outside the repo roots."},
@@ -1587,7 +1589,7 @@ def get_tools() -> List[ToolEntry]:
                 "edits": {"type": "array", "items": {"type": "object",
                     "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items()},
                     "required": list(_EDIT_BATCH_ITEM_REQUIRED)}},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},

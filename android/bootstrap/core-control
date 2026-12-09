@@ -15,17 +15,43 @@ probe_core() {
   unshare -m sh "$entry" python3 -c \
     'import json,sys,urllib.request; r=urllib.request.urlopen("http://127.0.0.1:"+sys.argv[1]+"/api/health",timeout=2); assert json.load(r)["status"]=="ok"' "$port" 2>/dev/null
 }
+absent() {
+  # Nothing is at this path: proven only below a folder it can search. An unsearchable folder, a file in a
+  # folder's place or a dangling link proves nothing (as installation_stop.confirm_absent).
+  at=$1
+  while [ ! -e "$at" ] && [ ! -L "$at" ]; do
+    at=${at%/*}; at=${at:-/}
+    if [ -d "$at" ] && [ -x "$at" ]; then return 0; fi
+  done
+  return 1
+}
 panic_pending() {
   # New bodies understand the durable receipt; old bodies keep their original input.
   if [ -f "$base/rootfs/opt/ouroboros/repo/ouroboros/installation_stop.py" ]; then
-    if unshare -m sh "$entry" python3 /opt/ouroboros/repo/ouroboros/installation_stop.py /opt/ouroboros/data; then
-      return 0
-    else
-      # Only the reader's explicit no-Panic result supersedes the old input.
-      [ "$?" -ne 1 ] || return 1
-    fi
+    code=0
+    verdict=$(unshare -m sh "$entry" python3 /opt/ouroboros/repo/ouroboros/installation_stop.py \
+      /opt/ouroboros/data --answer 2>/dev/null) || code=$?
+    # Only the reader's own no-Panic answer supersedes the old input: the entry exits 1 too when it fails
+    # before the reader runs (#5015). Its complaints stay out of the one word the app compares.
+    case "$code:$verdict" in 0:*) return 0;; 1:no-panic) return 1;; esac
   fi
-  [ -f "$data/state/panic_stop.flag" ] && [ "$(cat "$data/state/panic_stop.flag")" = panic ]
+  # The raw read, by the reader's own rules (#5015): no entry is no Panic, one it cannot read is Panic (fail
+  # closed), and so is anything but a regular file, never read (a FIFO would block).
+  flag="$data/state/panic_stop.flag"
+  if [ ! -f "$flag" ]; then
+    if absent "$flag"; then return 1; else return 0; fi
+  fi
+  bytes=$(od -An -v -tx1 "$flag" 2>/dev/null) || return 0
+  # Panic exactly when its bytes are "panic" with nothing but ASCII whitespace around them, as Python strips it.
+  set -- $bytes
+  while [ "$#" -gt 0 ]; do
+    case "$1" in 09|0a|0b|0c|0d|20) shift;; *) break;; esac
+  done
+  if [ "$#" -lt 5 ] || [ "$1 $2 $3 $4 $5" != '70 61 6e 69 63' ]; then return 1; fi
+  shift 5
+  for byte in "$@"; do
+    case "$byte" in 09|0a|0b|0c|0d|20) ;; *) return 1;; esac
+  done
 }
 case "$action" in
   port) echo "$port" ;;

@@ -1396,14 +1396,15 @@ def _forward_to_worker(
 
 
 def get_tools() -> List[ToolEntry]:
-    from ouroboros.tools.edit_ops import _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED, _FILE_ROOT_DESCRIPTION
+    from ouroboros.tools.edit_ops import (
+        _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED,
+        _FILE_ROOT_DESCRIPTION, _FILE_ROOT_REF,
+    )
     return [
         ToolEntry("read_file", {
             "name": "read_file",
             "description": (
-                "Read a UTF-8 text file from a declared resource root. "
-                "With root omitted, relative paths use active_workspace; absolute paths select their permitted physical root, including user_files for home paths. "
-                "Use max_lines (default 2000) and start_line (default 1) to read large files in chunks. "
+                "Read a UTF-8 text file from a declared resource root (use max_lines/start_line for large files). "
                 "The result header shows root:path and 'lines X\u2013Y of Z'; each displayed source line has a cat -n style number and tab. "
                 "Line numbers are display guides, not file content: exclude them when copying edit context. "
                 "Prefer this over cat/head/sed-as-reader in run_command; to locate code first use query_code "
@@ -1436,7 +1437,7 @@ def get_tools() -> List[ToolEntry]:
                            "Generated subtrees are skipped only in code roots; symlink directories are not followed.",
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string", "default": "."},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "max_entries": {"type": "integer", "default": 500},
                 "depth": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Tree levels; depth=1 with no include preserves the ordinary one-directory listing."},
                 "include": {"type": "string", "description": "Optional basename glob, including braces such as *.{py,js}; directories are traversed but not returned as matches."},
@@ -1448,13 +1449,10 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("write_file", {
             "name": "write_file",
             "description": (
-                (
-                'Create, overwrite or append UTF-8 files using path+content or files=[...]. Canonical output uses '
-                'root=artifact_store, created lazily. Omitted root selects active_workspace for relative paths and the '
-                'permitted physical root for absolute paths. Repo overwrites return a diff; check it. Invalid '
-                "Python/JSON is blocked unless force=true. Use mode='append' for chunks. bucket/skill_name apply only "
-                'to skill_payload.'
-            )
+                "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
+                "Canonical output uses root=artifact_store, created lazily. "
+                "Repo overwrites return a diff; check it. Invalid Python/JSON is blocked unless force=true. "
+                "Use mode='append' for chunks."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -1462,7 +1460,7 @@ def get_tools() -> List[ToolEntry]:
                 "files": {"type": "array", "items": {"type": "object",
                     "properties": {k: dict(v) for k, v in _WRITE_FILE_ITEM_PROPERTIES.items()},
                     "required": list(_WRITE_FILE_ITEM_KEYS)}},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "overwrite"},
                 "force": {"type": "boolean", "default": False, "description": "Bypass the shrink guard for an intentional full rewrite on any root where it applies (active_workspace via the repo guard; runtime_data/task_drive/skill_payload/artifact_store/user_files via the data-plane guard)."},
                 "bucket": {
@@ -1481,9 +1479,8 @@ def get_tools() -> List[ToolEntry]:
                 "Replace exactly one occurrence of old_str with new_str in a file, "
                 "or pass edits=[{old_str,new_str,count?}, ...] for ordered atomic "
                 "replacements in that SAME file. Do not mix the forms. "
-                "With root omitted, relative paths use active_workspace; absolute paths select their permitted physical root, including user_files for home paths. Result messages show root:path. "
-                "For several files use edit_batch or apply_patch; editor calls run one after another in call order. "
-                "Set bucket/skill_name ONLY for root=skill_payload (skill authoring); leave empty for normal edits."
+                "Result messages show root:path. "
+                "For several files use edit_batch or apply_patch; editor calls run one after another in call order."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -1492,7 +1489,7 @@ def get_tools() -> List[ToolEntry]:
                 "edits": {"type": "array", "minItems": 1, "items": {"type": "object",
                           "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items() if k != "path"},
                           "required": [k for k in _EDIT_BATCH_ITEM_REQUIRED if k != "path"]}},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket — set ONLY when root=skill_payload; leave empty otherwise."},
                 "skill_name": {"type": "string", "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},
@@ -1563,7 +1560,7 @@ def get_tools() -> List[ToolEntry]:
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Search pattern (literal or regex)"},
                 "path": {"type": "string", "default": ".", "description": "Subdirectory to search, relative to the selected root"},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
                 "regex": {"type": "boolean", "default": False, "description": "Treat query as a regular expression"},

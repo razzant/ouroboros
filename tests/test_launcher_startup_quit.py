@@ -121,7 +121,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
         "_prepare_first_run_settings": lambda: ({}, door.startswith("setup_")),
         "_requested_server_port": lambda: 0, "_await_server_ready": awaited,
         "stop_agent": lambda: events.append("owned server stop"), "_server_process_record_path": lambda: record,
-        "_recorded_server_identity": lambda row: identity, "_retained_shared_daemon_pids": lambda: set(),
+        "_recorded_server_identity": lambda row: identity, "_retained_shared_daemon_pids": lambda bounded=False: set(),
         "kill_pid_tree": lambda pid, **kw: events.append(("proven server", pid)), "_confirm_gone": lambda pid: True,
     }.items():
         monkeypatch.setattr(launcher, name, value)

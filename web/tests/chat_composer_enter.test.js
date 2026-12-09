@@ -100,7 +100,7 @@ test('production WS interception reaches the composer without a chat bubble or s
         if (priorSocket === undefined) delete globalThis.WebSocket;
         else globalThis.WebSocket = priorSocket;
     });
-    globalThis.pywebview = { api: { panic_stop: async () => { stopped++; return { status: 'stopping' }; } } };
+    globalThis.pywebview = { api: { panic_stop: async () => { stopped++; return { status: 'stopping', persisted: true }; } } };
     ws.connect = () => assert.fail('Panic must not reconnect');
     const c = composer({ transport: ws });
     try {
@@ -130,11 +130,11 @@ for (const door of ['socket', 'bridge']) for (const newer of [false, true]) {
         ws.connect = () => assert.fail('no reconnect');
         let accept;
         if (door === 'bridge') {
-            globalThis.pywebview = { api: { panic_stop: () => new Promise(resolve => { accept = () => resolve({ status: 'stopping' }); }) } };
+            globalThis.pywebview = { api: { panic_stop: () => new Promise(resolve => { accept = () => resolve({ status: 'stopping', persisted: true }); }) } };
             t.after(() => delete globalThis.pywebview);
         } else accept = () => {
             const event = new Event('message');
-            event.data = JSON.stringify({ type: 'panic_accepted' });
+            event.data = JSON.stringify({ type: 'panic_accepted', persisted: true });
             socket.dispatchEvent(event);
         };
         const reply = { address: 'row:1@a#1', role: 'assistant', snippet: 'Kept reply', kind: 'message' };
@@ -164,6 +164,31 @@ for (const door of ['socket', 'bridge']) for (const newer of [false, true]) {
         } finally { c.close(); }
     });
 }
+
+// A core before #5015 sent this frame before saving the stop (#5015): its bare ``panic_accepted`` is
+// that core's final answer, unconfirmed, so the sent command stays in the field and nothing resends.
+test('a bare socket panic_accepted keeps the typed Panic draft and sends nothing again', async () => {
+    const ws = new WS('ws://unused');
+    const socket = new EventTarget();
+    const sent = [];
+    Object.assign(socket, { readyState: 1, bufferedAmount: 0, send: text => sent.push(JSON.parse(text)) });
+    ws.ws = socket;
+    ws.connect = () => assert.fail('no reconnect');
+    const c = composer({ transport: ws });
+    document.body = new ElementStub('body', document);
+    try {
+        c.draft('/panic');
+        c.press();
+        const event = new Event('message');
+        event.data = JSON.stringify({ type: 'panic_accepted' });
+        socket.dispatchEvent(event);
+        await Promise.resolve();
+        assert.equal(c.input.value, '/panic');
+        assert.equal(sessionStorage.getItem(roomKey('ouro_chat_draft')), '/panic');
+        assert.equal(sent.length, 1);
+        assert.deepEqual(ws._pendingMessages, []);
+    } finally { c.close(); }
+});
 
 test('unconfirmed typed Panic retains its saved draft after socket close', async () => {
     const ws = new WS('ws://unused');

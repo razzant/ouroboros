@@ -2,7 +2,7 @@
 
 Low and Max share one standing built-in seed (``STANDARD_STANDING_SEED``) plus any
 install-pinned MCP servers (``schemas_at_start``) and ``OUROBOROS_STANDING_TOOLS``
-entries, and ``delegate_start`` where the work can start an external coding session
+entries, and ``SESSION_STANDING_TOOLS`` (``delegate_start``, ``delegate_wait``, ``delegate_message``) where the work can start an external coding session
 (``agent_sessions_configured``). All other permitted built-ins, live extension skills and unpinned MCP
 servers stay callable from round one through ``call_tool`` while the Block B map
 (``tool_connections``) keeps them visible and ``enable_tools`` returns full
@@ -37,9 +37,10 @@ NANO_SCHEMA_META_NAMES = META_TOOL_NAMES | frozenset({"compact_context"})
 NANO_STANDING_SET = frozenset(NANO_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 STANDARD_STANDING_SET = frozenset(STANDARD_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 NANO_RESIDENT_SCHEMA_NAMES = NANO_STANDING_SET
-# Stands in Low and Max where the work can start an external coding session itself (owner 6 Dec 2026);
-# everywhere else it stays on demand: mapped in Block B, callable through call_tool, its schema shown by enable_tools.
+# Stand in Low and Max where the work can start an external coding session itself (owner 6 Dec & 9 Dec 2026);
+# everywhere else all three stay on demand: mapped in Block B, callable through call_tool, schema via enable_tools.
 SESSION_STANDING_TOOL = "delegate_start"
+SESSION_STANDING_TOOLS = ("delegate_start", "delegate_wait", "delegate_message")
 
 
 def agent_sessions_configured() -> bool:
@@ -47,7 +48,7 @@ def agent_sessions_configured() -> bool:
     hold (Settings → Agents, read by ``subagent_runtime.runtime_subagent_settings``) is switched on and holds a
     switched-on agent-session row, the switches a start checks before it runs. The room's Subagents choice is not
     read, so every room of an install shares the answer. A catalog that cannot be read or parsed is unknown, not
-    none: the tool stands and its own result names why a start cannot run. A work answers once and keeps the answer
+    none: the session trio stands and each tool's own result names why a start cannot run. A work answers once and keeps the answer
     on its task-start settings (``TaskSettingsSnapshot.answers``), the same in every thread and copied context, so
     its ``tools[]`` and Block B stay the same from round to round; a catalog saved later reaches the next work.
     Outside a work it is read afresh."""
@@ -304,8 +305,8 @@ def select_tool_schemas(
     In Nano, ``standing=True`` selects ``NANO_STANDING_SET`` plus ``schema_names``; ``standing=False`` keeps
     only ``NANO_SCHEMA_META_NAMES`` plus ``schema_names`` (a live call's own base).
     In Low/Max, ``standing=True`` with ``call_tool`` available selects ``STANDARD_STANDING_SET`` plus
-    ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers, ``delegate_start`` where the work can start an external
-    coding session (``agent_sessions_configured``) and ``schema_names``; when ``call_tool`` is absent
+    ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers, ``SESSION_STANDING_TOOLS`` where external coding
+    sessions are configured (``agent_sessions_configured``) and ``schema_names``; when ``call_tool`` is absent
     (e.g. a frozen Presence ceiling, disabled door, or voice ``standing=False``), all permitted schemas stay."""
     available = {schema["function"]["name"] for schema in canonical_schemas}
     requested = _schema_names(
@@ -320,8 +321,8 @@ def select_tool_schemas(
     elif standing and TOOL_GATEWAY_NAME in available:
         pins = pinned_standing_names(canonical_schemas, configured=standing_pins)
         selected = set(requested) | STANDARD_STANDING_SET | pins
-        if SESSION_STANDING_TOOL in available and agent_sessions_configured():
-            selected.add(SESSION_STANDING_TOOL)
+        if any(name in available for name in SESSION_STANDING_TOOLS) and agent_sessions_configured():
+            selected.update(name for name in SESSION_STANDING_TOOLS if name in available)
         originals = tuple(schema for schema in canonical_schemas
                           if schema["function"]["name"] in selected
                           or tool_namespace(schema["function"]["name"]).startswith("mcp_"))

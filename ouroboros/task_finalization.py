@@ -484,6 +484,8 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
         fields["authoring_handovers"] = handovers
     if isinstance(usage.get("cancel_origin"), dict) and usage["cancel_origin"]:
         fields["cancel_origin"] = dict(usage["cancel_origin"])  # the owner's typed stop (owner_stop_origin)
+    if isinstance(usage.get("terminal_connection_refusal"), dict) and usage["terminal_connection_refusal"]:
+        fields["terminal_connection_refusal"] = dict(usage["terminal_connection_refusal"])
     return fields
 
 

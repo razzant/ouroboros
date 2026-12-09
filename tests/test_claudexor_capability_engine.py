@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import claudexor_daemon as owned, llm_claudexor as transport, model_wait, usage_accounting as ua
+from ouroboros import claudexor_daemon as owned, llm_claudexor as transport, llm_substitution, model_wait, usage_accounting as ua
 from ouroboros.gateways import claudexor as wire
 from ouroboros.llm import LLMClient
 from tests._usage_store_testing import ledger_rows
@@ -187,7 +187,7 @@ def test_model_capability(real_engine, asynchronous, monkeypatch):
             assert "b:" in error.display_message
             # The same terminal refusal as a burst of helper completions: one row.
             for _ in range(16):
-                model_wait.announce_capability_refusal(error, drive_root=f.root)
+                llm_substitution.announce_capability_refusal(error, drive_root=f.root)
     expected = 2 if scenario in {"serve", "both"} else 1
     assert len(f.uploads) == len(set(f.ids)) == expected
     if expected == 2:

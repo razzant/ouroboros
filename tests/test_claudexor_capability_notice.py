@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import model_wait
+from ouroboros import llm_substitution, model_wait
 from ouroboros.llm_substitution import CapabilityRetry, capability_notice
 
 SINCE_A, SINCE_B = "2026-10-21T02:01:00.000Z", "2026-10-21T02:03:00.000Z"
@@ -167,7 +167,7 @@ class TestOwnerDelivery:
         events, scope = self.scope(tmp_path)
         with scope:
             for _ in range(16):  # a burst of helpers with the same episode
-                model_wait.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
+                llm_substitution.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
         sent = [events.get_nowait() for _ in range(events.qsize())]
         assert {event["delivery_id"] for event in sent} == {capability_notice(refusal())[0]}
         event = sent[0]
@@ -190,7 +190,7 @@ class TestOwnerDelivery:
         create_project(tmp_path, "launch", name="Launch Plan")
         events, scope = self.scope(tmp_path, project_id="launch", chat_id=project_chat_id("launch"))
         with scope:
-            model_wait.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
+            llm_substitution.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
         event = events.get_nowait()
         assert (event["chat_id"], event["task_id"]) == (1, "")
         assert event["text"].endswith("\nFirst seen in Launch Plan › Draft the outline.")
@@ -206,12 +206,12 @@ class TestOwnerDelivery:
         monkeypatch.setattr(projects_registry, "task_presentation_snapshot", unreadable)
         events, scope = self.scope(tmp_path)
         with scope:
-            model_wait.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
+            llm_substitution.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
         event = events.get_nowait()
         assert event["delivery_id"] == capability_notice(refusal())[0] and "First seen" not in event["text"]
 
     def test_a_bare_library_caller_has_no_chat_side_effect(self, tmp_path):
         from supervisor.terminal_delivery import pending_deliveries
 
-        model_wait.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
+        llm_substitution.announce_capability_refusal(error(refusal()), drive_root=tmp_path)
         assert pending_deliveries(tmp_path) == []
