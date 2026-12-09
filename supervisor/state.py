@@ -1354,10 +1354,10 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
 
         open_holds = uncounted_money_text(ledger_projection)  # each uncounted part by its ledger name (P8)
         pct = (spent / limit * 100.0) if limit is not None and limit > 0 else 0.0  # a share needs a positive limit
-        budget_remaining_usd = (
-            float(ledger_projection.get("remaining_known_usd") or 0.0)
+        remaining_text = (  # no limit is named as such, never "$inf"
+            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.0f}"
             if limit is not None
-            else float("inf")
+            else "no limit"
         )
         spent_calls = int(ledger_breakdown.get("physical_calls") or 0)
         prompt_tokens, completion_tokens, cached_tokens = (
@@ -1365,7 +1365,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
     except Exception:
         log.exception("Budget ledger unavailable while building status")
         accounting_available = False
-        spent = pct = budget_remaining_usd = open_holds = None
+        spent = pct = remaining_text = open_holds = None
         spent_calls = prompt_tokens = completion_tokens = cached_tokens = None
     lines.append("budget_total: no limit" if limit is None else f"budget_total: ${limit:.0f}")
     if not accounting_available:
@@ -1377,7 +1377,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
     else:
         if ledger_projection.get("integrity_degraded"):
             lines.append("accounting_integrity: DEGRADED (quarantined ledger tail; cost is not final)")
-        lines.append(f"budget_remaining: ${budget_remaining_usd:.0f}")
+        lines.append(f"budget_remaining: {remaining_text}")
         if pct > 0:
             lines.append(f"spent_usd: ${spent:.2f} ({pct:.1f}% of budget)")
         else:

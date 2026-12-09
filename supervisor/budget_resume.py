@@ -668,7 +668,7 @@ def _global_money_refusal(q: Any, budget_remaining: Any, starts: List[Dict[str, 
 
     try:
         # Authoritative, never the admit-only stale snapshot: a grant is money.
-        remaining = budget_remaining(q.load_state(), strict=True, allow_stale=False, drive_root=root)
+        remaining = budget_remaining({}, strict=True, allow_stale=False, drive_root=root)
         refused = list(global_limit_refusals(dict(enumerate(starts)), root=root, read=read or (
             "fetch" if owner_door_bound() else "warm")).values()) if remaining <= 0 else []
     except Exception:

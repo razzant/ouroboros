@@ -225,7 +225,6 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
     # One read of the live global limit per snapshot. ``None`` (no limit) goes out as the wire's unbounded ``0``;
     # the projections below decide on the resolved value, so an unreadable run cap (``0.0``) is a zero allowance.
     configured_limit = resolve_total_budget_usd()
-    limit = 0.0 if configured_limit is None else configured_limit
     drive_root = request_drive_root(request)
     from ouroboros.server_liveness import job_facts
 
@@ -363,7 +362,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         "member_run_activity": publication_runs,
         "pending_count": len(PENDING),
         "running_count": len(RUNNING),
-        "limit": limit,
+        "limit": configured_limit or 0.0,
         "accounting_available": accounting_available,
         "accounting": accounting,
         "breakdown": breakdown,

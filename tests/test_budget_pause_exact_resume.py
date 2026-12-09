@@ -257,7 +257,8 @@ def test_a_reached_limit_refuses_resume_only_for_work_that_needs_paid_admission(
     from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
 
     tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
-    q, zero = SimpleNamespace(load_state=lambda: {}, DRIVE_ROOT=tmp_path), (lambda *_a, **_k: 0.0)
+    q = SimpleNamespace(load_state=lambda: pytest.fail("a Resume reads no state file"), DRIVE_ROOT=tmp_path)
+    zero = lambda *_a, **_k: 0.0  # noqa: E731
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
     assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path) is None
@@ -296,7 +297,7 @@ def test_a_resume_reads_the_money_of_its_payer_root(tmp_path, monkeypatch, spent
     monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # an API route no catalog prices: paid
     fresh_tariff_reads(monkeypatch)
     _charge_elsewhere(payer if spent == "payer" else own, 5.0)
-    q = SimpleNamespace(load_state=lambda: {}, DRIVE_ROOT=own)
+    q = SimpleNamespace(load_state=lambda: pytest.fail("a Resume reads no state file"), DRIVE_ROOT=own)
     task = {"id": "t", "budget_drive_root": str(payer)}
     refusal = budget_resume._global_money_refusal(q, state.budget_remaining, [task], payer)
     assert (refusal or {}).get("error") == ("budget_still_exhausted" if spent == "payer" else None)

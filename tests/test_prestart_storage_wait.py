@@ -1010,9 +1010,10 @@ def test_outer_chat_entry_waits_on_global_money_and_runs_the_original_input_once
 
 
 @pytest.mark.parametrize("remaining", [0.0, 2.0])
-def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, remaining):
+def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, caplog, remaining):
     """The start gate's one question rereads settled usage after contention, before the waiting turn's body: at the
-    spent budget the turn is refused, the carrier returning its end (no raise) with the notice once."""
+    spent budget the turn is refused, the carrier returning its end (no raise) with the notice once. The wait writes
+    no ledger-unavailable traceback: the gate's only money read is the question's, which waits typed."""
     from ouroboros import usage_admission, usage_accounting as ua
     from supervisor import state
     from tests._usage_store_testing import fresh_tariff_reads
@@ -1035,6 +1036,7 @@ def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, 
         ua.settle_attempt(reservation, cost_usd=10.0 - remaining, cost_final=True)
     lane.on_sleep = on_sleep
     assert lane.run() is True and lane.errors == [], "a refusal is the turn's returned end, never a raise"
+    assert "Budget ledger unavailable" not in caplog.text
     assert len(lane.sleeps) == 1 and lane.released == ["S"] and not lane.workers.PENDING
     assert lane.body == ([lane.task] if remaining > 0 else [])
     assert state.budget_remaining({}, strict=True) == pytest.approx(remaining)

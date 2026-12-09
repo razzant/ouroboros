@@ -183,9 +183,11 @@ def test_status_prints_a_token_sum_no_row_reported_as_unknown_never_zero(tmp_pat
     assert "agy-model: $0.00 (3 calls, ?p/45c tok)" in text and "api-model: $0.00 (3 calls, 7p/45c tok)" in text
 
 
-@pytest.mark.parametrize(("budget", "line"), [("0", "budget_total: no limit"), ("7", "budget_total: $7")])
-def test_status_names_the_live_limit_and_says_when_there_is_none(tmp_path, monkeypatch, budget, line):
-    """/status reads the one resolver: the owner's non-positive budget is no limit, never "$0"."""
+@pytest.mark.parametrize(("budget", "line", "remaining"), [
+    ("0", "budget_total: no limit", "budget_remaining: no limit"), ("7", "budget_total: $7", "budget_remaining: $7")])
+def test_status_names_the_live_limit_and_says_when_there_is_none(tmp_path, monkeypatch, budget, line, remaining):
+    """/status reads the one resolver: the owner's non-positive budget is no limit, on both lines, never "$0" or
+    "$inf"."""
     from supervisor import state
 
     prior = state.DRIVE_ROOT
@@ -197,8 +199,8 @@ def test_status_names_the_live_limit_and_says_when_there_is_none(tmp_path, monke
         text = state.status_text({}, [], {})
     finally:
         state.init(prior)
-    assert line in text.splitlines()
-    assert "budget_total: $0" not in text
+    assert line in text.splitlines() and remaining in text.splitlines()
+    assert "budget_total: $0" not in text and "$inf" not in text
 
 
 def test_breakdown_uses_final_rows_and_keeps_unattributed_explicit(data_root):

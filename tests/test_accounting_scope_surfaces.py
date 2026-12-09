@@ -114,6 +114,21 @@ def _reach_one_dollar(root):
     ua.settle_attempt(spent, {}, cost_usd=1.0, cost_final=True)
 
 
+@pytest.mark.parametrize("cap", [None, 3.0])
+def test_a_review_scope_passes_a_callers_own_cap_through_and_copies_none(tmp_path, cap):
+    """A review scope keeps a cap its caller bound, with that cap's source and revision, and adds none of its own:
+    without one, its reservations resolve the live total budget."""
+    from ouroboros import review_substrate
+    from ouroboros.usage_accounting import UsageScope
+
+    caller = UsageScope(drive_root=tmp_path, task_id="t", global_limit_usd=cap,
+                        global_limit_source="caller" if cap else "", global_limit_revision="r-1" if cap else None)
+    with usage_scope(caller):
+        scope = review_substrate.build_review_usage_scope(None, drive_root=tmp_path, task_id="t", surface="plan")
+    assert (scope.global_limit_usd, scope.global_limit_source, scope.global_limit_revision) == (
+        (3.0, "caller", "r-1") if cap else (None, "", None))
+
+
 @pytest.mark.parametrize("surface", ["naming", "translation", "review"])
 def test_a_surface_scope_reserves_against_the_live_total_budget(tmp_path, monkeypatch, surface):
     """A naming, translation or review scope carries no copy of the total budget: one built while the limit is

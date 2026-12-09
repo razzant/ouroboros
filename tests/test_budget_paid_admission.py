@@ -885,7 +885,6 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
     _reach_global_limit(data_root)  # $1 known against the $1 limit
     monkeypatch.setenv("TOTAL_BUDGET", "1")  # the live limit the one question reads
     monkeypatch.setattr(state, "DRIVE_ROOT", data_root)
-    monkeypatch.setenv("TOTAL_BUDGET", "1")
     monkeypatch.setattr(state, "load_state", lambda: {})
     assert state.budget_remaining({}, strict=True) == 0.0
     monkeypatch.setenv("OUROBOROS_MODEL", main)

@@ -179,9 +179,8 @@ def build_review_usage_scope(
         or base_scope.drive_root
         or drive_root
     )
-    # An explicit caller cap travels with its source and revision; none is copied from the settings, so a wave's
+    # A caller's own cap passes through with its source and revision; none is copied from the settings, so a wave's
     # every reservation resolves the live total budget (``usage_accounting._global_limit``), a raise included.
-    explicit = base_scope.global_limit_usd is not None
     if own_caps and (base_scope.root_limit_source or base_scope.root_limit_usd is not None):
         root_limit = base_scope.root_limit_usd
     elif not own_caps or continuing:
@@ -208,8 +207,8 @@ def build_review_usage_scope(
         review_wave_id=review_wave_id,
         cache_wave=str(meta.get("review_wave_id") or base_scope.cache_wave or ""),
         global_limit_usd=base_scope.global_limit_usd,
-        global_limit_source=base_scope.global_limit_source if explicit else "",
-        global_limit_revision=base_scope.global_limit_revision if explicit else None,
+        global_limit_source=base_scope.global_limit_source,
+        global_limit_revision=base_scope.global_limit_revision,
         root_limit_usd=root_limit,
         # A reviewer spends from its task's whole-work group, the original root's included.
         **({key: getattr(base_scope, key) for key in ("billing_group_id", "billing_group_limit_usd",
