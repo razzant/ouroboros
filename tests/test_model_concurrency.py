@@ -682,7 +682,8 @@ def test_a_best_effort_count_declines_a_busy_slot_and_opens_nothing(monkeypatch,
 
 
 @pytest.mark.parametrize("document", [{}, {KEY: 1, "_model_cap_format": 1}], ids=["blank", "number-1"])
-@pytest.mark.parametrize("confirmed", [False, True], ids=["unconfirmed", "confirmed"])
+@pytest.mark.parametrize("confirmed", [False, True, "at the admission"],
+                         ids=["unconfirmed", "confirmed", "confirmed-after-the-build"])
 def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypatch, isolated_queue, no_controls,
                                                                         document, confirmed):
     """The built-in sender's own count (``llm_local._prepared_local_candidate``) opens its connection only to a server
@@ -690,7 +691,9 @@ def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypa
     sent and it takes no ticket or slot, so a background holder of the built-in model is not asked to give way for it:
     the live run's second yield came from a count slot left with no request, which a waiting background call took
     before the send. Confirmed, on a blank limit and on the owner's one, the count queues as before: it waits for the
-    slot the background holder gives up for the owner's call and counts holding it."""
+    slot the background holder gives up for the owner's call and counts holding it. A server that publishes its window
+    after the request's build read it (a start or restart the request crossed) is confirmed at the admission, read there
+    again: its count takes the slot and is sent as on a server confirmed all along (Astra, hf-fu1b)."""
     from types import SimpleNamespace
 
     from ouroboros import local_model
@@ -699,17 +702,22 @@ def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypa
 
     monkeypatch.delenv(KEY)
     atomic_write_json(isolated_queue / "settings.json", document)
-    port, counted, waiters = 8766, [], []
-    evidence = ({"context_window": 16384, "confirmed": True, "process_id": 123,
-                 "source": "published_server_arguments", "port": port} if confirmed else
-                {"context_window": None, "confirmed": False, "source": "serving_window_unobserved", "process_id": None})
+    port, counted, waiters, reads = 8766, [], [], []
+    window = {"context_window": 16384, "confirmed": True, "process_id": 123, "source": "published_server_arguments",
+              "port": port}
+
+    def evidence(**_kwargs):  # the server's serving evidence; "at the admission": published after the build's read
+        reads.append(1)
+        if confirmed is True or (confirmed and len(reads) > 1):
+            return window
+        return {"context_window": None, "confirmed": False, "source": "serving_window_unobserved", "process_id": None}
 
     def measure(payload, **_kwargs):  # the count's request: the slots held while it opens its connection
         counted.append(len(_records(isolated_queue, "slot")))
         return {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
 
     monkeypatch.setattr(local_model, "get_manager", lambda **_kw: SimpleNamespace(
-        serving_context_evidence=lambda **_kw: evidence, measure_prepared_input=measure))
+        serving_context_evidence=evidence, measure_prepared_input=measure))
     route = mc.built_in_route(port)
 
     class Cut:  # ``net_transport.SendCut`` as the queue sees it: the holder's send ends once it is cut
@@ -737,7 +745,7 @@ def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypa
             target, _candidate = LLMClient.__new__(LLMClient)._prepared_local_candidate(
                 [{"role": "user", "content": "How many days are in a week?"}], None, 64, "auto", None, "auto",
                 queued=True, base_url=route["base_url"])
-        assert target["context_window_confirmed"] is confirmed
+        assert target["context_window_confirmed"] is (confirmed is True)  # the build's read
         if confirmed:
             assert waiters == ["local-model"] and counted == [1] and cut.asked.is_set()
         else:

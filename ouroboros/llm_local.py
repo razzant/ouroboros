@@ -117,6 +117,19 @@ def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
         return None
 
 
+def _serving_evidence(base_url: Optional[str]) -> Dict[str, Any]:
+    """The built-in server's serving evidence as a send to ``base_url`` meets it: bound to the port that URL names (a
+    window confirmed on another port describes another server: none here); with no URL, the manager's own."""
+    from ouroboros.local_model import get_manager
+
+    manager = get_manager()
+    if not base_url:
+        return manager.serving_context_evidence() or {}
+    evidence = manager.serving_context_evidence(bind_endpoint=True) or {}
+    port = _endpoint_port(base_url)
+    return evidence if port is not None and evidence.get("port") == port else {}
+
+
 #: Per served file and serving process: whether adding a request's tools left the built-in model's rendered prompt
 #: as it was (``_rendered_without_tools``); ``None`` unknown, or claimed by the first send still counting.
 _RENDERS: "OrderedDict[Tuple[str, str], Optional[bool]]" = OrderedDict()
@@ -294,19 +307,11 @@ class _LocalLaneMixin:
         (``pages_allowed``) and the admission's own check passes it (``pages_fit``); its sender names the last
         message to the server (``TURN_START_FIELD``), whose start the model's next turn shares
         (``local_model_checkpoints``). Every count and fit prices the one notice."""
-        from ouroboros.local_model import get_manager
         from ouroboros.local_model_server import LOCAL_WIRE_MODEL, TURN_START_FIELD
         from ouroboros.local_request_pages import pages_allowed
         from ouroboros.model_slots import resolve_processing_preference
 
-        manager = get_manager()
-        expected_port = _endpoint_port(base_url)
-        if base_url:
-            evidence = manager.serving_context_evidence(bind_endpoint=True) or {}
-            if expected_port is None or evidence.get("port") != expected_port:
-                evidence = {}
-        else:
-            evidence = manager.serving_context_evidence() or {}
+        evidence = _serving_evidence(base_url)
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
         preference = resolve_processing_preference(override=processing_preference)
         target = {"provider": "local", "resolved_model": LOCAL_WIRE_MODEL, "usage_model": LOCAL_WIRE_MODEL,
@@ -469,8 +474,10 @@ class _LocalLaneMixin:
         built = prepared(alternating)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection. A
         # server with no confirmed window at that endpoint is sent no count (``measure_prepared_input``), so none takes
-        # the slot: one left with no request lets a waiting background call take the engine before this send.
-        confirmed = built[0].get("context_window_confirmed") is True
+        # the slot: one left with no request lets a waiting background call take the engine before this send. The
+        # build's read can predate a server start that crossed it, so an unconfirmed one is read again at the admission.
+        confirmed = held or built[0].get("context_window_confirmed") is True or (
+            _serving_evidence(base_url).get("confirmed") is True)
         slot = nullcontext(True) if held else measurement_slot(built[0], wait=queued) if confirmed else nullcontext(False)
         with slot as admitted:
             target, candidate = finalized(alternating, admitted, built)
