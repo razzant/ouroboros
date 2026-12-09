@@ -887,10 +887,7 @@ def _host_run_lines(entry: dict) -> list:
     counted others; a task's evidence that could not be listed."""
     if entry.get("source") == "host_test_runs" and entry.get("outcome") == "counted":
         return [f"- Other recorded runs, not on this candidate's bytes or not related to them, so not listed: "
-                f"{_count(entry, 'runs')} in all; {_count(entry, 'nonzero_exit')} with a known non-zero exit; "
-                f"{_count(entry, 'no_exit')} recorded no exit (still running, stopped, attempted or never started); "
-                f"{_count(entry, 'unrelated')} could not be related to this candidate; {_count(entry, 'unreadable')} "
-                "could not be read."]
+                f"{_others(entry)}."]
     if entry.get("source") == "host_test_runs":
         return [f"- The recorded runs of {json.dumps(entry.get('task') or 'this task')}'s test evidence could not be "
                 f"read ({entry.get('why') or 'unknown'}): none of them is shown, which does not mean none ran."]
@@ -923,6 +920,31 @@ def _host_run_lines(entry: dict) -> list:
 
 def _count(entry: dict, key: str) -> str:
     return str(entry[key]) if type(entry.get(key)) is int else "an unknown number"
+
+
+def _others(entry: dict) -> str:
+    return (f"{_count(entry, 'runs')} in all; {_count(entry, 'nonzero_exit')} with a known non-zero exit; "
+            f"{_count(entry, 'no_exit')} recorded no exit (still running, stopped, attempted or never started); "
+            f"{_count(entry, 'unrelated')} could not be related to this candidate; {_count(entry, 'unreadable')} "
+            "could not be read")
+
+
+def _counted_host_lines(hosted: list) -> str:
+    """The compact form of the host-recorded runs: those on this candidate's bytes and the counted others in one
+    counted line (no command, diagnosis or address) under one fit note, a task whose evidence could not be listed
+    still named; ``""`` when nothing is counted. The frozen exhibit keeps every entry whole."""
+    on = [entry for entry in hosted if entry.get("source") == "host_test_run" and entry.get("relation") == "same_bytes"]
+    counted = next((entry for entry in hosted if entry.get("outcome") == "counted"), None)
+    if not on and counted is None:
+        return ""
+    exits = [entry.get("exit") for entry in on if type(entry.get("exit")) is int]
+    return ("\nFIT NOTE: the scripts/safe_test.py runs recorded in this task's, its copy owner's or its root task's test "
+            "evidence (observations, not verdicts, never proof) are counted, not listed, to fit the strictest "
+            f"configured reviewer's input limit:\n- {len(on)} on this candidate's bytes ({exits.count(0)} exited 0; "
+            f"{len(exits) - exits.count(0)} with a known non-zero exit; {len(on) - len(exits)} recorded no exit)"
+            + (f"; other recorded runs: {_others(counted)}." if counted else ".") + "".join(
+                "\n" + line for entry in hosted if entry not in on and entry is not counted
+                for line in _host_run_lines(entry)))
 
 
 def _observation_lines(entry: dict) -> list:
@@ -1093,8 +1115,10 @@ def tests_this_call(ctx: Any, before: Any, skip_tests: bool, forced: bool, refus
     return "forced despite skip_tests" if skip_tests else "ran"
 
 
-def _request_lines(request: Any) -> list:
-    if not isinstance(request, dict) or not request:
+def _request_lines(request: Any, compact: bool = False) -> list:
+    """The author's request as stated; the compact form leaves out one that states nothing but the defaults."""
+    if not isinstance(request, dict) or not request or compact and not (
+            request.get("extra_tests") or request.get("full_tests") or request.get("test_reason")):
         return []
     reason = str(request.get("test_reason") or "")
     return [f"The author's test request (the author's statement, not a host fact): skip_tests "
@@ -1105,12 +1129,14 @@ def _request_lines(request: Any) -> list:
                       if marker in _PRIVATE)]
 
 
-def execution_section(exhibit: Any) -> str:
-    """The seat-visible text of a frozen exhibit; ``""`` when none was supplied."""
+def execution_section(exhibit: Any, *, compact: bool = False) -> str:
+    """The seat-visible text of a frozen exhibit; ``""`` when none was supplied. ``compact`` (the packet fit ladder's
+    ``compact_optional_evidence``): the host-recorded runs counted in one line (``_counted_host_lines``) and an
+    all-default author request left out; the gate's own status and observations stay whole."""
     exhibit = exhibit if isinstance(exhibit, dict) else {}
     status = exhibit.get("status")
     observed = [entry for entry in exhibit.get("observed") or [] if isinstance(entry, dict)]
-    request = _request_lines(exhibit.get("author_request"))
+    request = _request_lines(exhibit.get("author_request"), compact)
     if status == "passed":
         tested = exhibit.get("tested") or {}
         how = {"executed": "executed by the hermetic runner in this process",
@@ -1154,9 +1180,10 @@ def execution_section(exhibit: Any) -> str:
         text += "\nObserved (host facts, not verdicts, never proof):\n" + "\n".join(
             line for entry in observed if entry not in hosted for line in _observation_lines(entry))
     if hosted:
-        text += ("\nRecorded by scripts/safe_test.py runs in this task's, its copy owner's or its root task's test "
-                 "evidence (written by those runs' own processes; observations, not verdicts, never proof):\n"
-                 + "\n".join(line for entry in hosted for line in _host_run_lines(entry)))
+        text += compact and _counted_host_lines(hosted) or (
+            "\nRecorded by scripts/safe_test.py runs in this task's, its copy owner's or its root task's test "
+            "evidence (written by those runs' own processes; observations, not verdicts, never proof):\n"
+            + "\n".join(line for entry in hosted for line in _host_run_lines(entry)))
     return "\n".join([text, *request])
 
 
@@ -1164,7 +1191,7 @@ def execution_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the seat-visible test
     exhibit over fixed placeholder records in these branches (each evidence kind, lane and tier wording, NOT_RUN with
     and without observations, each observation kind and outcome, each reading coverage and failure source, masked
-    and unmasked diagnosis). The recorded facts are data."""
+    and unmasked diagnosis), in its full and its compact form. The recorded facts are data."""
     tested = {"head": "⟨head⟩", "tree": "⟨tree⟩", "index_tree": "⟨index⟩"}
     failures = {key: value for keys in _FAILURES.values() for key, value in zip(keys, (["⟨test⟩"], 1))}
     observed = [{"source": "review_preparation", "continued_under": "⟨enforcement⟩", "message": "⟨message⟩"},
@@ -1195,9 +1222,11 @@ def execution_material() -> list:
                "receipt_origin": {"⟨key⟩": "⟨value⟩"}, "lanes": lanes, "empty_lanes": ["⟨lane⟩"], "tier": "selected",
                "files": ["⟨file⟩"], "omitted_files": 1, "rule": "⟨rule⟩"}
               for evidence in ("executed", "process_proof", "receipt", "⟨other⟩") for lanes in ([], ["⟨lane⟩"])]
-    return [execution_section(exhibit) for exhibit in (
+    return [execution_section(exhibit, compact=compact) for exhibit in (
         *passed, {"status": "not_run", "reason": "⟨reason⟩"}, {"status": "not_run"},
         {"status": "not_run", "observed": observed}, {"status": "⟨other⟩", "observed": observed},
-        *({"status": "⟨other⟩", "author_request": {"skip_tests": skip, "extra_tests": ["⟨test⟩"], "test_reason": reason,
+        {"status": "not_run", "observed": observed[-4:-2]}, {"status": "not_run", "observed": observed[-2:]},
+        *({"status": "⟨other⟩", "author_request": {"skip_tests": skip, "extra_tests": tests, "test_reason": reason,
                                                    "masked_locations": list(_PRIVATE)}}
-          for reason in ("⟨reason⟩", "") for skip in (True, False)))]
+          for reason in ("⟨reason⟩", "") for skip in (True, False) for tests in (["⟨test⟩"], [])))
+        for compact in (False, True)]

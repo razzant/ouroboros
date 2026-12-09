@@ -986,7 +986,9 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
 
     goal_text, execution = goal_with_author_questions(goal, author_questions), execution_section(preflight_execution)
     pulse = review_subject_pulse(review_root, layer, frozen_subject.managed, frozen_subject)
-    goal_section = build_goal_section(goal_text, scope, commit_message, owner_words, execution, pulse)
+    goal_section = full_goal = build_goal_section(goal_text, scope, commit_message, owner_words, execution, pulse)
+    compact_goal = build_goal_section(goal_text, scope, commit_message, owner_words,
+                                      execution_section(preflight_execution, compact=True), pulse)
     scope_section = build_scope_section(scope)
     rebuttal_section = build_rebuttal_section(review_rebuttal)
     # The task's one dispute, found as the gate prepares a new wave (cold: the ledger index and the task's own folder
@@ -1055,10 +1057,10 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
             changed_files=changed, rebuttal_section=rebuttal_section, review_history_section=history_section,
             task_evidence_section=task_evidence_section, words_section=words_section)
 
-    def _compact_words():
-        nonlocal words_section
-        words_section = words.omission()
-    if words_section:
+    def _compact_words():  # the words, and the tests exhibit's compact form (the frozen exhibit stays whole)
+        nonlocal words_section, goal_section
+        words_section, goal_section = words.omission(), compact_goal
+    if words_section or compact_goal != full_goal:
         _assemble.compact_optional_evidence = _compact_words
 
     def _shorten(reason: str) -> None:
@@ -1067,8 +1069,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     _assemble.shorten_history = _shorten if choice["choice"] else None
 
     def _fallback():  # the older selection, with the words compaction undone: they may fit beside it whole
-        nonlocal governance, words_section
-        governance, words_section = governance.fallback, full_words
+        nonlocal governance, words_section, goal_section
+        governance, words_section, goal_section = governance.fallback, full_words, full_goal
     full_words = words_section
     _assemble.fallback = _fallback if getattr(governance, "fallback", None) else None
 

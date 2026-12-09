@@ -757,7 +757,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     from ouroboros.mutation_attribution import selection_disclosure
     pulse = "\n\n".join(line for line in (review_subject_pulse(target_repo, layer, subject, frozen),
                                           selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
-    goal_section = build_goal_section(goal, scope, commit_message, owner_words, execution_section(execution), pulse)
+    goal_section, compact_goal = (build_goal_section(goal, scope, commit_message, owner_words, execution_section(
+        execution, compact=compact), pulse) for compact in (False, True))  # the exhibit's two forms; the record keeps it
     scope_section = build_scope_section(scope)
 
     def _assemble_prompt(files_section: str, staged_diff: str) -> tuple:
@@ -773,10 +774,10 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         )
 
     def _compact_task_evidence():
-        nonlocal task_evidence_compact, words_section
-        task_evidence_compact = True
+        nonlocal task_evidence_compact, words_section, goal_section
+        task_evidence_compact, goal_section = True, compact_goal
         words_section = words.omission()
-    if task_evidence or words_section:
+    if task_evidence or words_section or compact_goal != goal_section:
         _assemble_prompt.compact_optional_evidence = _compact_task_evidence
 
     def _shorten_history(reason: str) -> None:  # the fit ladder's measured unfit, or an unevidenced window
@@ -786,9 +787,9 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     _assemble_prompt.shorten_history = _shorten_history if history["choice"] else None
 
     def _fallback():  # the older selection, with evidence compaction undone: it may fit beside it whole
-        nonlocal governance, task_evidence_compact, words_section
-        governance, task_evidence_compact, words_section = governance.fallback, False, full_words
-    full_words = words_section
+        nonlocal governance, task_evidence_compact, words_section, goal_section
+        governance, task_evidence_compact, words_section, goal_section = governance.fallback, False, full_words, full_goal
+    full_words, full_goal = words_section, goal_section
     _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
 
     def _settle(candidate):  # the fit ladder's word on the governance: without full files, then settled by fit
@@ -797,8 +798,9 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     _assemble_prompt.governance, _assemble_prompt.settle = (lambda: governance), _settle
     initial = (governance, review_history_section)
     def _reset():  # the ladder again from the whole reading: a pass that fit no seat keeps none of its cuts
-        nonlocal governance, review_history_section, task_evidence_compact, words_section
+        nonlocal governance, review_history_section, task_evidence_compact, words_section, goal_section
         (governance, review_history_section), task_evidence_compact, words_section = initial, False, full_words
+        goal_section = full_goal
         _assemble_prompt.shorten_history = _shorten_history if history["choice"] else None
         _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
     _assemble_prompt.reset = _reset

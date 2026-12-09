@@ -619,6 +619,82 @@ def test_real_packet_assembly_omits_optional_excerpt_before_required_material(ev
     assert ctx._commit_review_evidence == evidence
 
 
+def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothing_else(evidence_context, monkeypatch):
+    """A packet seat whose limit the tests exhibit's full form overflows gets its compact form at the ladder's
+    existing compaction step (no task evidence, no words section: the exhibit alone registers it), with nothing else
+    cut; one that holds the full form gets it whole. The frozen exhibit keeps every run. The pure brief builder
+    takes the same step."""
+    import copy
+
+    from ouroboros.preflight_receipts import execution_section
+    from ouroboros.review_records import ReviewRouteKind
+    from ouroboros.tools import review, review_admission
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+
+    ctx = evidence_context
+    (ctx.repo_dir / "README.md").write_text("MANDATORY_SNAPSHOT\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
+    run = {"source": "host_test_run", "runner": "scripts/safe_test.py", "outcome": "exited", "exit": 0, "seconds": 2.5,
+           "containment": "clean", "relation": "same_bytes", "command": "python '<repository>/scripts/run_tests.py'",
+           "evidence": "task_results/artifacts/evidence-task/source_handles/test-evidence/run-a",
+           "tested": {"head": "1" * 40, "tree": "2" * 40, "index_tree": "2" * 40}}
+    exhibit = {"status": "not_run", "reason": "skipped by the author (skip_tests)",
+               "observed": [run, {**run, "exit": 1, "evidence": run["evidence"][:-1] + "b"}],
+               "author_request": {"skip_tests": True, "extra_tests": [], "full_tests": False, "test_reason": ""}}
+    ctx._preflight_execution = copy.deepcopy(exhibit)
+    cap = [10**9]
+    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **kw: pytest.fail("no probe"))
+    monkeypatch.setattr(review, "_preflight_check", lambda *a: None)
+    monkeypatch.setattr(review, "_load_checklist_section", lambda *_a, **_k: "CHECKLIST_MARKER")
+    monkeypatch.setattr("ouroboros.reviewer_slot_config.commit_triad_delivery", lambda: {
+        "models": ["fixture"], "routes": [ReviewRouteKind.API_CHAT], "slot_ids": ["triad-one"],
+        "session_profiles": [""], "subagent_ids": [""], "use_local": [False]})
+    monkeypatch.setattr(review, "reviewer_context_window", lambda *a, **kw: 1000000)
+    monkeypatch.setattr(review, "calibrated_input_token_limit", lambda *a, **kw: cap[0])
+    monkeypatch.setattr(review, "estimate_tokens", len)
+
+    def build():
+        prepared, early, exited = review._prepare_unified_review(ctx, "candidate", goal="INTENT_MARKER")
+        assert not exited and early is None, early  # never fixed_overflow
+        return prepared["prompt"]
+
+    full = build()
+    whole, counted = execution_section(exhibit), execution_section(exhibit, compact=True)
+    assert whole in full and counted not in full and "FIT NOTE: the scripts" not in full
+    expected = full.replace(whole, counted)
+    cap[0] = len(expected) + 1
+    assert len(full) > cap[0]
+    fitted = build()
+    assert fitted == expected  # only the exhibit changed: snapshots, governance and diff as they were
+    assert "MANDATORY_SNAPSHOT" in fitted and "Full post-change snapshots were omitted" not in fitted
+    assert "2 on this candidate's bytes (1 exited 0; 1 with a known non-zero exit" in fitted
+    assert ctx._preflight_execution == exhibit  # what the wave's record freezes keeps both runs whole
+    cap[0] = len(full)
+    assert build() == full
+
+    frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(ctx.repo_dir), "index", surface="commit_gate",
+                                                   governance_root=str(ctx.repo_dir), layer="body"))
+    seat, fitted_prompts = {"slot_id": "packet", "model": "fixture", "route": "api_chat", "retrieves": False}, []
+    fit = review_admission.fit_triad_prompt
+
+    def recorded(*args, **kwargs):  # the ladder's own answer, kept to compare the packet it settled on
+        fitted_prompts.append(fit(*args, **kwargs))
+        return fitted_prompts[-1]
+    monkeypatch.setattr(review_admission, "fit_triad_prompt", recorded)
+
+    def brief():
+        review_admission.build_two_part_brief(frozen, seat, drive_root=ctx.drive_root, goal="INTENT_MARKER",
+                                              preflight_execution=exhibit)
+        prompt, _prefix, refusal = fitted_prompts[-1]
+        assert not refusal, refusal
+        return prompt
+    cap[0] = 10**9
+    full = brief()
+    assert whole in full
+    cap[0] = len(full) - len(whole) + len(counted) + 1
+    assert brief() == full.replace(whole, counted) and "Full post-change snapshots were omitted" not in full
+
+
 def test_selected_visual_source_adds_no_mask_of_its_own(evidence_context):
     """The selected trace rows reach reviewers as the trace holds them (owner, 2026-10-29);
     a response stored masked in observability stays as stored — never claimed restored."""

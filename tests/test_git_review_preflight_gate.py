@@ -996,6 +996,56 @@ def test_a_skipped_gate_shows_this_works_runs_on_its_bytes_and_counts_the_rest(c
     assert "could not be read" in execution_section(candidate._preflight_execution)
 
 
+def test_the_compact_exhibit_counts_the_recorded_runs_and_keeps_the_gates_lines_and_the_authors_words(
+        candidate, monkeypatch):
+    """The packet fit ladder's compact form: the runs on the candidate's bytes and the counted others become one
+    counted line under one fit note (no command, no address), a task that could not be listed stays named, an
+    all-default request is left out and a request that says something stays whole; the gate's own lines and the
+    full form are untouched, and an exhibit with nothing to count is the same in both forms."""
+    from ouroboros import test_evidence
+    from ouroboros.preflight_receipts import _host_run_lines, _request_lines, execution_section
+
+    _suite(monkeypatch, [])
+    repo = candidate.repo_dir
+    candidate.task_metadata = {**(candidate.task_metadata or {}), "root_task_id": "root-task"}
+    unlisted = test_evidence.task_evidence_parent(candidate.drive_root, "root-task")
+    unlisted.parent.mkdir(parents=True)
+    unlisted.write_text("not a folder", encoding="utf-8")  # the root task's evidence cannot be listed: a named gap
+    command = ["python", str(repo / "scripts" / "run_tests.py"), "tests/test_x.py"]
+    _recorded_run(candidate, command, at=1_000)  # on the staged bytes, green
+    _recorded_run(candidate, command, at=2_000, returncode=1)  # on the staged bytes, red
+    (repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    _recorded_run(candidate, command, at=3_000, returncode=1)  # other bytes: counted
+    (repo / "change.py").write_text("value = 2\n", encoding="utf-8")
+    candidate._commit_test_words = {"extra_tests": [], "full_tests": False, "test_reason": ""}
+    _gate(candidate, skip_tests=True, staged=_staged(repo))
+    exhibit = candidate._preflight_execution
+    green, red, others, gap = exhibit["observed"]
+    assert (green["exit"], red["exit"], others["runs"], gap["task"]) == (0, 1, 1, "root-task")
+    full, compact = execution_section(exhibit), execution_section(exhibit, compact=True)
+    # The full form: every entry's own lines and the author's request, as rendered before this form existed.
+    assert all("\n".join(_host_run_lines(entry)) in full for entry in exhibit["observed"])
+    assert full.endswith("\n" + _request_lines(exhibit["author_request"])[0]) and full.count("A recorded run") == 2
+    assert "FIT NOTE" not in full
+    # The compact form: the gate's lines as they are, each run counted once, the gap named, no command or address.
+    assert compact.split("\nFIT NOTE")[0] == full.split("\nRecorded by")[0] and compact.count("FIT NOTE") == 1
+    assert "2 on this candidate's bytes (1 exited 0; 1 with a known non-zero exit; 0 recorded no exit)" in compact
+    assert "other recorded runs: 1 in all; 1 with a known non-zero exit" in compact
+    assert "\n".join(_host_run_lines(gap)) in compact and '"root-task"' in compact
+    for absent in ("A recorded run", "Command:", "run_tests.py", "task_results/", "<repository>",
+                   "The author's test request"):
+        assert absent not in compact
+    # A request that says something is the author's words, whole, in both forms.
+    candidate._commit_test_words = {"extra_tests": [], "full_tests": False, "test_reason": "ran the focused module"}
+    _gate(candidate, skip_tests=True, staged=_staged(repo))
+    request = _request_lines(candidate._preflight_execution["author_request"])[0]
+    assert '"ran the focused module"' in request
+    assert execution_section(candidate._preflight_execution, compact=True).endswith("\n" + request)
+    # Nothing to count and a request with words: the compact form is the full form.
+    bare = {key: value for key, value in candidate._preflight_execution.items() if key != "observed"}
+    assert execution_section(bare, compact=True) == execution_section(bare)
+
+
 def test_the_gate_reads_every_task_this_work_records_under_and_a_standalone_exhibit_reads_none(candidate, monkeypatch):
     """A run recorded under the bound copy's owner (the root task) is this work's too and is shown once; an exhibit
     built without the gate's staged candidate (a standalone review) reads no recorded run."""
