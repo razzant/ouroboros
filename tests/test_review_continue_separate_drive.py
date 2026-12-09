@@ -1184,7 +1184,8 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
     assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
 
     # S ended and a live S2 (no selection of its own) lands the settled review: S's owed duty still holds the drive.
-    write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
+    # S's room is proven (Main), so its mark is placed and its duty discharged; an unproven room keeps it owed.
+    write_task_result(canonical, SUCCESSOR, "failed", chat_id=1)
     s2 = "synthetic-successor-2"
     s2_root = _successor(a, canonical, SUCCESSOR, successor_root, successor=s2)
     config.reset_runtime_mode_baseline_for_tests()
