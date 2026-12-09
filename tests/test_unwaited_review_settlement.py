@@ -1276,3 +1276,86 @@ def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path
               and m["review"]["subject"]["record_id"] == old.record_id]
     source = json.loads(read_actor_source_bytes(tmp_path, TASK, mark["target_ref"]))
     assert source["attempt_row"]["attempt"] == 1 and source["seats"][0]["raw_text"] == "first paid answer"
+
+
+def test_a_wave_its_author_collects_while_the_pass_runs_is_left_as_its_author_closed_it(tmp_path, monkeypatch):
+    """The pass's first read only selects: a held wave whose author collects it (its row closes with its own outcome)
+    and ends while the pass handles an earlier wave is read again at its turn and left as its author closed it, with no
+    mark; the earlier wave nobody collected gets its one mark."""
+    from dataclasses import replace
+
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.review_state import _attempt_has_active_review_custody, load_state, update_state
+    from ouroboros.tools.review_change_custody import settle_collected_attempt
+
+    world = _commit_world(tmp_path, monkeypatch)
+    other = rl.build_wave_record(_facts([_raw("s1", "m1"), _raw("s2", "m2")], task_id="collecting-author", pending=True),
+                                 surface="commit_gate", drive_root=world.data)
+    rl.write_record(world.data, other)
+    update_state(world.data, lambda state: state.record_attempt(replace(
+        _saved(world), task_id="collecting-author", review_retry_key="round-2", review_record_id=other.record_id)))
+
+    def row(task):
+        return next(row for row in load_state(world.data).attempts if row.task_id == task)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (
+        row(record["task_id"]), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
+    settle = review_pause.settle_left_review
+
+    def then_the_other_author_collects(drive_root, duty, **kwargs):
+        status = settle(drive_root, duty, **kwargs)
+        if duty["left_review"]["task_id"] == TASK:
+            settle_collected_attempt(world.data, row("collecting-author"), [_seat("s1"), _seat("s2")],
+                                     {"record_id": other.record_id})
+            _end(world, "collecting-author")
+        return status
+    monkeypatch.setattr(review_pause, "settle_left_review", then_the_other_author_collects)
+    _end(world)
+
+    assert replay_owed_late_reviews(world.data)["settled"] == 1
+    assert [mark["review"]["task_id"] for mark in _left_marks(world)] == [TASK]
+    collected = row("collecting-author")
+    assert (collected.status, collected.phase) == ("reviewed", "review_only")
+    assert not _attempt_has_active_review_custody(collected) and not _attempt_has_active_review_custody(row(TASK))
+
+
+@pytest.mark.parametrize("writer", ["handback", "death"])
+def test_a_duty_written_for_a_held_wave_after_the_pass_started_leaves_it_one_mark(tmp_path, monkeypatch, writer):
+    """A duty its author's handback or its owner's death writes for a held wave after the pass's first read names that
+    wave at its turn (its row and the owed rows are read again there): the duty delivers it, so two passes place ONE
+    mark, the duty's own."""
+    import json
+
+    from ouroboros import review_owner_custody
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from tests.test_review_owner_loss_collection import DEAD_OWNER, _dead_owners_paid_wave
+
+    if writer == "handback":
+        world = _commit_world(tmp_path, monkeypatch)
+        root, task = world.data, TASK
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+
+        def write():
+            return review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1",
+                                                    record_id=world.record_id, attempt=1)
+    else:
+        root, task = tmp_path, "dead-author"
+        _dead_owners_paid_wave(root, tool="review_change")
+
+        def write():
+            return review_owner_custody.reconcile_review_custody_after_confirmed_process_deaths(root, {DEAD_OWNER})
+    write_task_result(root, task, "completed", chat_id=1)
+    reason, written = review_owner_custody._uncollected_reason, []
+
+    def meanwhile(drive_root, attempt, owner):
+        if not written:
+            written.append(write())
+        return reason(drive_root, attempt, owner)
+    monkeypatch.setattr(review_owner_custody, "_uncollected_reason", meanwhile)
+    for _ in range(2):
+        replay_owed_late_reviews(root)
+    [mark] = [mark for mark in ChronicleStore(root).active_marks(None) if is_late_review_mark(mark)]
+    source = json.loads(read_actor_source_bytes(root, task, mark["target_ref"]))
+    assert written and source["left"] == ("unwaited" if writer == "handback" else "uncollected")

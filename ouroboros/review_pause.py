@@ -761,8 +761,7 @@ def _custody_root(record: Dict[str, Any]) -> pathlib.Path:
 def _left_attempt(record: Dict[str, Any], *, strict: bool = False) -> Any:
     """The left wave's own attempt row, the whole roster its author left; ``LookupError`` when it is gone. A duty that
     names its record matches no attempt bound to another record. ``strict`` (the final collection): a state file that
-    cannot be read raises ``OSError``, a read to retry, never an empty state. The row the derived pass already read
-    (``held_attempt``) is that row."""
+    cannot be read raises ``OSError``, a read to retry, never an empty state."""
     from ouroboros.review_state import _load_state_unlocked, load_state
 
     def read(root: pathlib.Path) -> Any:
@@ -772,8 +771,6 @@ def _left_attempt(record: Dict[str, Any], *, strict: bool = False) -> Any:
             raise
         except Exception as exc:
             raise OSError(f"its review state is unreadable: {exc}") from exc
-    if record.get("held_attempt") is not None:
-        return record["held_attempt"]
     surface, task_id, retry_key = str(record["surface"]), _left_task_id(record), str(record["retry_key"])
     attempt_no = int(record.get("attempt") or 0)
     # Change attempts moved to canonical custody; a pre-move legacy row is still read until this wave re-enters through its

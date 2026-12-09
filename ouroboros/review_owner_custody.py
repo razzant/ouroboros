@@ -321,17 +321,21 @@ def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, st
     paid wave the canonical review state still holds, with a retry key, that no owed row names (a duty or a publication
     kept owed, by surface, attempt task, retry key and attempt number, never by mark id: ``_wave_named``) and whose
     author can no longer collect it (``_uncollected_reason``) goes to its producer, ``review_pause.settle_left_review``, as the duty its author never
-    wrote (``left="uncollected"``, its owner process as controller). Nothing is written for it here: the wave's own
-    mark, or its typed closure, ends the derivation. A commit attempt kept on a separate task drive is not read here.
-    Stop is asked between waves; ``{settled, waiting, failed}`` counts."""
-    from ouroboros import review_pause
+    wrote (``left="uncollected"``, its owner process as controller). The read at the start only selects: at its turn
+    such a wave's own row is read again, and it goes on, its duty built from that row, only while the row still holds
+    custody and no owed row names it now (its author, or another writer, settled or named it meanwhile). Nothing is
+    written for it here: the wave's own mark, or its typed closure, ends the derivation. A commit attempt kept on a
+    separate task drive is not read here. Stop is asked between waves; ``{settled, waiting, failed}`` counts."""
+    from ouroboros import review_pause, store
     from ouroboros.chronicle_store import ChronicleStore  # D06->D15 is lazy-only
+    from ouroboros.late_review_marks import OWED_SET  # D06->D15 is lazy-only
     from ouroboros.review_operation import attempt_owner_controller
-    from ouroboros.review_state import _load_state_unlocked
+    from ouroboros.review_state import _attempt_has_active_review_custody, _load_state_unlocked
+    from ouroboros.review_state_records import _attempt_identity_tuple
 
     report = {"settled": 0, "waiting": 0, "failed": 0}
     named = set(filter(None, map(_wave_named, owed_rows.values())))
-    try:  # read strictly, once: each wave is handed its own row (``held_attempt``)
+    try:
         attempts = _load_state_unlocked(pathlib.Path(drive_root)).get_active_attempts()
     except Exception:
         log.warning("held review attempts are unreadable; their late reviews wait", exc_info=True)
@@ -340,23 +344,35 @@ def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, st
         if stop is not None and stop():
             break
         surface = next((name for name, tools in review_pause._LEFT_TOOLS.items() if attempt.tool_name in tools), "")
-        wave = (surface, str(attempt.task_id or ""), str(attempt.review_retry_key or ""))
-        if (not attempt.paid or not all(wave) or {(*wave, int(attempt.attempt or 0)), (*wave, 0)} & named):
+        if not attempt.paid or not (surface and attempt.task_id and attempt.review_retry_key) or _naming(surface, attempt) & named:
             continue
         owner = attempt_owner_controller(attempt)
         reason = _uncollected_reason(drive_root, attempt, owner)
         if not reason:
             continue
         try:
-            record = {**_uncollected_duty(drive_root, attempt, surface, reason), "held_attempt": attempt}
+            fresh = next((row for row in _load_state_unlocked(pathlib.Path(drive_root)).attempts
+                          if _attempt_identity_tuple(row) == _attempt_identity_tuple(attempt)), None)
+            if fresh is None or not _attempt_has_active_review_custody(fresh):
+                continue
+            with store.open_store(drive_root, write=False) as txn:
+                if _naming(surface, fresh) & set(filter(None, map(_wave_named, txn.set_rows(OWED_SET).values()))):
+                    continue
+            record = _uncollected_duty(drive_root, fresh, surface, reason)
             if ChronicleStore(drive_root).get(review_pause._left_mark_id({**record, "attempt": 0})) is not None:
                 record["attempt"] = 0  # a duty that named no attempt number already placed this wave's mark
             status = review_pause.settle_left_review(drive_root, {"left_review": record, "controller": owner}, stop=stop)
         except Exception:
-            log.warning("held review %s of task %s keeps its custody", wave[2], wave[1], exc_info=True)
+            log.warning("held review %s of task %s keeps its custody", attempt.review_retry_key, attempt.task_id, exc_info=True)
             status = "failed"
         report["settled" if status in ("saved", "unchanged", "collected") else "failed" if status == "failed" else "waiting"] += 1
     return report
+
+
+def _naming(surface: str, attempt: Any) -> Set[Tuple[Any, ...]]:
+    """The keys an owed row names ``attempt``'s wave by (``_wave_named``)."""
+    wave = (surface, str(attempt.task_id or ""), str(attempt.review_retry_key or ""))
+    return {(*wave, int(attempt.attempt or 0)), (*wave, 0)}
 
 
 def _wave_named(row: Dict[str, Any]) -> Any:
