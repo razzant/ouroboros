@@ -182,15 +182,6 @@ def safe_git_diffs(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = Non
         )
 
 
-def safe_has_diff(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None) -> bool:
-    flags = ("diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
-    with _private_index(path, _capture_env(path, git)) as op_env:
-        return (
-            _git(path, *flags, "HEAD", env=op_env, check=False).returncode != 0
-            or _git(path, *flags, "--cached", "HEAD", env=op_env, check=False).returncode != 0
-        )
-
-
 def capture_git_commits(
     path: pathlib.Path, commit_base: str, tip: str, *, git: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bytes, bytes]:

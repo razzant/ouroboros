@@ -21,18 +21,10 @@ from ouroboros.workspace_residual_git import (
     _capture_env,
     _git,
     safe_checkout_work,
-    safe_has_diff,
 )
 
 log = logging.getLogger(__name__)
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-
-
-def _capture_dir(home: pathlib.Path, marker: Mapping[str, Any]) -> pathlib.Path:
-    capture_id = str(marker.get("capture_id") or "")
-    if capture_id and (len(capture_id) != 32 or any(c not in "0123456789abcdef" for c in capture_id)):
-        raise ValueError("invalid checking evidence capture identity")
-    return home / (f"evidence-{capture_id}" if capture_id else "evidence")
 
 
 def safe_seat_unanchored_count(area: pathlib.Path, tip: str, *, git: Optional[Mapping[str, Any]] = None) -> int:
@@ -80,6 +72,7 @@ def prepare_review_seat_release(
 ) -> Dict[str, Any]:
     """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt.
     ``receipt``: the seat's own durable capture receipt; the residual capture adds what its patch rules left out."""
+    from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
     from ouroboros.utils import atomic_write_json
 
     if area.is_symlink():
@@ -106,14 +99,14 @@ def prepare_review_seat_release(
         ignored = list(work["ignored"])
         capture: Optional[Dict[str, Any]] = None
         cap_id = str(marker.get("capture_id") or "")
-        if safe_has_diff(area, git=git_meta) or work["tracked"] or work["untracked"] or ignored or commit_base:
+        if work["tracked"] or work["untracked"] or ignored or commit_base:
             tag = hashlib.sha256(os.fsencode(f"seat:{home.name}:{area}:{cap_id}" if cap_id else f"seat:{home.name}:{area}")).hexdigest()[:12]
             capture = capture_workspace_to_container(
                 pathlib.Path(data_root), task_id, area, work, ignored, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
             )
         if receipt is not None:  # the seat's own receipt stands; the container's manifest names what joined it
             return {"ok": True, "receipt": {**receipt, **({"residual_capture": capture} if capture else {})}}
-        evidence_dir = _capture_dir(home, marker)
+        evidence_dir = _capture_directory(home, marker)
         receipt = {
             "status": "retained", "auto_captured": True, "evidence_dir": str(evidence_dir),
             "source": dict(marker.get("source") or {}), **({"residual_capture": capture} if capture else {}),
@@ -124,6 +117,6 @@ def prepare_review_seat_release(
     except ResidualCaptureRefused as exc:
         log.debug("Seat %s release preparation refused (%s)", home, exc.reason, exc_info=True)
         return {"ok": False, "reason": exc.reason}
-    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, CheckingAreaUnavailable):
         log.debug("Seat %s release preparation refused", home, exc_info=True)
         return {"ok": False, "reason": CAPTURE_UNPROVEN}
