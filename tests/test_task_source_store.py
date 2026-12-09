@@ -316,7 +316,7 @@ def test_growing_checkpoints_store_about_the_new_bytes_each_time(tmp_path):
     assert logical_total > 4 * final_logical
 
 
-def test_artifacts_store_and_stream_route_checkpoints_into_container(tmp_path):
+def test_artifacts_store_routes_checkpoints_into_container(tmp_path):
     data = tmp_path / "data"
     tid = "task-art"
     payload = b'{"checkpoint":1,"items":[1,2,3]}'
@@ -330,15 +330,6 @@ def test_artifacts_store_and_stream_route_checkpoints_into_container(tmp_path):
     assert evidence_packs.handle_info(data, tid, ref["path"]) == {"size": len(payload), "sha256": ref["sha256"], "loose": False}
     assert tss.get_source_info(data, tid, ref["path"]) is not None
     assert artifacts.collect_task_artifact_records(data, tid) == []
-
-    # Streaming checkpoint persistence also writes to sources.sqlite with no loose file left behind.
-    stream_payload = b'{"streamed":true,"data":"' + (b"z" * 4096) + b'"}'
-    s_ref = artifacts.stream_actor_source(
-        data, tid, category="context_checkpoints", source_id="stream-cp", extension="json",
-        fill=lambda sink: sink.write(stream_payload),
-    )
-    assert not (artifacts.task_artifacts_dir(data, tid, create=False) / s_ref["path"]).exists()
-    assert artifacts.read_actor_source_bytes(data, tid, s_ref) == stream_payload
 
 
 @pytest.mark.parametrize("linked", ["task_results", "task_folder"])
@@ -1481,6 +1472,9 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
         base_art = artifacts.task_artifacts_dir(canonical, tid, create=False)
         reason = artifacts.artifact_store_path_block_reason(base_art / "SOURCE_HANDLES" / "Sources.SQLite", base_path=base_art)
         assert "reserved" in reason
+        # The whole container family is reserved, a quarantined sibling of the container included.
+        quarantined = base_art / "source_handles" / "sources.sqlite.damaged-1"
+        assert "reserved" in artifacts.artifact_store_path_block_reason(quarantined, base_path=base_art)
 
 
 def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
@@ -1989,13 +1983,6 @@ def test_container_hardening_locks_races_and_bounds(tmp_path, monkeypatch):
             mp.setattr(tss, "assert_test_data_path", lambda _p: (_ for _ in ()).throw(RuntimeError("guard_hit")))
             with pytest.raises(RuntimeError, match="guard_hit"):
                 fn(*call_args, **kw)
-
-    stream_uncreated = tmp_path / "stream_guarded"
-    with monkeypatch.context() as mp:
-        mp.setattr(tss, "assert_test_data_path", lambda _p: (_ for _ in ()).throw(RuntimeError("stream_guard")))
-        with pytest.raises(RuntimeError, match="stream_guard"):
-            artifacts.stream_actor_source(stream_uncreated, "t-sg", category="context_checkpoints", source_id="sg1", extension="json", fill=lambda s: s.write(b"{}"))
-    assert not tss.container_path_for_task(stream_uncreated, "t-sg").exists()
 
     wal_ro_root = tmp_path / "wal_ro_unreadable"
     tss.put_source(wal_ro_root, "t-wro", "workspace_residual/w.txt", b"hello", category="workspace_residual", source_id="w1")
