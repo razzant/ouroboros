@@ -638,6 +638,16 @@ def build_goal_section(
     return "\n".join(sections)
 
 
+def goal_forms(goal: str, scope: str, commit_message: str, owner_words: str, exhibit: Any, diff_pulse: str) -> tuple:
+    """``build_goal_section`` twice, ``(whole, compact)``: with the tests exhibit's full text and with its compact
+    form (``preflight_receipts.execution_section``), which the packet fit ladder switches to with the rest of the
+    optional evidence. The exhibit frozen in the wave's record stays whole."""
+    from ouroboros.preflight_receipts import execution_section
+
+    return tuple(build_goal_section(goal, scope, commit_message, owner_words, execution_section(exhibit, compact=compact),
+                                    diff_pulse) for compact in (False, True))
+
+
 def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, frozen: Any = None) -> str:
     """The diff pulse a review brief carries: ``review.diff_pulse`` over the reading root's
     index, which holds the subject. Only the body has a contribution base to grow from, and
