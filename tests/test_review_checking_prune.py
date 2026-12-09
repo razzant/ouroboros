@@ -558,3 +558,55 @@ def test_a_receipted_local_git_seat_whose_named_gap_the_residual_capture_cannot_
     receipt = rc._receipt(root, TASK, "op-pass")
     assert receipt["status"] == "partial"
     assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
+
+
+def _receipted_seat_with_cache_file(tmp_path, operation, *, gitlink):
+    """A local Git seat whose reviewer wrote a non-ignored file the patch rules leave out (``.cache/``); with
+    ``gitlink`` the subject also tracks a gitlink the reviewer populated, a gap the seat's own receipt names."""
+    import subprocess
+
+    def git(cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    repo, root = tmp_path / "author", tmp_path / "data"
+    repo.mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+        git(repo, *args)
+    (repo / "f.txt").write_bytes(b"v0\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+    if gitlink:
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{git(repo, 'rev-parse', 'HEAD')},nested")
+    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    area = _seat(root, source, operation)
+    if gitlink:
+        (area / "nested").mkdir(exist_ok=True)
+        (area / "nested" / "probe.txt").write_bytes(b"nested reviewer output")
+    output = area / ".cache" / "calibration.bin"
+    output.parent.mkdir()
+    output.write_bytes(f"calibration {operation}".encode("utf-8"))
+    return root, area, output.read_bytes()
+
+
+def _saved_residual(root, wanted):
+    from ouroboros import task_source_store as tss
+
+    rows = tss.list_sources(root, TASK, category="workspace_residual")
+    return any(tss.get_source_bytes(root, TASK, row["path"]) == wanted for row in rows if "/blobs/" in row["path"])
+
+
+@pytest.mark.parametrize("release", ["terminal", "prune"])
+def test_a_receipted_seat_saves_its_ordinary_files_beside_a_named_gap_before_it_goes(tmp_path, monkeypatch, release):
+    """A gap the seat's own receipt names (a populated gitlink) does not stop the residual capture: the ordinary file
+    beside it reaches the task's container, then the copy goes with the gap, at the run's end and in the prune pass."""
+    operation = "op-" + release
+    root, area, wanted = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=True)
+    _custody(monkeypatch, settled=[area])
+    if release == "terminal":
+        rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
+    else:
+        assert rp.prune_review_checkouts(root, set())["released"] == 1
+    receipt = rc._receipt(root, TASK, operation)
+    assert receipt["status"] == "partial"
+    assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
+    assert _saved_residual(root, wanted) and not area.exists()
