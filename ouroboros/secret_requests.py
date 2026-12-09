@@ -679,13 +679,13 @@ def _record_late_allow(root: Any, task_id: str, block: Dict[str, Any], decision:
     """A deferred result as one host row of the question's room, dated by itself (``at``): card evidence, never speech."""
     from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
     from ouroboros.dialogue_store import append
+    from ouroboros.owner_quiz import proven_publication
 
     block = _history_allow(root, task_id, block)
     if not consent_result_pending(block):
         return
-    chat_id = block.get("publication_chat_id")
-    if (type(chat_id) is not int or chat_id == HIDDEN_CHAT_ID or is_a2a_chat_id(chat_id)
-            or block.get("publication_evidence") not in {"pre_exposure", "history"}):
+    chat_id = proven_publication(block)
+    if chat_id is None or chat_id == HIDDEN_CHAT_ID or is_a2a_chat_id(chat_id):
         return
     result = {"request_id": decision["request_id"], "binding": decision["binding"], "at": at,
               "facts": {key: facts[key] for key in _ALLOW_RESULT if key in facts},

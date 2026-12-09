@@ -91,11 +91,14 @@ export function createChatDecision({
     focusAfterRemoval = null,
     // Main's waiting navigator recounts what is on screen when a question copy comes or goes.
     onQuestionsChanged = () => {},
+    // The room's Reply control for a row built outside its text bubbles (chat_reply.js `stamp`).
+    stampReply = null,
 }) {
     const observations = new Map();
     const quizViews = new Map();
     const mirrors = new Map();
     const detailReads = new Map();
+    const cardBubbles = new WeakMap();  // a question card -> the bubble its frame put it in
     const questionKey = (taskId, quizId) => JSON.stringify([String(taskId || ''), String(quizId || '')]);
     let disposed = false;
     let recipientState = () => ({ paused: false, expired: false });  // the instance's works (syncWorks): per-member pause/expiry
@@ -175,6 +178,51 @@ export function createChatDecision({
         && (projectId ? room.project_id === String(projectId) || (room.also_project_ids || []).includes(String(projectId))
             : isMain && room.project_id === '' && room.chat_id === Number(chatId));
 
+    // A question card is its own saved row once a source names that row (`row_address`: its history row, the live
+    // frame, Main's pointer or census row, the detail's `question_rooms`): its bubble then offers Reply like any saved
+    // row. That Reply asks something about the question from the composer; the card's own field and buttons stay the
+    // one way to answer it (DESIGN "Replies"). A card first shown without its row takes it from the first source that
+    // names it later, as it stands; an address its bubble already has is never replaced by another. A copy still
+    // without its question's text offers no Reply yet: it would quote the stand-in line.
+    function stampQuestionRow(card, row) {
+        const bubble = card ? cardBubbles.get(card) : null;
+        const address = String(row?.row_address || '');
+        const own = bubble?.dataset.rowAddress || '';
+        if (!stampReply || !bubble || card.dataset.textUnread || !address || (own && own !== address)
+            || (own === address && bubble.classList.contains('has-reply'))) return false;
+        return onDomWrite(() => { stampReply(bubble, row); return true; });
+    }
+
+    // Opening a mounted copy that names no row yet (a census copy of a card published before cards were named) reads
+    // its detail once, the one source that seeks such a card, so its Reply quotes that row; a copy with its row reads
+    // nothing. The read is a read: the form stays as it is (readQuestion stamps). Only a Main copy without its question's
+    // text takes the detail through its own late-text path (updateMirror), and answers once that form stands.
+    function addressQuestion(taskId, quizId) {
+        const key = questionKey(taskId, quizId);
+        const card = quizViews.get(key);
+        const bubble = card ? cardBubbles.get(card) : null;
+        if (!bubble || (bubble.dataset.rowAddress && !card.dataset.textUnread)) return null;
+        return readQuestion(taskId, quizId, mirrors.get(key)?.row.project_id || projectId).then((question) => {
+            const view = mirrors.get(key);
+            if (!question || !view?.card.dataset.textUnread) return question;
+            updateMirror(view, question);
+            // Under a gesture the replacement waits for the rest (repaintMirror), and so does this read's answer.
+            return view.repaintAtRest
+                ? new Promise((resolve) => reading().whenResting(() => { resolve(question); })) : question;
+        }).catch(() => null);
+    }
+
+    // The row menu's first gesture on such a copy (chat_row_menu `addressRow`) takes the same one read; it resolves
+    // whether `bubble` still holds that question's card, so the menu opens on the row as it now stands. Null for any
+    // other row or one that already names its row: nothing to read, the menu opens at once.
+    function addressRow(bubble) {
+        const card = bubble?.querySelector?.('.chat-quiz-card');  // its own card: the frame put it there (cardBubbles)
+        const { taskId = '', quizId = '' } = card?.dataset || {};
+        const holds = () => cardBubbles.get(quizViews.get(questionKey(taskId, quizId))) === bubble;
+        const reading = card && holds() ? addressQuestion(taskId, quizId) : null;
+        return reading && reading.then(holds);
+    }
+
     // Navigation single-flights per task. A revalidation is its own read, begun after the copy it
     // validates mounted: it never joins a navigation read or a sibling copy's earlier validation,
     // either of which may predate an answer this tab missed. The copy's pending flag shares it
@@ -201,12 +249,14 @@ export function createChatDecision({
         // The detail carries the canonical record; the projection's shape names the owner's removal.
         const delivery = block.delivery && { ...block.delivery, ...(block.delivery.dismissed_at ? { dismissed: true } : {}) };
         const source = { ...block, ...(delivery ? { question_delivery: delivery } : {}), task_id: taskId, project_id: room.project_id, ts: block.asked_at,
+            ...(room.row_address ? { row_address: String(room.row_address) } : {}),
             ...(wait ? { owner_wait_state: wait.state || '', owner_wait_resume_reason: wait.resume_reason || '' } : {}) };
         // It hands on the observed delivery alone, never its own one a newer live fact outranked (observe).
         const observed = observe(source, false, requestedAt);
         const question = { ...source, ...observed };
         if (!Object.hasOwn(observed, 'question_delivery')) delete question.question_delivery;
         const card = quizViews.get(questionKey(taskId, quizId));
+        stampQuestionRow(card, question);  // a copy mounted without its row takes the one the detail names
         if (isMain && card && !mirrors.has(questionKey(taskId, quizId))) {
             delete card.dataset.authorityStale;
             buildQuizCard(question);
@@ -228,6 +278,7 @@ export function createChatDecision({
         // question is unavailable. A later wheel/latest intent can supersede us.
         ownsPosition = beginReveal() || ownsPosition;
         let card = quizViews.get(questionKey(taskId, quizId));
+        if (card && card.dataset.authorityStale !== '1') addressQuestion(taskId, quizId);
         if (!card || card.dataset.authorityStale === '1') {
             try {
                 const question = await readQuestion(taskId, quizId, projectId);
@@ -338,6 +389,7 @@ export function createChatDecision({
     function updateMirror(view, frame, live = false, requestedAt = undefined) {
         if (live) view.observedAt = Date.now();
         mirrorRow(view, frame, live, requestedAt);
+        stampQuestionRow(view.card, view.row);  // a later source naming the question's row: the form stays as it is
         const signature = mirrorSignature(view.row);
         if (view.signature === signature) return false;
         view.signature = signature;
@@ -349,7 +401,8 @@ export function createChatDecision({
             if (disposed || mirrors.get(view.key) !== view) return false;
             const shape = mirrorShape(view.row);
             nameProjectReference(view.chip, mirrorProject(view.row));
-            if ((shape.complete && !view.shape.complete) || (shape.answerable && !view.shape.answerable
+            if ((shape.complete && !view.shape.complete) || (view.card.dataset.textUnread && view.row.question)
+                || (shape.answerable && !view.shape.answerable
                 && (!view.card.querySelector('.chat-quiz-comment') || shape.form !== view.shape.form))) {
                 // Late text/options replace an incomplete form, not the bubble, and only after the gesture.
                 const rest = reading();
@@ -1000,6 +1053,7 @@ export function createChatDecision({
                 if (waiting) { waiting.textContent = waitEndedText(existing.dataset.assumption || '');
                     waiting.classList.remove('chat-quiz-wait'); waiting.classList.add('chat-quiz-wait-ended'); }
             }
+            stampQuestionRow(existing, msg);  // its history row or live frame arriving after a first show
             setCardState(existing, quiz.state, quiz.answeredIndex);
             return null;
         }
@@ -1040,6 +1094,7 @@ export function createChatDecision({
         question.className = 'chat-quiz-question';
         question.tabIndex = -1;
         const questionText = quiz.question || 'Open the original question for its text.';
+        if (!quiz.question) card.dataset.textUnread = '1';
         if (mountMarkdown) mountMarkdown(question, questionText);
         else question.textContent = questionText;
         card.append(question);
@@ -1114,6 +1169,8 @@ export function createChatDecision({
         // `Ouroboros` (the mirror's one addition to the Project form), and its time line is the time alone.
         const framed = replacing ? mirror.bubble : frameNode(msg, card, { voice: mirror ? [mirrorChip(mirror)] : [] });
         replacing?.replaceWith(card);
+        cardBubbles.set(card, framed);
+        stampQuestionRow(card, msg);
         const disposeMarkdown = enhanceMarkdown && mountMarkdown ? enhanceMarkdown(card) : null;
         if (mirror) mirror.disposeMarkdown = disposeMarkdown;
         return framed;
@@ -1363,7 +1420,8 @@ export function createChatDecision({
         for (const view of [...mirrors.values()]) if (root.contains(view.bubble)) releaseMirror(view);
     }
 
-    return { buildQuizCard, buildQuestionPointer, appendQuestionPointer, appendActivityQuestion, syncCurrentQuestions, observedQuestion, readQuestion, revealQuestion, setCardState, applyQuizStateFrame, renderRoutingDecision,
+    return { buildQuizCard, buildQuestionPointer, appendQuestionPointer, appendActivityQuestion, syncCurrentQuestions, observedQuestion, readQuestion, revealQuestion, addressQuestion, addressRow,
+        setCardState, applyQuizStateFrame, renderRoutingDecision,
         applyRoutingAck, releaseViews,
         // The instance's reconciled work state (work_status.reconcileWorkState): a question whose task is paused, or
         // resumed, says so at once; an answer still in flight keeps its own words until it settles.

@@ -227,6 +227,13 @@ def note_check(target: Mapping[str, Any], program: str, version: str = "") -> No
         _put(CHECKS, key, {"type": program, **({"version": version} if version else {}), "observed_at": utc_now_iso()})
 
 
+def checked_program(target: Mapping[str, Any]) -> str:
+    """What this connection's own last check before a send identified at its endpoint (``note_check``): a program's
+    name, ``UNIDENTIFIED``, or "" with none on record. Read from the shared lenient read, never the network."""
+    row = (_store().get(CHECKS) or {}).get(_check_key(_connection(target), endpoint_id(target.get("base_url"))))
+    return str(row.get("type") or "") if isinstance(row, dict) else ""
+
+
 def _admission(connection: str, base_url: Any, consent: Any, store: Mapping[str, Any]) -> str:
     endpoint = endpoint_id(base_url)
     if consented(base_url, consent):

@@ -196,16 +196,6 @@ def _serve(page, stand: Stand) -> None:
 
 
 _CARDS = """() => {
-    const attached = (part, fact) => {
-        const sep = part?.querySelector('.chat-live-meta-sep');
-        if (!sep || sep.hidden) return true;
-        const words = sep.parentElement.querySelector('.card-model-words');
-        const range = document.createRange();
-        if (words) range.selectNodeContents(words);
-        const last = words ? [...range.getClientRects()].at(-1) : fact.getBoundingClientRect();
-        const box = sep.getBoundingClientRect(), middle = (box.top + box.bottom) / 2;
-        return Boolean(last) && middle >= last.top - 0.5 && middle <= last.bottom + 0.5;
-    };
     const text = (node) => (node ? node.innerText.replace(/\\s+/g, ' ').trim() : null);
     const probe = document.createElement('span');
     probe.style.color = 'var(--status-warn-fg)';
@@ -214,20 +204,26 @@ _CARDS = """() => {
     probe.remove();
     const cards = {};
     for (const card of document.querySelectorAll('.chat-live-card[data-task-id]')) {
+        const slot = card.querySelector('[data-live-model]');
         const part = card.querySelector('.card-model');
         const fact = part?.querySelector('.card-model-fact');
         const box = card.getBoundingClientRect();
+        const summary = card.querySelector(':scope > .chat-live-summary-button');
+        const actionBtn = card.querySelector(':scope > .chat-live-foot .chat-live-actions button');
+        const factBox = fact?.getBoundingClientRect() || null;
+        const summaryGap = factBox && summary ? Math.round((factBox.top - summary.getBoundingClientRect().bottom) * 10) / 10 : null;
+        const actionGap = factBox && actionBtn ? Math.round((actionBtn.getBoundingClientRect().top - factBox.bottom) * 10) / 10 : null;
         cards[card.dataset.taskId] = {
-            // The source gives way before a long model. WebKit omits that zero-width text from innerText;
-            // the retained wording and the button's accessible name still name both.
-            separatorAttached: attached(part, fact), fact: fact?.textContent.replace(/\\s+/g, ' ').trim() || null,
+            fact: fact?.textContent.replace(/\\s+/g, ' ').trim() || null,
             label: fact?.getAttribute('aria-label'), tag: fact?.tagName || null, basis: part?.dataset.basis || null,
+            warnBtn: Boolean(fact?.classList.contains('btn-warn')),
             why: text(part?.querySelector('.card-model-why .card-model-words')), pending: text(part?.querySelector('.card-model-pending .card-model-words')),
             amber: Boolean(fact) && getComputedStyle(fact).color === warn,
-            first: Boolean(part) && card.querySelector('[data-live-meta]').firstElementChild === part,
+            first: Boolean(part && slot) && !slot.hidden && slot.firstElementChild === part,
             meta: text(card.querySelector('[data-live-meta]')),
+            summaryGap, actionGap,
             box: [box.left, box.top, box.width, box.height].map((value) => Math.round(value * 10) / 10),
-            over: [...card.querySelectorAll('[data-live-meta], [data-live-meta] *')]
+            over: [...card.querySelectorAll('[data-live-model], [data-live-model] *, [data-live-meta], [data-live-meta] *')]
                 .filter((node) => node.getClientRects().length && node.getBoundingClientRect().right > box.right + 0.5).map((node) => node.className),
         };
     }
@@ -315,7 +311,6 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
 
     def held(seen: dict) -> None:
         assert seen["wide"] <= 0, (tag, seen["wide"])
-        assert all(card["separatorAttached"] for card in seen["cards"].values()), (tag, "a separator stays with its last fact", seen)
         assert not any(card["over"] for card in seen["cards"].values()), (tag, {k: v["over"] for k, v in seen["cards"].items()})
 
     # 1. The cards: a follower, a model of the owner's choice, a queued work, a fallback in amber, a fact the server
@@ -325,20 +320,25 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     held(seen)
     assert all(cards[task]["first"] for task in stand.leads), (tag, cards)
     assert (cards["t-follow"]["fact"], cards["t-follow"]["tag"], cards["t-follow"]["why"], cards["t-follow"]["basis"]) == \
-        ("Codex · gpt-6-astra", "BUTTON", "", "main"), cards["t-follow"]
+        ("gpt-6-astra", "BUTTON", "", "main"), cards["t-follow"]
     assert (cards["t-own"]["fact"], cards["t-own"]["why"], cards["t-own"]["basis"]) == \
-        ("OpenRouter · kimi-k3-thinking-preview", "you chose it", "own"), cards["t-own"]
-    assert cards["t-own"]["label"] == "This work's model: kimi-k3-thinking-preview, OpenRouter, you chose it", cards["t-own"]
-    assert cards["t-queued"]["tag"] == "BUTTON" and cards["t-queued"]["fact"] == "Codex · gpt-6-astra", cards["t-queued"]
+        ("kimi-k3-thinking-preview", "you chose it", "own"), cards["t-own"]
+    assert cards["t-own"]["label"] == "kimi-k3-thinking-preview, moonshotai/kimi-k3-thinking-preview, OpenRouter, you chose it, this work's model", cards["t-own"]
+    assert cards["t-queued"]["tag"] == "BUTTON" and cards["t-queued"]["fact"] == "gpt-6-astra", cards["t-queued"]
     fell = cards["t-fallback"]
     assert fell["fact"].startswith("fallback from Settings · claude-opus-5.5 · since 02:14"), fell
-    assert (fell["why"], fell["basis"], fell["amber"]) == ("left Main (gpt-6-astra)", "fallback", True), fell
+    assert (fell["why"], fell["basis"], fell["amber"], fell["warnBtn"]) == ("left Main (gpt-6-astra)", "fallback", True, True), fell
     assert not any(cards[task]["amber"] for task in ("t-follow", "t-own", "t-queued", "t-plain")), "only a fallback is amber"
     assert "$" not in fell["fact"] + fell["why"], "no money on the amber line"
     assert (cards["t-plain"]["tag"], cards["t-plain"]["fact"], cards["t-plain"]["why"]) == \
-        ("SPAN", "OpenRouter · glm-5.3", "Ouroboros switched to it"), "no offered control: plain text"
+        ("SPAN", "glm-5.3", "Ouroboros switched to it"), "no offered control: plain text"
     assert cards["t-old"]["fact"] is None and "gpt-6-astra" in cards["t-old"]["meta"], "no fact: the line it has today"
-    assert "gpt-6-astra" not in cards["t-plain"]["meta"].replace(cards["t-plain"]["fact"], ""), "the line names the model once"
+    assert "gpt-6-astra" not in cards["t-plain"]["meta"], "the meta line no longer duplicates the live model"
+    if page.evaluate("() => matchMedia('(pointer: coarse)').matches"):
+        for task in ("t-follow", "t-own", "t-queued", "t-fallback"):
+            assert cards[task]["summaryGap"] is not None and cards[task]["summaryGap"] >= 7.5, (tag, task, cards[task])
+            if cards[task]["actionGap"] is not None:
+                assert cards[task]["actionGap"] >= 15.5, (tag, task, cards[task])
     _show(page, "t-queued")
     shoot("1-cards")
 
@@ -442,7 +442,7 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
                            timeout=15_000)
     seen = page.evaluate(_CARDS)
     held(seen)
-    assert (seen["cards"]["t-follow"]["fact"], seen["cards"]["t-follow"]["pending"]) == ("Codex · gpt-6-astra", "→ glm-5.3 at the next step"), seen["cards"]["t-follow"]
+    assert (seen["cards"]["t-follow"]["fact"], seen["cards"]["t-follow"]["pending"]) == ("gpt-6-astra", "→ glm-5.3 at the next step"), seen["cards"]["t-follow"]
     _quiet(page)
     _show(page, "t-follow")
     shoot("7-pending")
@@ -552,6 +552,33 @@ def test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_
             page.wait_for_function(f"""() => document.querySelector('{_fact("t-own")}').closest('.card-model')
                 .querySelector('.card-model-why .card-model-words')?.innerText.includes('you chose it')""", timeout=10_000)
             assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), tag
+            # Remote Keep on a fallback opens the same confirmation dialog unobstructed in both Chromium and WebKit.
+            stand.leads["t-fallback"] = _lead(VPS, "fallback", role="fallback:0", primary=_lead(ASTRA, "main"),
+                                              since=stand.leads["t-fallback"]["since"], cause="subscription_window_exhausted")
+            page.evaluate("""() => {
+                // Force immediate state repaint on the next poll tick; wait below observes VPS on t-fallback.
+                window.dispatchEvent(new Event('focus'));
+            }""")
+            page.wait_for_function(f"""() => document.querySelector('{_fact("t-fallback")}')?.innerText?.includes('vps')""", timeout=10_000)
+            _show(page, "t-fallback")
+            page.click(_fact("t-fallback"))
+            page.wait_for_selector('.ui-popup.model-sheet .card-model-act[data-act="keep"]')
+            page.click('.ui-popup.model-sheet .card-model-act[data-act="keep"]')
+            page.wait_for_selector(".confirm-dialog [data-confirm-ok]")
+            page.wait_for_function(_GONE)
+            keep_dlg = page.evaluate("""() => {
+                const ok = document.querySelector('.confirm-dialog [data-confirm-ok]');
+                const cancel = document.querySelector('.confirm-dialog [data-confirm-cancel]');
+                const hit = (el) => {
+                    const r = el.getBoundingClientRect();
+                    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    return Boolean(top && (top === el || el.contains(top)));
+                };
+                return { ok: ok?.innerText?.trim(), okTop: hit(ok), cancelTop: hit(cancel) };
+            }""")
+            assert keep_dlg == {"ok": "Confirm and keep", "okTop": True, "cancelTop": True}, (engine, keep_dlg)
+            page.click(".confirm-dialog [data-confirm-cancel]")
+            page.wait_for_function("() => !document.querySelector('.confirm-dialog')")
         finally:
             browser.close()
 
@@ -697,3 +724,134 @@ def test_exact_model_citations_on_panes_phone_and_telegram_host(direct_server_wi
                 _citation_walk(page, direct_server_with_data['url'], shots, f'{engine}-{tag}', transcript, phone, tag == 'telegram390')
             finally:
                 browser.close()
+
+
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """Verify red tool-error emphasis + neutral separator, compact pill tier + outside servedWords,
+    remote computer glyph, expanded Details Agent model row, 28px 1-line fallback height, long fallback ID wrap,
+    and hidden model row on finished history cards — capturing screenshots across light and dark themes."""
+    pytest.importorskip('playwright.sync_api', reason='Playwright is not installed')
+    from playwright.sync_api import sync_playwright
+
+    shots = pathlib.Path(os.environ.get('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path)))
+    shots.mkdir(parents=True, exist_ok=True)
+    stand = Stand()
+    stand.leads['t-follow'] = _lead(VPS, 'room')
+    for row in stand.history:
+        if row['task_id'] == 't-own':
+            row.update(tool_calls=15, tool_errors=1, duration_sec=183,
+                       cost_projection={'kind': 'tracked', 'usd': 4.3, 'label': 'Tracked: $4.30'})
+    stand.history.extend([
+        {'task_id': 't-done', 'chat_id': 1, 'role': 'assistant', 'is_progress': True, 'narration': True,
+         'content': 'Finished work', 'text': 'Finished work', 'suggested_name': 'Completed check',
+         'model': 'gpt-6-astra', 'tool_calls': 4, 'duration_sec': 92, 'ts': '2026-11-11T01:55:00Z'},
+        {'task_id': 't-done', 'chat_id': 1, 'role': 'system', 'system_type': 'task_summary', 'text': '',
+         'status': 'completed', 'task_terminal_status': 'completed', 'tool_calls': 4, 'duration_sec': 92,
+         'outcome_axes': {'lifecycle': {'status': 'completed'}, 'execution': {'status': 'ok'}},
+         'ts': '2026-11-11T01:56:00Z'},
+    ])
+    orig_state = stand.state
+
+    def enriched_state(real: dict) -> dict:
+        body = orig_state(real)
+        for work in body['works']:
+            tid = work['episode']['task_id']
+            if tid == 't-own':
+                work['processing'] = {
+                    'choice': 'economy', 'source': 'owner', 'resolved': 'economy',
+                    'last': {'requested': 'economy', 'submitted': 'economy', 'observed': 'standard'},
+                }
+        return body
+
+    stand.state = enriched_state
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport={'width': 1000, 'height': 900})
+        try:
+            _serve(page, stand)
+            _open(page, direct_server_with_data['url'], f'{engine}-rich581', 581)
+            _show(page, 't-own')
+            for theme in ('light', 'dark'):
+                page.evaluate('(t) => window.ouroTheme.set(t)', theme)
+                page.wait_for_function('(t) => document.documentElement.dataset.theme === t', arg=theme)
+                page.wait_for_timeout(180)
+                metrics = page.evaluate("""() => {
+                    const card = (id) => document.querySelector(`.chat-live-card[data-task-id="${id}"]`);
+                    const own = card('t-own');
+                    const err = own?.querySelector('.chat-live-meta-text.chat-live-meta-error');
+                    const sep = err?.querySelector('.chat-live-meta-sep');
+                    const ownBtn = own?.querySelector('button.card-model-fact');
+                    const fbBtn = card('t-fallback')?.querySelector('button.card-model-fact');
+                    const rem = card('t-follow')?.querySelector('.card-model-computer');
+                    const doneModel = card('t-done')?.querySelector('[data-live-model]');
+                    const probe = document.createElement('span');
+                    probe.style.color = 'var(--status-error-fg)';
+                    own.appendChild(probe);
+                    const errToken = getComputedStyle(probe).color;
+                    probe.style.color = 'var(--text-secondary)';
+                    const secToken = getComputedStyle(probe).color;
+                    probe.remove();
+                    return {
+                        errText: err?.innerText?.trim() || '',
+                        errColor: err ? getComputedStyle(err).color : '',
+                        sepColor: sep ? getComputedStyle(sep).color : '',
+                        errToken, secToken,
+                        pillTier: own?.querySelector('.card-model-pill-tier')?.innerText?.trim() || '',
+                        outsideTier: own?.querySelector('.card-model-tier')?.innerText?.trim() || '',
+                        ownBtnH: ownBtn ? Math.round(ownBtn.getBoundingClientRect().height * 10) / 10 : 0,
+                        fbBtnH: fbBtn ? Math.round(fbBtn.getBoundingClientRect().height * 10) / 10 : 0,
+                        remoteHidden: rem ? rem.hidden : true,
+                        remoteHasMark: Boolean(rem?.querySelector('.computer-mark')),
+                        doneHidden: doneModel ? doneModel.hidden : null,
+                        overflow: document.documentElement.scrollWidth > innerWidth,
+                    };
+                }""")
+                assert metrics['errColor'] == metrics['errToken'] and metrics['errColor'] != metrics['secToken'], (theme, metrics)
+                assert metrics['sepColor'] == metrics['secToken'], (theme, metrics)
+                assert 'Flex' in metrics['pillTier'] and 'Flex asked' in metrics['outsideTier'], (theme, metrics)
+                assert metrics['fbBtnH'] >= 27.5 and metrics['ownBtnH'] >= 27.5, (theme, metrics)
+                assert metrics['remoteHidden'] is False and metrics['remoteHasMark'] is True, (theme, metrics)
+                assert metrics['doneHidden'] is True and metrics['overflow'] is False, (theme, metrics)
+                page.screenshot(path=str(shots / f'21-rich-states-{engine}-desk581-{theme}.png'), animations='disabled')
+            # Expand Details on t-own to verify enriched Agent model provenance row visually & programmatically.
+            page.evaluate('(t) => window.ouroTheme.set(t)', 'light')
+            page.wait_for_function('(t) => document.documentElement.dataset.theme === t', arg='light')
+            _show(page, 't-own')
+            page.locator('.chat-live-card[data-task-id="t-own"] > .chat-live-summary-button [data-live-disclosure]').click()
+            page.wait_for_selector('.chat-live-card[data-task-id="t-own"][data-expanded="1"] .chat-live-facts')
+            agent_fact = page.evaluate("""() => {
+                const rows = [...document.querySelectorAll('.chat-live-card[data-task-id="t-own"] .chat-live-fact')];
+                return rows.map((r) => r.innerText.replace(/\\s+/g, ' ').trim()).find((t) => t.startsWith('Agent model')) || '';
+            }""")
+            assert 'OpenRouter' in agent_fact and KIMI in agent_fact and 'you chose it' in agent_fact, agent_fact
+            page.screenshot(path=str(shots / f'22-details-provenance-{engine}-desk581-light.png'), animations='disabled')
+        finally:
+            browser.close()
+        # Narrow 282px check with long Local fallback filename: must wrap inside capsule without horizontal overflow.
+        stand.leads['t-fallback'] = {'model': 'Llama-3.3-70B-Instruct-Q4_K_M.gguf', 'use_local': True,
+                                     'basis': 'fallback', 'role': 'fallback:0', 'primary': _lead(ASTRA, 'main'),
+                                     'since': stand.leads['t-fallback']['since'], 'cause': 'quota_exhausted'}
+        browser, page = _launch(pw, engine, viewport={'width': 360, 'height': 900})
+        try:
+            _serve(page, stand)
+            _open(page, direct_server_with_data['url'], f'{engine}-longfb282', 282)
+            _show(page, 't-fallback')
+            wrap = page.evaluate("""() => {
+                const id = document.querySelector('.chat-live-card[data-task-id="t-fallback"] .card-model-id');
+                return {
+                    whiteSpace: id ? getComputedStyle(id).whiteSpace : '',
+                    scrollW: id ? id.scrollWidth : 0,
+                    clientW: id ? id.clientWidth : 0,
+                    text: id?.innerText?.trim() || '',
+                    overflow: document.documentElement.scrollWidth > innerWidth,
+                };
+            }""")
+            assert wrap['whiteSpace'] == 'normal' and wrap['scrollW'] <= wrap['clientW'] + 1, wrap
+            assert 'Local · Llama-3.3-70B-Instruct-Q4_K_M.gguf' in wrap['text'] and not wrap['overflow'], wrap
+            for theme in ('light', 'dark'):
+                page.evaluate('(t) => window.ouroTheme.set(t)', theme)
+                page.wait_for_function('(t) => document.documentElement.dataset.theme === t', arg=theme)
+                page.wait_for_timeout(120)
+                page.screenshot(path=str(shots / f'23-long-local-fallback-{engine}-desk282-{theme}.png'), animations='disabled')
+        finally:
+            browser.close()

@@ -354,6 +354,27 @@ def test_ollama_states_no_tools_only_for_a_chat_model_that_runs_here(shown, mode
     assert tools_from_show(shown, model) is expected
 
 
+@pytest.mark.parametrize("shown,model,local", [
+    ({"model_info": ARCH, "capabilities": ["completion", "tools"]}, "m:4b", True),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m", True),
+    ({"capabilities": ["completion"]}, "m", False),  # no file of its own stated
+    ({"model_info": ARCH, "capabilities": ["embedding"]}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_host": "https://ollama.com:443"}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_model": "m"}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:cloud", False),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:120b-cloud", False),
+], ids=["chat with tools", "chat only", "no file", "embeddings", "cloud proxy host", "cloud proxy model", "explicit cloud",
+        "explicit cloud tag"])
+def test_the_native_record_says_whether_its_model_runs_on_this_server(shown, model, local):
+    """``llm_ollama._model_record``'s ``local_model``, by the same reading as the tools statement
+    (``llm_ollama_policy.local_chat_model``): what makes a native route a local engine whether its model is loaded or
+    not (``model_concurrency.stated_local_engine``). A record kept without ``/api/show`` (a model Ollama lacks) names none."""
+    from ouroboros import llm_ollama
+
+    assert llm_ollama._model_record(shown, "sha256:d", "0.40.16", model)["local_model"] is local
+    assert "local_model" not in llm_ollama._model_record(None, "sha256:d", "0.40.16", model)
+
+
 def test_the_statement_names_the_manifest_show_selected_never_the_loaded_runner():
     from ouroboros.llm_ollama_policy import shown_manifest
 
@@ -423,6 +444,84 @@ def test_a_tag_pulled_again_is_read_before_anything_is_withheld(install_http, mo
         ce._save(root, data)
     _send(tools_optional=True)
     assert len(server.shows) == reads + 2 and ce._read(root)["native_protocols"][identity]["tools"] is True
+
+
+def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_that_read_it(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """The tag of a loaded local model now selects a cloud manifest (``remote_host``, ``remote_model``) while
+    ``/api/ps`` still names the old runner. The send's own ``/api/show`` says so, and its record stops naming the route
+    a local engine at once (``model_concurrency.stated_local_engine``): that very send takes no default queue and
+    arms no cut (``model_concurrency``), and the saved record says the same to the next one."""
+    from ouroboros import model_concurrency as mc
+    from ouroboros.model_concurrency import stated_local_engine
+
+    engines, local_engine = [], mc._local_engine
+    monkeypatch.setattr(mc, "_local_engine", lambda use_local, route: engines.append(local_engine(use_local, route))
+                        or engines[-1])
+    server = install_http(_Ollama(["completion"]))
+    target = _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    assert engines and all(engines) and stated_local_engine(dict(target))  # read at its queue and at its send
+    server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
+                        manifests=[{"digest": "sha256:cloud", "selected": True}])
+    reads, engines[:] = len(server.shows), []
+    _send(tools_optional=True)
+    record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
+    assert len(server.shows) == reads + 1 and (record["digest"], record["selected"], record["local_model"]) == (
+        "sha256:test-model", "sha256:cloud", False)  # this send's own read; /api/ps names the old runner still
+    assert engines and not any(engines) and not stated_local_engine(dict(target))
+
+
+def test_a_send_whose_own_read_finds_a_cloud_model_is_no_local_engine_even_when_its_record_is_not_saved(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """Review r6 (Astra): the send's own ``/api/show`` now finds a cloud model, but saving the record loses (another
+    writer, a busy store), so the stored row still names a local model. This send is no local engine's all the same:
+    its own answer, not the saved row, decides its queue and its cut (``model_concurrency.stated_local_engine``)."""
+    from ouroboros import model_concurrency as mc
+
+    engines, local_engine = [], mc._local_engine
+    monkeypatch.setattr(mc, "_local_engine", lambda use_local, route: engines.append(local_engine(use_local, route))
+                        or engines[-1])
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    assert engines and all(engines)
+    server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
+                        manifests=[{"digest": "sha256:cloud", "selected": True}])
+    store = ce._store_evidence
+    monkeypatch.setattr(ce, "_store_evidence", lambda root, kind, *args, **kwargs: (
+        False if kind == "native_protocols" else store(root, kind, *args, **kwargs)))
+    engines[:] = []
+    _send(tools_optional=True)
+    record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
+    assert record["local_model"] is True  # the save lost: the stored row still names the local model
+    assert engines and not any(engines)
+
+
+def test_a_record_kept_before_it_said_where_its_model_runs_is_read_again_by_the_next_send(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """Review r6 (Opus F2): a native record saved before ``local_model`` existed names no local engine
+    (``model_concurrency.stated_local_engine``). While its model stays loaded (the same runner and version, the record
+    younger than a day) no send would read ``/api/show`` again, so the route would keep neither its queue nor its
+    yield: such a record is not current, and the next send reads the tag once and the record learns it."""
+    from ouroboros import model_concurrency as mc
+
+    server = install_http(_Ollama(["completion"]))
+    target = _compatible_target(monkeypatch, OLLAMA)
+    _send()
+    root = ce.canonical_evidence_root()
+    with ce._store_transaction(root):
+        data = ce._load(root)
+        [identity] = data["native_protocols"]
+        data["native_protocols"][identity].pop("local_model")  # a record from before this change
+        ce._save(root, data)
+    assert not mc.stated_local_engine(dict(target))
+    reads = len(server.shows)
+    _send()
+    assert len(server.shows) == reads + 1 and ce._read(root)["native_protocols"][identity]["local_model"] is True
+    assert mc.stated_local_engine(dict(target))
+    _send()
+    assert len(server.shows) == reads + 1, "a current record is read as today"
 
 
 def test_a_sleep_keeps_no_start_on_a_server_whose_send_decides_its_catalogue(install_http, monkeypatch,

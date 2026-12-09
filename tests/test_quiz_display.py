@@ -206,6 +206,33 @@ def test_send_quiz_broadcasts_publishes_and_persists_row(monkeypatch, tmp_path, 
     assert row["direction"] == "out" and live["reply_author_label"] == payload["reply_author_label"] == "Ouroboros"
 
 
+# The criterion question of #5052 (synthetic): emphasis, code holding link syntax and `**`, a hidden link, a formula.
+ASKED = r"**Проверь** `[x](y)` и `2**8`, [описание](https://example.invalid/a_(b)?q=1), \(2+2=?\)"
+ASKED_WORDS = "Проверь [x](y) и 2**8, описание, 2+2=?"  # what the card draws (askedWords in the browser)
+
+
+def test_a_reply_to_a_sent_question_previews_what_its_card_draws(monkeypatch, tmp_path):
+    from ouroboros.chat_chain import format_address, resolve_row, row_address
+    from ouroboros.chat_references import resolve_reply
+    from ouroboros.owner_quiz import record_asked
+
+    record_asked(tmp_path, "task-quiz", quiz_id="qz-md", question=ASKED, options=["Yes", "No"], assumption="go on")
+    bridge = _make_bridge(monkeypatch)
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda topic, data: None)
+    assert bridge.send_quiz(1, quiz_id="qz-md", question=ASKED, options=[{"label": "Yes"}, {"label": "No"}],
+                            assumption="go on", task_id="task-quiz") == (True, "ok")
+    row = json.loads(dialogue_test.log_text(tmp_path / "logs" / "chat.jsonl").splitlines()[-1])
+    address = format_address(row_address(row))
+    reference = resolve_reply(tmp_path, address)
+    assert (reference["kind"], reference["snippet"], reference["address"]) == ("question", ASKED_WORDS, address)
+    assert "chars" not in reference and resolve_row(tmp_path, address)[0]["text"] == ASKED, "its source stays whole"
+    # Any other Ouroboros row keeps its stored words: the drawn reading is a question card's alone.
+    other = message_bus.log_chat("out", 1, 0, ASKED, ts="2026-12-08T10:00:00Z")
+    assert resolve_reply(tmp_path, format_address(row_address(other)))["snippet"] == ASKED
+
+
 def test_send_quiz_accepts_a_long_question_through_the_shared_validator(monkeypatch, tmp_path):
     bridge = _make_bridge(monkeypatch)
     frames, events = [], []

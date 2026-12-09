@@ -4,7 +4,7 @@ import hashlib
 
 import pytest
 
-from ouroboros.markdown_source import MarkdownSourceError, parse_markdown_source
+from ouroboros.markdown_source import MarkdownSourceError, markdown_words, parse_markdown_source
 
 
 def test_note_metadata_and_source_bytes_survive_parsing():
@@ -118,6 +118,32 @@ def test_invalid_yaml_is_one_value_error_contract_with_its_original_cause():
         parse_markdown_source(b"---\nx: [unterminated\n---\n# Body\n", "broken.md")
     assert isinstance(caught.value, ValueError)
     assert isinstance(caught.value.__cause__, yaml.YAMLError)
+
+
+@pytest.mark.parametrize("source, words", [
+    # A label, never its address: one with brackets of its own, and a reference read only when it is defined.
+    ("Merge [fix [`core`] lock](https://example.invalid/u) now", "Merge fix [core] lock now"),
+    ("See [the guide][g], [it][] and ![pic][g], not [x][nope], ![y][nope] or [[z]]\n\n[g]: https://example.invalid/g\n"
+     "[It]: https://example.invalid/i", "See the guide, it and pic, not [x][nope], ![y][nope] or [[z]]\n\n"),
+    # Code and a formula's TeX as written; an escape's and a mark's characters dropped around them. A sum is no formula.
+    (r"Is `2**8` right? **yes**, \*not\*, a_b_c, ~~gone~~", "Is 2**8 right? yes, *not*, a_b_c, gone"),
+    ("From $5 via [the form](https://example.invalid/f) to **$6**?", "From $5 via the form to $6?"),
+    (r"$$x_1 *c*$$ and \(2+2=?\) and \[ y_1 *z* \] and `\(raw\)`", r"x_1 *c* and 2+2=? and  y_1 *z*  and \(raw\)"),
+    # An entity is its character in prose, a label and a formula; in code, escaped, or unknown it stays as written.
+    ("Fish &amp; chips, **&#171;A&raquo;** or [x &lt; y](https://example.invalid/?a=1&amp;b=2)? &nope; AT&T",
+     "Fish & chips, «A» or x < y? &nope; AT&T"),
+    ("`a &amp; b` \\&amp; \\(a &lt; b\\) $$c &gt; d$$\n\n```\nx &amp;&amp; y\n```\n", "a &amp; b &amp; a < b c > d\n\n\nx &amp;&amp; y\n\n"),
+    # A mark that could not open or close a pair stays as written (as the card's renderer reads it); a pair beside
+    # Unicode punctuation is a pair.
+    ("Cost ~$5, time ~2 h, risk ~10%. Keep ~/tmp (~2 ГБ)? Files *.py, *.js and *.css?",
+     "Cost ~$5, time ~2 h, risk ~10%. Keep ~/tmp (~2 ГБ)? Files *.py, *.js and *.css?"),
+    ("a**«b»**c and «**b**»c", "a**«b»**c and «b»c"),
+    (r"Open C:\Users\…\AppData or \*cache\*?", r"Open C:\Users\…\AppData or *cache*?"),
+    ("Что лучше: «**быстро**» или «**надёжно**»? «*a*», ~x~ and ~~y~~", "Что лучше: «быстро» или «надёжно»? «a», x and y"),
+    ("## Head\n> quote *a*\n> `2**8`\n\n- [ ] task\n\n```py\nx = 2**8\n```\n", " Head\nquote a\n2**8\n\n task\n\n\nx = 2**8\n\n"),
+])
+def test_markdown_words_are_what_the_grammars_draw(source, words):
+    assert markdown_words(source) == words
 
 
 def test_missing_native_grammar_is_a_source_error_without_module_import_failure(monkeypatch):
