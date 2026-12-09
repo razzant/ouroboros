@@ -647,7 +647,9 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     # The newest exchange: the span of the mind's last reply or call when it acted after the newest owner turn (else
     # the owner turn is the newest thing to act on), and every row that arrived after that act. Nobody has seen what
     # arrived before a first act.
-    acts = [i for i, row in enumerate(messages) if i > first and row.get('role') in ('assistant', 'tool')]
+    # A note of mine marks where I acted as surely as a reply, though the host returns it as its own row.
+    acts = [i for i, row in enumerate(messages)
+            if i > first and (row.get('role') in ('assistant', 'tool') or _is_note(row))]
     if acts:
         since = next((start for start, end in spans.items() if start <= acts[-1] <= end), acts[-1])
         unanswered = messages[acts[-1]].get('role') == 'tool'  # no reply of the mind after its batch's results yet

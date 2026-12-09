@@ -65,7 +65,8 @@ def apply_local(ctx, messages, note, *, remove=(), all_units=False, fit_check=No
 
 
 def actor_notes(messages):
-    return [row for row in messages if row.get("role") == "assistant"
+    """The mind's notes in view: host input rows (``user``), never turns of the mind's."""
+    return [row for row in messages if row.get("role") == "user"
             and isinstance(row.get("content"), list)
             and (row["content"][0].get("_context_capsule") or {}).get("authorship") == "actor"]
 

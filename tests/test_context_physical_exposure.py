@@ -64,9 +64,9 @@ def test_unexposed_new_result_is_not_folded_by_an_exposure_bound_view(tmp_path):
     )
     assert receipt.status == "applied"
     assert candidate[1:] == current[2:]
-    assert candidate[0]["role"] == "assistant"
+    assert candidate[0]["role"] == "user"  # the host returns the note; it is no turn of the mind's
     assert cc._capsule_metadata(candidate[0])[1]["authorship"] == "actor"
-    assert "Actor-authored working view" in candidate[0]["content"][0]["text"]
+    assert candidate[0]["content"][0]["text"].startswith("[Self-authored working note, written ")
     noted, receipt = cc.compact_tool_history_llm(
         current, request=request, observed_messages=current, tool_schemas=[],
         fit_candidate=lambda *_: {"accepted": True}, drive_root=tmp_path, task_id="exposure", exposed_units=[],
@@ -544,16 +544,21 @@ def test_a_repeated_json_key_is_proven_only_by_the_whole_string(dialect, repeate
     assert view == before
 
 
-def _folded_view(root, text):
+def _folded_view(root, text, *, legacy=False):
+    """A folded note, then a later call whose visible words are ``text``. ``legacy``: the note as a work saved before
+    notes returned as host rows still holds it (an ``assistant`` row under the old label, ``_undated``), beside which a
+    native route coalesces the call into one turn."""
+    from tests._working_notes import _undated
+
     original = source()
     request = replace(_request(original, 20_000), working_note="The previous reads prove the ordinary case.",
                       expected_view_revision=cc.context_reclaim_transcript_sha256(original), keep_unit_ids=())
     noted, receipt = cc.compact_tool_history_llm(original, request=request, observed_messages=original,
         observed_tool_schemas=[], fit_candidate=lambda *_: {"accepted": True}, drive_root=root, task_id="joined")
-    assert receipt.status == "applied" and len(noted) == 1
+    assert receipt.status == "applied" and len(noted) == 1 and noted[0]["role"] == "user"
     call = source("next", "a later outcome from the tool " * 200)
     call[0]["content"] = text
-    return noted + call
+    return [_undated(noted[0]) if legacy else noted[0]] + call
 
 
 def _observe_prepared(root, view, sent, *, task_id="joined", legacy_basis=None):
@@ -1277,7 +1282,7 @@ def test_native_send_proves_adjacent_units_and_applies_each_explicit_selection(t
 
 @pytest.mark.parametrize("damage", ["missing_note", "wrong_role", "swapped_text", "missing_result", "different_result"])
 def test_native_partial_or_unordered_send_does_not_apply_the_requested_fold(tmp_path, damage):
-    view = _folded_view(tmp_path, "I have more evidence.")
+    view = _folded_view(tmp_path, "I have more evidence.", legacy=True)  # the note coalesced beside its call
     note, tool = cc.context_units(view, scope="dialogue")
 
     def edit(physical):
@@ -1350,7 +1355,7 @@ def test_native_send_requires_the_complete_consumed_receipt(tmp_path, case):
                                                      retain_native_assistant_content)
 
     target = {"provider": "anthropic", "base_url": "https://native.example/v1", "resolved_model": "test-model"}
-    view = _folded_view(tmp_path, "Text originally sent beside the tool call.")
+    view = _folded_view(tmp_path, "Text originally sent beside the tool call.", legacy=True)
     text = view[1]["content"]
     caller = {} if case.startswith("legacy_projection") else {"caller": {"type": "direct"}}
     if case.endswith("argument_loss"):
@@ -1413,7 +1418,7 @@ def test_native_fallback_attributes_repeated_calls_by_complete_ordered_results(t
                                                      retain_native_assistant_content)
 
     target = {"provider": "anthropic", "base_url": "https://native.example/v1", "resolved_model": "test-model"}
-    view = _folded_view(tmp_path, "A complete explanation.")
+    view = _folded_view(tmp_path, "A complete explanation.", legacy=True)
     first, result = view[1:]
     native = [{"type": "text", "text": first["content"]},
               {"type": "tool_use", "id": "next", "name": "read_file", "input": {"path": "x.py"},
@@ -1477,3 +1482,25 @@ def test_native_tool_exposure_reads_the_real_cache_boundary(tmp_path, case):
     row = next(row for row in page["units"] if row["unit_id"] == unit.unit_id)
     assert row["exposed"] is (case in {"marked", "unmarked"})
     assert row["raw_sha256"] == unit.raw_sha256 and view == before
+
+
+@pytest.mark.parametrize("wire", ["anthropic", "responses", "claudexor"])
+def test_a_note_returned_as_input_is_proven_shown_and_can_be_named(tmp_path, wire):
+    """The note is the host's input row (ARCHITECTURE §10 invariant 33): beside the assignment Anthropic carries it as a
+    block of that user turn, Responses as an input message and Claudexor as the canonical row; each proves it shown,
+    so the next fold can name it."""
+    from ouroboros.llm_messages import project_declared_system_prefix
+    from ouroboros.openai_responses import input_items
+
+    view = [{"role": "user", "content": "Study the sample."}, *_folded_view(tmp_path, "I have more evidence.")]
+    note = next(u for u in cc.context_units(view, scope="dialogue") if cc.unit_kind(view, u) == "capsule")
+    assert view[1]["role"] == "user" and note.start == 1
+    if wire == "anthropic":
+        ctx = _observe_native(tmp_path, view)
+    else:
+        ctx = _observe_prepared(tmp_path, view, {"input": input_items({"resolved_model": "m"}, view)} if wire == "responses"
+                                else project_declared_system_prefix({"provider": "claudexor"}, view))
+    assert _ref(note) in ctx._last_context_observation["exposed_units"]
+    candidate, receipt, head = _apply_choice(ctx, replace_note_ids=[note.unit_id])
+    assert receipt.status == "applied" and head["note"] and note.unit_id not in receipt.retained_unit_ids
+
