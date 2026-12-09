@@ -443,6 +443,16 @@ def _container_call(fn, drive, task_id, path, *args, **kwargs):
         raise OSError(errno.EIO, f"the task's source container: {exc}") from exc
 
 
+def _reused(drive, task_id, relative, *args, **kwargs):
+    """``tss.reuse_source_by_sha``, which only saves a download: a container that cannot answer it (any SQLite error)
+    answers ``None``, and the capture goes on to the verified write, whose own handling covers that container (the
+    loose fallback of a damaged root container, the retry of a busy one)."""
+    try:
+        return tss.reuse_source_by_sha(drive, task_id, relative, *args, **kwargs)
+    except sqlite3.Error:
+        return None
+
+
 def _keep(gateway, run_id, source, destination, state, *, secrets, budget=None, store=None, local=None):
     """One file side's verified bytes kept at ``destination``'s address: with ``store`` (its drive and task) as a
     ``delegated_capture`` row of this run in the task's container, else as a loose file there. A row that already
@@ -456,7 +466,7 @@ def _keep(gateway, run_id, source, destination, state, *, secrets, budget=None, 
         row = {"category": CAPTURE_CATEGORY, "source_id": run_id}
         sha, size = state.get("sha256"), state.get("sizeBytes")
         if (not secrets and isinstance(sha, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", sha) and type(size) is int
-                and (reused := _container_call(tss.reuse_source_by_sha, *store, destination,
+                and (reused := _container_call(_reused, *store, destination,
                                                sha.removeprefix("sha256:"), size, **row))):
             return {"kind": "workspace_file_output", "name": destination.name, "path": str(destination),
                     "size": reused["size"], "sha256": reused["sha256"], "immutable": True}

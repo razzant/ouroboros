@@ -251,6 +251,36 @@ def test_a_checkpoint_write_opens_its_container_once_and_a_damaged_loose_copy_do
     assert artifacts.read_actor_source_bytes(data, tid, loose_ref) == loose
 
 
+def test_a_refused_checkpoint_write_is_satisfied_only_when_its_exact_bytes_are_already_held(tmp_path):
+    from ouroboros import task_source_views as tsv
+
+    data, tid = tmp_path / "data", "task-refused-save"
+    held = b'{"held":true}'
+    held_ref = artifacts.actor_source_reference(category="context_checkpoints", source_id="h", data=held,
+                                                extension="json")
+    held_path = artifacts.task_artifact_dir_path(data, tid, create=True) / held_ref["path"]
+    held_path.parent.mkdir(parents=True)
+    held_path.write_bytes(held)
+    absent = b'{"held":false}'
+    absent_ref = artifacts.actor_source_reference(category="context_checkpoints", source_id="a", data=absent,
+                                                  extension="json")
+    source_handles = held_path.parent.parent
+    os.chmod(source_handles, 0o500)
+    try:
+        try:
+            (source_handles / ".probe").write_bytes(b"")
+        except OSError:
+            pass
+        else:
+            pytest.skip("this platform or user writes into a 0500 directory")
+        tsv.store_checkpoint_if_absent(data, tid, held_ref["path"], held, source_id="h", fence=lambda: None)
+        with pytest.raises(OSError):
+            tsv.store_checkpoint_if_absent(data, tid, absent_ref["path"], absent, source_id="a", fence=lambda: None)
+    finally:
+        os.chmod(source_handles, 0o700)
+    assert artifacts.read_actor_source_bytes(data, tid, held_ref) == held
+
+
 def test_the_rollback_export_writes_absent_and_damaged_checkpoints_keeps_intact_ones_and_skips_a_damaged_container(
     tmp_path,
 ):
@@ -280,7 +310,8 @@ def test_the_rollback_export_writes_absent_and_damaged_checkpoints_keeps_intact_
     damaged_before = damaged.read_bytes()
 
     report = {"packs": 0, "handles": 0, "bytes": 0}
-    tse.materialize_containers_for_older_body([data, child], report)
+    for drive in (data, child):
+        tse.export_for_older_body(drive, tse.BEFORE_CONTAINERS, report)
     assert [item["task_id"] for item in report["skipped_containers"]] == ["task-exp-damaged"]
     assert damaged.read_bytes() == damaged_before
     for (root, tid, rel), payload in written.items():
@@ -1187,7 +1218,7 @@ def test_fencing_loose_repair_and_confinement(tmp_path, monkeypatch):
         (task_dir / "workspace_residual").mkdir(parents=True, exist_ok=True)
         (task_dir / "workspace_residual" / "sub").symlink_to(outside)
         report = {"packs": 0, "handles": 0, "bytes": 0}
-        tse.materialize_containers_for_older_body([data], report)
+        tse.export_for_older_body(data, tse.BEFORE_CONTAINERS, report)
         assert tid_sym not in [item["task_id"] for item in report.get("skipped_containers", [])]
         assert list(outside.iterdir()) == []
 
@@ -1236,7 +1267,7 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
         (sym_root / "task_results").symlink_to(target_tr)
         assert list(tse._iter_task_containers([sym_root], strict=True)) == []
         sym_report = {"packs": 0, "handles": 0, "bytes": 0}
-        tse.materialize_containers_for_older_body([sym_root], sym_report)
+        tse.export_for_older_body(sym_root, tse.BEFORE_CONTAINERS, sym_report)
         assert sym_report == {"packs": 0, "handles": 0, "bytes": 0}
 
     # 4. _container_lock enforces bounded timeout across competing threads via ContainerLockBusy.
@@ -1409,16 +1440,16 @@ def test_a_damaged_container_does_not_block_new_checkpoints_and_its_readable_row
 
 
 def test_the_container_family_is_reserved_under_source_handles_and_nowhere_else():
-    """One predicate, whatever the runtime mode: the container, its journal, lock and any sibling whose name starts
-    with the container's name, under a task's ``source_handles/`` (task- or drive-relative); never an ordinary file
-    of that name elsewhere."""
+    """One predicate, whatever the runtime mode: the container's own files (the container, its journal, legacy WAL
+    sidecars and lock) at a task-relative ``source_handles/`` address; nothing longer, no other name beginning with
+    the container's, and never an ordinary file of that name elsewhere."""
     reserved = ("source_handles/sources.sqlite", "source_handles/sources.sqlite-journal",
                 "source_handles/sources.sqlite.lock", "SOURCE_HANDLES/Sources.SQLite-wal",
-                "source_handles/sources.sqlite.damaged-20261209T000000Z",
-                "task_results/artifacts/t-1/source_handles/sources.sqlite-shm",
-                Path("source_handles") / "sources.sqlite")
+                "source_handles/sources.sqlite-shm", Path("source_handles") / "sources.sqlite")
     ordinary = ("sources.sqlite", "export/sources.sqlite", "source_handles/context_checkpoints/sources.sqlite.json",
-                "source_handles/context_checkpoints/a.json", "source_handles")
+                "source_handles/context_checkpoints/a.json", "source_handles", "source_handles/sources.sqlite_notes.txt",
+                "project/source_handles/sources.sqlite", "source_handles/sources.sqlite/nested.txt",
+                "task_results/artifacts/t-1/source_handles/sources.sqlite")
     assert [tss.is_reserved_container_rel_path(rel) for rel in reserved] == [True] * len(reserved)
     assert [tss.is_reserved_container_rel_path(rel) for rel in ordinary] == [False] * len(ordinary)
 
@@ -1484,9 +1515,6 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
         base_art = artifacts.task_artifacts_dir(canonical, tid, create=False)
         reason = artifacts.artifact_store_path_block_reason(base_art / "SOURCE_HANDLES" / "Sources.SQLite", base_path=base_art)
         assert "reserved" in reason
-        # The whole container family is reserved, a quarantined sibling of the container included.
-        quarantined = base_art / "source_handles" / "sources.sqlite.damaged-1"
-        assert "reserved" in artifacts.artifact_store_path_block_reason(quarantined, base_path=base_art)
 
 
 def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
@@ -1674,7 +1702,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         assert loose_note.read_bytes() == b"sym-root-body\n"
         loose_note.unlink()
         report_sym = {"packs": 0, "handles": 0, "bytes": 0}
-        tse.materialize_containers_for_older_body([sym_root], report_sym)
+        tse.export_for_older_body(sym_root, tse.BEFORE_CONTAINERS, report_sym)
         assert report_sym["handles"] == 0 and not loose_note.exists()  # residual rows stay in the container
 
     # 4. A present residual loose file is left alone by the export; a damaged digest-named checkpoint is
@@ -1699,7 +1727,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     loose_ck.parent.mkdir(parents=True, exist_ok=True)
     loose_ck.write_bytes(b"corrupt-checkpoint")
     rep_loose = {"packs": 0, "handles": 0, "bytes": 0}
-    tse.materialize_containers_for_older_body([res_root], rep_loose)
+    tse.export_for_older_body(res_root, tse.BEFORE_CONTAINERS, rep_loose)
     assert rep_loose["handles"] == 1 and loose_ck.read_bytes() == ck_bytes
 
     # 7. A newer schema version and a foreign application id are refused; a WAL container another connection holds reads and writes as it is.
@@ -1783,7 +1811,7 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     )
 
     # 1. task_source_views no longer re-exports task_source_export symbols.
-    for sym in ("merge_child_container", "materialize_containers_for_older_body"):
+    for sym in ("merge_child_container", "export_for_older_body"):
         assert not hasattr(tsv, sym)
 
     # 2. TIER_NAME routes _open_sqlite through unix-none/win32-none with timeout=0.0 across write and read.

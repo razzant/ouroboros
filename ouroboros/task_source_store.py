@@ -217,12 +217,19 @@ def container_path_for_task(drive_root: Any, task_id: str) -> pathlib.Path:
 
 
 def is_reserved_container_rel_path(relative: Any) -> bool:
-    """Whether ``relative`` (a task-relative or drive-relative artifact address) names the container family under a
-    task's ``source_handles/``: the container, its journal, its lock and any sibling whose name starts with the
-    container's name. Independent of the runtime mode; an ordinary file named ``sources.sqlite`` elsewhere is not."""
+    """Whether ``relative``, a task-relative artifact address, is one of the container's own files
+    (``SOURCE_CONTAINER_FILES``: the container, its journal, legacy WAL sidecars and lock) directly under the task's
+    ``source_handles/``. Independent of the runtime mode; nothing longer and no other name is reserved, and an
+    ordinary file named ``sources.sqlite`` anywhere else is not."""
     parts = pathlib.PurePosixPath(str(relative).replace("\\", "/")).parts
-    return (len(parts) >= 2 and parts[-2].casefold() == "source_handles"
-            and parts[-1].casefold().startswith(SOURCE_CONTAINER_NAME))
+    return len(parts) == 2 and parts[0].casefold() == "source_handles" and parts[1].casefold() in SOURCE_CONTAINER_FILES
+
+
+def drive_task_address(relative: Any) -> str:
+    """The task-relative part of a drive-relative address under ``task_results/artifacts/<task>/``; "" for any other
+    address (a drive's own file is no task's)."""
+    parts = pathlib.PurePosixPath(str(relative).replace("\\", "/")).parts
+    return "/".join(parts[3:]) if parts[:2] == ("task_results", "artifacts") else ""
 
 
 def call_container_path(drive_root: Any, task_id: str) -> pathlib.Path:

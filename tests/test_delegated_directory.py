@@ -781,6 +781,44 @@ def test_a_second_run_over_an_unchanged_folder_keeps_its_files_once_and_reads_th
             assert body.decode().splitlines()[0] in read, read
 
 
+@pytest.mark.parametrize("fault", ["damaged", "busy"])
+def test_a_container_that_cannot_answer_a_reuse_lookup_still_captures_the_run(tmp_path, monkeypatch, fault):
+    """Reusing a row that already holds a file's bytes only saves a download: when the task's container cannot
+    answer it (SQLite's corruption verdict on a damaged secondary index, or a busy container), the capture goes on to
+    the verified write and completes, and opens again unchanged. The damaged container's file is left as it was."""
+    import sqlite3
+
+    from ouroboros import artifacts, task_source_store as tss
+
+    ctx, target = context(tmp_path, monkeypatch)
+    drive, tid = Path(ctx.drive_root), ctx.task_id
+    engine = DirectoryEngine(target)
+    ref = artifacts.store_actor_source_bytes(drive, tid, category="context_checkpoints", source_id="previous",
+                                             data=engine.body, extension="bin")  # a row already holding those bytes
+    db = tss.container_path_for_task(drive, tid)
+    if fault == "damaged":
+        conn = sqlite3.connect(db)
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='idx_span_piece'").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        conn.close()
+        with db.open("r+b") as handle:
+            handle.seek((page - 1) * page_size)
+            handle.write(b"\xa5" * page_size)
+        assert artifacts.read_actor_source_bytes(drive, tid, ref) == engine.body
+    else:
+        def busy(*_args, **_kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(tss, "reuse_source_by_sha", busy)
+    before = db.read_bytes()
+    held = entry(ctx, target, "copy")
+    capture = capture_directory_result(drive, held, engine)
+    assert capture["status"] == "ready" and held.patch_captured, capture
+    assert capture_directory_result(drive, held, engine) == capture
+    if fault == "damaged":
+        assert db.read_bytes() == before
+
+
 def test_reentry_verifies_a_container_capture_and_the_loose_capture_an_older_version_left(tmp_path, monkeypatch):
     """A capture opened again verifies each kept file where it is: its container row, or a loose file at its address
     (an older version kept every file loose and made no container), which is read first and must hold its bytes."""

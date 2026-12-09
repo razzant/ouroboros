@@ -150,21 +150,6 @@ def _materialize_container_rows(
             report["bytes"] += int(row["size"])
 
 
-def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str, Any]) -> None:
-    """Write the checkpoint rows of every container back as loose files before rolling back (no older body reads
-    ``workspace_residual`` rows). A container that cannot be read or locked is skipped and listed in
-    ``report["skipped_containers"]``; the others are exported and its bytes stay on disk."""
-    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        try:
-            _materialize_container_rows(root, task_id, db_path, report, _is_checkpoint)
-        except _container_errors() as exc:
-            report.setdefault("skipped_containers", []).append(_skip_record(task_id, db_path, exc))
-
-
-def _is_checkpoint(row: Dict[str, Any]) -> bool:
-    return row["category"] == CHECKPOINT_CATEGORY
-
-
 def _open_capture_dirs(drive: pathlib.Path, report: Dict[str, Any]) -> set:
     """``(task id, capture folder name)`` of every delegated run on ``drive`` whose capture is not yet applied or
     disposed (``patch_captured`` without ``patch_disposed``). A custody that cannot be read is recorded in

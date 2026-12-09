@@ -195,8 +195,11 @@ def store_checkpoint_if_absent(
 
     A streamed file is hashed once here and read once more to chunk it; the write's own transaction reuses an
     identical active container row without reading it back (one container open per write).
-    A container that refuses the write (a full volume, an I/O error) raises ``OSError``, as a loose file write does.
+    A container that refuses the write (a full volume, an I/O error, a read-only folder) raises ``OSError``, as a loose
+    file write does, unless these exact bytes are already held (loose, a container row or a legacy pack, verified
+    through ``evidence_packs.handle_bytes``): then the save is satisfied.
     """
+    from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
 
     if file_path is not None:
@@ -222,6 +225,12 @@ def store_checkpoint_if_absent(
                            source_id=source_id)
     except sqlite3.Error as exc:
         raise OSError(errno.EIO, f"source container write failed: {exc}") from exc
+    except OSError:
+        with contextlib.suppress(Exception):
+            raw = packs.handle_bytes(drive_root, task_id, rel_path)
+            if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
+                return
+        raise
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
@@ -482,7 +491,10 @@ def search_container_sources(
     skip_existing: bool = False, seen_handles: Optional[set] = None,
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Streamingly search admitted ``sources.sqlite`` containers without disk extraction: one read connection per
-    container, one short transaction per row (a writer of that container waits at most one row)."""
+    container, one short transaction per row. The scan holds the container's in-process lock throughout (and its file
+    lock on a volume without SQLite locks or for a container still in WAL mode, ``tss._ro_conn``): a writer in this
+    process, or any writer there, waits for the scan of that container; a writer in another process otherwise waits at
+    most one row's read."""
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, RgMatch, matches_include
 
     try:
