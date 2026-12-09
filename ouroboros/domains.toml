@@ -794,6 +794,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/promotion_source.py" = "D08"
 "ouroboros/protected_artifacts.py" = "D04"
 "ouroboros/provider_connections.py" = "D02"
+"ouroboros/route_health.py" = "D02"
 "ouroboros/provider_models.py" = "D02"
 "ouroboros/process_interpreters.py" = "D05"  # F6 sync: upstream retired python_interpreter.py into this two-family (python/node) resolver
 "ouroboros/repo_remotes.py" = "D10"

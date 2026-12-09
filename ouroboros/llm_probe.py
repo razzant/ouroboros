@@ -210,22 +210,27 @@ def _error_facts(exc: BaseException) -> tuple[Optional[int], str, str]:
     return status, code, error_type
 
 
+# Cross-provider structured billing/credit exhaustion codes (SSOT shared by
+# llm_probe, loop_llm_call, and route_health).
+BILLING_CREDIT_CODES = frozenset({
+    # Z.ai answers plan exhaustion as HTTP 429 code 1113 "Insufficient
+    # balance" (billing, not rate limiting; a Coding Plan key on the
+    # pay-as-you-go endpoint lands here too).
+    "1113",
+    "billing_hard_limit_reached",
+    "credit_balance_too_low",
+    "credits_exhausted",
+    "insufficient_credits",
+    "insufficient_quota",
+})
+
+
 def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """Map typed transport facts to one bounded, provider-neutral reason (a QwenCloud key's codes by its reference)."""
     from ouroboros.qwencloud import qwencloud_test_reason
 
     status, code, error_type = _error_facts(exc)
-    credit_codes = {
-        # Z.ai answers plan exhaustion as HTTP 429 code 1113 "Insufficient
-        # balance" (billing, not rate limiting; a Coding Plan key on the
-        # pay-as-you-go endpoint lands here too).
-        "1113",
-        "billing_hard_limit_reached",
-        "credit_balance_too_low",
-        "credits_exhausted",
-        "insufficient_credits",
-        "insufficient_quota",
-    }
+    credit_codes = BILLING_CREDIT_CODES
     model_codes = {"model_not_found", "unknown_model"}
 
     if isinstance(exc, ProbeToolTestFailed):

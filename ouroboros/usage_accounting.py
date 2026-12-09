@@ -289,6 +289,7 @@ class AttemptRequest:
     candidate_image_digests: Optional[tuple[str, ...]] = None
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
     sealed_layout: Optional[Dict[str, Any]] = None  # the send copy's layout facts for the sealed manifest (``llm_attempt._SEALED_LAYOUT``)
+    connection: str = ""; connection_revision: str = ""
     def settlement_policy(self) -> dict:
         return {k: True for k in ("provider_reported_cost_only", "unpriced_add_on", "has_nontext_input") if getattr(self, k)}
 @dataclass(frozen=True)
@@ -305,7 +306,7 @@ class AttemptReservation:
     provider_reported_cost_only: bool = False
     unpriced_add_on: bool = False
     has_nontext_input: bool = False
-    opencode_go: bool = False
+    opencode_go: bool = False; connection: str = ""; connection_revision: str = ""
 PhysicalAttemptState = Literal["reserved", "released", "dispatched", "settled", "unresolved"]
 PHYSICAL_ATTEMPT_STATES = frozenset(get_args(PhysicalAttemptState))
 POSITIVE_PHYSICAL_ATTEMPT_STATES = frozenset({"settled", "dispatched", "unresolved"})
@@ -709,6 +710,7 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
                         "state": "reserved",
                         "model": str(request.model or ""),
                         "provider": str(request.provider or "unknown"),
+                        **({"connection": request.connection} if request.connection else {}),
                         "reservation_upper_bound_usd": bound,
                         "pricing_known": bound is not None,
                         "reservation_basis": (
@@ -786,7 +788,8 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
         bucket.append(attempt_id)
     return AttemptReservation(attempt_id, root, request.model, request.provider, bound,
                               request.processing_preference, request.submitted_processing_mode,
-                              copy.deepcopy(request.processing_basis), scope=scope, opencode_go=request.opencode_go, **request.settlement_policy())
+                              copy.deepcopy(request.processing_basis), scope=scope, opencode_go=request.opencode_go,
+                              connection=request.connection, connection_revision=request.connection_revision, **request.settlement_policy())
 
 
 def record_unmetered_external_dispatch(
@@ -1233,6 +1236,8 @@ def _retain_physical_failure(reservation, *, exc=None, response=None):
             with _locked(reservation.drive_root) as view:
                 row = view.attempt(reservation.attempt_id)
                 view.record_evidence(reservation.attempt_id, {"physical_failure": facts}, expected_revision=row["revision"])
+        if exc is None:
+            from ouroboros.route_health import observe_attempt_outcome; observe_attempt_outcome(reservation, accepted=(facts is None), payload=payload, facts=facts)
     except Exception:
         log.exception("Failed to retain physical failure evidence: %s", reservation.attempt_id)
     return payload
@@ -1321,6 +1326,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if release_pre_dispatch_attempt(reservation, exc):
         _return_physical_claim(reservation.attempt_id)
         return "released"
+    from ouroboros.route_health import observe_attempt_outcome; observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload)
     receipt = getattr(exc, "stream_receipt", None)
     if isinstance(receipt, dict) and receipt.get("attempt_id") not in (None, "", reservation.attempt_id):
         mark_unresolved(reservation, "Received stream evidence names another physical attempt")
@@ -1342,7 +1348,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if provider == "openrouter" and not reservation.provider_reported_cost_only and not tier_conflict:
         from ouroboros._usage_settlement import _is_pre_routing_rejection, _is_tos_rejection
 
-        for reason, predicate in (("pre_routing_rejection", _is_pre_routing_rejection), ("tos_rejection", _is_tos_rejection)):
+        for reason, predicate in (("pre_routing_rejection", lambda e: _is_pre_routing_rejection(e, payload=payload)), ("tos_rejection", _is_tos_rejection)):
             if predicate(exc) and not refusal_conflicts(exc, retained_payload=payload):
                 _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason, **physical_timing_fields(exc, reservation.attempt_id))
                 return "settled"

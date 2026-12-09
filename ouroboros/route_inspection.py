@@ -50,6 +50,7 @@ def _empirical_route_stats(
     provider: str,
     model_candidates: Tuple[str, ...],
     period: str,
+    connection: str = "",
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Bounded indexed read of settled/failed attempts for one route over ``period``."""
@@ -70,6 +71,7 @@ def _empirical_route_stats(
                 fetched = txn.conn.execute(
                     "SELECT attempt_id, state, settle_reason, ts_reserved, ts_dispatched, "
                     "cost_usd, prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, "
+                    "json_extract(extra, '$.connection') AS attempt_connection, "
                     "json_extract(extra, '$.response_provider') AS response_provider, "
                     "json_extract(extra, '$.duration_ms') AS duration_ms, "
                     "json_extract(extra, '$.ttft_ms') AS ttft_ms, "
@@ -80,6 +82,7 @@ def _empirical_route_stats(
                     "json_extract(extra, '$.physical_failure.provider_status_code') AS failure_status, "
                     "json_extract(extra, '$.physical_failure.stream_rejected') AS failure_rejected, "
                     "json_extract(extra, '$.physical_failure.exception_type') AS failure_exception, "
+                    "json_extract(extra, '$.physical_failure.words') AS failure_words, "
                     "json_type(extra, '$.provider_price_receipt') IS NOT NULL AS price_receipt, "
                     "json_extract(extra, '$.provider_price_receipt.prior.state') AS prior_state, "
                     "json_extract(extra, '$.provider_price_receipt.prior.settle_reason') AS prior_settle_reason "
@@ -131,17 +134,25 @@ def _empirical_route_stats(
     durations: List[float] = []
     ttfts: List[float] = []
     by_upstream: Dict[str, Dict[str, Any]] = {}
+    expected_conn = str(connection or "").strip()
+    unattributed_legacy_calls = 0
+    failure_cause_counts: Dict[Tuple[Optional[int], str], int] = {}
 
     for row in rows:
         state = str(row.get("state") or "")
         settle_reason = str(row.get("settle_reason") or "").strip().lower()
         if state == "released" or settle_reason == "yielded_to_owner_turn":
             continue  # pre-dispatch release, or a send cut for a turn the owner awaits (sent again): no outcome
+        row_conn = str(row.get("attempt_connection") or "").strip()
+        if expected_conn and row_conn and row_conn != expected_conn:
+            continue
         if state in ("reserved", "dispatched"):
             open_calls += 1
             continue  # still in flight: neither settled nor unresolved
         if state not in ("settled", "unresolved"):
             continue
+        if expected_conn and not row_conn:
+            unattributed_legacy_calls += 1
         total_calls += 1
         upstream = str(row.get("response_provider") or "").strip() or "(unlabelled)"
         up = by_upstream.setdefault(upstream, {
@@ -168,6 +179,12 @@ def _empirical_route_stats(
                    else "accepted_calls" if recorded else "unresolved_calls")
         outcomes[outcome] += 1
         up[outcome] += 1
+        if outcome == "failed_calls":
+            f_status = row.get("failure_status") if type(row.get("failure_status")) is int else None
+            f_words = str(row.get("failure_words") or row.get("failure_exception") or "").strip()[:160]
+            if f_status is not None or f_words:
+                ck = (f_status, f_words)
+                failure_cause_counts[ck] = failure_cause_counts.get(ck, 0) + 1
         if not billed:
             continue  # an unknown bill counts no tokens or money
         settled_calls += 1
@@ -307,6 +324,11 @@ def _empirical_route_stats(
         "ttft_ms_p50": _percentile(ttfts, 0.5),
         "ttft_ms_p90": _percentile(ttfts, 0.9),
         "ttft_samples": len(ttfts),
+        "unattributed_legacy_calls": unattributed_legacy_calls,
+        "failure_causes": [
+            {"status": st, "words": w, "count": cnt}
+            for (st, w), cnt in sorted(failure_cause_counts.items(), key=lambda kv: (-kv[1], kv[0][0] or 0, kv[0][1]))[:10]
+        ],
         "by_upstream": upstream_list if any(u["provider"] != "(unlabelled)" for u in upstream_list) else [],
     }
 
@@ -484,11 +506,28 @@ def inspect_route(
                 "controls": {"supported": False, "reason": "no_serving_choice_on_lane"},
             }
     elif role and not resolved_route:
+        from ouroboros.model_slots import MODEL_ROLE_SETTINGS, parse_fallback_chain
+
         role_key = str(role).strip().lower()
-        if role_key not in ("main", "light", "consciousness"):
-            raise ValueError(f"Unknown role '{role}'. Use 'main', 'light', 'consciousness', or pass route/subagent_id.")
-        resolved_route, target_use_local = route_choice.following_route(role_key)
-        resolved_route = str(resolved_route or "").strip()
+        single_roles = tuple(k for k in MODEL_ROLE_SETTINGS if k != "fallback")
+        if role_key in single_roles:
+            resolved_route, target_use_local = route_choice.following_route(role_key)
+            resolved_route = str(resolved_route or "").strip()
+        elif role_key == "fallback" or role_key.startswith("fallback:"):
+            idx = 0
+            if ":" in role_key:
+                raw_idx = role_key.split(":", 1)[1].strip()
+                if not raw_idx.isdigit():
+                    raise ValueError(f"Invalid fallback role '{role}'. Use 'fallback:0', 'fallback:1', ...")
+                idx = int(raw_idx)
+            chain = parse_fallback_chain()
+            if idx < 0 or idx >= len(chain):
+                raise ValueError(f"Fallback slot '{role}' is not configured ({len(chain)} fallback(s) configured).")
+            resolved_route = str(chain[idx] or "").strip()
+            target_use_local = route_choice._local_flag("USE_LOCAL_FALLBACK")
+        else:
+            valid = ", ".join((*single_roles, "fallback:0"))
+            raise ValueError(f"Unknown role '{role}'. Use one of {valid}, or pass route/subagent_id.")
     elif not resolved_route:
         resolved_route = str(active_route or "").strip()
         if resolved_route:
@@ -538,6 +577,16 @@ def inspect_route(
         effective_routing = openrouter_chat_routing(target_copy, [], drive_root=root)
         provenance = dict(target_copy.get("_routing_provenance") or {})
 
+    from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.route_health import active_connection_refusal, connection_display_for_route
+
+    effective_connection = parsed.connection or ("default" if provider in PROVIDER_KINDS else "")
+    conn_display = connection_display_for_route(resolved_route, use_local=(provider == "local"))
+    refusal_episode = (
+        active_connection_refusal(root, provider, parsed.connection)
+        if provider in PROVIDER_KINDS else None
+    )
+
     # Build exact model keys for indexed usage.sqlite lookup.
     # For named connections (@conn), NEVER query bare resolved_model (that belongs to the default connection).
     usage_model = str(target.get("usage_model") or "")
@@ -549,6 +598,7 @@ def inspect_route(
         model_candidates = tuple(dict.fromkeys(m for m in (usage_model, resolved_model, resolved_route) if m))
     empirical = _empirical_route_stats(
         root, provider=provider, model_candidates=model_candidates, period=period,
+        connection=effective_connection,
     )
 
     catalog_view: Dict[str, Any]
@@ -581,6 +631,9 @@ def inspect_route(
             "requested": resolved_route,
             "provider": provider,
             "connection": parsed.connection or "",
+            "effective_connection": effective_connection,
+            **({"connection_display": conn_display} if conn_display else {}),
+            **({"refusal_episode": refusal_episode} if refusal_episode else {}),
             "model": resolved_model,
             **({"pool_sort_suffix": openrouter_pool_sort(resolved_route)} if openrouter_pool_sort(resolved_route) else {}),
             **({"resolve_error": resolve_error} if resolve_error else {}),

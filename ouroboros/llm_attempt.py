@@ -708,11 +708,23 @@ def _attempt_request(
         note_paged(raw_sha256)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
+    from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.route_health import connection_revision_key
+
     measured = _exact_local_measurement(target, payload)
     reply_cap = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or payload.get("max_output_tokens") or 0)
+    provider = str(target.get("provider") or "unknown")
+    usage_model = str(target.get("usage_model") or target.get("resolved_model") or payload.get("model") or "")
+    raw_conn = str(target.get("connection") or "").strip()
+    attempt_conn = raw_conn or ("default" if provider in PROVIDER_KINDS else "")
+    conn_rev = ("" if target.get("settings_test") and not target.get("dispatch_account") else connection_revision_key(
+        usage_model, dispatch_account=str(target.get("dispatch_account") or ""),
+        connection_document=str(target.get("connection_document") or ""), use_local=(provider == "local")))
     return AttemptRequest(
-        model=str(target.get("usage_model") or target.get("resolved_model") or payload.get("model") or ""),
-        provider=str(target.get("provider") or "unknown"),
+        model=usage_model,
+        provider=provider,
+        connection=attempt_conn,
+        connection_revision=conn_rev,
         prompt_tokens_estimate=max(0, prompt_chars // 4),
         max_completion_tokens=reply_cap,
         source=str(request_source or ""),
