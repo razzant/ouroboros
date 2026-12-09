@@ -599,7 +599,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         holds.note(held, home.name)
                         return True
                     if local_git:  # its residual capture first: what its own receipt's patch rules left out, or all
-                        from ouroboros.workspace_residual_seat import prepare_review_seat_release
+                        from ouroboros.workspace_residual import prepare_review_seat_release
 
                         auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker,
                                                            receipt=receipt if receipted else None)

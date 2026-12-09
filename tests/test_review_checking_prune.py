@@ -471,7 +471,7 @@ def test_continuation_copy_follows_an_available_continuation_door(tmp_path, monk
 def test_an_expired_local_git_seat_whose_capture_failed_is_captured_and_released(tmp_path, monkeypatch):
     import subprocess
 
-    from ouroboros import owner_keep, remote_workspace, task_source_store as tss, workspace_residual_seat as wrs
+    from ouroboros import owner_keep, remote_workspace, task_source_store as tss, workspace_residual as wr
 
     repo, root = tmp_path / "author", tmp_path / "data"
     repo.mkdir()
@@ -488,8 +488,8 @@ def test_an_expired_local_git_seat_whose_capture_failed_is_captured_and_released
     monkeypatch.setattr(rc, "_git_delta", _boom)
     monkeypatch.setattr(remote_workspace, "mirror_seat_result", _boom)  # the remote seat's return failed
     monkeypatch.setattr(owner_keep, "is_kept", lambda _root, task_id: task_id == "task-kept")
-    prepared, real = [], wrs.prepare_review_seat_release
-    monkeypatch.setattr(wrs, "prepare_review_seat_release", lambda *a, **k: (prepared.append(a[2]), real(*a, **k))[1])
+    prepared, real = [], wr.prepare_review_seat_release
+    monkeypatch.setattr(wr, "prepare_review_seat_release", lambda *a, **k: (prepared.append(a[2]), real(*a, **k))[1])
 
     rp.prune_review_checkouts(root, set(), retention_days=7)  # inside the retention window every seat stays
     assert local.is_dir() and kept.is_dir() and remote.is_dir() and not prepared

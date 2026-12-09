@@ -33,7 +33,6 @@ from ouroboros import (
     test_environment,
     test_evidence,
     workspace_residual as wr,
-    workspace_residual_seat as wrs,
     worktree_removal,
 )
 from ouroboros.store import open_store
@@ -318,7 +317,7 @@ def test_finished_copy_captures_its_work_releases_every_ignored_entry_listed_and
     }), encoding="utf-8")
     _git(repo, "worktree", "add", "--detach", str(seat_area))
     (seat_area / "seat_note.txt").write_text("captured seat note\n", encoding="utf-8")
-    res = wrs.prepare_review_seat_release(data, "t-seat", seat_area, seat_home)
+    res = wr.prepare_review_seat_release(data, "t-seat", seat_area, seat_home)
     assert res["ok"] is True
     assert rcp.seat_capture_owed(data, SimpleNamespace(execution_root=str(seat_area))) is False
     seat_sources = tss.list_sources(data, "t-seat", category="workspace_residual")
@@ -763,7 +762,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
 
 def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_and_rejects_git_symlink(tmp_path, monkeypatch):
     """Foreign worktree protection, detached merge bundle recovery, and symlinked .git refusal."""
-    from ouroboros import task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
+    from ouroboros import task_source_store as tss, workspace_residual as wr
     from ouroboros.test_environment import PREFLIGHT_OWNER_MARKER, SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE
 
     # 1. Repo B's sweep must NEVER delete Repo A's manually locked worktree, while gitless scratch IS deleted.
@@ -816,7 +815,7 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     _git(seat_area, "commit", "-q", "-m", "resolved merge")
     merge_tip = _git(seat_area, "rev-parse", "HEAD").strip()
     marker = {"source": {"kind": "git_tree", "parent": ours_sha}}
-    rel = wrs.prepare_review_seat_release(data, "t-seat-merge", seat_area, seat_home, marker=marker)
+    rel = wr.prepare_review_seat_release(data, "t-seat-merge", seat_area, seat_home, marker=marker)
     assert rel["ok"] and rel["receipt"]["residual_capture"]["bundle"]
     bundle_rel = rel["receipt"]["residual_capture"]["bundle"]
     bundle_bytes = tss.get_source_bytes(data, "t-seat-merge", bundle_rel)
@@ -837,14 +836,14 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     bad_area = bad_seat / "area"
     bad_area.mkdir(parents=True)
     (bad_area / ".git").symlink_to(repo_a / ".git")
-    assert wrs._seat_commit_base(bad_area, {"tip": base_sha}, marker) is None
-    assert wrs.prepare_review_seat_release(data, "t-sym", bad_area, bad_seat, marker=marker) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
+    assert wr._seat_commit_base(bad_area, {"tip": base_sha}, marker) is None
+    assert wr.prepare_review_seat_release(data, "t-sym", bad_area, bad_seat, marker=marker) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
 
 
 def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release(tmp_path, monkeypatch):
     """Settings values captured as is, hostile git config immunity, seat commit capture, and thread-turn release."""
     import hashlib
-    from ouroboros import review_checking, secret_masking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
+    from ouroboros import review_checking, secret_masking, task_source_store as tss, workspace_residual as wr
 
     data, repo = tmp_path / "data", tmp_path / "repo"
     _init_repo(repo)
@@ -882,7 +881,7 @@ def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release
     _git(area, "config", "core.fsmonitor", f"touch {pwned}")
     from ouroboros.utils import atomic_write_json
     atomic_write_json(home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": op_id})
-    rel_safe = wrs.prepare_review_seat_release(data, "t-seat-v", area, home)
+    rel_safe = wr.prepare_review_seat_release(data, "t-seat-v", area, home)
     assert rel_safe["ok"] is True and not pwned.exists()
     tag = hashlib.sha256(f"seat:{home.name}:{area}".encode("utf-8", "replace")).hexdigest()[:12]
     assert b"reviewer commit" in (tss.get_source_bytes(data, "t-seat-v", f"workspace_residual/seat-{tag}/commits.patch") or b"")
@@ -919,7 +918,7 @@ def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release
 
 def test_a_seat_whose_git_was_replaced_recovers_its_commits_through_its_marker(tmp_path, monkeypatch):
     """Symlinked .git commit recovery through the marker's Git directory, and tracked-ignored handling."""
-    from ouroboros import review_checking, task_source_store as tss, workspace_residual_seat as wrs
+    from ouroboros import review_checking, task_source_store as tss, workspace_residual as wr
     from ouroboros.utils import atomic_write_json
 
     data, repo = tmp_path / "data", tmp_path / "repo"
@@ -946,7 +945,7 @@ def test_a_seat_whose_git_was_replaced_recovers_its_commits_through_its_marker(t
     elsewhere.mkdir()
     (real_area / ".git").unlink()
     (real_area / ".git").symlink_to(elsewhere)
-    assert wrs.prepare_review_seat_release(data, "t-rec-sym", real_area, real_home)["ok"] is True
+    assert wr.prepare_review_seat_release(data, "t-rec-sym", real_area, real_home)["ok"] is True
     commit_rows = [r["path"] for r in tss.list_sources(data, "t-rec-sym", category="workspace_residual") if r["path"].endswith("/commits.patch")]
     assert any(b"seat commit before symlink" in (tss.get_source_bytes(data, "t-rec-sym", c) or b"") for c in commit_rows)
 
@@ -955,11 +954,11 @@ def test_a_seat_whose_git_was_replaced_recovers_its_commits_through_its_marker(t
     partial_area.mkdir(parents=True)
     (partial_area / ".git").symlink_to(elsewhere)
     atomic_write_json(partial_home / "checking.json", {"git": {"objects": str(repo / ".git" / "objects")}, "source": {"kind": "git_tree", "parent": base_sha}})
-    assert wrs.prepare_review_seat_release(data, "t-partial-sym", partial_area, partial_home)["ok"] is False
+    assert wr.prepare_review_seat_release(data, "t-partial-sym", partial_area, partial_home)["ok"] is False
 
 
 def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, monkeypatch):
-    from ouroboros import owner_keep, review_checking, task_source_store as tss, workspace_residual_seat as wrs
+    from ouroboros import owner_keep, review_checking, task_source_store as tss, workspace_residual as wr
 
     data = tmp_path / "data"
     repo = tmp_path / "repo"
@@ -979,7 +978,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     (s_area / "tracked.txt").write_text("staged v1\n", encoding="utf-8")
     _git(s_area, "add", "tracked.txt")
     (s_area / "tracked.txt").write_text("work v2\n", encoding="utf-8")
-    assert wrs.prepare_review_seat_release(data, "t-staged-seat", s_area, s_home)["ok"] is True
+    assert wr.prepare_review_seat_release(data, "t-staged-seat", s_area, s_home)["ok"] is True
     staged_rows = [r["path"] for r in tss.list_sources(data, "t-staged-seat", category="workspace_residual") if r["path"].endswith("/staged.patch")]
     assert any(b"staged v1" in (tss.get_source_bytes(data, "t-staged-seat", r) or b"") for r in staged_rows)
 
@@ -987,7 +986,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     (sec_area / "tracked.txt").write_text("token=sk-hist-secret-998877\n", encoding="utf-8")
     _git(sec_area, "add", "tracked.txt")
     (sec_area / "tracked.txt").write_text("clean work\n", encoding="utf-8")
-    assert wrs.prepare_review_seat_release(data, "t-staged-sec", sec_area, sec_area.parent)["ok"] is True
+    assert wr.prepare_review_seat_release(data, "t-staged-sec", sec_area, sec_area.parent)["ok"] is True
 
     db_corrupt = tss.container_path_for_task(data, "t-seat-err")
     db_corrupt.parent.mkdir(parents=True, exist_ok=True)
@@ -997,7 +996,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     _git(err_area, "add", "tracked.txt")
     (err_area / "tracked.txt").write_text("work after add\n", encoding="utf-8")
     monkeypatch.undo()
-    assert wrs.prepare_review_seat_release(data, "t-seat-err", err_area, err_area.parent) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
+    assert wr.prepare_review_seat_release(data, "t-seat-err", err_area, err_area.parent) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
 
     # 3. assume-unchanged edit is still observed & captured; zero-write preview never calls tempfile.mkdtemp on benign repo.
     au_wt = tmp_path / "au_wt"
@@ -1227,7 +1226,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
 
 def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path, monkeypatch):
     import shutil
-    from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr, workspace_residual_seat as wrs
+    from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr
 
     data = tmp_path / "data"
     data.mkdir()
@@ -1310,15 +1309,15 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     seat_h = tmp_path / "seat_cap_home"
     seat_h.mkdir()
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "11111111111111111111111111111111", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
-    res1 = wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
+    res1 = wr.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
     (wt_seat / "review.txt").write_text("rev2\n", encoding="utf-8")
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "22222222222222222222222222222222", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
-    res2 = wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
+    res2 = wr.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
     assert res1["ok"] is True and res2["ok"] is True
     assert res1["receipt"]["residual_capture"]["manifest"] != res2["receipt"]["residual_capture"]["manifest"]
 
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "not-a-capture-id"}), encoding="utf-8")
-    assert wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)["ok"] is False
+    assert wr.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)["ok"] is False
 
     # 6. A managed work domain's copy keeps its private index in the work domain, removed after the inspection.
     wd_events: list[str] = []

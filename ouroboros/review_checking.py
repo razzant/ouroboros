@@ -131,7 +131,7 @@ def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summa
     cannot capture stays for a later pass. Seat-locked."""
     from ouroboros.owner_keep import gate
     from ouroboros.session_scratch import release_seat_scratch
-    from ouroboros.workspace_residual_seat import prepare_review_seat_release
+    from ouroboros.workspace_residual import prepare_review_seat_release
 
     with gate(data_root, task_id, timeout_sec=0) as why:
         if not why and local_git:
