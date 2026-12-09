@@ -228,10 +228,11 @@ def notes_as_input(ctx: Any) -> int:
     """Return each verified note of mine that still stands as an ``assistant`` row as the host's input, as every note
     now returns (``context_compaction._capsule_message``); how many rows changed. A work saved before notes returned
     so can resume at any time, and a note shown as a turn of mine teaches a model to say it aloud or answer with it.
-    Called at a fresh request's head, after the round's queued fold settled on the view it was chosen on and before
-    the request is fitted, sealed and observed: only the working copy's role changes (text, metadata, ``view:`` id and
-    visible hash stay; the positional ``unit:`` id moves as it must), published as any rewrite is, so the next send's
-    prefix record names it; no stored checkpoint, artifact or chat row is rewritten."""
+    Called at a fresh request's head (a round's, after its queued fold settled on the view it was chosen on; a forced
+    final's, which a resumed work may send first) before it is fitted, sealed and observed: only the working copy's
+    role changes (text, metadata, ``view:`` id and visible hash stay; the positional ``unit:`` id moves as it must),
+    published as any rewrite is, so the next send's prefix record names it; no stored checkpoint, artifact or chat row
+    is rewritten."""
     rows = [{**row, "role": "user"} if row.get("role") == "assistant" and _is_note(row) else row for row in ctx.messages]
     if moved := sum(new is not old for new, old in zip(rows, ctx.messages)):
         publish_reclaimed_transcript(ctx, rows, by="notes_as_input")
