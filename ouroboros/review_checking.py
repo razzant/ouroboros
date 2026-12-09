@@ -127,8 +127,8 @@ def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summa
                          marker: Dict[str, Any], home: pathlib.Path, *, local_git: bool) -> Dict[str, Any]:
     """Release a captured copy, and its seat's scratch (``session_scratch.release_seat_scratch``), unless the owner
     keeps its task (``owner_keep``): the receipt stands either way, a kept copy goes at a later pass. A local Git
-    seat's residual capture runs first, so the files its patch rules left out reach the task's container; a gap its
-    receipt names goes with the copy, and a seat whose capture fails now stays for a later pass. Seat-locked."""
+    seat's residual capture runs first, so the files its patch rules left out reach the task's container; what it cannot
+    take goes with the copy, and a seat whose files the store refuses now stays for a later pass. Seat-locked."""
     from ouroboros.owner_keep import gate
     from ouroboros.session_scratch import release_seat_scratch
     from ouroboros.workspace_residual import prepare_review_seat_release

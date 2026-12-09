@@ -424,13 +424,16 @@ def _ignored_receipt_bytes(path: pathlib.Path, ignored: List[str]) -> bytes:
 def capture_workspace_to_container(
     data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], ignored: List[str],
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
+    skip_untakeable: bool = False,
 ) -> Dict[str, Any]:
-    """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``."""
+    """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``.
+    ``skip_untakeable``: an entry it cannot take (a populated gitlink, a folder, a special entry, one it cannot read)
+    is left out and the others are saved; a write the store refuses still raises."""
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
     tid, c_path = _container_target(data_root, task_id, f"{path}:{source_tag}")
     all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []))
-    if held_gitlinks := work.get("held_gitlinks"):
+    if (held_gitlinks := work.get("held_gitlinks")) and not skip_untakeable:
         raise ResidualCaptureRefused("nested_repository", f"changed or populated gitlink cannot be captured: {held_gitlinks[0]}")
     staged_files: List[Tuple[str, pathlib.Path, str]] = []
     entries: Dict[str, Dict[str, Any]] = {}
@@ -439,7 +442,12 @@ def capture_workspace_to_container(
         stage_root = pathlib.Path(stage_dir)
         for idx, rel in enumerate(all_paths):
             stage_file = stage_root / f"blob-{idx}"
-            info = inspect_and_stage_workspace_path(path, rel, stage_file)
+            try:
+                info = inspect_and_stage_workspace_path(path, rel, stage_file)
+            except ResidualCaptureRefused:
+                if not skip_untakeable:
+                    raise
+                continue
             kind = info["type"]
             if kind == "file":
                 raw_leaf = pathlib.PurePosixPath(rel.replace("\\", "/")).name
@@ -746,8 +754,12 @@ def prepare_review_seat_release(
     receipt: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt.
-    ``receipt``: the seat's own durable capture receipt; the residual capture adds what its patch rules left out, and
-    a gap that receipt names (a populated gitlink, a nested worktree) does not stop it from taking the files beside."""
+    ``receipt``: the seat's own durable capture receipt; the residual capture saves every ordinary file it can read
+    that the receipt's patch left out, skipping what it cannot take (a populated gitlink, a link's target, a special
+    entry, either side of a file replaced by a folder) and the installation settings the receipt names. It refuses, and
+    the seat stays for a later pass, when the store refuses a write, and as for any copy when Git cannot list or record
+    its work or a repository lies among its ignored entries."""
+    from ouroboros.delegate_named_evidence import INSTALLATION_SETTINGS_GAP
     from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
     from ouroboros.utils import atomic_write_json
 
@@ -765,11 +777,10 @@ def prepare_review_seat_release(
         if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         work = safe_checkout_work(area, git_meta)
-        if receipt is not None:  # a gap the seat's own receipt names stays that receipt's
-            gaps = receipt.get("gaps") or ()
-            named = {str(row.get("path") or "").rstrip("/") for row in gaps if isinstance(row, dict)}
-            work = {**work, **{key: [rel for rel in work[key] if rel.rstrip("/") not in named]
-                               for key in ("tracked", "untracked", "held_gitlinks")}}
+        if receipt is not None:  # installation settings its own receipt names are never copied
+            private = {str(row.get("path") or "") for row in receipt.get("gaps") or ()
+                       if isinstance(row, dict) and row.get("reason") == INSTALLATION_SETTINGS_GAP}
+            work = {**work, **{key: [rel for rel in work[key] if rel not in private] for key in ("tracked", "untracked")}}
         if not work.get("tip"):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         commit_base = _seat_commit_base(area, work, marker)
@@ -784,6 +795,7 @@ def prepare_review_seat_release(
             tag = hashlib.sha256(os.fsencode(f"seat:{home.name}:{area}:{cap_id}" if cap_id else f"seat:{home.name}:{area}")).hexdigest()[:12]
             capture = capture_workspace_to_container(
                 pathlib.Path(data_root), task_id, area, work, ignored, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
+                skip_untakeable=receipt is not None,
             )
         if receipt is not None:  # the seat's own receipt stands; the container's manifest names what joined it
             return {"ok": True, "receipt": receipt}

@@ -560,9 +560,11 @@ def test_a_receipted_local_git_seat_whose_named_gap_the_residual_capture_cannot_
     assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
 
 
-def _receipted_seat_with_cache_file(tmp_path, operation, *, gitlink):
+def _receipted_seat_with_cache_file(tmp_path, operation, *, gitlink, tracked=(), work=True):
     """A local Git seat whose reviewer wrote a non-ignored file the patch rules leave out (``.cache/``); with
-    ``gitlink`` the subject also tracks a gitlink the reviewer populated, a gap the seat's own receipt names."""
+    ``gitlink`` the subject also tracks a gitlink the reviewer populated, a gap the seat's own receipt names;
+    ``tracked`` names further files the subject tracks (``component/old.txt`` makes ``component`` a folder);
+    without ``work`` the reviewer wrote nothing else (no ``check.py``, no evidence folder)."""
     import subprocess
 
     def git(cwd, *args):
@@ -573,12 +575,15 @@ def _receipted_seat_with_cache_file(tmp_path, operation, *, gitlink):
     for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
         git(repo, *args)
     (repo / "f.txt").write_bytes(b"v0\n")
+    for rel in tracked:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_bytes(b"baseline\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "init")
     if gitlink:
         git(repo, "update-index", "--add", "--cacheinfo", f"160000,{git(repo, 'rev-parse', 'HEAD')},nested")
     source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
-    area = _seat(root, source, operation)
+    area = _seat(root, source, operation) if work else Path(rc.prepare_seat_area(root, TASK, operation, source))
     if gitlink:
         (area / "nested").mkdir(exist_ok=True)
         (area / "nested" / "probe.txt").write_bytes(b"nested reviewer output")
@@ -638,3 +643,71 @@ def test_a_receipted_seat_whose_residual_the_container_refuses_now_stays_for_the
 
     assert rp.prune_review_checkouts(root, set())["released"] == 1
     assert _saved_residual(root, wanted) and not area.exists()
+
+
+def _finish(monkeypatch, root, area, operation, release):
+    """End a settled seat's run (``terminal``) or let the prune pass find it (``prune``); its receipt."""
+    _custody(monkeypatch, settled=[area])
+    if release == "terminal":
+        rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
+    else:
+        rp.prune_review_checkouts(root, set())
+    return rc._receipt(root, TASK, operation)
+
+
+@pytest.mark.parametrize("release", ["terminal", "prune"])
+@pytest.mark.parametrize("tracked", [False, True], ids=["new", "tracked"])
+def test_a_regular_file_the_receipt_names_only_for_its_name_is_saved_before_the_seat_goes(tmp_path, monkeypatch,
+                                                                                         release, tracked):
+    """A reviewer's report written to a regular file at the evidence folder's name: the receipt names it as a gap,
+    yet the residual capture saves its bytes before the copy goes, at the run's end and in the prune pass."""
+    operation = "op-" + release
+    root, area, cache = _receipted_seat_with_cache_file(
+        tmp_path, operation, gitlink=False, tracked=(rc.EVIDENCE_DIRNAME,) if tracked else (), work=False)
+    wanted = b"test result from the project, cold 12.41 ms\n"
+    (area / rc.EVIDENCE_DIRNAME).write_bytes(wanted)
+    receipt = _finish(monkeypatch, root, area, operation, release)
+    assert receipt["gaps"] == [{"path": rc.EVIDENCE_DIRNAME, "reason": "evidence_root_not_directory"}]
+    assert _saved_residual(root, wanted) and _saved_residual(root, cache) and not area.exists()
+
+
+@pytest.mark.parametrize("release", ["terminal", "prune"])
+@pytest.mark.parametrize("shape", ["file_to_directory", "directory_to_file"])
+def test_a_receipted_seat_whose_file_and_folder_swap_places_saves_its_sibling_and_goes(tmp_path, monkeypatch,
+                                                                                      release, shape):
+    """A tracked file replaced by a folder, or the reverse: the seat's own patch holds the change and its receipt
+    names no gap, so the copy goes at once, after the ordinary file beside the replacement reaches the container."""
+    operation = "op-" + release
+    before = "component" if shape == "file_to_directory" else "component/old.txt"
+    root, area, cache = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False, tracked=(before,))
+    component = area / "component"
+    if shape == "file_to_directory":
+        component.unlink()
+        component.mkdir()
+        component = component / "new.txt"
+    else:
+        (component / "old.txt").unlink()
+        component.rmdir()
+    component.write_bytes(b"refactored component\n")
+    receipt = _finish(monkeypatch, root, area, operation, release)
+    assert receipt["status"] == "retained" and receipt["gaps"] == []
+    assert _saved_residual(root, cache) and not area.exists()
+
+
+@pytest.mark.parametrize("release", ["terminal", "prune"])
+def test_a_seat_without_a_receipt_keeps_its_copy_when_its_residual_cannot_be_taken(tmp_path, monkeypatch, release):
+    """A seat whose own capture failed has no receipt: at the run's end its copy stays, and past retention the prune
+    pass's residual capture refuses a file replaced by a folder as a whole, so the copy and its files stay."""
+    operation = "op-" + release
+    root, area, cache = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False, tracked=("component",))
+    (area / "component").unlink()
+    (area / "component").mkdir()
+    (area / "component" / "new.txt").write_bytes(b"refactored component\n")
+    monkeypatch.setattr(rc, "_git_delta", _boom)
+    _custody(monkeypatch, settled=[area])
+    if release == "terminal":
+        rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
+    else:
+        assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["kept"] == 1
+    assert rc._receipt(root, TASK, operation)["status"] == "capture_failed"
+    assert area.is_dir() and not _saved_residual(root, cache)
