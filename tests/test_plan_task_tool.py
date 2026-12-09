@@ -362,6 +362,8 @@ def test_budget_gate_admits_each_api_seat_with_the_envelope_its_executor_sends(h
     assert gate["processing_preferences"] == ["economy", "", "fast", "standard"]
     assert gate["use_local"] == [False, False, False, True] and gate["categories"] == "plan_review_review"
     assert gate["session_slots"] == 1
+    # The ask's admission binds (a refused ask writes nothing): at a reached limit it reads a seat's tariff (#5202).
+    assert gate["fetch_tariffs"] is True
 
 
 @pytest.mark.parametrize("root_limit,group_limit,refusal", [

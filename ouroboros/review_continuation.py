@@ -480,11 +480,11 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
 
 def _admit_new_generation(ctx: Any, custody: Any, roster: Roster,
                           starts: List[Tuple[str, Dict[str, Any], str, Any, int]]) -> None:
-    """A successor START is new generation, so before one is decided or written it rides the known-spend admission
-    every review wave rides (``review_wave_budget_gate``: global, root and original-group fences, fail-open on an
-    unknown) under its original payer's scope (``admit_continuation_starts``); a fence already reached refuses at
-    $0. ``starts``: (seat, decision, model, max tokens, prompt chars). Admitted again where it is POSTed, replays
-    included (``continuation_send_admitted``); collecting a known run is never admitted."""
+    """A successor START is new generation, so before one is decided or written it rides, as a session seat, the
+    known-spend admission every review wave rides (``review_wave_budget_gate``: root and original-group fences,
+    fail-open on an unknown) under its original payer's scope (``admit_continuation_starts``); a fence already reached
+    refuses at $0. ``starts``: (seat, decision, model, max tokens, prompt chars). Admitted again where it is POSTed,
+    replays included (``continuation_send_admitted``); collecting a known run is never admitted."""
     from ouroboros.review_substrate import admit_continuation_starts
     from ouroboros.tools.review_helpers import review_wave_binding_fence
 
