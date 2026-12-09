@@ -93,3 +93,69 @@ def test_a_reference_collection_after_a_restart_reads_the_saved_answers_and_offe
     assert record["state"] == "settled" and record["verdict"]["aggregate"] == "PASS", record["verdict"]
     assert {seat["status"] for seat in record["rows"]} == {"responded"}
     assert "continuable_seats" not in collected and _git(a.repo, "rev-parse", "HEAD") == head, collected
+
+
+def _dead_owners_paid_wave(tmp_path):
+    """A paid commit wave whose owner died with one seat answered (FAIL) and one still running without a start
+    token: the death closes the attempt with the answer kept on its row."""
+    from ouroboros.review_state import CommitAttemptRecord
+    from tests.test_review_ledger import _facts, _raw
+
+    for sub in ("logs", "locks", "state"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    raws = [_raw("s1", "m1"), _raw("s2", "m2", "pending", operation_state="in_flight", late_result_pending=True)]
+    record = review_ledger.build_wave_record(_facts(raws, task_id="dead-author", pending=True), surface="commit_gate",
+                                             drive_root=tmp_path)
+    review_ledger.write_record(tmp_path, record)
+    fail = '[{"item": "bug", "verdict": "FAIL", "severity": "critical", "reason": "the amount is wrong"}]'
+    rows = [{"slot_id": "s1", "model_id": "m1", "status": "ok", "operation_id": "op-s1", "operation_state": "settled",
+             "late_result_pending": False, "raw_text": fail},
+            {"slot_id": "s2", "model_id": "m2", "status": "error", "operation_id": "op-s2", "operation_state": "in_flight",
+             "late_result_pending": True}]
+    update_state(tmp_path, lambda state: state.record_attempt(CommitAttemptRecord(
+        ts="2026-12-01T10:00:00+00:00", commit_message="candidate", status="reviewing", phase="late_wait",
+        task_id="dead-author", repo_key="/repo", tool_name="commit_reviewed", attempt=1, paid=True,
+        late_result_pending=True, review_retry_key="round-1", review_record_id=record.record_id,
+        review_owner_pid=DEAD_OWNER, review_owner_session_id="gone", triad_raw_results=rows)))
+    return record.record_id
+
+
+def _owed(root):
+    from ouroboros import store
+    from ouroboros.late_review_marks import OWED_SET
+
+    with store.open_store(root, write=False) as txn:
+        return {key: row for key, row in txn.set_rows(OWED_SET).items() if "left_review" in row}
+
+
+def test_a_death_that_closes_a_paid_wave_with_a_kept_answer_owes_its_mark_before_the_save(tmp_path, monkeypatch):
+    """The death closes the attempt (its custody drops, so no later pass derives a duty from it): its duty is written
+    first, under its dead owner; a refused write keeps the attempt held for the next pass. The mark follows the
+    task's end, once, and a second pass places nothing."""
+    from ouroboros import late_review_marks
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.review_state import _attempt_has_active_review_custody
+    from ouroboros.task_results import write_task_result
+
+    _dead_owners_paid_wave(tmp_path)
+    with monkeypatch.context() as refused:
+        refused.setattr(late_review_marks, "owe_after_end", lambda *_a, **_k: False)
+        assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"] == []
+    assert _attempt_has_active_review_custody(load_state(tmp_path).attempts[-1]) and _owed(tmp_path) == {}
+
+    assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
+    closed = load_state(tmp_path).attempts[-1]
+    assert (closed.status, closed.phase) == ("failed", "infra") and not _attempt_has_active_review_custody(closed)
+    [duty] = _owed(tmp_path).values()
+    assert duty["left_review"]["left"] == "uncollected" and duty["controller"]["pid"] == DEAD_OWNER
+
+    write_task_result(tmp_path, "dead-author", "running", chat_id=1)
+    assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0
+    write_task_result(tmp_path, "dead-author", "completed", chat_id=1)
+    assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 1
+    marks = [mark for mark in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(mark)]
+    assert len(marks) == 1 and marks[0]["review"]["outcome"]["verdict"] == "QUORUM_FAILED", marks  # one seat was lost
+    assert "not collected in full before its author's task ended" in marks[0]["text"]
+    assert _owed(tmp_path) == {} and late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0
+    assert len([mark for mark in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(mark)]) == 1
