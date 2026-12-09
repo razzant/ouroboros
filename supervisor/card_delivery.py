@@ -28,8 +28,9 @@ def card_identity(record: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def send_card(bridge: Any, record: Dict[str, Any], chat_id: int, *, task_id: str,
-              interactive: bool) -> Tuple[bool, str]:
-    """Write the card's chat row, then tell the page, the skills and plain transports."""
+              interactive: bool, reply_attempt: int | None = None) -> Tuple[bool, str]:
+    """Write the card's chat row (``reply_attempt``: the attempt its frame named), then tell the page, the skills
+    and plain transports."""
     from ouroboros.chat_references import delivery_transport, projection_fields
     from ouroboros.projects_registry import stamp_project_thread
     from supervisor import message_bus as bus
@@ -46,7 +47,7 @@ def send_card(bridge: Any, record: Dict[str, Any], chat_id: int, *, task_id: str
         owner_id = 0
     # ``feed``: a card is a standalone message, so the room's unread moves with its row (one transaction).
     stored = bus.log_chat("out", int(chat_id), owner_id, fallback, ts=ts, task_id=task_id,
-                          record_type="card", feed=True, card=identity)
+                          reply_attempt=reply_attempt, record_type="card", feed=True, card=identity)
     # The same ``card`` identity the history row carries (CardOutbound; literal keys for the parity scan).
     frame = {"type": "card", "role": "assistant", "card": identity, "fallback_text": fallback,
              "ts": ts, "chat_id": int(chat_id), "task_id": task_id}

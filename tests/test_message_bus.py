@@ -563,6 +563,43 @@ def test_send_photo_and_video_persist_compact_rows_before_unread_revision(monkey
     assert dialogue_store.room(tmp_path, 123)["revision"] == 2
 
 
+def test_an_outgoing_row_records_the_attempt_its_sender_names_and_no_other_row_does(monkeypatch, tmp_path):
+    """A work's outgoing chat row records which attempt said it (``reply_attempt``), from what its sender passes:
+    text, a photo, a video, a document, links. 0 is an attempt (a first direct turn's). The live frame does not
+    carry it, and a relay's row (its receiver's), a System row, an inbound row, progress, a value that is no
+    attempt and a sender naming none record nothing."""
+    bridge = _make_bridge(monkeypatch)
+    frames = []
+    bridge._broadcast_fn = frames.append
+    monkeypatch.setattr(event_bus, "publish_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
+
+    message_bus.send_with_budget(123, "first words", task_id="t-1", reply_attempt=0)
+    bridge.send_photo(123, b"image", caption="shot", task_id="t-1", reply_attempt=2)
+    bridge.send_video(123, b"video", caption="clip", task_id="t-1", reply_attempt=2)
+    bridge.send_document(123, b"bytes", filename="a.csv", task_id="t-1", reply_attempt=2)
+    bridge.send_links(123, [{"label": "Report", "url": "https://example.com/r"}], title="Results", task_id="t-1",
+                      reply_attempt=2)
+    said = {row["text"]: row.get("reply_attempt", "none") for row in chat_rows(tmp_path)}
+    assert said == {"first words": 0, "shot": 2, "clip": 2, "📎 a.csv": 2, "Results": 2}
+    assert not any("reply_attempt" in frame for frame in frames)
+
+    message_bus.send_with_budget(123, "host words", task_id="t-1", role="system", reply_attempt=2)
+    message_bus.send_with_budget(123, "a step", task_id="t-1", is_progress=True, reply_attempt=2)
+    message_bus.send_with_budget(123, "older sender", task_id="t-1")
+    bridge.send_photo(123, b"image", caption="older photo", task_id="t-1")
+    for attempt in (True, -1, "2", 2.0):
+        message_bus.log_chat("out", 123, 7, f"not an attempt: {attempt!r}", task_id="t-1", reply_attempt=attempt)
+    message_bus.log_chat("out", 123, 7, "a note for the receiver", task_id="t-1", record_type="relay_entry",
+                         reply_attempt=2)
+    message_bus.log_chat("in", 123, 7, "owner words", task_id="t-1", reply_attempt=2)
+    later = chat_rows(tmp_path)[5:]
+    assert len(later) == 9 and not any("reply_attempt" in row for row in later)
+
+
 def test_send_photo_keeps_live_delivery_when_media_persistence_fails(monkeypatch, tmp_path):
     bridge = _make_bridge(monkeypatch)
     frames = []

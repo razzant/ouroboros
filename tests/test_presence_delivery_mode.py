@@ -35,6 +35,28 @@ def test_receipt_mode_defers_only_outgoing_log_until_transport_confirmation(tmp_
     assert [row["direction"] for row in rows] == (["in", "out"] if version == 0 else ["in"])
     if version == 0:
         assert rows[1]["transport"]["delivery"]["state"] == "authored"
+        assert "reply_attempt" not in rows[1]  # this turn's record names no attempt, so its reply records none
+
+
+def test_a_turns_reply_row_records_the_attempt_its_carrier_runs(tmp_path):
+    """The reply a turn writes at its end records which attempt said it, the one its carrier's record names (a first
+    launch's is 0); the arrival's own row never does."""
+    import ouroboros.presence_runner as runner
+
+    event = _event()
+
+    class Agent:
+        def handle_task(self, task):
+            write_task_result(tmp_path / "data", task["id"], "completed", metadata=task["metadata"], result="The reply")
+            return [{"type": "presence_result", "outcome": "message", "text": "The reply", "work_ref": "work-1"}]
+
+    run_presence_turn(
+        admission=_admission(), event=event, repo_dir=tmp_path / "repo", drive_root=tmp_path / "data",
+        agent_factory=lambda **_kwargs: Agent(), gate=PresenceTurnGate(2),
+        carrier_owner={"kind": "presence", "task_id": runner._task_id(_admission(), event), "task_attempt": 0},
+    )
+    rows = dialogue_test.log_rows(tmp_path / "data/logs/chat.jsonl")
+    assert [(row["direction"], row.get("reply_attempt", "none")) for row in rows] == [("in", "none"), ("out", 0)]
 
 
 @pytest.mark.parametrize("original", [None, 0, 1])

@@ -84,6 +84,15 @@ def test_a_card_becomes_one_row_one_frame_and_two_bus_events(tmp_path, wired):
     assert load_card(tmp_path, card["card_id"])["publication_chat_id"] == 1
 
 
+def test_a_cards_row_records_the_attempt_its_frame_names(tmp_path, wired):
+    """The card's row says which attempt showed it, as its frame names it (0 is one); a frame naming none adds none."""
+    ctx, _frames, _events = wired
+    _handle_send_card(_event(_card(tmp_path), task_attempt=0), ctx)
+    _handle_send_card(_event(_card(tmp_path)), ctx)
+    first, second = _rows(tmp_path)
+    assert first["reply_attempt"] == 0 and "reply_attempt" not in second
+
+
 def test_telegram_addresses_the_fallback_through_its_existing_outbound_subscription(tmp_path, wired):
     from skills.telegram import plugin as telegram_plugin
 

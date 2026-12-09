@@ -883,6 +883,7 @@ def _log_dialogue(
     from ouroboros import chat_chain
     from ouroboros.dialogue_provenance import ANONYMOUS_REACTIONS, presence_provenance_from_task, reaction_fact
     from ouroboros.presence_history import source_order_block
+    from ouroboros.terminal_time import source_task_attempt
 
     state = read_json_dict(drive_root / "state" / "state.json") or {}
     at = ts or utc_now_iso()
@@ -917,7 +918,8 @@ def _log_dialogue(
             **({"delivery": dict(delivery or {"state": "authored"})} if direction == "out" else {}),
         },
         "presence_provenance": presence_provenance_from_task(task),
-        "task_id": task_id,
+        "task_id": task_id,  # and, on my own words, the attempt of this turn that says them
+        **({"reply_attempt": said} if direction == "out" and (said := source_task_attempt(task)) is not None else {}),
         **({"place_id": task["metadata"]["presence"]["place_id"]}
            if task["metadata"]["presence"].get("place_id") else {}),
         **{key: task[key] for key in ("attachment_manifest", "attachment_manifest_ref") if key in task},

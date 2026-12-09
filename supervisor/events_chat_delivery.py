@@ -44,6 +44,12 @@ from ouroboros.subagent_messages import delegated_activity_meta, executor_observ
 HOST_NARRATION = "host_narration"
 
 
+def _said(evt: Dict[str, Any]) -> Dict[str, int]:
+    """What the chat row of a frame records of who said it: the attempt the frame names (its producer's own:
+    the worker's final, its endpoint ``TurnEventQueue``), as ``reply_attempt``; a frame naming none adds none."""
+    return {"reply_attempt": evt["task_attempt"]} if type(evt.get("task_attempt")) is int else {}
+
+
 def _on_consumer(handler):
     """A consumer handler writes under the acquisition slice; the shared writers keep callers' waits."""
     @functools.wraps(handler)
@@ -491,9 +497,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 task_row = _m.get("task") if isinstance(_m.get("task"), dict) else {}
                 child_meta = subagent_message_meta(task_row, task_id=task_id)
                 if child_meta:
-                    event_meta = dict(progress_meta or {})
-                    progress_meta = dict(child_meta)
-                    progress_meta.update(event_meta)
+                    progress_meta = {**child_meta, **(progress_meta or {})}  # the event's own facts win
             if is_progress and isinstance(_m, dict):
                 # Host-attested RUNNING lineage is the cancel authority.
                 progress_meta = dict(progress_meta or {})
@@ -535,9 +539,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 result = load_effective_task_result(ctx.DRIVE_ROOT, task_id, materialize_artifacts=False)
                 child_meta = subagent_message_meta(result, task_id=task_id)
                 if child_meta:
-                    event_meta = dict(progress_meta or {})
-                    progress_meta = dict(child_meta)
-                    progress_meta.update(event_meta)
+                    progress_meta = {**child_meta, **(progress_meta or {})}
             except Exception:
                 log.debug("final lineage recovery failed for %s", task_id, exc_info=True)
         if (evt.get("system_type") == "project_completion_summary"
@@ -607,6 +609,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 role=str(evt.get("role") or ""),
                 system_type=system_type,
                 **({"local_only": True} if local_only else {}),
+                **({} if is_progress else _said(evt)),
                 **({"require_write": True} if delivery_id else {}),
                 **({"replay_delivery_id": delivery_id}
                    if delivery_id and evt.get("_delivery_replay") and not publication_token else {}),
@@ -712,7 +715,7 @@ def _handle_send_photo(evt: Dict[str, Any], ctx: Any) -> None:
         photo_bytes = b64mod.b64decode(image_b64)
         ok, err = ctx.bridge.send_photo(
             chat_id, photo_bytes, caption=caption, mime=mime,
-            task_id=str(evt.get("task_id") or ""),
+            task_id=str(evt.get("task_id") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_photo_error", chat_id=chat_id, error=err)
@@ -734,7 +737,7 @@ def _handle_send_video(evt: Dict[str, Any], ctx: Any) -> None:
         video_bytes = b64mod.b64decode(video_b64)
         ok, err = ctx.bridge.send_video(
             chat_id, video_bytes, caption=caption, mime=mime,
-            task_id=str(evt.get("task_id") or ""),
+            task_id=str(evt.get("task_id") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_video_error", chat_id=chat_id, error=err)
@@ -761,7 +764,7 @@ def _handle_send_document(evt: Dict[str, Any], ctx: Any) -> None:
             download_url=str(evt.get("download_url") or ""),
             task_id=str(evt.get("task_id") or ""),
             file_ref=file_ref,
-            download_url_compat=str(evt.get("download_url_compat") or ""),
+            download_url_compat=str(evt.get("download_url_compat") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_document_error", chat_id=chat_id, error=err)
@@ -781,7 +784,7 @@ def _handle_send_links(evt: Dict[str, Any], ctx: Any) -> None:
             chat_id,
             actions,
             title=str(evt.get("title") or ""),
-            task_id=str(evt.get("task_id") or ""),
+            task_id=str(evt.get("task_id") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_links_error", chat_id=chat_id, error=err)
@@ -805,7 +808,7 @@ def _handle_send_card(evt: Dict[str, Any], ctx: Any) -> None:
             return
         record = record_publication(ctx.DRIVE_ROOT, record["card_id"], chat_id) or record
         ok, err = send_card(ctx.bridge, record, chat_id, task_id=str(evt.get("task_id") or ""),
-                            interactive=evt.get("interactive") is True)
+                            interactive=evt.get("interactive") is True, **_said(evt))
         if not ok:
             _log_error(ctx, "send_card_error", chat_id=chat_id, error=err)
     except Exception as e:
@@ -851,7 +854,7 @@ def _handle_send_quiz(evt: Dict[str, Any], ctx: Any) -> None:
             state=str(evt.get("state") or "open"),
             task_id=str(evt.get("task_id") or ""),
             host_facts=str(evt.get("host_facts") or ""),
-            **({"wait_for_answer": True} if evt.get("wait_for_answer") is True else {}),
+            **({"wait_for_answer": True} if evt.get("wait_for_answer") is True else {}), **_said(evt),
         )
         if not ok:
             record_quiz_delivery_failure(ctx.DRIVE_ROOT, tid, qid, "publication_send_failed")

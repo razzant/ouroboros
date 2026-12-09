@@ -668,6 +668,7 @@ class LocalChatBridge:
         caption: str = "",
         mime: str = "image/png",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send photo to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
@@ -697,7 +698,7 @@ class LocalChatBridge:
             _owner_id(),
             caption or "Photo attachment",
             ts=msg["ts"],
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt,
             record_type="photo", feed=True,
             mime=str(mime or ""),
             download_url=download_url,
@@ -730,6 +731,7 @@ class LocalChatBridge:
         caption: str = "",
         mime: str = "video/mp4",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send video to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
@@ -759,7 +761,7 @@ class LocalChatBridge:
             _owner_id(),
             caption or "Video attachment",
             ts=msg["ts"],
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt,
             record_type="video", feed=True,
             mime=str(mime or ""),
             download_url=download_url,
@@ -796,6 +798,7 @@ class LocalChatBridge:
         task_id: str = "",
         file_ref: Optional[Dict[str, Any]] = None,
         download_url_compat: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send an arbitrary document/file to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
@@ -838,7 +841,7 @@ class LocalChatBridge:
             # structured filename below and every wire frame keep the exact name as received.
             caption or f"📎 {path_for_prose(safe_name)}",
             ts=ts,
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt,
             record_type="document", feed=True,
             filename=safe_name,
             mime=str(mime or ""),
@@ -878,6 +881,7 @@ class LocalChatBridge:
         actions: List[Dict[str, str]],
         title: str = "",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send validated HTTP(S) and place actions to UI and host event subscribers."""
         safe_title = str(title or "")[:240]
@@ -899,7 +903,7 @@ class LocalChatBridge:
         }
         stored = log_chat(
             "out", int(chat_id or 0), _owner_id(), safe_title, ts=ts,
-            task_id=str(task_id or ""), record_type="links", feed=True,
+            task_id=str(task_id or ""), reply_attempt=reply_attempt, record_type="links", feed=True,
             actions=validated, title=safe_title,
         )
         from ouroboros.chat_references import delivery_transport, projection_fields
@@ -935,6 +939,7 @@ class LocalChatBridge:
         task_id: str = "",
         wait_for_answer: bool = False,
         host_facts: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send an owner quiz card to the UI and host event subscribers.
 
@@ -1025,7 +1030,7 @@ class LocalChatBridge:
                 log.debug("Quiz project lookup failed", exc_info=True)
         stored = log_chat(
             "out", int(chat_id or 0), _owner_id(), payload["question"], ts=ts,
-            task_id=str(task_id or ""), record_type="quiz", feed=True,
+            task_id=str(task_id or ""), reply_attempt=reply_attempt, record_type="quiz", feed=True,
             client_message_id=f"quiz_publication:{task_id}:{qid}",
             require_write=True,
             quiz={
@@ -1261,7 +1266,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                      require_write: bool = False,
                      ensure_record_boundary: bool = False,
                      replay_delivery_id: str = "",
-                     *, local_only: bool = False) -> Dict[str, Any] | bool:
+                     *, local_only: bool = False, reply_attempt: Optional[int] = None) -> Dict[str, Any] | bool:
     """Send an owner-visible row with one voice and timestamp for history and live.
 
     Narration True means model speech, False host speech; absent legacy rows keep
@@ -1275,6 +1280,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
     retain this send's room even if task placement changes around the send.
     Replay records dispatch only after those writes, before transport; False
     means its outbox debt no longer permits sending. First live sends are unchanged.
+    ``reply_attempt``: the attempt its frame named as the one that said it, for the chat row alone.
     """
     producer_owned = require_write and not (progress_meta or {}).get("delivery_id")
     with (contextlib.nullcontext() if producer_owned
@@ -1362,7 +1368,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 ts=msg_ts,
                 fmt=fmt,
                 source=str(meta.get("source") or ""),
-                task_id=task_id,
+                task_id=task_id, reply_attempt=reply_attempt,
                 record_type=system_type,
                 message_meta={k: v for k, v in progress_meta.items() if k != "convertible_to_project"} if progress_meta else progress_meta,
                 require_write=require_write,

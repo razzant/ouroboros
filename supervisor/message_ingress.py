@@ -229,8 +229,10 @@ def _chat_record(
     drive_root=None,
     require_write: bool = False,
     room_echo: bool = False,
+    reply_attempt: Optional[int] = None,
 ) -> Tuple[Any, Optional[dict]]:
-    """``(root, the chat row as every reader expects it)``; ``(None, None)`` without a data root."""
+    """``(root, the chat row as every reader expects it)``; ``(None, None)`` without a data root. ``reply_attempt``:
+    the attempt of the work that says this outgoing row, as its producer named it; a relay's row never records one."""
     from supervisor import message_bus
 
     root = drive_root if drive_root is not None else message_bus.DATA_DIR
@@ -321,6 +323,8 @@ def _chat_record(
             record["new_work"] = dict(meta["new_work"])  # what this acceptance assigned (``new_work_choice``)
         if direction == "out" and meta.get("logical_room_chat_id") == 1:
             record["logical_room_chat_id"] = 1
+        if direction == "out" and record_type != "relay_entry" and type(reply_attempt) is int and reply_attempt >= 0:
+            record["reply_attempt"] = reply_attempt  # a first direct turn's is 0 (``terminal_time.source_task_attempt``)
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})

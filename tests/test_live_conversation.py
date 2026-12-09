@@ -381,6 +381,22 @@ def test_captions_are_crash_durable_but_checkpoint_at_completed_turn(host_world,
     assert checkpoints == ['ready']
 
 
+def test_a_spoken_row_records_the_attempt_of_its_call_and_no_heard_row_does(host_world):
+    """What I said in a call records which attempt of the call's work said it (a first launch's is 0); my human's
+    caption and words the call only heard record none."""
+    from ouroboros.dialogue_store import iter_rows
+    host = host_world.host
+    host.task['_attempt'] = 0
+    async def run():
+        await host.caption('owner', 'What I asked.', 'owner-9')
+        await host.caption('owner', 'What the room said.', 'room-9', heard=True)
+        await host.caption('ouroboros', 'What I answered.', 'answer-9', completed=True)
+    asyncio.run(run())
+    said = {entry.row['text']: entry.row.get('reply_attempt', 'none') for entry in iter_rows(host.ctx.drive_root, 'chat')
+            if entry.row.get('source') == 'live_call'}
+    assert said == {'What I asked.': 'none', 'Heard in the call: What the room said.': 'none', 'What I answered.': 0}
+
+
 def test_finished_call_both_halves_reach_later_turn_memory(host_world):
     from tests._memory_view_context import room_text
     host = host_world.host

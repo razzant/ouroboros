@@ -164,6 +164,16 @@ def test_send_quiz_without_host_facts_or_project_adds_neither(tmp_path, monkeypa
     assert "host_facts" not in stored["quiz"]
 
 
+def test_the_questions_row_records_the_attempt_that_asked_it(tmp_path, monkeypatch):
+    from ouroboros.owner_quiz import record_asked
+
+    record_asked(tmp_path, "task-7", quiz_id="q-7", question="Which storage?", options=[option["label"] for option in _OPTIONS], assumption="Local")
+    bridge, _frames, _events = _bridge(tmp_path, monkeypatch)
+    assert bridge.send_quiz(1, quiz_id="q-7", question="Which storage?", options=_OPTIONS, assumption="Local",
+                            task_id="task-7", reply_attempt=0)[0]
+    assert chat_rows(tmp_path)[-1]["reply_attempt"] == 0  # a first direct turn's attempt is 0, and it is kept
+
+
 def test_history_replays_the_block_sentence_for_a_row_logged_without_it(tmp_path, monkeypatch):
     from ouroboros.gateway.history import _assemble_history_response
 
@@ -202,6 +212,8 @@ def test_the_supervisor_event_handler_forwards_host_facts_to_send_quiz(tmp_path)
     evt = {"type": "send_quiz", "chat_id": 1, "quiz_id": "q-5", "question": "Q?", "options": _OPTIONS,
            "assumption": "a", "task_id": "t-5", "host_facts": "Asked by task t-5, origin unknown."}
     _handle_send_quiz(evt, ctx)
-    _handle_send_quiz({**evt, "quiz_id": "q-6", "host_facts": ""}, ctx)
+    _handle_send_quiz({**evt, "quiz_id": "q-6", "host_facts": "", "task_attempt": 0}, ctx)
     assert sent[0][1]["host_facts"] == "Asked by task t-5, origin unknown."
     assert sent[1][1]["host_facts"] == ""
+    # The question's row records the attempt that asked it, as its frame names it (0 is one); none: nothing passed.
+    assert "reply_attempt" not in sent[0][1] and sent[1][1]["reply_attempt"] == 0

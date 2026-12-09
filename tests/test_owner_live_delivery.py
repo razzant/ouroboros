@@ -249,6 +249,42 @@ class TestSupervisorPhotoChatZero:
         assert sent == [0]
 
 
+@pytest.mark.parametrize("attempt", [0, 2, None])
+def test_a_chat_row_frame_hands_its_attempt_to_the_row_writer(attempt):
+    """The handler of each frame that becomes an outgoing chat row passes the attempt the frame names to that row's
+    writer as ``reply_attempt`` (0 is one); a frame naming none passes nothing, and a progress line never does."""
+    import base64
+
+    from supervisor import events_chat_delivery as delivery
+
+    calls = {}
+
+    class _Bridge:
+        def __getattr__(self, name):
+            def send(*_args, **kwargs):
+                calls[name] = kwargs
+                return True, ""
+            return send
+
+    def send_with_budget(_chat, text, **kwargs):
+        calls[text] = kwargs
+        return {"chat_id": 5}
+
+    ctx = types.SimpleNamespace(bridge=_Bridge(), append_jsonl=lambda *a, **k: None, DRIVE_ROOT=None, RUNNING={},
+                                send_with_budget=send_with_budget)
+    blob = base64.b64encode(b"x" * 120).decode()
+    frame = {"chat_id": 5, "task_id": "t-1", **({} if attempt is None else {"task_attempt": attempt})}
+    delivery._handle_send_message({**frame, "type": "send_message", "text": "words"}, ctx)
+    delivery._handle_send_message({**frame, "type": "send_message", "text": "a step", "is_progress": True}, ctx)
+    delivery._handle_send_photo({**frame, "type": "send_photo", "image_base64": blob}, ctx)
+    delivery._handle_send_video({**frame, "type": "send_video", "video_base64": blob}, ctx)
+    delivery._handle_send_document({**frame, "type": "send_document", "file_base64": blob}, ctx)
+    delivery._handle_send_links({**frame, "type": "send_links", "actions": [{"label": "a", "url": "https://a.example"}]}, ctx)
+    assert set(calls) == {"words", "a step", "send_photo", "send_video", "send_document", "send_links"}
+    assert {name: kwargs.get("reply_attempt", "none") for name, kwargs in calls.items()} == {
+        **dict.fromkeys(calls, "none" if attempt is None else attempt), "a step": "none"}
+
+
 @pytest.mark.parametrize("move", [False, True, "unread"])
 @pytest.mark.parametrize("name, frame_type", [("send_user_message", "chat"), ("send_photo", "photo"),
     ("send_video", "video"), ("send_file", "document"), ("send_links", "links"), ("show_card", "card")])
