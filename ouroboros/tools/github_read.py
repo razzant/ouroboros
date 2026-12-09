@@ -852,27 +852,31 @@ def run_read(ctx: ToolContext, method: str = "", repo: str = "", **args: Any) ->
 SCHEMA: Dict[str, Any] = {
     "name": "github_read",
     "description": (
-        "Read GitHub issues, PRs, discussions, comments, reviews, checks, notifications, releases and labels "
-        "in the active Project or named repo. Concise by default; detail='full' returns whole objects, "
-        "fields=[…] selects keys. Cuts name body_chars/omitted. Oversized results are saved whole as task "
-        "artifacts. Methods: whoami = acting login, token kind and scopes; get = one object by kind and "
-        "target with optional include facets (pr: comments, review_comments, reviews, threads, files, diff, commits; "
-        "issue: comments); list = a page of a kind with since + cursor + complete (kind='comment' is the "
-        "conversation thread of issues AND pull requests, repo-wide when target is omitted; "
-        "kind='review_comment' is inline code review comments, repo-wide when target is omitted; "
-        "kind='review' is review submissions of one PR; kind='discussion' lists discussions, or one "
-        "discussion's comments with replies when target is set); search = GitHub search syntax in query, "
-        "kind issue|pr|discussion, with total_count; checks = recorded checks of one commit (optional wait_seconds); "
-        "api = any REST GET route (query string allowed, {owner}/{repo} placeholders follow repo) or a GraphQL "
-        "query, never a mutation (that is github_write(method='api')). get kind='run', target=run_id, include=['log'] "
-        "reads a completed run's log, or a completed job's plain-text log while its parent run is still queued/in "
-        "progress (optional job_id, attempt, failed_only, max_bytes, tail_lines); exact gh stdout bytes, size and "
-        "sha256 are retained as task artifacts before a bounded preview when the log fits max_bytes; past the cap, "
-        "max_bytes describes each run-log path's outcome. failed_only maps to gh --log-failed; a CLI failure "
-        "is a typed error and never silently falls back to REST. The stdout cap does not bound gh's internal "
-        "cache. list kind='artifact', target=run_id pages artifacts using limit/cursor; download "
-        "kind='artifact', target=artifact_id requires max_bytes and retains the exact zip without "
-        "extraction. Writes are github_write; merges are pr_merge."
+        (
+            'Read GitHub issues, PRs, discussions, comments, reviews, checks, notifications, releases and labels '
+            "in the active Project or named repo. Concise by default. detail='full' returns whole objects, "
+            'fields=[…] selects keys. Cuts name body_chars/omitted. Oversized results are saved whole as task '
+            'artifacts. Methods: whoami = the acting login, token kind and scopes; get = one object by kind and '
+            'target (issue/pr number, comment id, release tag, label name, discussion number) with optional '
+            'include facets (pr: comments, review_comments, reviews, threads, files, diff, commits; issue: '
+            "comments); list = a page of a kind with since + cursor + complete (kind='comment' is the "
+            'conversation thread of issues AND pull requests, repo-wide when target is omitted; '
+            "kind='review_comment' is inline code review comments, repo-wide when target is omitted; "
+            "kind='review' is review submissions of one PR; kind='discussion' lists discussions, or one "
+            "discussion's comments with replies when target is set); search = GitHub search syntax in query, "
+            'kind issue|pr|discussion, with total_count; checks = the recorded checks of one commit (target = PR '
+            'number or full SHA, optional wait_seconds); api = any REST GET route (query string allowed, '
+            '{owner}/{repo} placeholders follow repo) or a GraphQL query, never a mutation (that is '
+            "github_write(method='api')). get kind='run', target=run_id, include=['log'] reads a completed run's "
+            "log, or a completed job's plain-text log while its parent run is still queued/in progress (optional "
+            'job_id, attempt, failed_only, max_bytes, tail_lines); exact gh stdout bytes, size and sha256 are '
+            'retained as task artifacts before a bounded preview when the log fits max_bytes; past the cap, '
+            "max_bytes describes each run-log path's outcome. failed_only maps to gh --log-failed; a CLI failure "
+            "is a typed error and never silently falls back to REST. The stdout cap does not bound gh's internal "
+            "cache. list kind='artifact', target=run_id pages artifacts using limit/cursor; download "
+            "kind='artifact', target=artifact_id requires max_bytes and retains the exact zip without "
+            'extraction. Writes are github_write; merges are pr_merge.'
+        )
     ),
     "parameters": {"type": "object", "properties": {
         "method": {"type": "string", "enum": list(METHODS),
@@ -899,7 +903,7 @@ SCHEMA: Dict[str, Any] = {
         "cursor": {"type": "string", "default": "", "description": "next_cursor of the previous page (list, search, or get with one facet)"},
         "limit": {"type": "integer", "default": _LIMIT_DEFAULT, "minimum": 1, "maximum": _LIMIT_MAX, "description": "Page size, 1–100"},
         "detail": {"type": "string", "enum": ["concise", "full"], "default": "concise",
-                   "description": "Response detail: concise (bounded bodies with cuts stated) or full (whole objects)."},
+                   "description": "concise = short rows and bounded bodies with the cut stated; full = GitHub's whole objects"},
         "query": {"type": "string", "default": "", "description": "search: GitHub search syntax (is:open, label:bug, author:x, updated:>=…)"},
         "fields": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Keep only these keys of each item"},
         "state": {"type": "string", "enum": ["open", "closed", "merged", "all"], "default": "open",

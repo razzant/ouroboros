@@ -790,7 +790,8 @@ def get_tools() -> List[ToolEntry]:
             "description": (
                 "Run a declared interpreter on a temporary inline script in a private directory of the mapped "
                 "workspace or task drive. Python does not add cwd to imports. Node's staged .js follows its package "
-                "for format/imports, regardless of an outside cwd (use module_format to override format when needed). "
+                "for format/imports, regardless of an outside cwd (use module_format to override format when the "
+                "project's own rules would reject the script). "
                 "Keep reusable scripts in a skill payload and invoke those files with run_command. "
                 "The underlying command result echoes the resolved cwd."
             ),

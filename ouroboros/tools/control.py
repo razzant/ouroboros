@@ -119,17 +119,22 @@ _OWNER_WORDS_PARAM = (
     "message must come directly from their confirmed account. A verified choice starts their work. A missing cite "
     "leaves work from a place turn or wake your own. In Main the work is already your human's.")
 _START_TASK_DESCRIPTION = (
-    "Start separate independent work with its own task id, card, short title and objective. "
-    "This request's work already exists; move_to_project places it with the same id. "
-    "For an existing artifact, ground-truth its existence with one cheap probe (list_skills/list_files); "
-    "memory of past work is not evidence it still exists. "
-    "A named model is this work's. With model_scope omitted or '' a room this start creates "
-    "begins on it too, but not as your human's choice, even when you cite them; 'work' keeps it to this "
-    "work; 'new_room' says the words you cite are about that room, which keeps it as their choice. An "
-    "existing room keeps its own: switch_model(scope='room') changes it. From a Presence conversation or "
-    "work acting for a place, name where each new work belongs with destination; without one nothing "
-    "starts. Elsewhere omit it. A durable pending intent is recorded but not yet confirmed; inspect its "
-    "recorded outcome before explicitly retrying."
+    (
+        'Start separate independent work with its own task id, card, short title and objective. This '
+        "request's work already exists. move_to_project places it with the same id. For an existing "
+        'artifact, ground-truth its existence with one cheap probe (list_skills/list_files); memory of past '
+        'work is not evidence it still exists. project_name creates a named room; project_id selects an '
+        "existing room. workspace_root selects its folder; workspace='none' opts out of the room's default "
+        "folder. A named model is this work's. With model_scope omitted or '' a room this start creates "
+        "begins on it too, but not as your human's choice, even when you cite them; 'work' keeps it to this "
+        "work; 'new_room' says the words you cite are about that room, which keeps it as their choice. An "
+        "existing room keeps its own: switch_model(scope='room') changes it. From a Presence conversation or "
+        'work acting for a place, name where each new work belongs with destination; without one nothing '
+        'starts. Elsewhere omit it. Set context_requires_development=true only when the task itself needs '
+        'the whole development handbook in every mode, never for its subject; a route too small for it '
+        'refuses the task. A durable pending intent is recorded but not yet confirmed; inspect its recorded '
+        'outcome before explicitly retrying.'
+    )
 )
 
 
@@ -307,7 +312,7 @@ def _finish_task_entry() -> ToolEntry:
             "read other results first. Where this finish owes no one words (a wake, a schedule-born root without "
             "a place, a turn answering its place or a program's note, a letter's own root, a root whose live "
             "message already answered its human), silent=true sends no message (any answer stays your internal "
-            "note; no answer is needed; a host notice may still be owed). Silence is refused while your human "
+            "note). No answer is needed; a host notice may still be owed. Silence is refused while your human "
             "awaits a reply and changes no result, review or control."
         ),
         "parameters": {"type": "object", "properties": {
@@ -396,7 +401,7 @@ def get_tools() -> List[ToolEntry]:
                     "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission. File/process work supports ordinary folders; Git operations need a worktree. Omit for the Project's registered working_dir or, in Main, Ouroboros's own repo.", "default": ""},
                     "workspace": {"type": "string", "description": "'none' opts out of the Project's default folder; empty otherwise.", "default": ""},
                     "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
-                    "context_requires_development": {"type": "boolean", "description": "true only when the task itself needs all of docs/DEVELOPMENT.md in every mode, never for its subject (a route too small for it refuses the task); false: read on demand from the body map's addresses."},
+                    "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
                     "source": {"type": "string", "description": 'Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at.', "default": ""},
                     **_START_CHOICE_PARAMS,

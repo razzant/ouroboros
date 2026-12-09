@@ -137,10 +137,10 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # foreground command. The full pin includes run_script's Node module format and the compact Settings help.
     # Rolled for #5201 (static-prefix prose trim across shell schemas; 643cacce... / 5a787f4e... before).
     # Rolled for repeat-only deduplication on run_script (points shared outputs/scratch/timeout_sec/env_from_settings/
-    # bucket/skill_name to co-resident run_command and removes top-level module_format repeat) and RESULT_VIEW_PARAMS
-    # tightening (0 structure drift; 72b81900... before).
+    # bucket/skill_name to co-resident run_command and removes top-level module_format repeat while preserving the
+    # override trigger) and RESULT_VIEW_PARAMS tightening (0 structure drift; 72b81900... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b21e667b5be6bcecfd541b6fb3aaaaab56aa3452440e256e6bf1ffb3ef91f805"
+        "b8004568bd66be107a96b872a242c2f7896b93b35ae69baa10cb33ebc2216c32"
     )
     original = json.loads(schema_bytes)
     for schema in original:

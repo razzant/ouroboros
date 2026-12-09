@@ -753,10 +753,9 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # forms do not move. Every form is this test's own computation on that change merged with origin/ouroboros f021e3a19.
 # Main's three Low/Max forms also take that target's two description changes, which its own record had not taken:
 # extract_pdf_text names a page without a text layer, extract_video_frames a review episode's scratch and its JPEGs.
-# Cold built-in description prose trims (3A static-prefix pass) shrink Main's three Low/Max maps only;
-# helper maps (names only), all six Nano maps, and all external MCP server instructions stay byte-identical.
-# Rolled for session-trio residency (delegate_wait/delegate_message join delegate_start in cold on no-session installs;
-# cold built-in descriptions themselves are unchanged); helper maps, all six Nano maps, and all external MCP instructions remain byte-identical.
+# Rolled for session-trio residency: delegate_wait/delegate_message join delegate_start in cold on no-session
+# installs, rolling Main's and helper's Low/Max maps (cold built-in descriptions themselves are unchanged);
+# all six Nano maps and all external MCP instructions remain byte-identical.
 BASE_MAPS = {
     "main": ("388cacce9b9b70423bf0b53aa14431035f1d8e0a363b445da2d0172ac17eeb21",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
