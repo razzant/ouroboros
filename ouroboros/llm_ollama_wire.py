@@ -107,11 +107,13 @@ def _content_rows(role, content, image_urls, notice_part=False, paired=False):
     return [{"role": role, "content": separator.join(part["content"] for part in parts)}]
 
 
-def native_messages(messages, image_urls=None, *, notice=None, paired=False):
+def native_messages(messages, image_urls=None, *, notice=None, paired=False, notes=None):
     """``notice``: the local projection's insertion fact (``llm_messages.project_local_system_prefix``), the one
-    witness of a notice the host put in; a message quoting one is the person's text. ``paired``: as ``_content_rows``."""
+    witness of a notice the host put in; a message quoting one is the person's text. ``paired``: as ``_content_rows``.
+    ``notes``: a list given the positions of the native rows that stand for a capsule (``llm_messages.note_row``)."""
     from ouroboros.llm_messages import (
-        _decode_strict_json, _strict_json_value_ok, normalize_tool_call_arguments_object, project_wire_messages,
+        _decode_strict_json, _strict_json_value_ok, normalize_tool_call_arguments_object, note_row,
+        project_wire_messages,
     )
 
     result, names = [], {}
@@ -172,6 +174,8 @@ def native_messages(messages, image_urls=None, *, notice=None, paired=False):
                 part["tool_name"] = name
                 if message.get("tool_call_id"):
                     part["tool_call_id"] = message["tool_call_id"]
+        if notes is not None and note_row(messages[index]):
+            notes.extend(range(len(result), len(result) + len(parts)))
         result.extend(parts)
     return result
 
@@ -218,7 +222,8 @@ def native_copy(target, messages, image_urls=None, alternating=None, paged=False
     (``local_role_order``). ``paged``: the paged form (``local_request_pages``) where neither that order nor a Go
     template (which takes no checkpoint at a message's start) stands against it."""
     from ouroboros.llm_messages import (
-        ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, project_local_system_prefix, system_spans,
+        ALTERNATING_TURNS_KEY, NOTE_ROWS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, project_local_system_prefix,
+        system_spans,
     )
     from ouroboros.local_request_pages import pages_allowed
     from ouroboros.local_role_order import alternating_route
@@ -236,9 +241,13 @@ def native_copy(target, messages, image_urls=None, alternating=None, paged=False
             notice["stable_blocks"] = int(declared)
     if layout:  # the per-call target carries the shape into usage (``llm_ollama._result``)
         target["wire_layout"] = layout
-    rows = native_messages(messages, image_urls, notice=notice, paired=strict)
+    found = []
+    rows = native_messages(messages, image_urls, notice=notice, paired=strict, notes=found)
+    notes = [index - len(rows) for index in found]  # counted from the end, as ``llm_messages.note_rows``
+    if notes:  # each a string of its own on any copy of these rows (``alternating_turns``)
+        target["wire_layout"] = {**(target.get("wire_layout") or {}), NOTE_ROWS_KEY: notes}
     if strict:
-        rows, fact = alternating_turns(rows)
+        rows, fact = alternating_turns(rows, notes)
         target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
     return messages, rows
 

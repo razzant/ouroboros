@@ -1504,3 +1504,44 @@ def test_a_note_returned_as_input_is_proven_shown_and_can_be_named(tmp_path, wir
     candidate, receipt, head = _apply_choice(ctx, replace_note_ids=[note.unit_id])
     assert receipt.status == "applied" and head["note"] and note.unit_id not in receipt.retained_unit_ids
 
+
+@pytest.mark.parametrize("lane", ["native Ollama", "built-in"])
+def test_a_strict_string_copy_keeps_each_note_a_turn_of_its_own_on_either_edge(tmp_path, lane):
+    """A copy of strings whose turns must alternate (``llm_messages.alternating_turns``) would join a note to the user
+    turn beside it, and the joined string proves neither shown nor nameable. The copy keeps each note a turn of its
+    own behind the one-space bridge it already uses: after the assignment, and as the last turn before the clock line,
+    whose inverse gives back that exact copy. Ordinary user turns still join."""
+    from ouroboros import send_clock
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import TURN_BRIDGE, TURN_SEPARATOR
+    from ouroboros.llm_ollama_wire import native_copy
+
+    note, *exchange = _folded_view(tmp_path, "")
+    ask = {"role": "user", "content": "Study the sample."}
+
+    def strict(rows):
+        if lane == "native Ollama":
+            target = {}
+            return target, {"messages": native_copy(target, copy.deepcopy(rows), alternating=True)[1]}
+        return LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(rows), None, 512, "auto",
+                                                                   alternating=True)
+
+    def named(view, sent, root):
+        unit = next(u for u in cc.context_units(view, scope="dialogue") if cc.unit_kind(view, u) == "capsule")
+        return _apply_choice(_observe_prepared(root, view, sent), replace_note_ids=[unit.unit_id])[1].status
+
+    after_ask = [ask, note, *exchange]
+    target, sent = strict(after_ask)
+    assert sent["messages"][1:3] == [TURN_BRIDGE, {"role": "user", "content": note["content"][0]["text"]}]
+    assert named(after_ask, sent, tmp_path / "after-ask") == "applied"
+    last = [ask, note]
+    target, sent = strict(last)
+    with send_clock.MainSendClock(send_clock.SendClockPolicy()).bound() as clock:
+        stamped = send_clock.stamp_clock_note(sent, alternating=send_clock.alternating_layout(target), fresh_source=True)
+        assert stamped["messages"][-3:] == [{"role": "user", "content": note["content"][0]["text"]}, TURN_BRIDGE,
+                                            {"role": "user", "content": clock.notes[-1]}]
+        assert send_clock.split_clock_note(stamped, alternating=send_clock.alternating_layout(target)) == (
+            clock.notes[-1], sent)  # no extra bridge left behind
+    assert named(last, stamped, tmp_path / "before-clock") == "applied"
+    _, plain = strict([ask, {"role": "user", "content": "A host notice."}])
+    assert [row["content"] for row in plain["messages"]] == ["Study the sample." + TURN_SEPARATOR + "A host notice."]
