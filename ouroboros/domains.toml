@@ -679,6 +679,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/finalization_timing.py" = "D16"
 "ouroboros/process_logging.py" = "D16"
 "ouroboros/source_retention.py" = "D16"
+"ouroboros/child_promotion_retry.py" = "D16"  # the promotion retry's durable observations and problem-fact de-duplication
 "ouroboros/evidence_index_retry.py" = "D16"
 "ouroboros/evidence_pack_publication.py" = "D16"
 "ouroboros/evidence_packs.py" = "D16"
