@@ -1035,6 +1035,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/secret_hitl.py" = "D05"
 "ouroboros/tools/core_file_tools.py" = "D05"
 "ouroboros/tools/core_secret_paths.py" = "D05"
+"ouroboros/tools/core_task_mail.py" = "D05"
 "ouroboros/tools/delegate.py" = "D07"
 "ouroboros/tools/peer_delegate.py" = "D07"
 "ouroboros/tools/delegate_terminal_evidence.py" = "D07"

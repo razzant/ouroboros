@@ -13,7 +13,7 @@ import hashlib
 import json
 import pathlib
 
-from ouroboros.tools import core, core_artifacts, core_file_tools
+from ouroboros.tools import core, core_artifacts, core_file_tools, core_task_mail
 from ouroboros.tools.registry import ToolContext
 
 
@@ -55,7 +55,7 @@ _MOVED_NAMES = frozenset({
 
 
 def test_core_leaves_are_non_catalog_owners_without_core_backedges():
-    for module in (core_file_tools, core_artifacts):
+    for module in (core_file_tools, core_artifacts, core_task_mail):
         source_path = pathlib.Path(module.__file__)
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
         assert not any(
@@ -210,7 +210,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
         "show_card": ("ouroboros.tools.cards", "_show_card"),
         "search_code": ("ouroboros.tools.core", "_code_search"),
         "escalate": ("ouroboros.tools.core_artifacts", "_escalate"),
-        "forward_to_worker": ("ouroboros.tools.core", "_forward_to_worker"),
+        "forward_to_worker": ("ouroboros.tools.core_task_mail", "_forward_to_worker"),
     }
     artifact_names = {
         name for name in _MOVED_NAMES

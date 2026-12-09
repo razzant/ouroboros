@@ -552,6 +552,7 @@ ouroboros/ — agent core and shared runtime (§6)
     core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
     core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
+    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox
     secret_hitl.py — `showSecretHitl` (§11.1)
     shell.py — `run_command`/`run_script` (§9)
     shell_guards.py — process-path inspection/extractors (registry_guard_process.py admits) (§6)
