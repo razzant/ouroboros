@@ -6,6 +6,8 @@ import test from 'node:test';
 
 import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
+import { isLivePage } from '../modules/live_pages.js';
+import { isDoorId } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
@@ -557,14 +559,18 @@ test('the rows are data: they survive JSON, ids are unique, and every key has ex
         assert.ok(row.name && row.page && row.control?.kind, row.id);
         assert.ok(Array.isArray(row.aliases), row.id);
     }
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: false }).map((row) => row.id),
+    assert.deepEqual(rowsOf('costs', { fold: false }).map((row) => row.id),
         ['TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD']);
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(rowsOf('costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(ROWS.filter((row) => isDoorId(row.page)).map((row) => row.id), [], 'a row\'s home is a page Settings opens, never a door out of it');
     assert.equal(rowById('TOTAL_BUDGET').control.from, 'setup:totalBudget', 'the setup contract describes the budget fields');
     assert.equal(rowById('nope'), null);
-    assert.deepEqual(HOME_ROWS.filter((row) => ['dashboard:consciousness', 'dashboard:evolution', 'page:circles', 'dashboard:costs',
-        'page:skills', 'dashboard:updates', 'dashboard:storage'].includes(row.to)).map((row) => row.reads),
-    [undefined, undefined, undefined, undefined, undefined, undefined, undefined], 'doors leave Settings before their pages are shown');
+    assert.deepEqual(HOME_ROWS.filter((row) => isDoorId(row.to)).map((row) => [row.to, row.reads]), [['page:circles', undefined], ['page:skills', undefined]],
+        'doors leave Settings before their pages are shown');
+    // The pages both lists show open here: their answers are read again when their page is left or saved, as any row's.
+    // Updates reads none of its own: the home takes the status every reader shares (update_status.js shareStatusRead).
+    assert.deepEqual(HOME_ROWS.filter((row) => isLivePage(row.to)).map((row) => [row.to, row.reads]),
+        [['consciousness', ['state']], ['evolution', ['state']], ['costs', ['state']], ['updates', []], ['storage', ['storage']]]);
 });
 
 test('a choices row is a radio group of options with their lines; a restart that waits marks the one in force and the chosen one', async (t) => {
