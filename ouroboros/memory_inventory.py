@@ -84,7 +84,8 @@ _META_FIELDS = ("chat_id", "ts", "type", "kind",  # ``kind``: the display stamp 
                 "result_ref", "presence", "presence_provenance", "host_fact", "historical_import", "source_order", "terminal_origin",
                 "wake_summary",  # a finished root's closing sentence: how my other conversations know that turn
                 "fold_read",  # and that its sentence stands for what it read there (``finish_task(fold_read=true)``)
-                "read_spans")  # what that work was shown whole of its room: what its acts there count as read
+                "read_spans",  # what that work was shown whole of its room: what its acts there count as read
+                "terminal_time", "reply_attempt")  # a finish's attempt, a reply's: which gist tells which reply
 _MEMBERSHIP_FIELDS = ("chat_id", "ts", "type", "task_id", "parent_task_id", "root_task_id", "source_keys")
 # ``telegram_room_chat_id``: the room the host decided for the bundled bridge's Reply (``room_membership``); no
 # stored prefix lacks it wrongly, since no released body wrote it before it joined this list.
@@ -119,7 +120,8 @@ _TRANSPORT_NESTED = {
 # 13: an agent's note keeps its size and comparison facts on its literal body (``agent_note_text``), never the
 # neutral receipt fact, and is no owner source (``declared_author``).
 # 14: standalone host System rows keep ``role`` and ``card_row`` for lane placement.
-_META_VERSION = 14
+# 15: a finish's ``terminal_time`` and an outgoing row's ``reply_attempt`` (``memory_view_work.bind``).
+_META_VERSION = 15
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 

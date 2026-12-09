@@ -506,3 +506,13 @@ def test_a_finished_roots_sentence_and_its_fold_are_tail_facts_and_its_body_is_n
     assert "text" not in meta and "A long host summary body" not in json.dumps(meta)
     plain = ROW_META({key: value for key, value in finish.items() if key not in ("wake_summary", "fold_read")})
     assert "wake_summary" not in plain and "fold_read" not in plain
+    # Which gist tells which reply is read from the facts too: the attempt a finish ended (its ``terminal_time``
+    # witness, whole) and the attempt that said a reply (a first direct turn's 0 is an attempt).
+    ended = {"v": 1, "occurred_at": "2026-09-05T10:00:00+00:00", "source": "executor_terminal",
+             "attempt": {"task_attempt": 0, "_attempt": None, "started_at": "2026-09-05T09:00:00+00:00",
+                         "metadata_attempt": None, "metadata_task_attempt": None}}
+    reply = {"ts": "2026-09-05T09:30:00+00:00", "direction": "out", "task_id": "r1", "text": "said", "reply_attempt": 0}
+    assert ROW_META({**finish, "terminal_time": ended})["terminal_time"] == ended and "terminal_time" not in meta
+    assert ROW_META(reply)["reply_attempt"] == 0
+    older = ROW_META({key: value for key, value in reply.items() if key != "reply_attempt"})  # a row from before the rule
+    assert "reply_attempt" not in older and "terminal_time" not in older

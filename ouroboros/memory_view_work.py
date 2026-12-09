@@ -2,6 +2,7 @@
 
 The sending task, not a relay's recipient, owns its speech. A work's last reply
 stays whole after its intermediate replies have yielded to its recorded gist.
+A reply that recorded its attempt is told by that attempt's own gist or by none.
 A relay that quotes my human's words belongs to no work: no gist stands for them.
 """
 from __future__ import annotations
@@ -64,7 +65,10 @@ def speech_facts(row, author):
         task = ""
     source = program_source(row)
     words = agent_note_text(row) if source == "agent_note" and "text" in row else str(row.get("text") or "")
+    # The attempt of that task that said it, as the row recorded it; a relay's row is its receiver's and has none.
+    said = row.get("reply_attempt") if task and row.get("type") != "relay_entry" else None
     return {"task_id": str(task or ""), "via": author.get("via", ""),
+            **({"reply_attempt": said} if type(said) is int and said >= 0 else {}),
             "speaker": [str(transport.get(k) or "") for k in ("provider", "account_id")] + [dialogue_speaker(row)],
             "text": words, "reply_to": (row.get("reply_to") or {}).get("address", ""),
             "author": author.get("label", ""), "relay_summary": str(relay.get("summary") or ""),
@@ -126,19 +130,36 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
 
 
 def gists(by_room, format_address, *other_sources):
-    """A terminal's own gist, keyed by its work, across the rows this capture already read."""
-    found = {}
+    """A terminal's own gist across the rows this capture already read. Keyed by its work: the work's newest, which
+    its task line tells. Keyed by ``(work, attempt)``: the gist of that attempt's finish, with the position its
+    finish was ``written`` at. The rows that record one attempt of a work as ended (its terminal row, that row's Main
+    mirror; ``recorded_attempt`` over ``terminal_time``) are one finish, written at the first of them."""
+    from ouroboros.project_completion_facts import recorded_attempt
+
+    found, written = {}, {}
     for room, entries in (pair for source in (by_room, *other_sources) for pair in source.items()):
         for address, meta, pos in entries:
             task = str(meta.get("task_id") or "")
-            if task and meta.get("wake_summary") and pos >= found.get(task, {}).get("pos", -1):
-                found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                               "room_id": room, "address": format_address(address), "pos": pos}
+            keys = [task] if task else []
+            if task and "terminal_time" in meta and (attempt := recorded_attempt(meta)) is not None:
+                keys.append((task, attempt))
+                written[task, attempt] = min(pos, written.get((task, attempt), pos))
+            for key in keys if meta.get("wake_summary") else ():
+                if pos >= found.get(key, {}).get("pos", -1):
+                    found[key] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
+                                  "room_id": room, "address": format_address(address), "pos": pos}
+    for key in written.keys() & found.keys():
+        found[key]["written"] = written[key]
     return found
 
 
 def bind(room, groups, summaries):
-    """Copy the capture's author facts onto its projections, never onto cached store metadata."""
+    """Copy the capture's author facts onto its projections, never onto cached store metadata. A reply that recorded
+    its attempt is told by the gist of that attempt's finish, and only if that finish was written after the reply
+    (``established``); no other attempt's gist stands for it, so it is untold otherwise. Told by a gist that is not
+    its work's newest, it is that attempt's own work (``<task>@attempt:<n>``): its replies fold under their own line.
+    A reply that recorded none (written before the rule, a relay, a connector's receipt) keeps its work's newest
+    gist, never established. A task line tells its work's newest gist."""
     rooms = ([room] if room else []) + [r for g in groups for r in g["rooms"]]
     for item in rooms:
         for word in item.get("lane1", item.get("words", ())):
@@ -147,15 +168,22 @@ def bind(room, groups, summaries):
             if word.get("owner_quoted"):  # my human's quoted words stand whole: no gist of mine stands for them
                 word["work_id"] = "relay:" + word["address"]
                 continue
-            gist = summaries.get(word.get("task_id"))
+            gist = newest = summaries.get(word.get("task_id"))
+            established = False
             if word.get("relay_summary"):
                 gist = {"summary": word["relay_summary"], "ts": word["ts"],
                         "room_id": item["room_id"], "address": word["address"]}
                 word["work_id"] = "relay:" + word["address"]
             else:
                 word["work_id"] = word.get("task_id", "")
+                if "reply_attempt" in word:
+                    own = summaries.get((word["work_id"], word["reply_attempt"]))
+                    gist = own if own and own["written"] > word["pos"] else None
+                    established = gist is not None
+                    if gist and gist["address"] != (newest or {}).get("address"):  # an earlier attempt's own work
+                        word["work_id"] += f"@attempt:{word['reply_attempt']}"
             if gist:
-                word["gist"] = dict(gist)
+                word["gist"] = {**{k: v for k, v in gist.items() if k != "written"}, "established": established}
         for task in item.get("lane2", item.get("tasks", ())):
             if gist := summaries.get(task.get("task")):
                 task["gist"] = dict(gist)
