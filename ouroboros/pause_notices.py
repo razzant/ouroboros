@@ -188,6 +188,7 @@ RESUME_REFUSAL_WORDS = {
     "consciousness_allowance_unknown": "what is left of the consciousness limit cannot be read now.",
     "consciousness_disabled": "consciousness is off.",
     "budget_still_exhausted": "the total budget has nothing left; raise it, then press Resume.",
+    "tariff_reading": "the total budget has nothing left and the price of its next call is being read; press Resume again in a moment.",
     "root_accounting_unavailable": "this work's cost accounting could not be read. Try Resume again later, or end the work.",
     "root_hard_cap_exhausted": "this work's per-task cost cap is used up; raise this work's cap conversationally (set_task_cost_cap), then press Resume.",
     "independent_cap_exhausted": "this work's independent cost limit is used up; set_task_cost_cap does not raise it. Resolve that limit at its source, or end this work.",

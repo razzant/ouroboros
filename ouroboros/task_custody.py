@@ -654,15 +654,16 @@ def store_artifact_view(canonical_root: Any, task_id: str, recorded: List[Dict[s
     (immutable capture > measured record > listing); two claims that name different bytes
     are a refusal (``status: failed``, the conflict in ``errors``), never a downgrade to the
     weaker one. Its LOCATION is the canonical store's copy when one is listed there, else
-    the child's. Pure: nothing is hashed, copied or registered."""
+    the child's. A helper's returned file is the canonical store's alone: a child's file of
+    its name is another, shown once home beside it. Pure: nothing is hashed, copied or registered."""
     from ouroboros.artifacts import collect_task_artifact_records, merge_artifact_records
     from ouroboros.confined_files import confined_directory, lexical_relative, read_confined_json, root_spellings
+    from ouroboros.delegate_folder_results import RESULT_KIND
 
     stores = task_artifact_stores(canonical_root, task_id)
     spellings = root_spellings(canonical_root)  # rows record the configured spelling
     anchor = spellings[0]
-    claims: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}  # rel -> [(store index, row)]
-    order: List[str] = []
+    claims: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}  # rel -> [(store index, row)], in reading order
     free: List[Dict[str, Any]] = []
 
     def claim(row: Dict[str, Any], *, free_ok: bool) -> None:
@@ -679,8 +680,6 @@ def store_artifact_view(canonical_root: Any, task_id: str, recorded: List[Dict[s
         except OSError as exc:  # a recorded index, immutable or not, is shared memory no read may serve or verify
             if isinstance(exc, WalIndexRefused) or exc.errno in {errno.ELOOP, errno.EMLINK, errno.ENOTDIR}:
                 return  # A linked placement is not an own-store row; a missing identity stays visible.
-        if rel not in claims:
-            order.append(rel)
         claims.setdefault(rel, []).append((index, row))
 
     for row in recorded:
@@ -701,8 +700,9 @@ def store_artifact_view(canonical_root: Any, task_id: str, recorded: List[Dict[s
             claim(row, free_ok=False)
 
     rows: List[Dict[str, Any]] = []
-    for rel in order:
-        placed = claims[rel]
+    for rel, placed in claims.items():
+        if any(index == 0 and row.get("kind") == RESULT_KIND for index, row in placed):
+            placed = [(index, row) for index, row in placed if index == 0]
         identity = max((row for _index, row in placed), key=_identity_rank)
         listed = [(index, row) for index, row in placed if row.get("measured") is False]
         location = min(listed, default=(0, identity), key=lambda item: item[0])[1]

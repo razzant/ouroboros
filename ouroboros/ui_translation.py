@@ -217,12 +217,11 @@ def _timeout_sec() -> float:
 
 
 def _usage_scope(drive_root: pathlib.Path):
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    """No copy of the total budget: each reservation resolves the live limit (``usage_accounting._global_limit``)."""
     from ouroboros.usage_accounting import UsageScope
 
     return UsageScope(drive_root=drive_root, task_id=SYSTEM_TASK_ID, root_task_id=SYSTEM_TASK_ID,
-                      category=USAGE_CATEGORY, source=USAGE_CATEGORY, non_task_operation=True,
-                      global_limit_usd=resolve_total_budget_usd())
+                      category=USAGE_CATEGORY, source=USAGE_CATEGORY, non_task_operation=True)
 
 
 def _finish_label(usage: Any, msg: Any) -> str:

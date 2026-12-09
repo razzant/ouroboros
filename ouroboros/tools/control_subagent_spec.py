@@ -57,42 +57,46 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
-            "inherit (default/omitted) preserves owner-selected Agent-session access; readonly or "
-            "workspace_write may only lower it. API-model rows ignore it with disclosure. It grants "
-            "no task or product-write authority: a non-acting session's evidence-only private checking copy owes no apply, "
-            "so do not call integrate_delegated_patch to apply or reject its changes. "
-            "Select readonly for read-only session execution; write_surface controls native child/nanny authority."},
+            (
+                'inherit (default) keeps owner-selected session access; readonly/workspace_write may only lower it. '
+                'API rows ignore it with disclosure. Select readonly for read-only session execution. write_surface '
+                'controls native child/nanny authority. With no task or product-write authority, an evidence-only '
+                'private checking copy owes no apply: do not call integrate_delegated_patch to apply or reject its '
+                'changes.'
+            )},
         "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
-        "expected_output": {"type": "string", "description": "Concrete handoff expected from the child."},
+        "expected_output": {"type": "string", "description": "Child's concrete handoff."},
         "role": {"type": "string", "description": "Optional freeform lineage/UI role, e.g. architecture-reviewer; omission assigns no role."},
         "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
-                "Every child starts with my human's words for the work verbatim and dated, the marks in force "
-                "and the knowledge outline, plus task authority (a native child or nanny also keeps full governance "
-                "SYSTEM/BIBLE and the body map). Omit or shared: "
-                "the default for research, implementation and ordinary review; a native child or nanny adds "
-                "room-claiming and linked note heads, my identity, life's top-level account (nannies "
-                "excepted), its room page, full assignment and attachments. A session leaf gets its work order and those "
-                "heads. Each fresh start or Continue can also carry eligible linked sources' complete rows from their "
-                "recorded link positions, including other people's words; input can grow and repeat across starts. "
-                "See delegate_start for fit and refusals. declared: only for an independent first "
-                "position or judge kept deliberately blind; it adds the authored objective/context/constraints, "
-                "without automatically loaded note heads or other shared memory (identity, life account, room page), "
-                "dialogue, inherited parent context or attachments; put the question and common raw material in "
-                "context, not my answer or peers' conclusions. Either choice can select knowledge_notes: "
-                "whole notes for the first session start, addresses only for API children. Other knowledge stays one read away. "
-                "Under a declared parent, omission stays declared and shared is refused. "
-                "Selection lasts for the task; the assignment defines retention/collaboration, "
-                "and tool results/messages can broaden input. It prescribes no exchange sequence or "
-                "transport, provides no access isolation and makes no claim about provider context or priors."
+                (
+                    "Every child starts with my human's words for the work verbatim and dated, the marks in force and "
+                    'the knowledge outline, plus task authority. Native children/nannies also receive full SYSTEM/BIBLE '
+                    'and the body map. Omit or shared: normal research, implementation and review. Native adds '
+                    "room-claiming and linked note heads, my identity, life's top-level account (except nannies), room "
+                    'page, full assignment and attachments. Session leaves get the work order and those heads. Each '
+                    "fresh start or Continue may repeat eligible linked sources' complete rows from recorded link "
+                    "positions, including other people's words. See delegate_start for fit/refusals. declared: only for "
+                    'an independent first position or judge kept deliberately blind. Supply '
+                    'objective/context/constraints without automatically loaded note heads or other shared memory '
+                    '(identity, life account, room page), dialogue, inherited parent context or attachments. Give the '
+                    "question and common raw material without my answer or peers' conclusions. Either choice can select "
+                    'knowledge_notes: whole notes for the first session start, addresses only for API children. Other '
+                    'knowledge stays one read away. A declared parent passes declared by omission and refuses shared. '
+                    'Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
+                    'broaden input. It prescribes no exchange sequence or transport, provides no access isolation and '
+                    'implies nothing about provider context or priors.'
+                )
             ),
         },
         "constraints": {"type": "string", "description": (
-            "Optional constraints/non-goals for the child. Limit effects (writes, running reviewed code, services, "
-            "publication). For a harness such as Codex that reads files and diffs by shell, I may leave read-only "
-            "commands available within the assignment and granted access.")},
+            (
+                'Optional constraints/non-goals limit effects (writes, running reviewed code, services, '
+                'publication). Shell-reading harnesses such as Codex may retain scoped, granted read-only commands '
+                'for files and diffs.'
+            ))},
         "memory_view": {
             "type": "object",
             "description": (
@@ -109,14 +113,15 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "string",
             "enum": sorted(VALID_SUBTASK_MEMORY_MODES),
             "description": (
-                "Child execution-drive seed: forked (default) copies stable identity/WORLD/registry/knowledge "
-                "files, and no knowledge file for a Project child; empty seeds that drive with nothing. "
-                "Ordinary context still uses canonical governance (BIBLE/SYSTEM/reference books) and the "
-                "canonical data root's shared memory: empty means a blank drive, not a blank context. "
-                "shared is disabled for live local subagents. input_sources=declared "
-                "selects automatic inputs independently."),
+                (
+                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge, except '
+                    'knowledge for Project children. empty seeds that drive with nothing, not a blank context: ordinary '
+                    'context retains canonical governance (BIBLE/SYSTEM/reference books) and shared data-root memory. '
+                    'shared is disabled for live local subagents. input_sources=declared selects automatic inputs '
+                    'independently.'
+                )),
         },
-        "workspace_root": {"type": "string", "description": "Existing starting folder (default: parent's). Native readers start here, including Git subdirectories; self_worktree copies it and needs a Git worktree root; with external_workspace, omit one of workspace_root/write_root or pass the same folder; with genesis, omit workspace_root. Must already be parent-readable; grants no read/write authority."},
+        "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. For genesis, omit workspace_root. No access grant."},
         "write_surface": {
             "type": "string",
             # No empty-string member: Google Gemini's function-calling validator

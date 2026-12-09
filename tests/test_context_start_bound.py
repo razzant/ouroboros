@@ -265,16 +265,21 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
     core_alone = refusal(20_000)
     assert not core_alone.memory_measured
     assert unfit_bound.measurement_density <= core_alone.measurement_density, label
-    minimum = refusal(core_alone.fixed_input_tokens + core_alone.response_reserve_tokens)
-    admit = minimum.estimated_input_tokens + minimum.response_reserve_tokens
-    if not minimum.memory_measured:  # that core was refused for the work room it wants beside it, before memory
-        assert minimum.work_room_deficit_tokens > 0, label
-        admit += minimum.work_room_tokens
+    # Start from the lowest density the bound can observe so a density-band drop between 20k and core_alone's window
+    # does not overshoot the fitted minimum, and step until memory is measured or the fitted window starts cleanly.
+    admit = math.ceil(core_alone.raw_input_tokens * unfit_bound.measurement_density) + core_alone.response_reserve_tokens
+    minimum = None
+    for _ in range(4):
         try:
             minimum = refusal(admit)
-            admit = minimum.estimated_input_tokens + minimum.response_reserve_tokens
         except pytest.fail.Exception:  # the core with its work room starts: that window is the fitted minimum
             minimum = None
+            break
+        admit = minimum.estimated_input_tokens + minimum.response_reserve_tokens
+        if minimum.memory_measured:
+            break
+        assert minimum.work_room_deficit_tokens > 0, label
+        admit += minimum.work_room_tokens
     if minimum is not None:
         assert minimum.memory_measured and minimum.memory_view_tokens > 0, label
         assert unfit_bound.raw_input_tokens <= minimum.raw_input_tokens, label
@@ -516,6 +521,13 @@ def test_a_history_import_under_an_older_long_title_never_raises_the_bound(tmp_p
             build(drive, route_at("synthetic", None, window))
         return raised.value
 
+    # Every build stores its checkpoints in the task's sources.sqlite, and the Runtime section's storage fact names the
+    # drive's write-amplification record from the first such write on (#5160): an install's steady state, here before
+    # the first measured build, sized so the builds' own writes change none of its widths.
+    from ouroboros import task_source_store
+
+    task_source_store.record_write_amp(drive, logical_bytes=10**9 + 7, stored_bytes=461_234_567,
+                                       category="context_checkpoints", writes=10**6)
     with monkeypatch.context() as patch:
         patch.setattr(context, "_capture_memory_view", lambda *_a, **_kw: pytest.fail("the memory capture ran"))
         unfit_bound = refusal(25_000, bounded=True)

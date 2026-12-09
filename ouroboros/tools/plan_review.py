@@ -89,27 +89,30 @@ _DONE_WHEN_SCHEMA = {
 _SCHEMA = {
     "name": "plan_task",
     "description": (
-        "Your plan for this work and the council that weighs it — code, research, a deliverable, a computer-use flow or "
-        "an action in the world. Three effects, one tool. WRITE (free): goal, done_when, affected_paths and/or plan record "
-        "a new revision; omitted fields carry over; identical content records nothing; affected_paths is required on the "
-        "first revision ([] = the work changes no files; a path under Ouroboros's own body makes it a body plan, whose "
-        "participants receive the constitutional pack). ASK (the only paid act): ask='council' sends the current revision "
-        "to the review pool (Main alone when no reviewer is marked), ask=[ids] to exactly those participants — pool seats "
-        "or any enabled catalog row (unticked advisers are heard, not counted); a body plan's first ask outside Cyber Pro "
-        "requires a ticked reviewer and a reason when narrowed; Cyber Pro is free. Later asks use the named rows. "
-        "Asked before any revision, an ask is a reading: participants receive my human's words, the objective with its author, "
-        "the room and my message — no plan — and say how they read the request; nothing they raise then holds, and the "
-        "first reading of declared body work is seated like a body plan's first ask. "
-        "Participants answer in parallel the first time and see each other's answers on later "
-        "asks; each receives the plan or its delta, the council so far, its own open objections, your message and your "
-        "attachments. Each answer that arrives while this task runs reaches you at your next step; a pending ask holds no "
-        "ending, and a reply after the task ends is kept in its plan record and shows as late feedback in this room when "
-        "the room is known; the mailbox gets one frame "
-        "when every counted participant has settled, answered or not. READ (no arguments, free) shows the current revision, every open "
-        "objection with who raised it, who saw which revision, the latest contributions and the pending asks. An "
-        "objection stands until the participant who raised it withdraws it (ask that participant again after you "
-        "revise or argue); nobody votes and there is no verdict. An open objection is disclosed in your final answer; nothing "
-        "holds it. The old spec/review_disposition form is refused at $0."
+        (
+            'Record a plan or consult a council for code, research, deliverables, computer use or action in the '
+            'world. WRITE (free): goal, done_when, affected_paths and/or plan create a revision. Omitted fields '
+            'carry forward. Identical content changes nothing. First revision requires affected_paths ([] for no '
+            'changed files). A body path makes it a body plan and gives participants the constitutional pack. '
+            "ASK (the only paid act): ask='council' sends the current revision to the review pool (Main alone "
+            'when no reviewer is marked), ask=[ids] to exactly those participants — pool seats or any enabled '
+            "catalog row (unticked advisers are heard, not counted); a body plan's first ask outside Cyber Pro "
+            'requires a ticked reviewer and a reason when narrowed; Cyber Pro is free. Later asks use the named '
+            "rows. Asked before any revision, an ask is a reading: participants receive my human's words, the "
+            'objective with its author, the room and my message — no plan — and say how they read the request; '
+            'nothing they raise then holds, and the first reading of declared body work is seated like a body '
+            "plan's first ask. Participants answer in parallel the first time and see each other's answers on "
+            'later asks; each receives the plan or its delta, the council so far, its own open objections, your '
+            'message and your attachments. Each answer that arrives while this task runs reaches you at your '
+            'next step; a pending ask holds no ending, and a reply after the task ends is kept in its plan '
+            'record and shows as late feedback in this room when the room is known; the mailbox gets one frame '
+            'when every counted participant has settled, answered or not. READ (no arguments, free) shows the '
+            'current revision, every open objection with who raised it, who saw which revision, the latest '
+            'contributions and the pending asks. An objection stands until the participant who raised it '
+            'withdraws it (ask that participant again after you revise or argue); nobody votes and there is no '
+            'verdict. An open objection is disclosed in your final answer; nothing holds it. The old '
+            'spec/review_disposition form is refused at $0.'
+        )
     ),
     "parameters": {
         "type": "object",

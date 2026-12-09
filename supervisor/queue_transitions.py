@@ -467,6 +467,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     """
     from ouroboros.control_actor import control_actor, observed_control_stop, resume_author
     from ouroboros.delegate_resume import names_start
+    from ouroboros.usage_origin import payer_root
     from ouroboros.work_stop import SELECTION_KEY, clear_refusal, release_refusal, selection_record, unsafe_replay_response
     from supervisor.budget_resume import (
         observe_panic_resume_money, panic_resume_refusal, panic_selection_lock, panic_working_resume_refusal,
@@ -523,11 +524,11 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             from supervisor.budget_resume import repark_after_active_start
             if refusal := repark_after_active_start(q, located):
                 return refusal
+        result_root = pathlib.Path(payer_root(located or {}, q.DRIVE_ROOT))  # its payer: its saved pause, its money
         if located is not None and not located.get("_budget_pause"):
-            retention_root = pathlib.Path(located.get("budget_drive_root") or q.DRIVE_ROOT)
             attempt = int(located.get("_attempt") or 1)
-            if pause_retention(retention_root, task_id, attempt) in {RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:
-                parked = park_saved_pause(located, attempt, retention_root, pause_source="explicit_resume")
+            if pause_retention(result_root, task_id, attempt) in {RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:
+                parked = park_saved_pause(located, attempt, result_root, pause_source="explicit_resume")
                 if not parked or not parked.get("_budget_pause"):
                     return {"ok": False, "error": "sleep_retention_unwritable"}
                 located.update(parked)
@@ -536,7 +537,6 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                     return {"ok": False, "error": "snapshot_not_persisted"}
         exact = bool(located is not None and isinstance(located.get("_budget_pause"), dict)
                      and located["_budget_pause"].get("exact_continuation"))
-        result_root = pathlib.Path((located or {}).get("budget_drive_root") or q.DRIVE_ROOT)
         located_state = copy.deepcopy(located)
         needs_selection = located is not None and budget_pause_fact(located) is not None
     if exact:
@@ -679,7 +679,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 
         write_task_result(
-            pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT),
+            pathlib.Path(payer_root(task, q.DRIVE_ROOT)),
             task_id,
             STATUS_SCHEDULED,
             reason_code="",

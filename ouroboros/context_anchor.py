@@ -29,6 +29,7 @@ from ouroboros.context_fit import reclaim_low_water_margin
 INPUT_ANCHOR_KEY = "_context_input_anchor"
 ACCEPTED_INPUTS_KEY = "_context_accepted_inputs"
 REFUSED_INPUTS_KEY = "_context_refused_inputs"  # model key -> the smallest estimate it refused in this task
+ANCHOR_ESTIMATOR_VERSION = 2  # v2: canonical P projects wire reasoning once (matches B)
 
 
 @dataclass(frozen=True)
@@ -123,7 +124,7 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     anchors = usage.get(INPUT_ANCHOR_KEY)
     anchors = dict(anchors) if isinstance(anchors, dict) and "model" not in anchors else {}
     anchors[key] = {"input_tokens": real, "estimate_tokens": estimate, "round": int(round_idx),
-                    "rewrite_epoch": int(rewrite_epoch),
+                    "rewrite_epoch": int(rewrite_epoch), "estimator_version": ANCHOR_ESTIMATOR_VERSION,
                     **({"transcript_tokens": transcript} if isinstance(transcript, int) and transcript > 0 else {})}
     usage[INPUT_ANCHOR_KEY] = anchors
     from ouroboros.context_window import observation_scope, record_observation
@@ -176,10 +177,14 @@ def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
     row = anchors.get(key) if isinstance(anchors, Mapping) else None
     anchor = None
     if isinstance(row, Mapping):
-        anchor = InputAnchor(input_tokens=int(row["input_tokens"]), estimate_tokens=int(row["estimate_tokens"]),
-                             round=int(row.get("round") or 0),
-                             rewritten=rewrite_epoch is None or int(row.get("rewrite_epoch") or 0) != rewrite_epoch,
-                             transcript_tokens=int(row.get("transcript_tokens") or row["estimate_tokens"]))
+        stale_p = ("transcript_tokens" in row
+                   and int(row.get("estimator_version") or 1) != ANCHOR_ESTIMATOR_VERSION)
+        anchor = InputAnchor(
+            input_tokens=int(row["input_tokens"]), estimate_tokens=int(row["estimate_tokens"]),
+            round=int(row.get("round") or 0),
+            rewritten=stale_p or rewrite_epoch is None or int(row.get("rewrite_epoch") or 0) != rewrite_epoch,
+            transcript_tokens=int(row["estimate_tokens"] if stale_p else (row.get("transcript_tokens") or row["estimate_tokens"])),
+        )
     return anchor, (int(floor) if floor else None)
 
 

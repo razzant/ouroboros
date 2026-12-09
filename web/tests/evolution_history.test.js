@@ -209,6 +209,48 @@ test('the history is polled only while a refresh runs, and the poll stops with t
     }
 });
 
+test('the poll of a running refresh reads while the page is on screen, and one already scheduled is cancelled when the page leaves', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const env = installDomDouble();
+    const savedFetch = globalThis.fetch;
+    let reads = 0;
+    globalThis.fetch = async (url) => {
+        if (!String(url).includes('evolution-data')) return Response.json({});
+        reads += 1;
+        return Response.json({ versions: [], saved_at: '', refresh: { state: 'running' }, install: {} });
+    };
+    try {
+        const mount = env.doc.createElement('div');
+        env.doc.body.append(mount);
+        const ws = new WS('ws://unused');
+        const state = { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' };
+        const { dispose } = initEvolution({ ws, mount, state });
+        ws.emit('open');
+        await flush();
+        t.mock.timers.tick(2000);
+        await flush();
+        assert.equal(reads, 2, 'on screen, the running measurement is asked about again');
+        // The person opens another place before the next tick: the page is told it left (live_pages.js), as ordinary
+        // navigation tells it; nothing disposes it.
+        state.activePage = 'chat';
+        env.doc.defaultView.emit('ouro:page-shown', { detail: { page: 'chat' } });
+        t.mock.timers.tick(10_000);
+        await flush();
+        assert.equal(reads, 2, 'the read that was scheduled is not made for a page nobody looks at');
+        // Shown again it reads, and the poll goes on while the measurement runs.
+        state.activePage = 'dashboard';
+        env.doc.defaultView.emit('ouro:page-shown', { detail: { page: 'dashboard' } });
+        await flush();
+        t.mock.timers.tick(2000);
+        await flush();
+        assert.equal(reads, 4, 'the return reads once, and its poll once more');
+        dispose();
+    } finally {
+        globalThis.fetch = savedFetch;
+        env.restore();
+    }
+});
+
 test('a day of release tags stays one labelled segment', () => {
     const day = timeAxis([at('2026-02-16T10:00:00Z'), at('2026-02-16T22:00:00Z')], 400);
     assert.equal(day.segments.length, 1);

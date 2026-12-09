@@ -102,7 +102,7 @@ def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, ga
     stopped = read_state(gateway)["evolution_state"]
     assert (stopped["queued_task_id"], stopped["status"], stopped["budget_remaining_usd"]) == (
         "evo-1", "budget_stopped", 0.0)
-    state.set_budget_limit(20.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "20")  # the owner raises the budget
     workers.assign_tasks()
     replenished = read_state(gateway)
     evolution = replenished["evolution_state"]

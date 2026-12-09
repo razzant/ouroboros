@@ -137,17 +137,14 @@ def get_tools() -> List[ToolEntry]:
                 "payload": {
                     "type": "object",
                     "description": (
-                        "Structured payload. For review_requested, provide exactly evidence_ref "
-                        "and evidence_sha256; this records a non-blocking exact-evidence request "
-                        "and never starts a reviewer. If the parent launches a check, it carries "
-                        "that hash into the existing accounting/dedup path. Required for "
-                        "delegation_constraint. For a parent "
-                        "decision about a direct child result, set type=child_result_disposition, "
-                        "child_task_id, disposition, and the exact SHA-256 shown by child evidence; "
-                        "tree_note text is the rationale. To disposition MANY children in one call, "
-                        "set type=child_result_disposition and a children array of "
-                        "{child_task_id, disposition, child_result_sha256} entries (one shared "
-                        "rationale; each entry is validated exactly like the single form)."
+                        (
+                            'review_requested takes exactly evidence_ref and evidence_sha256. It records a non-blocking evidence '
+                            'request. Only a parent-launched check enters accounting/dedup with that hash. delegation_constraint '
+                            "requires payload. A direct child's result: type=child_result_disposition, child_task_id, "
+                            'disposition and its exact evidence SHA-256, tree_note text is the rationale. For many, use the same '
+                            'type and a children array of {child_task_id, disposition, child_result_sha256}, one rationale and '
+                            'the same validation per child.'
+                        )
                     ),
                     "properties": {
                         "type": {"type": "string", "enum": ["child_result_disposition"]},

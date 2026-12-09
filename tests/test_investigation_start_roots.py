@@ -13,103 +13,22 @@ from __future__ import annotations
 
 import json
 import subprocess
-from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from ouroboros import delegate_custody as custody
 from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
-from ouroboros.delegate_start_instructions import INVESTIGATION_INSTRUCTION, scratch_fact
+from ouroboros.delegate_start_instructions import FOLDER_RESULTS, INVESTIGATION_INSTRUCTION, scratch_fact
 from ouroboros.unindexed import COPIES
 from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, SNAPSHOT_ENVIRONMENT_NOTE
 from tests.test_session_service_directories import _synthetic_temp_parent  # noqa: F401 -- this run's own scratch
-
-ENGINE_VERSION = "3.25.1"  # carries workspaceRoot (3.8.1+) and scope.ephemeral (3.3.7+)
+from tests._investigation_consumer import (  # noqa: F401 -- shared with other suites
+    ENGINE_VERSION, Engine, _consumer, _folderless, _scratch_files)
 
 
 def _git(cwd, *args):
     return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True).stdout
-
-
-class Engine:
-    """Route health, registration, start and one directory work product."""
-
-    engine_version, engine_build_sha = ENGINE_VERSION, "build-1"
-
-    def __init__(self):
-        self.starts, self.grants, self.registered, self.decisions = [], [], [], []
-        self.body = b"reproduced with the staged inputs\n"
-        self.raw = b""
-
-    def handshake(self, **_kw): return {}
-    def agent_capabilities(self):
-        return {"harnesses": [{"id": "some-route", "enabled": True, "status": "ok",
-                               "accessProfilesSupported": ["readonly", "workspace_write", "full"]}],
-                "mutability": {"workspaceKinds": ["git", "directory"]}, "runControlKeys": ["continueFrom"]}
-    def quota_snapshots(self): return []
-    def find_project_id(self, root): return ""
-    def project_registration(self, root):
-        self.registered.append(root)
-        return "prj-1", True
-    def register_project(self, root): return self.project_registration(root)[0]
-    def ensure_full_access(self, root): self.grants.append(root)
-    def close(self): pass
-
-    def start_run(self, request, *, idempotency_key=""):
-        self.starts.append(request)
-        state = {"kind": "file", "sha256": "sha256:" + sha256(self.body).hexdigest(), "sizeBytes": len(self.body),
-                 "mode": 420, "artifactPath": "final/files/notes.txt"}
-        self.raw = json.dumps({"version": 1, "sourceRoot": request["scope"]["root"], "executionRoot": "/engine/copy",
-                               "isolation": "envelope", "scopePaths": ["."], "complete": True,
-                               "entries": [{"path": ".review-evidence/notes.txt", "before": None, "after": state}]}).encode()
-        return {"runId": f"inv-run-{len(self.starts)}", "runDir": "/engine/run"}
-
-    def get_run(self, rid, **_kw):
-        return {"summary": {"state": "succeeded", "effectiveAccess": self.starts[-1]["access"]},
-                "workProduct": {"kind": "files", "files": {"manifest": "final/files/manifest.json"},
-                                "meta": {"manifest_sha256": "sha256:" + sha256(self.raw).hexdigest(),
-                                         "apply_state": "not_applied"}}}
-
-    def stream_run_artifact(self, rid, path, sink, *, expected=None):
-        body = self.raw if path.endswith("manifest.json") else self.body
-        sink.write(body)
-        return {"sha256": sha256(body).hexdigest(), "size": len(body)}
-
-    def decide_run(self, rid, request, *, idempotency_key):
-        self.decisions.append(request)
-        return {"accepted": True, "status": "discarded"}
-
-
-def _consumer(tmp_path, monkeypatch, access, *, workspace=None, metadata=None):
-    """A non-acting child whose configured session row captured ``access``."""
-    from ouroboros import claudexor_daemon
-    from ouroboros.contracts.task_constraint import TaskConstraint
-    from ouroboros.tools import delegate
-    from ouroboros.tools.registry import ToolContext
-
-    data, system = tmp_path / "data", tmp_path / "system"
-    data.mkdir(exist_ok=True)
-    system.mkdir(exist_ok=True)
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snaps"))
-    row = {"subagent_id": "checker", "name": "Checker", "recommended_use": "Investigation start roots",
-           "access": access, "effort": "low", "route": {"kind": "agent_session", "target_id": "some-route=weak-model"}}
-    monkeypatch.setattr("ouroboros.settings_integrity.runtime_catalog_settings", lambda *, settings_reader=None: {
-        "OUROBOROS_SUBAGENTS": json.dumps({"enabled": True, "items": [row]})})
-    engine = Engine()
-    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: engine)
-    ctx = ToolContext(repo_dir=system, drive_root=data, task_constraint=TaskConstraint(mode="local_readonly_subagent"))
-    if workspace is not None:
-        ctx.workspace_root, ctx.workspace_mode = workspace, "external"
-    ctx.task_id = "child"
-    ctx.task_metadata = {"root_task_id": "parent", "parent_task_id": "parent", **(metadata or {})}
-    from ouroboros.task_results import load_task_result, write_task_result
-    if load_task_result(data, "parent") is None:  # the child's root exists before it delegates
-        write_task_result(data, "parent", "running", root_task_id="parent")
-    handler = next(tool.handler for tool in delegate.get_tools() if tool.name == "delegate_start")
-    custody._CUSTODY.clear()
-    return ctx, engine, lambda **kw: json.loads(handler(ctx, prompt="Check the component", subagent_id="checker", **kw))
 
 
 def _project(tmp_path):
@@ -352,21 +271,6 @@ def test_git_subdirectory_readonly_control_reads_the_live_folder(tmp_path, monke
     custody._CUSTODY.clear()
 
 
-def _folderless(tmp_path):
-    data = tmp_path / "data"
-    parent, own = data / "task_drives" / "parent", data / "task_drives" / "child"
-    parent.mkdir(parents=True)
-    own.mkdir(parents=True)
-    (parent / "brief.md").write_text("parent brief\n")
-    (own / "notes.txt").write_text("own notes\n")
-    return own, {"project_id": "prj-folderless"}
-
-
-def _scratch_files(scratch):
-    return {str(p.relative_to(scratch)): p.read_bytes() for p in sorted(scratch.rglob("*"))
-            if p.is_file() and "delegated_readonly_inputs" not in p.relative_to(scratch).parts}
-
-
 @pytest.mark.parametrize("access", ["full", "workspace_write"])
 def test_folderless_project_investigation_copies_the_staged_inputs(tmp_path, monkeypatch, access):
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
@@ -390,10 +294,12 @@ def test_folderless_project_investigation_copies_the_staged_inputs(tmp_path, mon
     for source in (scratch / "notes.txt", tmp_path / "data" / "task_drives" / "parent" / "brief.md"):
         row = manifest[str(source.resolve())] if str(source.resolve()) in manifest else manifest[str(source)]
         assert (staged / row["local"]).read_bytes() == source.read_bytes()
-    for text in ("READONLY INPUTS", "DELEGATED DIRECTORY COPY BINDING", INVESTIGATION_INSTRUCTION):
+    for text in ("READONLY INPUTS", "DELEGATED DIRECTORY COPY BINDING", INVESTIGATION_INSTRUCTION, FOLDER_RESULTS):
         assert text in request["instructions"]
-    # The copy is its retained evidence: no sentence may deny the folder its PURPOSE line names.
+    # The copy is its retained evidence, and on this computer too its created files become the task's files (the
+    # publication's own rule): no sentence may deny the copy or send results to a hidden folder never published.
     assert "no evidence folder is retained" not in request["instructions"]
+    assert "under .review-evidence/" not in request["instructions"]
     assert f"outside this copy goes outside every Git working tree ({scratch_fact()})" in request["instructions"]
     assert result["directory_strategy"] == "copy" and result["authority_target_root"] == str(scratch)
     assert "evidence" in result["note"] and "apply or reject" not in result["note"]

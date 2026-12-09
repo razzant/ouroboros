@@ -326,7 +326,9 @@ def test_a_cut_check_output_is_readable_whole_from_the_same_run(registry, tmp_pa
     assert errors == 0 and "FAIL: exit=%d" % code in content
     assert (receipt["status"], receipt["returncode"], receipt["matched"]) == ("fail", code, matched)
     view = content.split("Host-attested receipt recorded.\n\n", 1)[1]  # the header repeats `expected`, the output does not
-    assert receipt["summary"].count("…[truncated") == 1 and TAIL_LINE not in receipt["summary"] and TAIL_LINE not in view.split("\nFull masked output")[0]
+    # Head+tail view keeps the start and tail failure summary visible while cutting the middle and retaining whole bytes.
+    inline_view = view.split("\nFull masked output")[0]
+    assert receipt["summary"].count("…[truncated") == 1 and TAIL_LINE in receipt["summary"] and TAIL_LINE in inline_view
     # Nothing of the Settings secret survives in any cut view, though it straddles the inline cutoff.
     for shown in (content, receipt["summary"], json.dumps(receipt)):
         assert SECRET not in shown and SECRET[:8] not in shown and TOKEN not in shown
@@ -357,9 +359,9 @@ def test_a_check_output_between_the_two_bounds_is_cut_in_the_reply_only(registry
     args, _counter = _check_args(tmp_path, half=2_000)  # about 8 000 masked characters: over the reply's 4 000, under the receipt's 20 000
     _errors, content, _row = _run(registry, tmp_path, "verify_and_record", args)
     receipt = _receipts(registry)[-1]
-    # The reply is cut and links the whole text; the receipt summary is not cut, so it holds the last stderr line itself.
+    # The reply cuts the middle (keeping head+tail inline) and links the whole text; the receipt summary stays uncut.
     view = content.split("Host-attested receipt recorded.\n\n", 1)[1].split("\nFull masked output")[0]
-    assert view.count("…[truncated") == 1 and TAIL_LINE not in view
+    assert view.count("…[truncated") == 1 and TAIL_LINE in view
     assert "…[truncated" not in receipt["summary"] and receipt["summary"].endswith(TAIL_LINE)
     assert receipt["output_source"]["size"] == len(receipt["summary"])  # uncut: the retained copy and the summary are one text
     assert TAIL_LINE in registry.execute("read_file", _reader_args(content, receipt["output_source"]["path"]))
@@ -564,7 +566,8 @@ def test_bytes_equal_note_is_shown_beside_the_process_output_never_in_it(registr
     source = receipt["output_source"]
     body = artifacts.read_actor_source_bytes(registry._ctx.drive_root, registry._ctx.task_id, {**source, "kind": "task_source"}).decode()
     assert body == out and source["size"] == len(out)
-    assert receipt["summary"] == out if size <= 20_000 else receipt["summary"] == out[:20_000] + f"\n…[truncated {size - 20_000} of {size} chars]"
+    from ouroboros.tools.process_facts import _head_tail_view
+    assert receipt["summary"] == _head_tail_view(out, 20_000)
     assert view.index("read_file(") < view.index("[bytes_equal]") and TAIL_LINE in registry.execute(
         "read_file", _reader_args(result.text, source["path"]))
 
@@ -749,7 +752,8 @@ def test_verify_masks_an_ambiguous_join_before_receipt_reply_and_retention(regis
     safe = f"{note}\n{stdout}\n[REDACTED_PRIVATE_KEY]\n{end}\n{ordinary}"
     captured = "Captured masked output:\n"
     assert receipt["summary"].split("\n", 1)[1] == captured + safe
-    assert captured + safe[:4000] + "\n…[truncated " in content and ambiguous not in content
+    from ouroboros.tools.process_facts import _head_tail_view
+    assert captured + _head_tail_view(safe, 4000) in content and ambiguous not in content
     source = receipt["output_source"]
     stored = artifacts.read_actor_source_bytes(registry._ctx.drive_root, registry._ctx.task_id, {**source, "kind": "task_source"})
     assert stored.decode() == safe and hashlib.sha256(stored).hexdigest() == source["sha256"]
@@ -806,7 +810,7 @@ def test_a_reader_this_task_would_rebind_or_refuse_is_not_offered(registry, tmp_
     content, receipt, calls = _check_under(registry, tmp_path, monkeypatch, ceiling)
     assert "read_file(" not in content and receipt["output_source_call_unavailable"] == code
     assert "cannot read its end through the named call: " in content and said in content
-    assert "output_source_unavailable" not in receipt and TAIL_LINE not in receipt["summary"] and len(calls) == 1
+    assert "output_source_unavailable" not in receipt and "…[truncated" in receipt["summary"] and len(calls) == 1
 
 
 # The cursor the view proposes for THREE_LINES: 4 000 characters before the end, counted inside line 2's window.

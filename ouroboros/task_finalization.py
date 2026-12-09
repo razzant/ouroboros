@@ -945,18 +945,20 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
     """Seal recorded reply preparation and artifact facts, not delivery receipts.
 
     The manifest comes from the DURABLE task result the pipeline just stored
-    (whose ``artifacts`` were merged from ``collect_task_artifact_records``,
-    the one artifact-store authority) via ``artifact_bundle_from_result``,
-    which only re-stats existence on the already-known list — never an
-    independent filesystem walk (no second source of truth).
+    (whose ``artifacts`` merge the run's own store with the files helpers
+    returned to its task, said so on their rows: a run's own file may have
+    one's name) via ``artifact_bundle_from_result``, which only re-stats
+    existence on the already-known list — never an independent filesystem walk.
     """
+    from ouroboros.delegate_folder_results import RESULT_KIND
     from ouroboros.outcomes import artifact_bundle_from_result
     from ouroboros.dialogue_provenance import is_presence_task
 
     row = result_row if isinstance(result_row, dict) else {}
     manifest = [
         {"name": record["name"], "size_bytes": int(record.get("size") or 0),
-         "status": str(record.get("status") or "")}
+         "status": str(record.get("status") or ""),
+         **({"returned_by_helper": True} if record.get("kind") == RESULT_KIND else {})}
         for record in (artifact_bundle_from_result(row).get("artifacts") or [])
         if isinstance(record, dict) and record.get("name")
     ]
@@ -1000,6 +1002,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
     final_text = str(sealed_final.get("final_result_text") or "").strip() or "(empty final message)"
     rows = [
         f"- {path_for_prose(str(item.get('name')))} ({item.get('size_bytes')} bytes)"
+        + (" [returned by a helper]" if item.get("returned_by_helper") else "")
         + (f" [{item.get('status')}]" if item.get("status") not in ("", "ready", None) else "")
         for item in (sealed_final.get("artifact_manifest") or [])
         if isinstance(item, dict) and item.get("name")

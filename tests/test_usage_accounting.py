@@ -167,8 +167,9 @@ def test_status_prints_a_token_sum_no_row_reported_as_unknown_never_zero(tmp_pat
     its per-model line say so instead of printing 0, and a known sum still prints as a number."""
     from supervisor import state
 
-    prior = state.DRIVE_ROOT, state.TOTAL_BUDGET_LIMIT
-    state.init(tmp_path, 0)
+    prior = state.DRIVE_ROOT
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     try:
         state.save_state({})
         bucket = {"physical_calls": 3, "accounted_usd": 0.0, "settled_usd": 0.0, "prompt_tokens": None,
@@ -177,9 +178,29 @@ def test_status_prints_a_token_sum_no_row_reported_as_unknown_never_zero(tmp_pat
         monkeypatch.setattr(ua, "usage_breakdown", lambda *_a, **_k: dict(ledger))
         text = state.status_text({}, [], {})
     finally:
-        state.init(*prior)
+        state.init(prior)
     assert "prompt_tokens: unknown, completion_tokens: 45, cached_tokens: unknown" in text
     assert "agy-model: $0.00 (3 calls, ?p/45c tok)" in text and "api-model: $0.00 (3 calls, 7p/45c tok)" in text
+
+
+@pytest.mark.parametrize(("budget", "line", "remaining"), [
+    ("0", "budget_total: no limit", "budget_remaining: no limit"), ("7", "budget_total: $7", "budget_remaining: $7")])
+def test_status_names_the_live_limit_and_says_when_there_is_none(tmp_path, monkeypatch, budget, line, remaining):
+    """/status reads the one resolver: the owner's non-positive budget is no limit, on both lines, never "$0" or
+    "$inf"."""
+    from supervisor import state
+
+    prior = state.DRIVE_ROOT
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    try:
+        state.save_state({})
+        usage_store.migrate_from_journal(tmp_path)
+        text = state.status_text({}, [], {})
+    finally:
+        state.init(prior)
+    assert line in text.splitlines() and remaining in text.splitlines()
+    assert "budget_total: $0" not in text and "$inf" not in text
 
 
 def test_breakdown_uses_final_rows_and_keeps_unattributed_explicit(data_root):
@@ -1033,16 +1054,20 @@ def test_direct_chat_loop_budget_exhaustion_never_suggests_new_run(data_root, mo
 
 def test_known_zero_bound_is_admitted_after_finite_limit_is_reached(data_root):
     """Owner 2A (04.11, BIBLE P8): a reached global limit refuses paid admission only; a known
-    $0 bound is not paid, a known positive one is (tests/test_budget_paid_admission.py)."""
+    $0 bound is not paid, a known positive one is (tests/test_budget_paid_admission.py). A known $0 on
+    the model whose own receipts carried the cash pays (#5062, R3): refused from its next call."""
     first = ua.reserve_attempt(_request(data_root, reservation_usd=1.0, global_limit_usd=1.0))
     ua.mark_dispatched(first)
     ua.settle_attempt(first, {}, cost_usd=1.0, cost_final=True)
 
     free = ua.reserve_attempt(_request(
-        data_root, task_id="next", reservation_usd=None,
+        data_root, task_id="next", model="vendor/free-model", reservation_usd=None,
         max_budget_usd=0.0, global_limit_usd=1.0,
     ))
     ua.mark_dispatched(free)
+    with pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(_request(data_root, task_id="charged", reservation_usd=None,
+                                    max_budget_usd=0.0, global_limit_usd=1.0))
     with pytest.raises(ua.BudgetExceeded):
         ua.reserve_attempt(_request(data_root, task_id="paid", reservation_usd=None,
                                     max_budget_usd=0.01, global_limit_usd=1.0))
@@ -1053,7 +1078,8 @@ def test_legacy_state_projection_cannot_regress_under_reordered_writers(
 ):
     from supervisor import state
 
-    state.init(data_root, total_budget_limit=0.0)
+    state.init(data_root)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     first_started = threading.Event()
     second_started = threading.Event()
@@ -1097,10 +1123,11 @@ def test_legacy_state_projection_cannot_regress_under_reordered_writers(
     assert state.load_state()["spent_usd"] == 2.0
 
 
-def test_legacy_budget_projection_accepts_nullable_usage_cost(data_root):
+def test_legacy_budget_projection_accepts_nullable_usage_cost(data_root, monkeypatch):
     from supervisor import state
 
-    state.init(data_root, total_budget_limit=0.0)
+    state.init(data_root)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     reservation = ua.reserve_attempt(_request(
         data_root,

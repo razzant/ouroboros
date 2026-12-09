@@ -416,6 +416,22 @@ def physical_custody_projection(value: Mapping[str, Any]) -> Dict[str, Any]:
     return projected
 
 
+def reasoning_receipt_bytes(message: Mapping[str, Any]) -> int:
+    """UTF-8 bytes contributed by ``thinking`` / ``redacted_thinking`` blocks in a validated native Anthropic receipt."""
+    validated = _validated_receipt(message)
+    if validated is None:
+        return 0
+    raw, blocks, _ids = validated
+    encoded = raw.get("content_json")
+    if not isinstance(encoded, str):
+        return 0
+    non_r = [b for b in blocks if not (isinstance(b, Mapping) and str(b.get("type") or "").strip().lower() in {"thinking", "redacted_thinking"})]
+    if len(non_r) == len(blocks):
+        return 0
+    total_bytes = len(encoded.encode("utf-8"))
+    return max(0, total_bytes - (len(_content_json(non_r).encode("utf-8")) if non_r else 0))
+
+
 def context_custody_proxy(value: Mapping[str, Any]) -> Dict[str, Any]:
     """Represent opaque replay bytes by size, without exposing their values."""
     projected = public_custody_projection(value)

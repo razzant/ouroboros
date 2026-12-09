@@ -342,6 +342,8 @@ def test_budget_exhaustion_after_a_definite_refusal_pauses_before_dispatch(world
     workers.assign_tasks()
     assert sent == [] and task["admitted_dispatch"] == "none"
     monkeypatch.setattr("supervisor.state.budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     workers.assign_tasks()
     assert task["_budget_pause"]["status"] == "paused_before_dispatch" and task["_budget_pause"]["replay_safe"]
     assert load_task_result(root, task["id"])["status"] == "scheduled"
@@ -496,6 +498,8 @@ def unsent_launch(world, monkeypatch):
 def test_a_budget_stop_before_the_put_claims_no_prior_dispatch(world, monkeypatch):
     root, pending, workers, sent, task = unsent_launch(world, monkeypatch)
     monkeypatch.setattr("supervisor.state.budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     workers.assign_tasks()
     assert sent == [] and pending == [task]
     assert task["_budget_pause"]["status"] == "paused_before_dispatch" and task["_budget_pause"]["replay_safe"]

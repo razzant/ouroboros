@@ -1273,6 +1273,17 @@ def project_running() -> List[str]:
     return [task_id for task_id, meta in RUNNING.items() if not conversation_row(meta)]
 
 
+def _evolution_refused_at_limit() -> Optional[bool]:
+    """Owner 2A for a cycle opening on Main at a reached limit, asked as a display (``read="cache"``: no tariff read,
+    none warmed): True when its next call needs paid admission, None when the money cannot be read now."""
+    from ouroboros.usage_admission import global_limit_refuses
+
+    try:
+        return global_limit_refuses({"metadata": {}}, root=DRIVE_ROOT, read="cache") is not False
+    except Exception:
+        return None
+
+
 def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return a non-mutating evolution scheduling snapshot.
 
@@ -1298,9 +1309,11 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         accounting_available = False
     # Cents are for display; the status is classified on the amount admission itself reads.
     remaining = None if actual_remaining is None else round(actual_remaining, 2)
-    from supervisor.worker_assignment import needs_paid_admission
-    # A reached limit blocks only paid admission: an evolution task opens on Main.
-    exhausted = actual_remaining is not None and actual_remaining <= 0 and needs_paid_admission({"metadata": {}})
+    # A reached limit blocks only paid admission: an evolution task opens on Main. An answer it cannot read is
+    # unavailable accounting, never a budget block.
+    refused = actual_remaining is not None and actual_remaining <= 0 and _evolution_refused_at_limit()
+    accounting_available = accounting_available and refused is not None
+    exhausted = bool(refused)
     queued_task = next((t for t in PENDING if str(t.get("type") or "") == "evolution"), None)
     running_task = next(
         (
@@ -1379,9 +1392,9 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         "last_task_at": str(st.get("last_evolution_task_at") or ""),
         "consecutive_failures": consecutive_failures,
         "cost_accounting_status": "available" if accounting_available else "unavailable",
-        # Unbounded budget (supervisor not initialized / TOTAL_BUDGET<=0)
+        # No global limit (the owner's non-positive TOTAL_BUDGET: the resolver's None)
         # is float('inf'), which strict JSON cannot carry — surface None so
-        # /api/state stays serializable on onboarding installs.
+        # /api/state stays serializable.
         "budget_remaining_usd": remaining if remaining is not None and math.isfinite(remaining) else None,
         "budget_reserve_usd": 0.0,  # frozen field: Evolution keeps no reserve of its own (owner, 2026-11-02)
         "pending_count": len(PENDING),

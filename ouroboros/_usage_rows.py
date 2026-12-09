@@ -20,7 +20,8 @@ from decimal import Decimal, InvalidOperation
 
 from ouroboros.usage_ledger import _number
 from ouroboros._usage_money import (
-    ZERO_CASH, billing_group_key, cash_contribution, decimal_of, exact_money, known_room, monetary_scope_key, render_cash,
+    ZERO_CASH, billing_group_key, cash_contribution, decimal_of, exact_money, exceeds_limit, known_room,
+    monetary_scope_key, render_cash,
 )
 
 REVIEW_ATTRIBUTION_KEYS = ("review_skill", "review_wave_id", "review_slot_id")
@@ -711,13 +712,17 @@ def _summary(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return _fold(rows).render_summary()
 
 
-def _with_limit(summary: Dict[str, Any], limit: Optional[float]) -> Dict[str, Any]:
+def _with_limit(summary: Dict[str, Any], limit: Optional[float], cash: Optional[tuple] = None) -> Dict[str, Any]:
     """Decorate a summary with its configured limit and the room left above KNOWN
-    (settled) spend — the admission rule's own number; open holds stay beside it."""
+    (settled) spend — the admission rule's own number; open holds stay beside it. With the bucket's
+    ``cash`` the room is 0 wherever the reservation's own predicate (``exceeds_limit``) says the limit
+    is reached, so a ``remaining <= 0`` reader and the fence agree at any cap (#5062)."""
     if limit is None:
         return summary
     summary["limit_usd"] = max(0.0, float(limit))
-    summary["remaining_known_usd"] = max(0.0, float(known_room(summary["limit_usd"], summary["settled_usd"])))
+    reached = cash is not None and exceeds_limit(cash, summary["limit_usd"])
+    summary["remaining_known_usd"] = 0.0 if reached else max(0.0, float(known_room(summary["limit_usd"],
+                                                                                 summary["settled_usd"])))
     return summary
 
 
@@ -901,13 +906,14 @@ def projection_view(txn: Any, *, root_task_id: str = "", billing_group_id: str =
         binding = txn.binding("group" if group else "root", billing_group_id or root_task_id) or {}
         key = billing_group_id or str(binding.get("billing_group_id") or root_task_id)
         cap = _projection_cap(bucket, binding, txn.binding(WORK_CAP_SCOPE, key), group=group)
-        return _with_integrity(_with_limit(bucket.render_summary(), cap), degraded)
-    result = _with_limit(txn.bucket("global").render_summary(), limit)
+        return _with_integrity(_with_limit(bucket.render_summary(), cap, bucket.cash), degraded)
+    total = txn.bucket("global")
+    result = _with_limit(total.render_summary(), limit, total.cash)
     if include_roots:
         amendments = txn.bindings(WORK_CAP_SCOPE)
         roots = txn.bindings("root") if amendments else {}
         result["by_root"] = {
             key: _with_integrity(_with_limit(bucket.render_summary(), _projection_cap(
-                bucket, roots.get(key), amendments.get(str((roots.get(key) or {}).get("billing_group_id") or key)))),
-                degraded) for key, bucket in txn.buckets("root").items() if key}
+                bucket, roots.get(key), amendments.get(str((roots.get(key) or {}).get("billing_group_id") or key))),
+                bucket.cash), degraded) for key, bucket in txn.buckets("root").items() if key}
     return _with_integrity(result, degraded)

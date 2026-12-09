@@ -25,8 +25,8 @@ def _choice_refusal(q, task, root, tree):
     from supervisor.budget_resume import _global_money_refusal, _restart_or_update_refusal, _root_money_refusal
     from supervisor.state import budget_remaining
 
-    return (_restart_or_update_refusal(q, task, root, task["id"]) or _global_money_refusal(q, budget_remaining, [task])
-            or _root_money_refusal(root, task, tree))
+    return (_restart_or_update_refusal(q, task, root, task["id"])
+            or _global_money_refusal(q, budget_remaining, [task], root) or _root_money_refusal(root, task, tree))
 
 
 def observe_admitted_retry(q, observation, *, gaps):
