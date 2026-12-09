@@ -85,9 +85,15 @@ def project_wire_reasoning(message: Any, *, provider: str = "", api_surface: str
     - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``zai``, ``cloudru``, ``local``) strip
       ``reasoning_content`` and redundant flat ``reasoning``.
     """
-    if not isinstance(message, dict) or message.get("role") != "assistant":
+    if not isinstance(message, dict):
         return message
     prov = str(provider or "").strip().lower()
+    if message.get("role") != "assistant":
+        if prov == "openrouter" and "reasoning_content" in message:
+            projected = dict(message)
+            projected.pop("reasoning_content", None)
+            return projected
+        return message
     surface = str(api_surface or "").strip().lower()
     native_ollama = prov == "openai-compatible" and surface in {"ollama/chat", "ollama_native", "ollama"}
     drop_rc = (prov in _NON_ECHO_REASONING_CONTENT_PROVIDERS or native_ollama) and "reasoning_content" in message

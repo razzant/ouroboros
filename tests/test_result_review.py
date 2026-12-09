@@ -139,7 +139,7 @@ def test_required_review_retains_exact_subject_of_named_artifact(tmp_path, monke
     source = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / name
     named = json.dumps(str(source), ensure_ascii=False).replace("\udcff", r"\udcff") if "\udcff" in name else str(source)
     observation = _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=[str(source)])
-    assert "OBSERVED" in observation and "Host-attested receipt recorded" in observation
+    assert "OBSERVED" in observation and "Receipt recorded." in observation
     if retained_paths:
         replica = tmp_path / "receipt-replica"
         for path in retained_paths:

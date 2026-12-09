@@ -287,13 +287,6 @@ export function runtimeActionLabel(payload) {
     return 'Connect';
 }
 
-// The facets the status contract declares, restated here for this module's
-// own iteration order. The AUTHORITY is the store's `STATUS_FACETS` — that is
-// the literal tests/test_gateway_parity.py greps and compares with
-// `ClaudexorStatusReads` — and a node pin welds this spelling to the store's,
-// so the two cannot drift and this list inherits the contract transitively.
-export const READ_FACETS = ['catalog', 'accounts', 'quota'];
-
 export function unreadFacets(payload) {
     // Which facets did NOT answer, in contract order. Empty means everything
     // this payload promises was actually read. Derived through the STORE's one
@@ -459,6 +452,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     const unread = STATUS_FACETS.filter((facet) => facetReads[facet] !== READ_OK);
     const gapNames = facetGapNames(facetReads);
     const unreadTail = gapNames ? ` ${capitalize(gapNames)} were not read.` : '';
+    // Below the release that served this data, the server's one sentence of where the engine stands (`engine_standing`)
+    // replaces each local guess below of what a start does; a payload without it keeps those words.
+    const standing = daemon.engine_standing || '';
     if (runtimeState === 'installing') {
         // The branch condition IS the phase: say "installing", not a hedge
         // that makes a minutes-long download read like a sub-second probe.
@@ -466,7 +462,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     }
     if (runtimeState === 'error') {
         const detail = runtime.last_error ? `: ${runtime.last_error}.` : '.';
-        return { tone: 'error', text: `Claudexor needs repair${detail} Connect retries automatically.${unreadTail}` };
+        return { tone: 'error', text: `Claudexor needs repair${detail} ${standing || 'Connect retries automatically.'}${unreadTail}` };
     }
     // The staged-update line asserts the current engine is still SERVING. Only
     // say that when this reading actually saw it serve; otherwise the facets
@@ -482,17 +478,17 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
         return { tone: 'warn', text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. Claudexor ${target} is staged and activates after the daemon next restarts.` };
     }
-    // A LOWER pin never activates: planned restarts keep the newer engine, and
-    // after it stops the older one may refuse data the newer one served. The
-    // same facet gate decides whether the line may say what is serving.
+    // A LOWER pin never activates: planned restarts keep the newer engine, and after it stops the older one may refuse
+    // the data the newer one served. The server's sentence names both releases, so beside it the line names only the
+    // engine it saw. The same facet gate decides whether the line may say what is serving.
     if (runtimeState === 'newer_serving') {
         const pinned = runtime.target_version || '?';
-        const refusal = `After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
+        const pins = `this Ouroboros version pins older Claudexor ${pinned}. After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
         if (!unread.length) {
-            return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving; this Ouroboros version pins older Claudexor ${pinned}. ${refusal}` };
+            return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving${standing ? `. ${standing}` : `; ${pins}`}` };
         }
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
-        const pinNote = `Last observed engine ${daemon.engine_version || '?'}. This Ouroboros version pins older Claudexor ${pinned}. ${refusal}`;
+        const pinNote = `Last observed engine ${daemon.engine_version || '?'}. ${standing || capitalize(pins)}`;
         return { tone: 'warn', pinNote, text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. ${pinNote}` };
     }
     if (status === 'running') {
@@ -516,15 +512,15 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     const version = runtime.version ? ` ${runtime.version}` : '';
     if (status === 'not_provisioned') {
         if (runtimeState === 'ready') {
-            return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is ready. Connect an account to start Ouroboros’s own agent daemon.` };
+            return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is ready. ${standing || 'Connect an account to start Ouroboros’s own agent daemon.'}` };
         }
-        return { tone: 'muted', explainsUnread: true, text: 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
+        return { tone: 'muted', explainsUnread: true, text: standing || 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
     }
     if (status === 'stale') {
         // An idle owned home and an observed crash share this liveness state.
         // daemonStatusLine appends any saved exit fact without changing tone;
         // the next explicit wake or delegated run still owns restart policy.
-        return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. It starts automatically on the next login or delegated run.` };
+        return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. ${standing || 'It starts automatically on the next login or delegated run.'}` };
     }
     if (status === 'foreign_daemon') {
         return { tone: 'warn', text: 'Another daemon answered on the stale port (not ours — left untouched). The next login restarts our own daemon on a fresh port.' };

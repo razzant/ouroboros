@@ -7,6 +7,7 @@ import os
 import json
 import pathlib
 import sys
+import threading
 import time
 from typing import Any
 
@@ -15,6 +16,173 @@ from ouroboros.platform_layer import IS_WINDOWS
 # The successor this generation spawned, published before custody I/O so Panic can stop it.
 _restart_successors: list = []
 _restart_stop_requested = False
+# Panic's installation input, published once per data folder when Panic is accepted (#5015).
+PANIC_INPUT_BOUND_SEC = 2.0  # the hard exit's wait for the name to hold it: the old final write's bound
+PANIC_ACK_BOUND_SEC = 1.5  # an acknowledgement's wait for it to be flushed: inside the clients' own 2-second waits
+PANIC_DRAIN_SEC = (0.3, 0.1)  # the exit's wait, only while an acknowledgement asks: for the flush, then for replies
+PANIC_UNCONFIRMED = "Panic is stopping Ouroboros, but its saved stop was not confirmed. Check Ouroboros on the host computer."
+_PANIC_INPUTS: dict = {}  # a data folder's pinned path (``panic_root``) -> its publication
+_PANIC_ROOTS: dict = {}  # a data folder's spelling -> its real path, pinned before any request is served
+_PANIC_INPUTS_LOCK = threading.Lock()
+_PANIC_PUBLISHED = threading.Condition(_PANIC_INPUTS_LOCK)  # wakes an acknowledgement asking before its publication
+
+
+class _PanicInput:
+    """One data folder's publication across its write attempts. ``placed`` once the name holds the input (what the
+    next start reads); ``done`` once an attempt also flushed it with its folder (``written``) or every attempt ended
+    without that (what an acknowledgement waits for); ``settled``: placed, or done (the hard exit's wake-up)."""
+
+    def __init__(self) -> None:
+        self.placed = threading.Event()
+        self.done = threading.Event()
+        self.settled = threading.Event()
+        self.written = False
+        self.running = 0  # attempts still writing
+        self.asking = 0  # acknowledgements waiting on it: only then does the exit drain (``_drain_acknowledgements``)
+        self.answered = 0.0  # when an acknowledgement last had its answer (monotonic)
+        self._waiters: list = []
+
+    def place(self) -> None:
+        self.placed.set()
+        self.settled.set()
+
+    def finish(self, written: bool) -> None:
+        with _PANIC_INPUTS_LOCK:
+            self.running -= 1
+            self.written = self.written or written
+            if not self.written and self.running > 0:
+                return  # another attempt is still writing
+            self.done.set()
+            waiters, self._waiters = self._waiters, []
+        self.settled.set()
+        for waiter in waiters:
+            with contextlib.suppress(Exception):
+                waiter()
+
+    def notify(self, waiter) -> None:
+        with _PANIC_INPUTS_LOCK:
+            self.asking += 1
+            if not self.done.is_set():
+                self._waiters.append(waiter)
+                return
+        with contextlib.suppress(Exception):
+            waiter()
+
+    def answer(self) -> None:
+        with _PANIC_INPUTS_LOCK:
+            self.asking -= 1
+            self.answered = time.monotonic()
+
+
+def pin_panic_root(data_dir) -> str:
+    """Resolve ``data_dir`` once as spelled, by the kernel's own walk (a link first, then its ``..``), and pin it for
+    every later look: the server before it serves any request (``server_entrypoint.admit_data_root``), the launcher's
+    and the Host Service's door when they are built. The only disk walk of Panic's data folder; no Panic runs it."""
+    spelled = _spelling(data_dir)
+    root = _PANIC_ROOTS.get(spelled)
+    if root is None:
+        root = os.path.realpath(spelled)
+        _PANIC_ROOTS.setdefault(root, root)
+        _PANIC_ROOTS[spelled] = root
+    return root
+
+
+def panic_root(data_dir=None) -> str:
+    """Where Panic's input of ``data_dir`` (default: this process's) is written, confirmed and keyed: its pinned real
+    path (``pin_panic_root``), else the spelling itself. A look never walks the disk, so neither an acceptance before
+    its stop latches nor the exit waits on a hung mount. An unpinned spelling keys a publication of its own: confirmed
+    through another spelling, it reads unconfirmed, never saved."""
+    if data_dir is None:
+        from ouroboros.config import resolve_data_dir
+        data_dir = resolve_data_dir()
+    spelled = _spelling(data_dir)
+    return _PANIC_ROOTS.get(spelled, spelled)
+
+
+def _spelling(data_dir) -> str:
+    return os.fspath(pathlib.Path(data_dir))  # lexical only: ``.`` and repeated separators, never a ``..``
+
+
+def publish_panic_input(data_dir=None, *, again: bool = False) -> None:
+    """Start writing Panic's installation input once per data folder (default: this process's), at its pinned path,
+    on its own thread. No stop, exit or acknowledgement waits here; a thread that cannot start leaves it unconfirmed.
+    ``again``: the hard exit's one more write while the name does not hold it yet: beside a write still running,
+    or in place of a publication that ended without placing it."""
+    root = panic_root(data_dir)
+    with _PANIC_PUBLISHED:
+        publication = _PANIC_INPUTS.get(root)
+        if publication is not None and (not again or publication.placed.is_set()):
+            return
+        if publication is None or publication.done.is_set():
+            publication = _PANIC_INPUTS[root] = _PanicInput()
+            _PANIC_PUBLISHED.notify_all()
+        publication.running += 1
+
+    def run() -> None:
+        try:
+            _write_panic_flag(pathlib.Path(root))  # the pinned path: the file the doors confirm is the file written
+        except Exception:
+            publication.finish(False)
+        else:
+            publication.place()  # a write that returned holds the name
+            publication.finish(True)
+
+    try:
+        threading.Thread(target=run, name="panic-input", daemon=True).start()
+    except Exception:
+        publication.finish(False)
+
+
+def panic_input_written(timeout: float, data_dir=None) -> bool:
+    """Whether this process's Panic input for ``data_dir`` was saved and flushed, waiting at most ``timeout``,
+    also for a publication a concurrent acceptance is about to start (a second press of the same door)."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    try:
+        root = panic_root(data_dir)
+        with _PANIC_PUBLISHED:
+            while (publication := _PANIC_INPUTS.get(root)) is None:
+                if not _PANIC_PUBLISHED.wait(max(0.0, deadline - time.monotonic())):
+                    return False
+            publication.asking += 1
+    except Exception:
+        return False
+    try:
+        return publication.done.wait(max(0.0, deadline - time.monotonic())) and publication.written
+    finally:
+        publication.answer()
+
+
+async def panic_input_confirmed(timeout: float | None = None, data_dir=None) -> bool:
+    """``panic_input_written`` on the caller's event loop, without an executor thread, for at most
+    ``PANIC_ACK_BOUND_SEC`` by default. A timeout or a cancelled caller ends only this wait: never the
+    write, never another client's wait."""
+    import asyncio
+
+    timeout = PANIC_ACK_BOUND_SEC if timeout is None else timeout
+    try:
+        publication = _PANIC_INPUTS.get(panic_root(data_dir))
+    except Exception:
+        return False
+    if publication is None:
+        return False
+    loop = asyncio.get_running_loop()
+    landed = loop.create_future()
+
+    def wake() -> None:
+        try:
+            loop.call_soon_threadsafe(lambda: landed.done() or landed.set_result(None))
+        except RuntimeError:
+            pass  # this caller's loop has closed: nobody waits on it any more
+
+    publication.notify(wake)
+    try:
+        if not publication.done.is_set():
+            await asyncio.wait_for(landed, max(0.0, timeout))
+    except asyncio.TimeoutError:
+        return False
+    finally:
+        publication.answer()  # counted from the first look: the exit's drain knows a reply is being written
+    return publication.written
 
 
 def external_owner_binding(state: dict) -> tuple[bool, Any, tuple[int, int]]:
@@ -109,9 +277,16 @@ class PanicIngress:
     old cell cannot republish into the new, closed cell.
     """
 
-    def __init__(self, stop=None):
+    def __init__(self, stop=None, data_dir=None):
         self._stop = stop
         self._owner = [True, None]
+        self._data_dir = None if data_dir is None else pathlib.Path(data_dir)
+        if stop is not None and data_dir is None:  # the server's data folder, captured once from its environment
+            with contextlib.suppress(Exception):
+                from ouroboros.config import resolve_data_dir
+                self._data_dir = pathlib.Path(resolve_data_dir())
+        # No disk here: the bridge-less startup door is built on the press itself. The server pinned the folder's
+        # path before serving any request (``pin_panic_root``); a press only looks it up (#5015).
 
     def observe_owner(self, state: dict) -> None:
         from supervisor.state import control_value
@@ -129,9 +304,14 @@ class PanicIngress:
     def invalidate_owner(self) -> None:
         self._owner = [False, None]
 
-    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None) -> bool:
+    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None, data_dir=None) -> bool:
+        """``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
+        bound to this door's own folder; a press for another one takes that folder to it (``stop(folder)``), so its
+        input, its stop and its controls keep one (#5015)."""
         if self._stop is None or not str(text).strip().lower().startswith("/panic"):
             return False
+        root = self._data_dir if data_dir is None else pathlib.Path(data_dir)
+        stop = self._stop if root == self._data_dir else lambda: self._stop(root)
         pair = self._owner[1]
         if source != "web":
             positive = type(user_id) is int and type(chat_id) is int and user_id > 0 and chat_id > 0
@@ -141,43 +321,54 @@ class PanicIngress:
         # Claim termination before the callback is scheduled: the restart
         # watcher must leave Panic time to persist its stop even if it runs first.
         _restart_stop_requested = True
-        try:
-            from ouroboros.config import resolve_data_dir
-            from ouroboros.panic_source import record_source
-            record_source(resolve_data_dir(), **(evidence or {
-                "ingress": "chat_command" if source == "web" else "host_service",
-                "owner_surface": "unknown", "skill_name": source.removeprefix("skill:") if source != "web" else None}))
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception("Panic source recording unavailable")
         import threading
 
         # Do not wait for the supervisor, the chat ingress lock, a fresh state
         # read, or a shared executor slot. Existing emergency owners do the stop.
         try:
-            threading.Thread(target=self._stop, name="panic-ingress", daemon=True).start()
+            threading.Thread(target=stop, name="panic-ingress", daemon=True).start()
+            started = True
         except Exception:
+            started = False
+        # The saved input and the source evidence start beside the stop, never ahead of it (#5015).
+        try:
+            publish_panic_input(root)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Panic input publication unavailable")
+        try:
+            from ouroboros.config import resolve_data_dir
+            from ouroboros.panic_source import record_source
+            record_source(root or resolve_data_dir(), **(evidence or {
+                "ingress": "chat_command" if source == "web" else "host_service",
+                "owner_surface": "unknown", "skill_name": source.removeprefix("skill:") if source != "web" else None}))
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Panic source recording unavailable")
+        if not started:
             # Acceptance is irrevocable: the restart watcher already yields to us.
-            self._stop()
+            stop()
         return True
 
 
 def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=None,
-                  source="web", user_id=0, chat_id=0) -> bool:
+                  source="web", user_id=0, chat_id=0, data_dir=None) -> bool:
     """Accept an emergency through its owner, never ordinary command admission.
 
     Only authenticated web ingress may use the startup callback. External
     senders need the bridge's positively bound owner pair even during startup,
     or a slot the door observed positively free (``PanicIngress``).
+    ``data_dir``: the door's data folder, whose publication it confirms (the bridge's door's and the startup
+    callback's); either stop takes it too, so its own writes and drain stay there (#5015).
     """
     panic = getattr(bridge, "panic", None)
     identity = {"source": source, "user_id": user_id, "chat_id": chat_id}
-    if panic is not None and panic.request(text, evidence=evidence, **identity):
+    if panic is not None and panic.request(text, evidence=evidence, data_dir=data_dir, **identity):
         return True
     if source != "web" or not callable(startup_owner_command):
         return False
-    action = startup_owner_command(text, send_kwargs={"broadcast": False})
-    return action is not None and PanicIngress(action).request(text, evidence=evidence)
+    action = startup_owner_command(text, send_kwargs={"broadcast": False}, data_dir=data_dir)
+    return action is not None and PanicIngress(action, data_dir).request(text, evidence=evidence)
 
 
 def restart_arguments(environ) -> tuple[str, ...]:
@@ -467,6 +658,12 @@ def execute_panic_stop(
     global _restart_stop_requested
     _restart_stop_requested = True  # claim termination before any import, stop callback or I/O
     requests, settlements = {}, {}
+    with contextlib.suppress(Exception):  # every door's spelling: the folder pinned at admission, a look (#5015)
+        data_dir = pathlib.Path(panic_root(data_dir))
+    try:  # an ingress already started it; a direct door starts it here, beside the stop (#5015)
+        publish_panic_input(data_dir)
+    except Exception:
+        pass
     try:
         import threading
         import time
@@ -613,11 +810,12 @@ def execute_panic_stop(
         requests["executor"] = {"requested": False, "error": f"{type(exc).__name__}: {exc}"}
     finally:
         try:
-            flag_written = _bounded(lambda: _write_panic_flag(data_dir), 2.0)
+            flag_placed = _panic_input_saved(data_dir)
             controls_written = _bounded(lambda: _persist_panic_controls(data_dir), 2.0)
-            _bounded(lambda: log.critical("PANIC STOP: requests=%s; settlement=%s; flag persisted=%s; controls=%s; "
+            _bounded(lambda: log.critical("PANIC STOP: requests=%s; settlement=%s; flag placed=%s; controls=%s; "
                                           "hard exit %d, unresolved custody retained.",
-                                          requests, settlements, flag_written, controls_written, panic_exit_code), 0.5)
+                                          requests, settlements, flag_placed, controls_written, panic_exit_code), 0.5)
+            _drain_acknowledgements(data_dir)
         finally:
             os._exit(panic_exit_code)
 
@@ -661,27 +859,68 @@ def _bounded(fn, timeout_sec: float) -> bool:
         return False  # no synchronous disk/lock fallback may hold up the hard exit
 
 
+def _panic_input_saved(data_dir: pathlib.Path) -> bool:
+    """The hard exit's look at Panic's input, at most the old final write's bound counted from here. It waits until
+    the name holds the input (the rename), never for the flush, which conditions an acknowledgement only. While the
+    name does not hold it yet, one more write starts at once, as the old final write did: beside a write still
+    running, or in place of one that ended without placing it; the first to place it ends the wait (or every write
+    ending without it). Never a condition for the exit; the exit log's ``flag placed`` reports this placement."""
+    deadline = time.monotonic() + PANIC_INPUT_BOUND_SEC
+    try:
+        root = panic_root(data_dir)
+        publication = _PANIC_INPUTS.get(root)
+        if publication is not None and publication.placed.is_set():
+            return True
+        publish_panic_input(data_dir, again=True)
+        publication = _PANIC_INPUTS[root]
+        return publication.settled.wait(max(0.0, deadline - time.monotonic())) and publication.placed.is_set()
+    except Exception:
+        return False
+
+
+def _drain_acknowledgements(data_dir: pathlib.Path) -> None:
+    """The exit's last wait, only while an acknowledgement asks or was just answered: at most ``PANIC_DRAIN_SEC[0]``
+    for the flush it waits for, then at most ``PANIC_DRAIN_SEC[1]`` for its reply to be written. A flush still
+    running at the first bound ends it: that client answers no faster than the exit. Never longer, never a
+    condition for the exit."""
+    try:
+        publication = _PANIC_INPUTS.get(panic_root(data_dir))
+        if publication is None:
+            return
+        if publication.asking:
+            if not publication.done.wait(PANIC_DRAIN_SEC[0]):
+                return
+        elif time.monotonic() - publication.answered >= PANIC_DRAIN_SEC[1]:
+            return  # nobody asks, and any answer had its time to be written
+        end = time.monotonic() + PANIC_DRAIN_SEC[1] if publication.asking else publication.answered + PANIC_DRAIN_SEC[1]
+        time.sleep(max(0.0, min(PANIC_DRAIN_SEC[1], end - time.monotonic())))
+    except Exception:
+        pass
+
+
 def _write_panic_flag(data_dir: pathlib.Path) -> None:
-    panic_flag = data_dir / "state" / "panic_stop.flag"
-    panic_flag.parent.mkdir(parents=True, exist_ok=True)
-    from ouroboros.utils import write_text_atomic
-    write_text_atomic(panic_flag, "panic")
+    from ouroboros.installation_stop import write_panic_input
+
+    publication = _PANIC_INPUTS.get(panic_root(data_dir))
+    write_panic_input(data_dir, placed=None if publication is None else publication.place)
 
 
 def _persist_panic_controls(data_dir: pathlib.Path) -> None:
     """Panic is an owner stop: disable evolution and consciousness as KNOWN controls
-    (short lock, never unlocked), record the evolution stop intent, close the campaign
-    without git cleanup and drop a queued promotion. Each step is independent."""
+    (short lock, never unlocked) in ``data_dir``, the folder its input is saved in, record the
+    evolution stop intent, close the campaign (both in that pinned folder too, never the link
+    walked again, #5015) without git cleanup and drop a queued promotion. Each step is independent."""
     from ouroboros.post_task_evolution import drop_pending_request
     from supervisor import state
     from supervisor.evolution_lifecycle import complete_evolution_campaign, record_evolution_stop_intent
 
     failures = []
     for step in (
-        lambda: state.update_state(_panic_controls, confirm=PANIC_CONTROL_KEYS, lock_timeout_sec=0.5),
-        lambda: record_evolution_stop_intent("panic", "panic stop"),
+        lambda: state.update_state_for(data_dir, _panic_controls, confirm=PANIC_CONTROL_KEYS, lock_timeout_sec=0.5),
+        lambda: record_evolution_stop_intent("panic", "panic stop", drive_root=data_dir),
         # cleanup_worktree=False: Panic never runs git stash/reset; the flag + boot reconcile own it.
-        lambda: complete_evolution_campaign("panic stop", status="stopped", cleanup_worktree=False),
+        lambda: complete_evolution_campaign("panic stop", status="stopped", cleanup_worktree=False,
+                                            drive_root=data_dir),
         lambda: drop_pending_request(data_dir),
     ):
         try:

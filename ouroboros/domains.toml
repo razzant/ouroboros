@@ -262,6 +262,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/remote_identity.py" = "D07"  # which installation started remote work
 "ouroboros/remote_ssh.py" = "D07"  # the one OpenSSH session a remote tunnel holds and the principal it proves
 "ouroboros/claudexor_exit_facts.py" = "D07"
+"ouroboros/claudexor_served_runtime.py" = "D07"  # the release that served this engine data; the cold start it selects
 "ouroboros/claudexor_runtime.py" = "D07"
 "ouroboros/claudexor_runtime_retention.py" = "D07"
 "ouroboros/claudexor_node_seed.py" = "D07"  # the daemon's kept copy of the bundled Node
@@ -793,6 +794,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/promotion_source.py" = "D08"
 "ouroboros/protected_artifacts.py" = "D04"
 "ouroboros/provider_connections.py" = "D02"
+"ouroboros/route_health.py" = "D02"
 "ouroboros/provider_models.py" = "D02"
 "ouroboros/process_interpreters.py" = "D05"  # F6 sync: upstream retired python_interpreter.py into this two-family (python/node) resolver
 "ouroboros/repo_remotes.py" = "D10"
@@ -916,6 +918,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/skill_source_catalog.py" = "D14"
 "ouroboros/skill_source_git.py" = "D14"
 "ouroboros/skill_source_install.py" = "D14"
+"ouroboros/skill_source_search.py" = "D14"
 "ouroboros/skill_sources.py" = "D14"
 "ouroboros/skill_starter.py" = "D14"
 "ouroboros/onboarding_connections.py" = "D14"  # a built-in skill's setup card: its check, its keys at Finish, its one post
@@ -1564,6 +1567,7 @@ lazy_only = [
   "D01->D11",
   "D02->D04",
   "D02->D05",
+  "D02->D08",
   "D02->D11",
   "D02->D13",
   "D02->D14",

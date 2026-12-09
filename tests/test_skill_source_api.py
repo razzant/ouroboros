@@ -547,3 +547,44 @@ def test_the_shape_check_refuses_an_unknown_and_a_missing_required_fixture_field
         _assert_published({**row, "managed_by": "x"}, SkillSourceRow, "row")
     with pytest.raises(AssertionError, match="trust is required"):
         _assert_published({key: value for key, value in row.items() if key != "trust"}, SkillSourceRow, "row")
+
+
+def test_web_search_matches_when_to_use_pitch_and_compounds_and_clawhub_detail_route_works(env, monkeypatch):
+    from ouroboros.marketplace import clawhub
+    from ouroboros.skill_source_catalog import refresh_source
+
+    client, drive, hub, _tmp = env
+    hub.add_hosted("freshdesk", official=True, extra="when_to_use: Manage support tickets and helpdesk queues.\n")
+    hub.entries["freshdesk"].update(title="Freshdesk", pitch="Customer support desk", connects=["Freshdesk"])
+    hub.add_hosted("google-workspace", official=True, extra="when_to_use: Edit Docs and Drive spreadsheets.\n")
+    hub.entries["google-workspace"].update(title="Google Workspace", pitch="Excel and Sheets bridge")
+    hub.commit("discovery fields")
+    assert not refresh_source(drive, hub.rows()[1]).get("error")
+
+    def found(query):
+        resp = client.get("/api/skill-catalog/search", params={"q": query})
+        assert assert_bound("GET /api/skill-catalog/search", resp)
+        return [item["id"] for item in resp.json()["items"]]
+
+    assert found("support tickets") == ["ouroboros/freshdesk"]
+    assert found("fresh desk") == ["ouroboros/freshdesk"]
+    assert found("excel") == ["ouroboros/google-workspace"]
+    assert found("googleworkspace") == ["ouroboros/google-workspace"]
+    assert found("limits weather") == [], "Web search stays strict all-words when unrelated words combine"
+
+    _with_clawhub(hub, monkeypatch)
+    summary = clawhub._summary_from_record({
+        "name": "freshdesk-cli", "displayName": "Freshdesk CLI", "summary": "Helpdesk helper.",
+        "description": "Full ClawHub skill description.", "latestVersion": "2.1.0",
+        "versions": ["2.0.0", "2.1.0"], "homepage": "https://example.test/freshdesk-cli",
+        "readme": "# Freshdesk CLI\nRun tickets.\n",
+    })
+    monkeypatch.setattr(clawhub, "_detail_summary", lambda slug, **_k: (
+        summary if slug == "freshdesk-cli" else (_ for _ in ()).throw(clawhub.ClawHubNotFoundError("gone"))
+    ))
+    detail = client.get("/api/skill-catalog/item/clawhub/freshdesk-cli")
+    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name}", detail) == "SkillCatalogItemDetailResponse"
+    body = detail.json()
+    assert body["item"]["id"] == "clawhub/freshdesk-cli" and "Run tickets." in body["about"]
+    assert body["links"] == {"homepage": "https://example.test/freshdesk-cli"}
+    assert client.get("/api/skill-catalog/item/clawhub/absent-slug").status_code == 404
