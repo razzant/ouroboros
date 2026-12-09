@@ -1057,7 +1057,8 @@ def _unread_review(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any,
     """A settled review the index names (``row``: its id, subject and verdict) whose record cannot be read now
     (``_read``): still the known review of this answer, of it under earlier words, or of an earlier version, never an
     absent one (no wave is bought, Required's floor included) and never a running one (nothing settles it later: no
-    late verdict is promised; a departed Presence author owes its mark, ``left="unread"``). Its indexed verdict is put before its author unless it is the one told
+    late verdict is promised; an already-indexed record read on the Presence path owes no mark, while a fresh Required
+    dispatch that settles unreadable owes ``left="unread"``, ``_presence_result_review``). Its indexed verdict is put before its author unless it is the one told
     last (``_told_last``: a handback's, its bound run's or a review tool's whole response naming a settled
     verdict), so one that settled anew is told even when its words were asked about already; the owner words its
     reviewers did not see are asked about once (``_result_review_request_asked``). A reasoned finish taken without it is

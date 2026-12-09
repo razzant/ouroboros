@@ -1145,7 +1145,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
 
         # This process's closed operations retry a failed final pointer; a dead controller's open one goes.
         retire_dead_review_pointers_softly(DATA_DIR, stop=lambda: _stop_requested(stop_event))
-        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows only
+        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows, then held paid waves
         if _stop_requested(stop_event):
             return
         try:
