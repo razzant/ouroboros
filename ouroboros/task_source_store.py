@@ -213,6 +213,15 @@ def container_path_for_task(drive_root: Any, task_id: str) -> pathlib.Path:
     return pathlib.Path(drive_root) / "task_results" / "artifacts" / tid / "source_handles" / SOURCE_CONTAINER_NAME
 
 
+def is_reserved_container_rel_path(relative: Any) -> bool:
+    """Whether ``relative`` (a task-relative or drive-relative artifact address) names the container family under a
+    task's ``source_handles/``: the container, its journal, its lock and any sibling whose name starts with the
+    container's name. Independent of the runtime mode; an ordinary file named ``sources.sqlite`` elsewhere is not."""
+    parts = pathlib.PurePosixPath(str(relative).replace("\\", "/")).parts
+    return (len(parts) >= 2 and parts[-2].casefold() == "source_handles"
+            and parts[-1].casefold().startswith(SOURCE_CONTAINER_NAME))
+
+
 def _resolve_db_path(drive_root: Any, task_id: str, container_path: Any = None) -> pathlib.Path:
     return pathlib.Path(container_path) if container_path is not None else container_path_for_task(drive_root, task_id)
 

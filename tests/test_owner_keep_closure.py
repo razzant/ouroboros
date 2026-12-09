@@ -512,6 +512,11 @@ def test_owner_keep_ignores_sqlite_sidecars(tmp_path):
     for fname in tss.SOURCE_CONTAINER_FILES:
         if fname != tss.SOURCE_CONTAINER_NAME:
             (sh / fname).write_bytes(b"transient-sidecar")
+    (sh / "Sources.SQLite.damaged-20261209").write_bytes(b"a sibling of the container's family")
+    user_file = sh.parent / "export" / "sources.sqlite"  # an ordinary user file of that name elsewhere is kept
+    user_file.parent.mkdir()
+    user_file.write_bytes(b"SQLite format 3\0user")
     places, unknown, _ = owner_keep.inventory(root, tid, {})
     assert not unknown
     assert not any(str(sh) in p and any(p.endswith(s) for s in ("-wal", "-shm", "-journal", ".lock")) for p in places)
+    assert not any("damaged-20261209" in p for p in places) and str(user_file) in places

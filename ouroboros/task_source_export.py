@@ -28,7 +28,6 @@ _RESERVED_FILENAMES_CF = frozenset({
     ".scratch_manifest.json",
     "verification_receipts.jsonl",
 })
-_RESERVED_CONTAINER_CF = frozenset(name.casefold() for name in tss.SOURCE_CONTAINER_FILES)
 
 
 def validate_container_namespace(
@@ -40,7 +39,7 @@ def validate_container_namespace(
         raise error_cls(f"{prefix}unsafe container relative path: {rel_path}")
     if any(part.casefold() in _RESERVED_FILENAMES_CF for part in parts):
         raise error_cls(f"{prefix}reserved artifact metadata path in container: {rel_path}")
-    if len(parts) >= 2 and parts[0].casefold() == "source_handles" and parts[1].casefold() in _RESERVED_CONTAINER_CF:
+    if tss.is_reserved_container_rel_path("/".join(parts[:2])):
         raise error_cls(f"{prefix}reserved source container path: {rel_path}")
     cat = str(category or "")
     if cat == tss.CHECKPOINT_CATEGORY:

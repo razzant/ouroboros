@@ -1238,6 +1238,21 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
     assert len(errors) == 1 and isinstance(errors[0], tss.ContainerLockBusy)
 
 
+def test_the_container_family_is_reserved_under_source_handles_and_nowhere_else():
+    """One predicate, whatever the runtime mode: the container, its journal, lock and any sibling whose name starts
+    with the container's name, under a task's ``source_handles/`` (task- or drive-relative); never an ordinary file
+    of that name elsewhere."""
+    reserved = ("source_handles/sources.sqlite", "source_handles/sources.sqlite-journal",
+                "source_handles/sources.sqlite.lock", "SOURCE_HANDLES/Sources.SQLite-wal",
+                "source_handles/sources.sqlite.damaged-20261209T000000Z",
+                "task_results/artifacts/t-1/source_handles/sources.sqlite-shm",
+                Path("source_handles") / "sources.sqlite")
+    ordinary = ("sources.sqlite", "export/sources.sqlite", "source_handles/context_checkpoints/sources.sqlite.json",
+                "source_handles/context_checkpoints/a.json", "source_handles")
+    assert [tss.is_reserved_container_rel_path(rel) for rel in reserved] == [True] * len(reserved)
+    assert [tss.is_reserved_container_rel_path(rel) for rel in ordinary] == [False] * len(ordinary)
+
+
 def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch):
     from ouroboros import artifacts, task_source_export as tse
 
