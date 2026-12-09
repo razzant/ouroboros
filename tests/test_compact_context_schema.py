@@ -28,8 +28,9 @@ def test_schema_cost_and_all_typed_bindings():
     # branches, invent no detail), which the nano pass had dropped. +~110 for the C2 consensus correction
     # (06.11.2026): the route-qualified price of a rewrite and keep_last_n keeping earlier notes. +~330 for the
     # owner decision of 11.11.2026 (#3107): a fold keeps notes unless replace_note_ids names them (the new
-    # argument and one sentence; what inspect shows of a note is said in its result, not here).
-    assert 3800 <= len(raw) <= 4803
+    # argument and one sentence; what inspect shows of a note is said in its result, not here). +90 for the owner
+    # decision of 09.12.2026 (2A): working_note says where the note goes (back into my window, never shown as my words).
+    assert 3800 <= len(raw) <= 4893
     print(json.dumps({'before_chars': 5978, 'after_chars': len(raw), 'before_chars_div_4': 1494.5,
                       'after_chars_div_4': len(raw) / 4, 'before_server_tokens': 1495,
                       'after_server_tokens': estimate_tokens(raw)}, sort_keys=True))
