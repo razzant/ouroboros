@@ -1004,30 +1004,13 @@ def _retry_pending_child_ref_promotion(parent: pathlib.Path, child: pathlib.Path
     return settled
 
 
-def _rotate_promotion_ids(task_ids: List[str], cursor: str) -> List[str]:
-    ordered = sorted(task_ids)
-    if not cursor:
-        return ordered
-    tail = [tid for tid in ordered if tid > cursor]
-    head = [tid for tid in ordered if tid <= cursor]
-    return tail + head
-
-
-def retry_pending_child_ref_promotions(
-    parent_drive_root: pathlib.Path, *, stop: Any = None, max_seconds: Optional[float] = None,
-) -> Dict[str, Any]:
+def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop: Any = None) -> Dict[str, Any]:
     """Retry only newly ledgered pending refs, never the stale child result. A member whose
     deterministic refusal was observed with unchanged inputs is left without reading its result
     (``child_promotion_retry.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
-    restart neither forgets nor rewalks it). ``stop()`` closes the run, asked before every item
-    and again at each publication's commit: a closed run leaves the rest ``deferred``.
-
-    One run spends at most ``max_seconds`` (default ``OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC``, 120 s;
-    0 or less is unbounded) and always attempts its first member. Members are taken in task-id order
-    after the cursor in ``state/child_ref_promotion_cursor.json`` (wrapping): a run cut by its slice
-    defers the rest and records the last member it attempted, so the next run starts after it; a run
-    that reached every member removes the cursor."""
-    import time as _time
+    restart neither forgets nor rewalks it, so a run cut short resumes where it stopped). ``stop()``
+    closes the run, asked before every item and again at each publication's commit: a closed run
+    leaves the rest ``deferred``."""
     from ouroboros.obligations import members
     from ouroboros.task_custody import own_child_drives
     from ouroboros.task_status import SETTLED_STATUSES
@@ -1036,33 +1019,12 @@ def retry_pending_child_ref_promotions(
         forget_retention_retry, log_retention_change, remember_unavailable_retry, retention_logged,
         retention_memo, unchanged_unavailable_retry,
     )
-    from ouroboros.utils import atomic_write_json, read_json_dict
 
     parent = pathlib.Path(parent_drive_root)
-    if max_seconds is not None:
-        budget = float(max_seconds)
-    else:
-        try:
-            budget = float(os.environ.get("OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC") or 120.0)
-        except (TypeError, ValueError):
-            budget = 120.0
-    started = _time.monotonic()
-    cursor_path = parent / "state" / "child_ref_promotion_cursor.json"
-    saved_cursor = str((read_json_dict(cursor_path) or {}).get("cursor") or "") if cursor_path.is_file() else ""
     report: Dict[str, Any] = {"scanned": 0, "retried": [], "completed": [], "pending": [], "errors": [], "deferred": [], "unchanged": []}
     candidates = members(parent, "promotions")
     memo = retention_memo(parent, candidates)
-    ordered_ids = _rotate_promotion_ids(list(candidates.keys()), saved_cursor)
-    sliced = False
-    for idx, task_id in enumerate(ordered_ids):
-        if budget > 0 and idx > 0 and (_time.monotonic() - started) >= budget:
-            report["deferred"].extend(ordered_ids[idx:])
-            report["budget_sliced"] = True
-            cursor_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(cursor_path, {"cursor": ordered_ids[idx - 1]})
-            sliced = True
-            break
-        facts = candidates[task_id]
+    for task_id, facts in candidates.items():
         child_root = next((pathlib.Path(facts[key]) for key in ("headless_child_drive_root", "child_drive_root")
                            if facts.get(key)), None)
         if child_root is None:
@@ -1075,7 +1037,6 @@ def retry_pending_child_ref_promotions(
             validate_task_id(task_id)
             if stop is not None and stop():
                 report["deferred"].append(task_id)
-                sliced = True
                 continue
             if unchanged_unavailable_retry(memo, child_root, task_id):
                 report["unchanged"].append(task_id)
@@ -1110,14 +1071,11 @@ def retry_pending_child_ref_promotions(
 
             if isinstance(exc, PublicationClosed):
                 report["deferred"].append(task_id)
-                sliced = True
                 break
             report["errors"].append({
                 "task_id": task_id,
                 "error": f"{type(exc).__name__}: {exc}",
             })
-    if not sliced and cursor_path.exists():
-        cursor_path.unlink(missing_ok=True)
     return report
 
 

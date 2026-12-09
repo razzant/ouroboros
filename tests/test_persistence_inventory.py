@@ -951,6 +951,9 @@ def test_every_scanned_path_has_an_inventory_row():
 # resolves the name only at runtime. Asserted by equality below, so an entry that acquires a
 # scanned writer (or a row that quietly loses one) surfaces.
 STALE_ROW_EXEMPTIONS = frozenset({
+    # The promotion run's slice cursor: the row states no writer in this tree (the run attempts every member and
+    # resumes through its job row's observations); the file an earlier body left is read by nothing.
+    "state/child_ref_promotion_cursor.json",
     # PERSISTENCE.md documents this plane as an orphan of a removed feature:
     # "none in this tree ... nothing reads or recreates it". Confirmed by grep —
     # the string `project_source_locks` appears in no .py file.
