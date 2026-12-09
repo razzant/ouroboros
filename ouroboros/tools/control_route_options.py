@@ -458,8 +458,8 @@ def commit_route_options(ctx: Any, **kwargs: Any) -> Tuple[str, str]:
 
 
 def run_cited_switch_with_route_options(ctx: Any, *, cited_switch: Any, refuse: Any, model: str, owner_words: str,
-                                        scope: str, project_id: str, effort: str, model_as_typed: bool,
-                                        ro_kw: Mapping[str, Any]) -> str:
+                                        scope: str, project_id: Any, effort: str, model_as_typed: bool,
+                                        ro_kw: Mapping[str, Any], match_model: str = "") -> str:
     """Handle ``owner_words`` / non-work ``scope`` in ``switch_model`` with pre-flight ``route_options`` validation.
 
     The options are checked against the route the switch will choose, resolved as the switch resolves it
@@ -492,7 +492,7 @@ def run_cited_switch_with_route_options(ctx: Any, *, cited_switch: Any, refuse: 
             target_local=bool(target and target[1]), **ro_kw)):
         return refuse(ctx, ro_err)
     outcome = cited_switch(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
-                           effort=effort, model_as_typed=model_as_typed)
+                           effort=effort, model_as_typed=model_as_typed, match_model=match_model)
     if route_options is None:
         return outcome.text
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, append_published_text

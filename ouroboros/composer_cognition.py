@@ -367,6 +367,151 @@ def update_project_model_choice(drive_root: Any, project_id: str, choice: Mappin
     return previous, current
 
 
+def _room_choice_matches(previous: Mapping[str, Any], match_model: str) -> bool:
+    """Whether a concrete ``kind == 'model'`` room choice matches ``match_model`` (exact route or lane/connection prefix).
+
+    Never matches ``{"kind": "main"}`` rooms so batch filters cannot silently detach rooms following Main.
+    """
+    if previous.get("kind") != "model":
+        return False
+    needle = str(match_model or "").strip()
+    if not needle:
+        return True
+    model = str(previous.get("model") or "").strip()
+    use_local = bool(previous.get("use_local"))
+    low_needle = needle.lower()
+    if low_needle in ("local", "local::"):
+        return use_local or model.lower().startswith("local::") or model.endswith(" (local)")
+    if model == needle or (use_local and f"{model} (local)" == needle):
+        return True
+    from ouroboros.provider_models import parse_model_route
+
+    parsed = parse_model_route(model, use_local=use_local)
+    if low_needle in ("openrouter", "openrouter::"):
+        return not use_local and parsed.valid and parsed.kind == "openrouter" and not parsed.connection
+    if low_needle.startswith("openrouter::") and not use_local and parsed.valid and parsed.kind == "openrouter" and not parsed.connection:
+        rest = needle.split("::", 1)[1].strip()
+        if rest and (model == rest or parsed.model == rest):
+            return True
+    if needle.endswith(("::", "@", ":", "/", "=")):
+        return model.startswith(needle)
+    if "::" not in needle and "/" not in needle and "@" not in needle:
+        return parsed.valid and parsed.kind == low_needle
+    if "@" in needle and "::" not in needle:
+        return model.startswith(needle + "::")
+    return model.startswith(needle + "::") or model.startswith(needle + "=") or model.startswith(needle + "/")
+
+
+def _choice_label(choice: Mapping[str, Any]) -> str:
+    if choice.get("kind") != "model":
+        return "main"
+    model = str(choice.get("model") or "").strip()
+    return f"{model} (local)" if choice.get("use_local") else model
+
+
+def update_projects_model_choice(
+    drive_root: Any,
+    project_ids: Any,
+    choice: Mapping[str, Any],
+    *,
+    match_model: str = "",
+) -> dict:
+    """Atomically update multiple active rooms' ``model_choice`` under a single registry write lock.
+
+    ``project_ids`` is ``"*"`` (every ``PROJECT_ACTIVE`` room; archived/closed rows skipped and counted)
+    or a non-empty list of explicit active room ids (missing/inactive ids raise ``ValueError``).
+    When ``match_model`` is non-empty, only rooms with concrete ``kind == "model"`` matching it are
+    updated; rooms following Main (``kind == "main"``) are never detached and are counted in
+    ``following_main_skipped_count``. Runs ``judge_room_choice`` on every matched row before mutating
+    any row (all-or-nothing).
+    """
+    from ouroboros import projects_registry as registry
+    from ouroboros.remote_recipients import judge_room_choice
+
+    current = normalize_model_choice(choice)
+    match_clean = str(match_model or "").strip()
+    wildcard = project_ids == "*"
+    explicit_ids: list[str] = []
+    if not wildcard:
+        if not isinstance(project_ids, (list, tuple)) or not project_ids:
+            raise ValueError("project_id must be a room id, a non-empty list of room ids, or '*'.")
+        seen: set[str] = set()
+        for raw in project_ids:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("Each project_id entry must be a non-empty string.")
+            pid = raw.strip()
+            if pid not in seen:
+                seen.add(pid)
+                explicit_ids.append(pid)
+
+    with registry._file_write_lock(registry._registry_path(drive_root)):
+        data = registry._load(drive_root, strict=True)
+        rows = data.get("projects") or []
+        archived_skipped = 0
+        if wildcard:
+            candidates = []
+            for row in rows:
+                if row.get("lifecycle") == registry.PROJECT_ACTIVE:
+                    candidates.append(row)
+                else:
+                    archived_skipped += 1
+        else:
+            active_by_id = {
+                row["id"]: row for row in rows
+                if isinstance(row, dict) and row.get("id") and row.get("lifecycle") == registry.PROJECT_ACTIVE
+            }
+            missing = [pid for pid in explicit_ids if pid not in active_by_id]
+            if missing:
+                raise ValueError(f"Project {missing[0]!r} is unavailable")
+            candidates = [active_by_id[pid] for pid in explicit_ids]
+
+        following_main_skipped = 0
+        matched: list[dict] = []
+        for project in candidates:
+            prev = project_model_choice(project)
+            if match_clean:
+                if prev.get("kind") != "model":
+                    following_main_skipped += 1
+                    continue
+                if not _room_choice_matches(prev, match_clean):
+                    continue
+            matched.append(project)
+
+        # All-or-nothing recipient/consent check BEFORE mutating any room.
+        for project in matched:
+            judge_room_choice(project, current)
+
+        updated_count = 0
+        unchanged_count = 0
+        previous_counts: dict[str, int] = {}
+        sample_ids: list[str] = []
+        for project in matched:
+            previous, saved, _, _ = _apply_project_model_choice(project, current)
+            if previous == saved:
+                unchanged_count += 1
+            else:
+                updated_count += 1
+                lbl = _choice_label(previous)
+                previous_counts[lbl] = previous_counts.get(lbl, 0) + 1
+                if len(sample_ids) < 20:
+                    sample_ids.append(str(project.get("id") or ""))
+        if updated_count > 0:
+            registry._save(drive_root, data)
+
+    return {
+        "ok": True,
+        "scope": "room",
+        "model_choice": current,
+        "updated_count": updated_count,
+        "unchanged_count": unchanged_count,
+        "archived_skipped_count": archived_skipped,
+        "following_main_skipped_count": following_main_skipped,
+        "previous_counts": previous_counts,
+        "sample_project_ids": sample_ids,
+        **({"match_model": match_clean} if match_clean else {}),
+    }
+
+
 def update_project_processing_choice(drive_root: Any, project_id: str, tier: Any) -> tuple[str, str]:
     """Save just this room's processing tier (``""``: Default); its model choice stays."""
     from ouroboros.model_slots import normalize_call_tier

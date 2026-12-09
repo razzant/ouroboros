@@ -309,15 +309,15 @@ def request_work_model(ctx, choice: dict) -> SwitchOutcome:
         time.sleep(_PROMOTE_CONFIRM_POLL_SEC)
 
 
-def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: str, effort: str = "",
-                 model_as_typed: bool = False) -> str:
+def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: object, effort: str = "",
+                 model_as_typed: bool = False, match_model: str = "") -> str:
     """The tool reply of ``cited_switch_outcome``."""
     return cited_switch_outcome(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
-                                effort=effort, model_as_typed=model_as_typed).text
+                                effort=effort, model_as_typed=model_as_typed, match_model=match_model).text
 
 
-def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, project_id: str, effort: str = "",
-                         model_as_typed: bool = False) -> SwitchOutcome:
+def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, project_id: object, effort: str = "",
+                         model_as_typed: bool = False, match_model: str = "") -> SwitchOutcome:
     """Only an integrating focus can carry the owner's room, new-work or Main choice.
 
     ``new`` saves the model new work starts on in the Main chat, which a new room starts on: the composer
@@ -331,7 +331,7 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
     from ouroboros.gateway.ui_preferences import record_model_recent
     from ouroboros.gateway.owner_effort import BindingRefused, _write_main_route, write_main_chat_model
     from ouroboros.gateway.owner_settings import settings_document_mutation
-    from ouroboros.composer_cognition import update_project_model_choice
+    from ouroboros.composer_cognition import update_project_model_choice, update_projects_model_choice
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.remote_recipients import RecipientsUnconfirmed
@@ -357,15 +357,30 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
             text += "\n" + (f"effort={applied}. " if applied else "") + effort_note
         return text
 
+    if match_model and scope != "room":
+        return refused("match_model belongs to scope='room' only.")
     root = canonical_data_root(ctx)
+    batch_rooms = False
     try:
         choice, note = (({"kind": "main"}, "") if scope in {"room", "new"} and str(model).strip() in {"", "main"}
                         else resolve_model(model, model_as_typed=model_as_typed))
         if scope == "room":
-            project_id = project_id or _inherited_project_scope(ctx)
-            if not project_id:
-                return refused("This work has no room. Name project_id, use scope='new' for new work in Main "
-                               "and new rooms, or scope='main' for Main itself.")
+            if isinstance(project_id, (list, tuple)):
+                batch_rooms = True
+            elif isinstance(project_id, str) and project_id.strip() == "*":
+                project_id = "*"
+                batch_rooms = True
+            elif match_model:
+                pid_clean = str(project_id or "").strip()
+                if not pid_clean:
+                    return refused("With match_model, pass project_id='*' (all active rooms) or a list of room ids.")
+                project_id = [pid_clean]
+                batch_rooms = True
+            else:
+                project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
+                if not project_id:
+                    return refused("This work has no room. Name project_id, pass project_id='*' for all active rooms, "
+                                   "use scope='new' for new work in Main and new rooms, or scope='main' for Main itself.")
     except ValueError as exc:
         return refused(str(exc))
     target = ({"model": choice["model"], "use_local": choice["use_local"]} if choice.get("kind") == "model"
@@ -389,8 +404,11 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
     try:
         with settings_document_mutation():
             if scope == "room":
-                previous, saved = update_project_model_choice(root, project_id, choice)
-                result = {"ok": True, "project_id": project_id, "model_choice": saved, "previous_model_choice": previous}
+                if batch_rooms:
+                    result = update_projects_model_choice(root, project_id, choice, match_model=match_model)
+                else:
+                    previous, saved = update_project_model_choice(root, project_id, choice)
+                    result = {"ok": True, "project_id": project_id, "model_choice": saved, "previous_model_choice": previous}
             elif scope == "new":
                 previous, saved = write_main_chat_model(None, choice, origin=origin)
                 result = {"ok": True, "scope": "new", "model_choice": saved, "previous_model_choice": previous}

@@ -341,16 +341,16 @@ def get_tools() -> List[ToolEntry]:
             "name": "inspect_route",
             "description": (
                 "Inspect any model route (current acting route by default, or named route, role, or configured subagent_id): "
-                "active serving controls & floors, dated OpenRouter endpoint catalog (prices, cache discount, quantization, "
+                "active serving controls & floors, connection_display and active connection refusal episodes, dated OpenRouter endpoint catalog (prices, cache discount, quantization, "
                 "uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
                 "effective $/M, cache hit %, cache-base provenance (previous answer's upstream), p50/p90 latency/TTFT, "
-                "accepted/failed/unresolved calls), cold/warm counterfactual cost, "
+                "accepted/failed/unresolved calls, grouped failure causes), cold/warm counterfactual cost, "
                 "and passive subscription quota/computer facts for Claudexor subagents. Zero OpenRouter HTTP calls on non-OpenRouter lanes."
             ),
             "parameters": {"type": "object", "properties": {
                 "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3). Omit to inspect current acting route."},
                 "subagent_id": {"type": "string", "description": "Configured actor id or handle from Available subagents."},
-                "role": {"type": "string", "enum": ["main", "light", "consciousness"], "description": "Configured role slot to inspect."},
+                "role": {"type": "string", "description": "Configured role slot to inspect (main, light, safety, vision, consciousness, deep_review, websearch, or fallback:0, fallback:1, ...)."},
                 "period": {"type": "string", "enum": ["24h", "7d", "30d"], "default": "24h", "description": "Empirical history window."},
                 "request_kind": {"type": "string", "enum": ["text", "image"], "default": "text"},
                 "refresh_catalog": {"type": "boolean", "default": False, "description": "Force live OpenRouter /endpoints refresh (no-op on other lanes)."},
@@ -581,7 +581,10 @@ def get_tools() -> List[ToolEntry]:
                 "owner_words": {"type": "string", "description": "Copy your human's words verbatim or the complete label they pressed. The host verifies the cited source."},
                 "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
                           "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves the model new work starts on in Main, which new rooms start on; main changes Main itself, the role. Without a cite, work keeps the existing Main/Light acting switch; in Cyber Pro use the settings writer for your own room or Main changes."},
-                "project_id": {"type": "string", "description": "For scope room: existing room id; omitted uses this work's room."},
+                "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                               "description": "For scope room: existing room id, list of room ids, or '*' for all active rooms; omitted uses this work's room."},
+                "match_model": {"type": "string",
+                                "description": "For scope room batch updates (project_id='*' or list): match only active rooms pinned to this concrete model or route/connection prefix (e.g. openrouter@name, claudexor::codex, local); rooms following Main are never detached."},
                 "effort": {"type": "string", "enum": list(EFFORT_SCALE),
                            "description": "Reasoning effort for the next round, inside my human's effort range. Main keeps its level outside Cyber Pro (delegate deeper thinking: schedule_subagent(effort=…)); a child, an evolution task or a wake moves inside the range; a pinned or model-named focus keeps its level. Leave empty to keep current."},
                 "primary": {"type": "string", "enum": ["return", "wait"],
