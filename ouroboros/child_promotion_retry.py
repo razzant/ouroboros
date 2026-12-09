@@ -125,7 +125,8 @@ def _unavailable_basis(parent, child, task_id, result):
         if not isinstance(ref, dict) or not ref.get("path"):
             return None  # An unaddressed failure cannot supply repair evidence.
         if (ref.get("reason") == "source_unreadable" and ref.get("source_error_type") not in
-                {"BadGzipFile", "EOFError", "JSONDecodeError", "UnicodeDecodeError", "ValueError", "zlib.error"}):
+                {"BadGzipFile", "DatabaseError", "EOFError", "JSONDecodeError", "UnicodeDecodeError", "ValueError",
+                 "zlib.error"}):
             return None  # Transient read I/O can recover without changing the file.
         owner = str(ref.get("owner_task_id") or task_id)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", owner):
