@@ -648,6 +648,9 @@ def _foreign_roots_refused(candidate) -> bool:
 
 
 _PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by task id (``_price_queue_at_limit``)
+# The (payer root, error type, a lock's reason, else the error's words) whose unanswered ledger the pass warned of: a
+# lock by its kind, its words carrying the wait a busy store measured (``usage_store._typed``). Never evicted.
+_UNANSWERED_LOGGED: set = set()
 
 
 def _payer(row: Dict[str, Any]) -> pathlib.Path:
@@ -677,7 +680,8 @@ def _price_queue_at_limit(remaining: float) -> bool:
     on this thread), whose quick read answers a root with room with no tariff at all. Under Q the pause sweep and the
     chooser read only this map: a row it does not name, or whose tariff is being read, waits this tick. Another payer's
     ledger is read within the display wait, never the loop's exact deadline, and one that cannot answer leaves only its
-    own rows waiting. A row whose roots name another install is never priced: the chooser's ownership decision
+    own rows waiting, warned of once per root and error in this process (``_UNANSWERED_LOGGED``), its repeats at
+    debug. A row whose roots name another install is never priced: the chooser's ownership decision
     (``install_identity.foreign_task_refusal``) comes first, so no read touches that install's ledger, and the chooser
     refuses and names the row as before. False: the pool's own money read failed, and the tick stops as for an
     unavailable money authority."""
@@ -703,7 +707,10 @@ def _price_queue_at_limit(remaining: float) -> bool:
             if root == pool:
                 log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
                 return False
-            log.warning("Queued rows paying from %s wait this tick: its ledger did not answer (%s)", root, exc)
+            seen = (str(root), type(exc).__name__, getattr(exc, "reason", None) or str(exc))
+            (log.debug if seen in _UNANSWERED_LOGGED else log.warning)(
+                "Queued rows paying from %s wait this tick: its ledger did not answer (%s)", root, exc)
+            _UNANSWERED_LOGGED.add(seen)
     return True
 
 
