@@ -688,3 +688,51 @@ def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivere
     [view] = engine.views
     assert list(view["bytes"].values()) == [body]
     assert [path.name for path in runs.rglob("*")] == [], "no loose copy of the capture"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a directory symlink needs a privilege on Windows")
+@pytest.mark.parametrize("vanished", [False, True])
+def test_a_container_only_capture_is_selected_through_a_linked_task_folder_as_read_file_reads_it(
+    tmp_path, monkeypatch, vanished,
+):
+    """The task's artifact folder is a link to another volume: ``read_file`` serves the container-only capture, and
+    an explicit selection of it is delivered too. A capture gone between the check and the copy is a typed refusal
+    that leaves no staging file behind."""
+    from ouroboros import claudexor_daemon, safety, task_source_store as tss
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.tools.registry import ToolRegistry
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata = {"root_task_id": ctx.task_id, "resource_intent": {"kind": "explicit_none"}}
+    folder = task_artifact_dir_path(ctx.drive_root, ctx.task_id)
+    volume = tmp_path / "archive-volume"
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    if folder.exists():
+        folder.rename(volume)
+    else:
+        volume.mkdir()
+    folder.symlink_to(volume, target_is_directory=True)
+    body = b"the prior run's result, on a linked volume\n"
+    selected = {"root": "artifact_store", "path": "delegated_runs/prior/after-0"}
+    tss.put_source(ctx.drive_root, ctx.task_id, selected["path"], body, category="delegated_capture",
+                   source_id="prior")
+    if vanished:
+        monkeypatch.setattr(tss, "iter_source_chunks", lambda *_a, **_k: iter(()))
+    engine = _Reader()
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: engine)
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    assert "on a linked volume" in str(registry.execute("read_file", selected))
+    result = json.loads(registry.execute("delegate_start", {
+        "subagent_id": "payload-session", "access": "readonly", "prompt": "Compare with the prior result.",
+        "input_files": [selected],
+    }))
+    if vanished:
+        assert result["status"] != "started" and engine.views == [], result
+        assert "input_files_unavailable" in json.dumps(result), result
+        assert not [path for path in tmp_path.rglob("*") if "selected" in path.parts and path.is_file()]
+        return
+    assert result["status"] == "started", result
+    [receipt] = result["input_files"]
+    assert receipt["status"] == "prepared" and pathlib.Path(receipt["retained"]).read_bytes() == body
