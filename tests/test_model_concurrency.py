@@ -726,8 +726,8 @@ def test_a_best_effort_count_declines_a_busy_slot_and_opens_nothing(monkeypatch,
 
 
 @pytest.mark.parametrize("document", [{}, {KEY: 1, "_model_cap_format": 1}], ids=["blank", "number-1"])
-@pytest.mark.parametrize("confirmed", [False, True, "at the admission"],
-                         ids=["unconfirmed", "confirmed", "confirmed-after-the-build"])
+@pytest.mark.parametrize("confirmed", [False, True, "at the admission", "while sealing"],
+                         ids=["unconfirmed", "confirmed", "confirmed-after-the-build", "confirmed-while-sealing"])
 def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypatch, isolated_queue, no_controls,
                                                                         document, confirmed):
     """The built-in sender's own count (``llm_local._prepared_local_candidate``) opens its connection only to a server
@@ -737,24 +737,32 @@ def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypa
     before the send. Confirmed, on a blank limit and on the owner's one, the count queues as before: it waits for the
     slot the background holder gives up for the owner's call and counts holding it. A server that publishes its window
     after the request's build read it (a start or restart the request crossed) is confirmed at the admission, read there
-    again: its count takes the slot and is sent as on a server confirmed all along (Astra, hf-fu1b)."""
+    again: its count takes the slot and is sent as on a server confirmed all along (Astra, hf-fu1b). One that publishes
+    it while the request is sealed with no count (``llm_local._finalize_local_candidate``, tens of ms on a long history)
+    is read once more after that sealing, where a count reads it: the request takes the slot and is sealed again, its
+    count sent once (Astra, hf-fu2)."""
     from types import SimpleNamespace
 
-    from ouroboros import local_model
+    from ouroboros import llm_local, local_model
     from ouroboros.llm import LLMClient
     from ouroboros.utils import atomic_write_json
 
     monkeypatch.delenv(KEY)
     atomic_write_json(isolated_queue / "settings.json", document)
-    port, counted, waiters, reads = 8766, [], [], []
+    port, counted, waiters, reads, sealing = 8766, [], [], [], []
     window = {"context_window": 16384, "confirmed": True, "process_id": 123, "source": "published_server_arguments",
               "port": port}
 
     def evidence(**_kwargs):  # the server's serving evidence; "at the admission": published after the build's read
         reads.append(1)
-        if confirmed is True or (confirmed and len(reads) > 1):
+        if confirmed is True or (confirmed == "at the admission" and len(reads) > 1) or sealing:
             return window
         return {"context_window": None, "confirmed": False, "source": "serving_window_unobserved", "process_id": None}
+
+    if confirmed == "while sealing":  # published once the request's sealing began, after the admission read it
+        seal = llm_local._finalized_physical_candidate
+        monkeypatch.setattr(llm_local, "_finalized_physical_candidate",
+                            lambda *args, **kwargs: sealing.append(1) or seal(*args, **kwargs))
 
     def measure(payload, **_kwargs):  # the count's request: the slots held while it opens its connection
         counted.append(len(_records(isolated_queue, "slot")))

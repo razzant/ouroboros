@@ -472,14 +472,21 @@ class _LocalLaneMixin:
                 target, payload = prepared(alternating, paged=False)
                 return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
 
+        def unconfirmed():  # no window confirmed now on the endpoint this send names (``_serving_evidence``)
+            return _serving_evidence(base_url).get("confirmed") is not True
+
         built = prepared(alternating)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection. A
         # server with no confirmed window at that endpoint is sent no count (``measure_prepared_input``), so none takes
-        # the slot: one left with no request lets a waiting background call take the engine before this send. The
-        # build's read can predate a server start that crossed it, so an unconfirmed one is read again at the admission.
-        confirmed = held or built[0].get("context_window_confirmed") is True or (
-            _serving_evidence(base_url).get("confirmed") is True)
-        slot = nullcontext(True) if held else measurement_slot(built[0], wait=queued) if confirmed else nullcontext(False)
+        # the slot: one left with no request lets a waiting background call take the engine before this send. A server
+        # start can cross the build's read and the sealing too (a count reads the window after its sealing), so an
+        # unconfirmed window is read again at the admission and, after a sealing with no count, once more: confirmed
+        # then, the request takes the slot and is sealed again with its count.
+        if not held and built[0].get("context_window_confirmed") is not True and unconfirmed():
+            estimated = finalized(alternating, False, built)
+            if unconfirmed():
+                return estimated
+        slot = nullcontext(True) if held else measurement_slot(built[0], wait=queued)
         with slot as admitted:
             target, candidate = finalized(alternating, admitted, built)
             if alternating is not None:  # the copy its caller named, counted alone: no other copy, no record
