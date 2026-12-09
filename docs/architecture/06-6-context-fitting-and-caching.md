@@ -1,6 +1,6 @@
 # 6.6 Agent Core — Context Fitting, Compaction & Prompt Caching
 
-This part shapes what each model call is sent: how my context is fitted to the window, priced, retried and compacted (`compact_context`), and how the prompt is cached so a stable beginning is not paid for again. The working loop and the tools that consume it are §6.1.
+This part fits my context to each call: pricing, retry and compaction (`compact_context`), and prompt caching.
 
 #### Context fitting, retry, and compaction
 
