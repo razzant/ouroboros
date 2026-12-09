@@ -395,6 +395,32 @@ def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, mo
     assert (elsewhere / ("" if linked == "task_folder" else f"artifacts/{tid}/") / ref["path"]).read_bytes() == payload
 
 
+def test_a_child_reads_its_lineage_container_only_checkpoints_through_a_linked_task_results(tmp_path, monkeypatch):
+    """``task_results`` is a directory link: a child task reads its parent's and its root's checkpoints that exist
+    only in their containers, addressed at their logical paths, as the file tools read its own."""
+    from ouroboros.tools.registry import ToolRegistry
+    from tests.test_task_download_confinement import _junction_or_link
+
+    data, elsewhere, repo = tmp_path / "data", tmp_path / "elsewhere", tmp_path / "repo"
+    for folder in (data, elsewhere, repo):
+        folder.mkdir()
+    _junction_or_link(data / "task_results", elsewhere)
+    paths = {}
+    for tid in ("task-root", "task-parent"):
+        ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp",
+                                                 data=f'{{"text":"{tid} needle"}}\n'.encode(), extension="json")
+        paths[tid] = data / "task_results" / "artifacts" / tid / ref["path"]
+        assert not paths[tid].exists()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+    registry.set_context(ToolContext(repo_dir=repo, drive_root=data, task_id="task-child", task_metadata={
+        "parent_task_id": "task-parent", "root_task_id": "task-root"}))
+    for tid, path in paths.items():
+        read = registry.execute("read_file", {"root": "artifact_store", "path": str(path)})
+        assert f"{tid} needle" in read, read
+        assert not path.exists()
+
+
 def test_malformed_ledger_lines_are_skipped_and_a_retirement_line_still_hides_its_row(tmp_path):
     import hashlib
 

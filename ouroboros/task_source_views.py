@@ -59,20 +59,26 @@ def _artifact_path_parts(target: pathlib.Path) -> Optional[Tuple[pathlib.Path, s
 def logical_virtual_path(ctx: Any, binding: Any, path: Any) -> pathlib.Path:
     """``path`` (inside a file tool's settled base) at the address its root was given: a task's container and packs
     are found by the ``task_results/artifacts/<task>`` components that a directory link on the layout settles away.
-    Any other path, root or inherited base is returned as it is."""
+    An inherited (lineage) base maps to the lineage task folder it settles from, on this drive or the canonical one.
+    Any other path or root, or a base that maps to none, is returned as it is."""
     path = pathlib.Path(path)
-    if (binding.root not in ("artifact_store", "runtime_data") or binding.logical_base_path is not None
-            or _artifact_path_parts(path) is not None):
+    if binding.root not in ("artifact_store", "runtime_data") or _artifact_path_parts(path) is not None:
         return path
     try:
         rel = path.relative_to(binding.base_path)
     except ValueError:
         return path
     from ouroboros.artifacts import task_artifact_dir_path, task_id_for_artifacts
+    from ouroboros.tool_access import canonical_data_root, lineage_task_ids
 
     drive = pathlib.Path(ctx.drive_root)
-    base = drive if binding.root == "runtime_data" else task_artifact_dir_path(drive, task_id_for_artifacts(ctx))
-    return base.joinpath(*rel.parts)
+    if binding.logical_base_path is None:
+        base = drive if binding.root == "runtime_data" else task_artifact_dir_path(drive, task_id_for_artifacts(ctx))
+        return base.joinpath(*rel.parts)
+    lineage = (task_artifact_dir_path(root, task_id, create=False) for root in dict.fromkeys(
+        (drive, pathlib.Path(canonical_data_root(ctx)))) for task_id in lineage_task_ids(ctx))
+    base = next((folder for folder in lineage if folder.resolve(strict=False) == binding.base_path), None)
+    return path if base is None else base.joinpath(*rel.parts)
 
 
 def _physical_matches(matches: List[Any], logical_root: Optional[pathlib.Path], search_root: pathlib.Path) -> List[Any]:
