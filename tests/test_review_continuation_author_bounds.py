@@ -155,7 +155,7 @@ def test_a_continued_session_seat_rides_its_subscription_at_a_spent_budget(data_
         except ReviewRouteUnavailable as refused:
             send = refused.code
     if case == "payer_cap_reached":
-        assert choice is not None and choice["binding_axis"] == "root", choice
+        assert choice is not None and choice["binding_axes"] == ["root"], choice  # the global axis never binds it
         assert send == "continuation_budget_insufficient"
     else:
         assert choice is None and send is None, (choice, send)

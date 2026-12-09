@@ -583,8 +583,9 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], request: D
                                root: Any = None) -> None:
     """Admit the POST of an explicit continuation's start (``continuation_send``) in the send callback itself, after
     its gateway, START, checkpoint and launch steps, since any POST of a start with no run bound may begin new paid
-    work: known spend is below every budget fence, as every review wave is admitted (``review_wave_budget_gate``:
-    the global, root and original-group fences, fail-open on an unknown), and its window (``end``,
+    work: known spend is below every fence a session seat meets, as every review wave is admitted
+    (``review_wave_budget_gate``: the root and original-group fences, fail-open on an unknown; a reached global limit
+    refuses only paid admission), and its window (``end``,
     ``continuation_generation_end``) has not closed. A refusal keeps its key and bytes: its outcome stays UNKNOWN,
     never a definite absence, and its other refusals precede the deciding task's own Pause or budget pause, which holds
     only a START never handed off. An admitted send marks its START handed off (``START_HANDOFF``, one way) before the
