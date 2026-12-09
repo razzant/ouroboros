@@ -1204,41 +1204,59 @@ def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_cont
     assert "S" not in lane.workers.RUNNING, "its own end released the row"
 
 
-def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts(lane, monkeypatch):
-    """A message answered «Saved for execution after Restart» starts later as fresh input (the seed the queue keeps
-    across Restart carries no continuation): at a spent total budget on a paid route it ends before its body with the
-    spent-budget notice, keyed to the turn, and the step to raise the budget, like any fresh message."""
+@pytest.mark.parametrize("main, budget, refused", [("vendor/paid-model", "5", True), ("vendor/free-model", "5", False),
+                                                   ("vendor/paid-model", "7", False)], ids=["paid", "free", "funded"])
+def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts(lane, monkeypatch, main, budget,
+                                                                                refused):
+    """A message answered «Saved for execution after Restart» waits on the durable queue as the owner's fresh input
+    (the seed the queue keeps across Restart carries no continuation). Through the drain door, Restart's named return,
+    the queue's restore and a real assignment pass, a spent total budget neither pauses it nor holds it back: the queue
+    asks no tariff of it and dispatches it, and on a paid route its worker's start gate ends it before its body with the
+    spent-budget notice, once, keyed to the turn, and the step to raise the budget, like any fresh message (owner
+    answer 1A); a $0 route and a funded budget start it."""
     from ouroboros import utils
     from ouroboros.host_notice import STEPS
     from ouroboros.task_results import load_task_result
     from supervisor import queue as supervisor_queue, worker_chat_lane
-    from supervisor.queue_snapshot import _PENDING_FIELDS
+    from supervisor.restart_retention import prepare_restart_returns
     from supervisor.worker_process import run_worker_task
-    from tests._usage_store_testing import fresh_tariff_reads
+    from tests._budget_pause_exact_helpers import _idle_worker
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+    from tests.conversation_carrier_support import dispatched_tasks
+    from tests.test_restart_saved_work import _ack
 
+    monkeypatch.setenv("OUROBOROS_MODEL", main)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
     monkeypatch.setattr("ouroboros.task_results.new_task_id", lambda: "S")
     monkeypatch.setattr(worker_chat_lane, "owner_conversation_admitted", lambda *_a: True)
-    monkeypatch.setattr("ouroboros.server_restart.agent_restart_pending", lambda: True)
-    monkeypatch.setattr("ouroboros.server_restart.agent_restart_draining", lambda: True)  # the drain saves the turn
-    monkeypatch.setattr(supervisor_queue, "RETURNS_NAMED", False)
-    saved = []
-    monkeypatch.setattr(supervisor_queue, "enqueue_with_admission_receipt",
-                        lambda task, **_k: saved.append(dict(task)) or task)
-    worker_chat_lane.handle_chat_direct(7, "keep this input", task_metadata={"client_message_id": "m-1"})
+    with monkeypatch.context() as restarting:  # the drain saves the turn on the durable queue
+        restarting.setattr("ouroboros.server_restart.agent_restart_pending", lambda: True)
+        restarting.setattr("ouroboros.server_restart.agent_restart_draining", lambda: True)
+        restarting.setattr(supervisor_queue, "RETURNS_NAMED", {})
+        worker_chat_lane.handle_chat_direct(7, "keep this input", task_metadata={"client_message_id": "m-1"})
     assert [args[1] for args, _kwargs in lane.replies] == ["Saved for execution after Restart."]
-    [seed] = saved
-    restored = {key: seed[key] for key in _PENDING_FIELDS if seed.get(key) is not None}  # what Restart restores
-    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
-    monkeypatch.setenv("USE_LOCAL_MAIN", "")
-    monkeypatch.setenv("TOTAL_BUDGET", "5")
-    fresh_tariff_reads(monkeypatch)  # no catalog answers its tariff: unknown, so paid
-    _spend(lane.root, 5.0)  # spent while the message waited for Restart
+    prepare_restart_returns(lane.root, {}, list(supervisor_queue.PENDING), transaction_id="saved-return")
+    _ack(lane.root, "saved-return")
+    supervisor_queue.PENDING.clear()
+    assert supervisor_queue.restore_pending_from_snapshot() == 1  # what Restart restores
+    _spend(lane.root, 5.0)  # $5 known while the message waited: the $5 limit is spent, the $7 one is not
+    sent = []
+    _idle_worker(lane.workers, sent)
+    lane.workers.assign_tasks()
+    carriers = [(0, row) for row in sent] + [(lane.spare.wid, row) for row in dispatched_tasks(lane.spare)]
+    assert [row["id"] for _wid, row in carriers] == ["S"] and not lane.workers.PENDING, "never paused, never held back"
+    [(wid, carried)] = carriers  # a project slot or the lane's carrier, whichever the queue chose
+    assert not isinstance(carried.get("_budget_pause"), dict), "the queue wrote no pause over the gate's input"
+    assert tariffs.reads == [], "the queue asks nothing of the gate's input"
     with monkeypatch.context() as carrier:
         carrier.setenv(utils.WORKER_PROCESS_ENV, "1")
-        run_worker_task(lane.host, restored, wid=lane.spare.wid, out_q=lane.workers.get_event_q(),
+        run_worker_task(lane.host, carried, wid=wid, out_q=lane.workers.get_event_q(),
                         repo_dir=str(lane.workers.REPO_DIR), drive_root=str(lane.root))  # returned, never raised
-    [done] = [event for event in lane.events if isinstance(event, dict) and event.get("type") == "task_done"]
-    assert done["task_id"] == "S" and done["reason_code"] == "budget_exhausted"
+    if not refused:
+        assert [task["text"] for task in lane.body] == ["keep this input"]
+        return
     assert lane.body == []
     stored = load_task_result(lane.root, "S")
     assert stored["status"] == "failed" and stored["reason_code"] == "budget_exhausted"
@@ -1246,6 +1264,8 @@ def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts
     [final] = [event for event in lane.events if isinstance(event, dict) and event.get("type") == "send_message"]
     assert final["text"] == "The total budget is spent, so this turn did not start."
     assert final["task_id"] == "S" and final["system_type"] == "task_not_started"
+    [done] = [event for event in lane.events if isinstance(event, dict) and event.get("type") == "task_done"]
+    assert done["task_id"] == "S" and done["reason_code"] == "budget_exhausted"
 
 
 @pytest.mark.parametrize("carried", ["row", "metadata"])

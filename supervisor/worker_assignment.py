@@ -649,20 +649,30 @@ def _foreign_roots_refused(candidate) -> bool:
 _PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by task id (``_price_queue_at_limit``)
 
 
+def _asked(row: Dict[str, Any], remaining: float) -> bool:
+    """Whether this tick decides a queued row's money (``_price_queue_at_limit``): at this tick's reached limit
+    (``remaining``), unless another owner decides it: its pause, a hold (no second pause row over it; an admission's:
+    no receipt), its owner wait (the checkpoint restores; the loop keeps its budget stop) or the owner's fresh input,
+    its worker's start gate's (``usage_admission.start_gate_owns``)."""
+    from ouroboros.usage_admission import start_gate_owns
+
+    return remaining <= 0 and not (
+        isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume") or start_gate_owns(row)
+        or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))
+
+
 def _price_queue_at_limit(remaining: float) -> bool:
-    """Off Q, once a tick and only at a reached limit: owner 2A's one question for every queued row no other hold keeps
-    (the pause sweep and the chooser skip those), in one ``usage_admission.global_limit_refusals`` (``read="warm"``: no
-    tariff is read on this thread). Under Q they read only this map: a row it does not name, or whose tariff is being
-    read, waits this tick. False: the money read failed, and the tick stops as for an unavailable money authority."""
+    """Off Q, once a tick and only at a reached limit: owner 2A's one question for every queued row this tick decides
+    (``_asked``), in one ``usage_admission.global_limit_refusals`` (``read="warm"``: no tariff is read on this thread).
+    Under Q the pause sweep and the chooser read only this map: a row it does not name, or whose tariff is being read,
+    waits this tick. False: the money read failed, and the tick stops as for an unavailable money authority."""
     from ouroboros.usage_admission import global_limit_refusals
 
     _PAID_AT_LIMIT.clear()
     if remaining > 0:
         return True
     with _queue_lock:
-        rows = {str(row.get("id") or ""): dict(row) for row in _pool().PENDING if not (
-            isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume")
-            or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))}
+        rows = {str(row.get("id") or ""): dict(row) for row in _pool().PENDING if _asked(row, remaining)}
     if not rows:
         return True  # nothing to answer: no read
     try:
@@ -737,8 +747,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
             or not _pool().repo_writer_task_allowed(candidate)):
         return True
     # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt. The tick's off-Q
-    # answer decides (``_price_queue_at_limit``): a row it does not name, or whose tariff is being read, waits.
-    return remaining <= 0 and not candidate.get("_owner_wait_resume") and _PAID_AT_LIMIT.get(task_id) is not False
+    # answer decides (``_price_queue_at_limit``): a row it asks but does not name, or whose tariff is being read, waits.
+    return _asked(candidate, remaining) and _PAID_AT_LIMIT.get(task_id) is not False
 
 
 def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
@@ -858,13 +868,7 @@ def _assign_before_capacity():
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
-                if isinstance(task.get("_budget_pause"), dict):
-                    continue
-                if budget_hold_fact(task) is not None or continuation_refusal(task) or task.get(ADMISSION_RECEIPT_HOLD):
-                    continue  # Held, not paused: no second pause row over the hold (an admission's: no receipt).
-                if task.get("_owner_wait_resume"):
-                    continue  # Restore the checkpoint; the loop still owns its budget stop.
-                if _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the

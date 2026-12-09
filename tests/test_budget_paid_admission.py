@@ -632,6 +632,34 @@ def test_at_the_limit_the_pre_pass_asks_nothing_about_a_row_another_hold_keeps(t
     assert rows["ordinary"]["_budget_pause"]["status"] == "paused_before_dispatch"
 
 
+@pytest.mark.parametrize("row, gate", [
+    ({"_is_direct_chat": True, "_conversation_prepare": {"quiet": False}}, True),  # a message saved for after Restart
+    ({"_is_direct_chat": True, "budget_resumed_at": "2026-12-09T00:00:00+00:00"}, True),  # paused before its body
+    ({"_is_direct_chat": True, "_presence_turn": True, "budget_resumed_at": "2026-12-09T00:00:00+00:00"}, False),
+    ({}, False),  # ordinary queued work
+], ids=["restart_saved_message", "resumed_before_body", "place_turn", "ordinary"])
+def test_at_the_limit_the_queue_leaves_the_owners_fresh_input_to_its_start_gate(tmp_path, monkeypatch, row, gate):
+    """B1 (#5062): the owner's fresh direct input on the queue (``usage_admission.start_gate_owns``) is its worker's
+    start gate's to decide: at a reached limit the pre-pass asks nothing about it, the sweep writes no pause over it
+    and the chooser dispatches it, so that gate concludes it with the spent-budget notice when its route pays (owner
+    answer 1A). A place turn and ordinary queued work that pay keep the queue's pause before dispatch."""
+    from ouroboros import usage_admission
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")  # pays, with no tariff to read
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    asked, route = [], usage_admission.task_route
+    monkeypatch.setattr(usage_admission, "task_route", lambda task: asked.append(task.get("id")) or route(task))
+    workers.PENDING.append({"id": "queued", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1,
+                            **row})
+    workers.assign_tasks()
+    if gate:
+        assert asked == [] and [task["id"] for task in sent] == ["queued"] and workers.PENDING == []
+    else:
+        assert asked == ["queued"] and sent == []
+        assert workers.PENDING[0]["_budget_pause"]["status"] == "paused_before_dispatch"
+
+
 def test_an_unresolvable_route_logs_its_traceback_once_per_work_and_error(data_root, monkeypatch, caplog):
     """L1 (#5062): a loop door asks about an unresolvable route on every pass while the limit stays reached; its
     traceback is logged once per work and error in this process, its repeats at debug."""

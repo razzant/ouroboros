@@ -1173,6 +1173,16 @@ def start_gate_refuses(task: Mapping[str, Any], root: Any, settings: Any) -> boo
     return retry_presend(refuses, check=False, before_task_start=True)
 
 
+def start_gate_owns(task: Mapping[str, Any]) -> bool:
+    """Whether the queue leaves a row's money at a reached limit to its worker's start gate (``start_gate_refuses``),
+    neither pausing it nor holding it back: the owner's own fresh direct input (``owner_wait.fresh_input``: a message
+    saved for after Restart, a turn the owner paused before its body and then resumed), which that gate ends with the
+    spent-budget notice when its route pays (owner answer 1A). A place turn and every continuation keep the queue's."""
+    from ouroboros.owner_wait import fresh_input
+
+    return bool(task.get("_is_direct_chat")) and not task.get("_presence_turn") and fresh_input(task)
+
+
 def _task_money_snapshot_in_txn(txn: Any, fields: Dict[str, Any], root_id: str) -> Dict[str, Any]:
     """Project both independent ceilings from ``fields`` inside an open ``usage_store.read``; an axis its work's cap
     raised (``raised_cap``) names that cap as its source and revision."""
