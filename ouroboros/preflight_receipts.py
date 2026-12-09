@@ -1130,9 +1130,9 @@ def _request_lines(request: Any, compact: bool = False) -> list:
 
 
 def execution_section(exhibit: Any, *, compact: bool = False) -> str:
-    """The seat-visible text of a frozen exhibit; ``""`` when none was supplied. ``compact`` (the packet fit ladder's
-    ``compact_optional_evidence``): the host-recorded runs counted in one line (``_counted_host_lines``) and an
-    all-default author request left out; the gate's own status and observations stay whole."""
+    """The seat-visible text of a frozen exhibit; ``""`` when none was supplied. ``compact`` (where shorter, the fit
+    ladder's first step ``compact_tests_exhibit``): the host-recorded runs counted in one line (``_counted_host_lines``)
+    and an all-default author request left out; the gate's own status and observations stay whole."""
     exhibit = exhibit if isinstance(exhibit, dict) else {}
     status = exhibit.get("status")
     observed = [entry for entry in exhibit.get("observed") or [] if isinstance(entry, dict)]

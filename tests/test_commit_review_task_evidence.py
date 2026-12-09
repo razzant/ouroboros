@@ -619,31 +619,34 @@ def test_real_packet_assembly_omits_optional_excerpt_before_required_material(ev
     assert ctx._commit_review_evidence == evidence
 
 
-def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothing_else(evidence_context, monkeypatch):
-    """A packet seat whose limit the tests exhibit's full form overflows gets its compact form at the ladder's
-    existing compaction step (no task evidence, no words section: the exhibit alone registers it), with nothing else
-    cut; one that holds the full form gets it whole. The frozen exhibit keeps every run. The pure brief builder
-    takes the same step."""
+_RUN = {"source": "host_test_run", "runner": "scripts/safe_test.py", "outcome": "exited", "exit": 0, "seconds": 2.5,
+        "containment": "clean", "relation": "same_bytes", "command": "python '<repository>/scripts/run_tests.py'",
+        "evidence": "task_results/artifacts/evidence-task/source_handles/test-evidence/run-a",
+        "tested": {"head": "1" * 40, "tree": "2" * 40, "index_tree": "2" * 40}}
+_SKIPPED = {"status": "not_run", "reason": "skipped by the author (skip_tests)",
+            "author_request": {"skip_tests": True, "extra_tests": [], "full_tests": False, "test_reason": ""}}
+_TWO_RUNS = {**_SKIPPED, "observed": [_RUN, {**_RUN, "exit": 1, "evidence": _RUN["evidence"][:-1] + "b"}]}
+
+
+def _packet_gate(ctx, monkeypatch, exhibit, probe=None):
+    """The gate's packet for one tool-less seat whose input limit is ``cap[0]`` (the estimator counts characters):
+    ``(cap, build, renderings)``. ``build()`` prepares the wave (never ``fixed_overflow``) and returns its prompt;
+    ``renderings`` lists ``(goal_section, prompt)`` of every packet the real ladder assembles, in order."""
     import copy
 
-    from ouroboros.preflight_receipts import execution_section
     from ouroboros.review_records import ReviewRouteKind
     from ouroboros.tools import review, review_admission
-    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 
-    ctx = evidence_context
-    (ctx.repo_dir / "README.md").write_text("MANDATORY_SNAPSHOT\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
-    run = {"source": "host_test_run", "runner": "scripts/safe_test.py", "outcome": "exited", "exit": 0, "seconds": 2.5,
-           "containment": "clean", "relation": "same_bytes", "command": "python '<repository>/scripts/run_tests.py'",
-           "evidence": "task_results/artifacts/evidence-task/source_handles/test-evidence/run-a",
-           "tested": {"head": "1" * 40, "tree": "2" * 40, "index_tree": "2" * 40}}
-    exhibit = {"status": "not_run", "reason": "skipped by the author (skip_tests)",
-               "observed": [run, {**run, "exit": 1, "evidence": run["evidence"][:-1] + "b"}],
-               "author_request": {"skip_tests": True, "extra_tests": [], "full_tests": False, "test_reason": ""}}
     ctx._preflight_execution = copy.deepcopy(exhibit)
-    cap = [10**9]
-    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **kw: pytest.fail("no probe"))
+    cap, renderings, assemble = [10**9], [], review_admission.assemble_packet_prompt
+
+    def recorded(**parts):  # the real assembler, its goal and prompt kept
+        packet = assemble(**parts)
+        renderings.append((parts["goal_section"], packet[0]))
+        return packet
+    monkeypatch.setattr(review_admission, "assemble_packet_prompt", recorded)
+    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal",
+                        probe or (lambda *a, **kw: pytest.fail("no probe")))
     monkeypatch.setattr(review, "_preflight_check", lambda *a: None)
     monkeypatch.setattr(review, "_load_checklist_section", lambda *_a, **_k: "CHECKLIST_MARKER")
     monkeypatch.setattr("ouroboros.reviewer_slot_config.commit_triad_delivery", lambda: {
@@ -655,8 +658,25 @@ def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothin
 
     def build():
         prepared, early, exited = review._prepare_unified_review(ctx, "candidate", goal="INTENT_MARKER")
-        assert not exited and early is None, early  # never fixed_overflow
+        assert not exited and early is None, early
+        assert ctx._preflight_execution == exhibit  # what the wave's record freezes keeps every run whole
         return prepared["prompt"]
+    return cap, build, renderings
+
+
+def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothing_else(evidence_context, monkeypatch):
+    """A packet seat whose limit the tests exhibit's full form overflows gets its compact form at the ladder's first
+    step, with nothing else cut; one that holds the full form gets it whole. The frozen exhibit keeps every run. The
+    pure brief builder takes the same step."""
+    from ouroboros.preflight_receipts import execution_section
+    from ouroboros.tools import review_admission
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+
+    ctx = evidence_context
+    (ctx.repo_dir / "README.md").write_text("MANDATORY_SNAPSHOT\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
+    exhibit = _TWO_RUNS
+    cap, build, _renderings = _packet_gate(ctx, monkeypatch, exhibit)
 
     full = build()
     whole, counted = execution_section(exhibit), execution_section(exhibit, compact=True)
@@ -668,7 +688,6 @@ def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothin
     assert fitted == expected  # only the exhibit changed: snapshots, governance and diff as they were
     assert "MANDATORY_SNAPSHOT" in fitted and "Full post-change snapshots were omitted" not in fitted
     assert "2 on this candidate's bytes (1 exited 0; 1 with a known non-zero exit" in fitted
-    assert ctx._preflight_execution == exhibit  # what the wave's record freezes keeps both runs whole
     cap[0] = len(full)
     assert build() == full
 
@@ -693,6 +712,110 @@ def test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothin
     assert whole in full
     cap[0] = len(full) - len(whole) + len(counted) + 1
     assert brief() == full.replace(whole, counted) and "Full post-change snapshots were omitted" not in full
+
+
+def test_the_exhibit_is_counted_before_the_excerpt_and_the_words_to_the_owner_are_cut(evidence_context, monkeypatch):
+    """The ladder's first step counts a tests exhibit the packet cannot hold whole, before anything is cut: a packet
+    over its seat's limit by the exhibit's full form alone keeps the selected evidence excerpt (which a tool-less seat
+    cannot open anywhere else) and the words to the owner whole; where even the counted exhibit does not fit, the
+    optional-evidence step follows, the exhibit still counted (astra c5 B2)."""
+    from ouroboros.preflight_receipts import execution_section
+    from ouroboros.review_words import words_for_diff
+
+    ctx = evidence_context
+    (ctx.repo_dir / "README.md").write_text("MANDATORY_SNAPSHOT\n", encoding="utf-8")
+    (ctx.repo_dir / "notice.py").write_text('NOTICE = "Your backup finished and every file is safe."\n',
+                                            encoding="utf-8")
+    subprocess.run(["git", "add", "README.md", "notice.py"], cwd=ctx.repo_dir, check=True)
+    model_response(ctx, "before", "Before")
+    tool_response(ctx, "one", "before")
+    model_response(ctx, "after", "OPTIONAL_IMAGE_EXCERPT\n" * 400)
+    ctx._commit_review_evidence = evidence = capture_commit_review_evidence(ctx)
+    cap, build, _renderings = _packet_gate(ctx, monkeypatch, _TWO_RUNS)
+    full = build()
+    whole, counted = execution_section(_TWO_RUNS), execution_section(_TWO_RUNS, compact=True)
+    excerpt, short = (commit_review_evidence_section(evidence, delivery="packet", compact=compact)
+                      for compact in (False, True))
+    staged = subprocess.run(["git", "diff", "--cached"], cwd=ctx.repo_dir, check=True, capture_output=True, text=True)
+    words = words_for_diff(ctx.repo_dir, staged.stdout)
+    assert words.changes and all(part in full for part in (whole, excerpt, words.render(10**9)))
+
+    expected = full.replace(whole, counted)  # over the limit by the exhibit's full form alone
+    cap[0] = len(expected) + 1
+    assert len(full) > cap[0] and build() == expected  # the excerpt and the words whole: only the runs are counted
+    expected = expected.replace(excerpt, short).replace(words.render(10**9), words.omission())
+    cap[0] = len(expected) + 1  # the counted exhibit alone no longer saves the packet
+    assert len(full.replace(whole, counted)) > cap[0]
+    fitted = build()
+    assert fitted == expected and counted in fitted and "OPTIONAL_IMAGE_EXCERPT" not in fitted
+
+
+def test_an_exhibit_whose_count_is_no_shorter_stays_whole_and_its_packet_is_prepared(evidence_context, monkeypatch):
+    """An exhibit whose compact form is not the shorter one (its only run, on earlier bytes, is one counted line in
+    both forms, and the author's worded request stays in both) takes no exhibit step: the packet carries it whole, and
+    at the window where it fits only whole beside the omitted snapshots the wave is prepared (astra c5 B1)."""
+    from ouroboros.preflight_receipts import execution_section
+
+    ctx = evidence_context
+    (ctx.repo_dir / "README.md").write_text("".join(f"line {n}\n" for n in range(600)), encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
+    earlier = {**_SKIPPED, "author_request": {**_SKIPPED["author_request"],
+                                              "test_reason": "ran the focused check before the last edit"},
+               "observed": [{"source": "host_test_runs", "outcome": "counted", "runs": 1, "nonzero_exit": 0,
+                             "no_exit": 0, "unrelated": 0, "unreadable": 0}]}
+    whole, counted = execution_section(earlier), execution_section(earlier, compact=True)
+    assert len(counted) > len(whole)
+    cap, build, renderings = _packet_gate(ctx, monkeypatch, earlier, probe=lambda *a, **kw: "no_sample")
+    full = build()
+    cap[0] = len(full) - 1  # over the limit: the ladder cuts, and the snapshots go
+    fitted = build()
+    assert whole in fitted and "Full post-change snapshots were omitted" in fitted
+    assert not any(counted in goal for goal, _prompt in renderings)  # no rendering ever took the longer count
+    cap[0] = len(fitted)  # the packet fits exactly: the count, 76 characters longer, would not
+    assert build() == fitted
+
+
+@pytest.mark.parametrize(("entry", "step"), [("gate", "fallback"), ("gate", "reset"), ("brief", "fallback")])
+def test_a_fallback_or_a_reset_brings_the_whole_exhibit_back(evidence_context, monkeypatch, entry, step):
+    """The ladder's fallback (the older governance selection, in both packet builders) and its reset (a measured
+    window restarts the gate's ladder from the whole reading) undo the exhibit's count with the rest: the next
+    rendering assembles the exhibit whole, and the packet settled on sends it whole where it fits (opus c5 H2)."""
+    from ouroboros.preflight_receipts import execution_section
+    from ouroboros.tools import review, review_admission
+    from ouroboros.tools.governance_context import GovernanceContext
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+
+    ctx = evidence_context
+    (ctx.repo_dir / "README.md").write_text("MANDATORY_SNAPSHOT\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
+    big, small = "Selected fixture governance.\n" + "x" * 10_000, "Fallback fixture governance."
+    if step == "fallback":  # a selection that fits no window, and the older one the ladder falls back to
+        monkeypatch.setattr(review, "_triad_governance_context", lambda *a, **k: GovernanceContext(
+            selected_inline=big, fallback=GovernanceContext(selected_inline=small)))
+
+    def probe(*_a, **_k):  # a reset follows a measured window, here one that holds the whole reading
+        if step == "reset":
+            cap[0] = 10**9
+            return "measured"
+        return "no_sample"
+    cap, build, renderings = _packet_gate(ctx, monkeypatch, _TWO_RUNS, probe=probe)
+    if entry == "brief":
+        frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(ctx.repo_dir), "index", surface="commit_gate",
+                                                       governance_root=str(ctx.repo_dir), layer="body"))
+        seat = {"slot_id": "packet", "model": "fixture", "route": "api_chat", "retrieves": False}
+
+        def build():  # the packet its ladder settled on is the last rendering (a refusal raises)
+            review_admission.build_two_part_brief(frozen, seat, drive_root=ctx.drive_root, goal="INTENT_MARKER",
+                                                  preflight_execution=_TWO_RUNS)
+            return renderings[-1][1]
+    whole, counted = execution_section(_TWO_RUNS), execution_section(_TWO_RUNS, compact=True)
+    full = build()
+    sent = full.replace(big, small) if step == "fallback" else full  # where the step leads: the exhibit whole
+    cap[0] = len(sent) if step == "fallback" else len(full.replace(whole, counted)) - 1
+    renderings.clear()
+    assert build() == sent and whole in sent
+    goals = [goal for goal, _prompt in renderings]
+    assert whole in goals[0] and any(counted in goal for goal in goals) and whole in goals[-1]
 
 
 def test_selected_visual_source_adds_no_mask_of_its_own(evidence_context):
