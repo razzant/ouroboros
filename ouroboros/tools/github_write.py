@@ -530,38 +530,57 @@ def run_write(ctx: ToolContext, method: str = "", repo: str = "", **args: Any) -
 SCHEMA: Dict[str, Any] = {
     "name": "github_write",
     "description": (
-        "Write to GitHub as configured identity (github_read whoami). Returns receipt {effect, target, url, id, actor, at, outcome} + readback "
-        "(missing answer is looked up once else outcome='unknown' — never resend, reconcile via github_read; direct 4xx='not_applied'). "
-        "Methods: comment (issue/PR/discussion, or inline via reply_to), create_issue, create_pr (needs expect={head_sha,base_sha}), "
-        "update (issue/PR fields/state/labels; kind='pr' needs expect.head_sha, base needs expect.base_sha, draft toggle separate; no push/fork/merge), "
-        "review, resolve_thread (thread node id), api (REST/GraphQL mutation). expect={head_sha,state,updated_at} guards issue/PR writes. Merges use pr_merge."
+        "Write to GitHub as the configured identity (see github_read whoami) on the active Project or an explicit repo. "
+        "Every call returns one receipt {effect, target, url, id, actor, at, outcome}, actor known or null, local time "
+        "labelled, and a read-back of what was sent; an answer that never came is looked up once and otherwise reported "
+        "outcome='unknown' (never resend; reconcile with github_read first); a direct API 4xx is 'not_applied'. "
+        "Methods: comment = a conversation comment on an issue or pull request (target = number; kind='discussion' "
+        "comments on a discussion, reply_to = its comment node id; reply_to = a review comment id answers inline in a PR "
+        "code thread); create_issue = a new issue (title, body, labels); create_pr = open a PR from an existing head "
+        "into base with title, body, draft and required expect={head_sha,base_sha}. update kind='pr' edits title/body/base "
+        "with expect.head_sha (base also needs expect.base_sha), or toggles draft with expect.head_sha in a separate call. "
+        "These PR writes precheck and read back each field: not a server-side compare-and-swap; no push/fork/merge, "
+        "and a failed send or unverified readback stays unknown unless a field edit's 4xx left every sent field as read. "
+        "Other updates change title, body, state open|closed, "
+        "state_reason (completed, not_planned, reopened, duplicate) or labels (replaces) of an issue or PR; review = submit "
+        "a pull request review (event APPROVE|REQUEST_CHANGES|COMMENT, body, inline comments [{path, line, body}]); "
+        "resolve_thread = resolve or unresolve a review thread by its node id (from github_read get include=['threads']); "
+        "api = any REST mutation (http_method, route, input) or GraphQL mutation (graphql, variables) GitHub offers and "
+        "no method covers yet — the receipt names it as 'METHOD route' or 'mutation Name'. expect={head_sha, state, "
+        "updated_at} checks issue/PR targets and refuses before sending if changed or unsupported. Merging is pr_merge."
     ),
     "parameters": {"type": "object", "properties": {
-        "method": {"type": "string", "enum": list(METHODS), "description": "Write method."},
-        "kind": {"type": "string", "enum": ["issue", "pr", "discussion"], "description": "Target kind (comment discussion or update pr)."},
-        "target": {"type": ["integer", "string"], "default": "", "description": "Issue/PR/discussion # or review thread node id."},
-        "body": {"type": "string", "description": "Markdown body (PR update: omitted keeps, '' clears)."},
-        "title": {"type": "string", "description": "Title (create_issue/create_pr/update)."},
-        "head": {"type": "string", "description": "create_pr: branch or OWNER:BRANCH."},
-        "base": {"type": "string", "description": "create_pr/update pr: base branch (needs expect.base_sha)."},
-        "draft": {"type": "boolean", "description": "create_pr (default false) or separate update pr draft toggle."},
-        "state": {"type": "string", "enum": ["open", "closed", "resolved", "unresolved"], "description": "update (open|closed) or resolve_thread (resolved|unresolved)."},
-        "state_reason": {"type": "string", "enum": list(STATE_REASONS), "description": "update close/reopen reason."},
-        "labels": {"type": "array", "items": {"type": "string"}, "description": "create_issue: add; update: full replacement list."},
-        "event": {"type": "string", "enum": list(REVIEW_EVENTS), "description": "review event."},
+        "method": {"type": "string", "enum": list(METHODS),
+                   "description": "comment | create_issue | create_pr | update | review | resolve_thread | api"},
+        "kind": {"type": "string", "enum": ["issue", "pr", "discussion"],
+                 "description": "comment: 'discussion' targets a discussion number; issue and pr share one conversation route"},
+        "target": {"type": ["integer", "string"], "default": "",
+                   "description": "issue/PR/discussion number; for resolve_thread the review thread node id"},
+        "body": {"type": "string", "description": "Markdown body; PR update: omitted leaves it, empty clears it"},
+        "title": {"type": "string", "description": "create_issue / create_pr / update: the title"},
+        "head": {"type": "string", "description": "create_pr: existing branch or OWNER:BRANCH; a fork uses the same repository name"},
+        "base": {"type": "string", "description": "create_pr / update kind=pr: base branch; requires expect.base_sha"},
+        "draft": {"type": "boolean", "description": "create_pr: default false; update kind=pr: true makes draft, false makes ready; separate from field edits"},
+        "state": {"type": "string", "enum": ["open", "closed", "resolved", "unresolved"],
+                  "description": "update: open|closed; resolve_thread: resolved (default) | unresolved"},
+        "state_reason": {"type": "string", "enum": list(STATE_REASONS), "description": "update: why it is closed or reopened"},
+        "labels": {"type": "array", "items": {"type": "string"},
+                   "description": "create_issue: labels to add; update: the full label list (replaces)"},
+        "event": {"type": "string", "enum": list(REVIEW_EVENTS), "description": "review: APPROVE, REQUEST_CHANGES or COMMENT"},
         "comments": {"type": "array", "default": [], "items": {"type": "object", "properties": {
             "path": {"type": "string"}, "body": {"type": "string"}, "line": {"type": "integer"},
             "side": {"type": "string", "enum": ["LEFT", "RIGHT"]}, "start_line": {"type": "integer"},
             "start_side": {"type": "string", "enum": ["LEFT", "RIGHT"]}}, "required": ["path", "body"]},
-                     "description": "review: inline diff comments."},
-        "reply_to": {"type": ["integer", "string"], "default": "", "description": "comment: PR review comment id or discussion comment node id."},
+                     "description": "review: inline comments on the diff"},
+        "reply_to": {"type": ["integer", "string"], "default": "",
+                     "description": "comment: review comment id to answer inline (PR), or discussion comment node id"},
         "expect": {"type": "object", "default": {}, "properties": {
             "head_sha": {"type": "string"}, "base_sha": {"type": "string"}, "state": {"type": "string"}, "updated_at": {"type": "string"}},
-                   "description": "Preconditions from github_read (mismatch refuses before sending)."},
-        "http_method": {"type": "string", "enum": list(HTTP_METHODS), "default": "POST", "description": "api: REST verb."},
-        "route": {"type": "string", "default": "", "description": "api: REST route."},
-        "input": {"type": "object", "default": {}, "description": "api: JSON request body."},
-        "graphql": {"type": "string", "default": "", "description": "api: GraphQL mutation ($owner/$name filled from repo)."},
-        "variables": {"type": "object", "default": {}, "description": "api: GraphQL variables."},
+                   "description": "Preconditions read from github_read; a changed target refuses before sending"},
+        "http_method": {"type": "string", "enum": list(HTTP_METHODS), "default": "POST", "description": "api: the REST verb"},
+        "route": {"type": "string", "default": "", "description": "api: REST route, e.g. repos/{owner}/{repo}/issues/7/labels"},
+        "input": {"type": "object", "default": {}, "description": "api: the JSON request body"},
+        "graphql": {"type": "string", "default": "", "description": "api: GraphQL mutation document ($owner/$name filled from repo when declared)"},
+        "variables": {"type": "object", "default": {}, "description": "api: GraphQL variables"},
     }, "required": ["method"]},
 }

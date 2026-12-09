@@ -251,9 +251,9 @@ def get_task_result_entry() -> ToolEntry:
             "call_id": {"type": "string", "description": "With manifest_sha256: read one retained redacted tool/script call (uses source range & presence_scope)."},
             "manifest_sha256": {"type": "string", "description": "Exact retained manifest digest for call_id."},
             "known_result_sha256": {"type": "string", "description": "Prior child_result_sha256; skips unchanged body while refreshing dynamic facts."},
-            "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "omitted/full=complete response; answer=identity/outcome/notices; summary=+cost/custody/retry; evidence=+current-projection recipes."},
+            "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "omitted/full=complete response; answer=answer text + identity/outcome/notices/capability facts; summary=+cost/custody/retry; evidence=+authorized current-projection recipes."},
             "include_authority": {"type": "boolean", "default": False, "description": "Include task_contract, origin fields, artifact refs and plan_review_state (authority_fields=[] lists keys)."},
-            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select top-level authority keys ([]=field index; whole values; omitted keys share omitted_fields_source reread; e.g. governing_owner_words, held_owner_messages, work_order_room_words)."},
+            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select top-level authority keys ([]=field index; whole values; omitted keys share omitted_fields_source reread; where present: governing_owner_words [human's words for this tree], held_owner_messages [later arrivals], work_order_room_words [session work-order room rows])."},
             "source_only": {"type": "boolean", "default": False, "description": "Omit authority body from source read; with authority_fields/include_authority return metadata for source_start_char/source_end_char slicing."},
             "authority_projection_sha256": {"type": "string", "default": "", "description": "Expected digest from authority_fields/source_only response (not authority_sha256/child_result_sha256; mismatch refuses)."},
             "include_work_order_source": {"type": "boolean", "default": False, "description": "Read canonical work-order source."},
@@ -1033,12 +1033,14 @@ def await_messages_entry() -> ToolEntry:
         "name": "await_messages",
         "description": (
             "Wait without model rounds for mail or selected events (tasks, owned delegated runs, warm services, timer). "
-            "No mode sleeps (releases process if nothing live holds it; warm keeps process/browser/services; cold saves continuation after external-run custody). "
+            "No mode sleeps (releases process if nothing live holds it; warm keeps process/browser/services; cold saves continuation after external-run custody — "
+            "its wake re-reads everything past the leading system items; local services need warm). "
             "No selectors: wakes on any addressed mail or timer. Selectors narrow wakes to listed tasks' mail/terminal/silence, runs' terminal, or services' exit (replaced/lost=unknown). "
             "Owner messages/controls, descendant escalations, wake place events, and owned run questions always wake (reviewer runs refuse; context place events stay unread). "
             "Already-ready sources or unseen held tasks (dependency_held) return immediately; read settled task results on wake. "
             "Sleep excludes execution time (deadlines still apply). "
-            f"mode=in_slot (or timeout_sec=0 peek) keeps process while yielding acting capacity, delivering mail at next round top (idle lease <= {IDLE_LEASE_MAX_SEC // 3600}h)."
+            "mode=in_slot (or timeout_sec=0 peek) keeps your process but yields acting capacity until mail or window end (delivers nothing itself; mail arrives at next round top). "
+            f"The ordinary in-flight tool lease spares silence attention until that bound, or for at most {IDLE_LEASE_MAX_SEC // 3600} hours without one (a longer wait keeps running)."
         ),
         "parameters": {"type": "object", "properties": {
             "timeout_sec": {"type": "integer", "description": "Sleep wake time or in_slot window (seconds)."},

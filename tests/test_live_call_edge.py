@@ -114,7 +114,8 @@ def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monke
     identity = Memory(host_world.env.drive_root, host_world.env.repo_dir).identity_path()
     identity.parent.mkdir(parents=True, exist_ok=True)
     before = identity.read_text(encoding='utf-8') if identity.exists() else ''
-    identity.write_text(before + '\nSynthetic fixture padding.\n' + 'P' * 209000, encoding='utf-8')
+    # Calibrated to land opening estimated_input_tokens in [67_500, 70_000] after lossless built-in schema deduplication.
+    identity.write_text(before + '\nSynthetic fixture padding.\n' + 'P' * 217000, encoding='utf-8')
     read_lines = [f'Source line {i:04d}: complete native result in the fixture.' for i in range(700)]
     (host_world.env.repo_dir / 'em5-whole.txt').write_text('\n'.join(read_lines) + '\n', encoding='utf-8')
     crossing = "crossed this engine's declared window of 80,000"

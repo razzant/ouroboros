@@ -2,7 +2,7 @@
 
 Low and Max share one standing built-in seed (``STANDARD_STANDING_SEED``) plus any
 install-pinned MCP servers (``schemas_at_start``) and ``OUROBOROS_STANDING_TOOLS``
-entries, and ``delegate_start`` where the work can start an external coding session
+entries, and ``SESSION_STANDING_TOOLS`` (``delegate_start``, ``delegate_wait``, ``delegate_message``) where the work can start an external coding session
 (``agent_sessions_configured``). All other permitted built-ins, live extension skills and unpinned MCP
 servers stay callable from round one through ``call_tool`` while the Block B map
 (``tool_connections``) keeps them visible and ``enable_tools`` returns full
@@ -48,7 +48,7 @@ def agent_sessions_configured() -> bool:
     hold (Settings → Agents, read by ``subagent_runtime.runtime_subagent_settings``) is switched on and holds a
     switched-on agent-session row, the switches a start checks before it runs. The room's Subagents choice is not
     read, so every room of an install shares the answer. A catalog that cannot be read or parsed is unknown, not
-    none: the tool stands and its own result names why a start cannot run. A work answers once and keeps the answer
+    none: the session trio stands and each tool's own result names why a start cannot run. A work answers once and keeps the answer
     on its task-start settings (``TaskSettingsSnapshot.answers``), the same in every thread and copied context, so
     its ``tools[]`` and Block B stay the same from round to round; a catalog saved later reaches the next work.
     Outside a work it is read afresh."""

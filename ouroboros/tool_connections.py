@@ -12,7 +12,7 @@ listing; its health stays in the per-task capability notices.
 
 Density follows the focus and the mode, as the reference books do:
 - Integrating focus in Low/Max:
-  - Cold built-ins (outside the 51-tool standing seed + install pins, and ``delegate_start`` where the work can
+  - Cold built-ins (outside the 49-tool standing seed + install pins, and ``SESSION_STANDING_TOOLS`` where the work can
     start an external coding session): full top-level description.
   - Unpinned live skill extensions (``ext_*``): grouped by skill with lossless ``shared_text`` head/tail
     factoring and full top-level description per tool (framed as untrusted skill metadata); pinned

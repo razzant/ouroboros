@@ -101,10 +101,11 @@ def test_tree_note_text_maxlength_comes_from_the_validator_constant():
     assert f"<={_MAX_TEXT_CHARS} chars" in text_schema["description"]
     payload_description = schema["parameters"]["properties"]["payload"]["description"]
     assert "tree_note text is the rationale." in payload_description and "500" not in payload_description
-    # Disposition enum meanings are stated once in payload.description rather than duplicated in both branches.
+    # Disposition enum meanings live concisely on disposition_schema (not duplicated in payload.description).
     payload_props = schema["parameters"]["properties"]["payload"]["properties"]
     single_disp = payload_props["disposition"]
     batch_disp = payload_props["children"]["items"]["properties"]["disposition"]
     assert single_disp == batch_disp
-    assert "description" not in single_disp and set(single_disp["enum"]) == {"deferred", "integrated", "irrelevant"}
-    assert "integrated" in payload_description and "irrelevant" in payload_description and "deferred" in payload_description
+    assert set(single_disp["enum"]) == {"deferred", "integrated", "irrelevant"}
+    assert "degraded/best_effort" in single_disp["description"]
+    assert "degraded/best_effort" not in payload_description

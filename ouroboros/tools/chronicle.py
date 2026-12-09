@@ -1349,73 +1349,73 @@ def _resident_marks(ctx: Any) -> Dict[str, Any]:
 
 def chronicle_tools() -> List[ToolEntry]:
     string = {"type": "string"}
-    room = {"type": "string", "description": "Room chat id as text ('1'=Main; default=this task's room)."}
-    address = {"type": "string", "description": "Chat row address row:<chat_id>@<ts>#<sha12>."}
-    source = {"type": "object", "description": "Retained source ref as returned by a record/reader."}
-    quotes = {"type": "array", "description": "Optional exact verified substrings cited from row addresses.",
+    room = {"type": "string", "description": "Room address: its chat id as text (1 is Main). Default: this task's own room."}
+    address = {"type": "string", "description": "Chat row address row:<chat_id>@<ts>#<sha12>, as memory_read or owner_quote_handles prints it."}
+    source = {"type": "object", "description": "A retained source reference exactly as a record or reader returned it."}
+    quotes = {"type": "array", "description": "Optional decisive words you cite (page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself.",
               "items": {"type": "object", "additionalProperties": False, "required": ["address", "text", "speaker"],
                         "properties": {"address": address, "text": string,
                                        "speaker": {"type": "string", "enum": sorted(SPEAKERS)}}}}
     write = {
         "kind": {"type": "string", "enum": ["page", "part", "note", "correction", "decision", "account", "selection"],
-                 "description": "page (seal arcs), part (fold adjacent records), note, correction (signed addendum), decision (accept/withdraw draft/page/part), account (cross-room synthesis over sources), selection (show/withdraw account replacing records)."},
+                 "description": "page seals one or more closed arcs of a room; part folds adjacent records of one lower level (pages, legacy sections or parts); note is a separate record for my future self; correction stands under the record's words wherever the record is shown, signed and dated — it adds and never replaces them, so to say a record anew I fold it into a part over it; decision lets me accept a helper draft or withdraw a draft, my own page or part, or a draft I accepted; account is my own text connecting experience of several rooms, based on the exact versions I read (sources) — it seals no row, folds nothing and leaves every source free to be folded or read anew; selection chooses the common view: show an account (shown) in place of the records it names (replaces), or withdraw it."},
         "room_id": room,
-        "text": {"type": "string", "description": "Record in my own words (no length cap)."},
+        "text": {"type": "string", "description": "The record in my own words. No length limit; it is read back through memory_read pages."},
         "covers": {"type": "object", "additionalProperties": False,
-                   "description": "page: {from,to}, {to}, {to,conversation:true}, {task_ids}, or {note_ids}. Host expands exact unsealed coverage (never releases marks).",
+                   "description": "page: {from, to} row addresses (inclusive), {to} alone (this room's still-open rows up to it), {to, conversation: true} (the still-open rows up to it of every room of that row's conversation — a repository, a channel, a group — each sealed in its own room), {task_ids} (those tasks' rows and bound owner words), or {note_ids} (selected notes of this room, even without open rows). The host expands the exact coverage (a helper's: only rows and notes it was shown whole or read); a page names what it did not re-read. Already sealed members are refused. Pages never release marks.",
                    "properties": {"from": address, "to": address, "conversation": {"type": "boolean"},
                                   "task_ids": {"type": "array", "items": string},
                                   "note_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True}}},
-        "member_ids": {"type": "array", "items": string, "description": "part: adjacent unfolded records of one kind in one room."},
+        "member_ids": {"type": "array", "items": string, "description": "part: adjacent unfolded records of one kind in one room; default room is theirs."},
         "quotes": quotes,
-        "task_id": {"type": "string", "description": "note: task id (default=this task)."},
-        "target_id": {"type": "string", "description": "correction/decision/selection target record id."},
-        "sources": {"type": "array", "description": "account: cited records ({id, revision?} or id; does not seal/fold; write a new account to incorporate later source corrections).",
+        "task_id": {"type": "string", "description": "note: the task it belongs to (default: this task)."},
+        "target_id": {"type": "string", "description": "correction: the record corrected; decision: the helper's draft page or part; selection: the account."},
+        "sources": {"type": "array", "description": "account: the records it is based on, each {id, revision?} (revision: the one I read, as memory_read shows it; default the current one) or a bare id. Any page, part, note, legacy record, gap or account, of any room; citing one neither seals nor folds it. To incorporate later source corrections, write a new account citing the corrected direct source revisions, then select it; correcting or reselecting an old account leaves its source versions unchanged, and citing it retains its older nested edges. Reporting later source changes does not check whether the account omitted content from the cited version.",
                     "items": {"anyOf": [string, {"type": "object", "additionalProperties": False, "required": ["id"],
                                                  "properties": {"id": string, "revision": string}}]}},
-        "replaces": {"type": "array", "items": string, "description": "selection: story record IDs replaced in common view (still readable via memory_read; include prior account ID to supersede; [] shows alongside)."},
-        "shown": {"type": "boolean", "description": "selection: true (default) shows account, false withdraws it."},
-        "expected_revision": {"type": "string", "description": "correction: target's current revision if already corrected."},
-        "expected_sequence": {"type": "integer", "minimum": 0, "description": "Room head sequence (required for part; optional for page/correction; stale refuses)."},
-        "accepted": {"type": "boolean", "description": "decision: true accepts draft; false withdraws draft/page/part with reason (withdraw acting part first)."},
-        "reason": {"type": "string", "description": "decision or selection rationale."},
+        "replaces": {"type": "array", "items": string, "description": "selection: the records of my story the account tells in its place. In views carrying my story their words leave it and their room's page (a replaced part's folded members too); their count and period stay visible, their room's page names the account, their exact IDs remain in the account's memory_read composition and selections, and each stays readable through memory_read. Only my account's words and kept quotes carry what they said; my later corrections of cited sources, and my corrections/rejections of replaced records no cited version holds, stay beside it. Citing a record in sources does not replace it. To supersede an earlier account, include its ID here or withdraw it. Empty shows the account beside everything."},
+        "shown": {"type": "boolean", "description": "selection: true (default) shows the account in the common view, false withdraws it; the latest selection of an account acts."},
+        "expected_revision": {"type": "string", "description": "correction: the target's current revision when it already has a correction (memory_read node_id shows it)."},
+        "expected_sequence": {"type": "integer", "minimum": 0, "description": "The room head your text is based on (memory_read room's first line). Required for a part; optional for a page or correction. A newer head is refused with the current head and the newer record ids."},
+        "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft (true), or withdraw a draft, my own page or part, or a draft I accepted (false), with my reason. I withdraw its acting part first; the original stays readable, and its rows reopen or its members unfold."},
+        "reason": {"type": "string", "description": "decision or selection: why."},
     }
     read = {
-        "members": {"type": "boolean", "description": "true: list tellings/untold rows under room_id, or children/sources under node_id."},
-        "words": {"type": "array", "items": string, "description": "members: filter records matching word prefixes/exact quotes."},
-        "story": {"type": "boolean", "description": "true: list current pages, parts and selected accounts (continue with start)."},
-        "owner_words": {"type": "boolean", "description": "true: human's verbatim dated words section for this work (continue with start)."},
-        "fingerprint": {"type": "string", "description": "Pagination fingerprint for rows=true/source versions (changed list refuses)."},
-        "source": {"type": "string", "description": "Memory text versions: identity, world, workpad, or workpad:<project_id>."},
-        "version": {"type": "string", "description": "source: exact revision to read."},
-        "node_id": {"type": "string", "description": "Read one record (text, corrections, decisions, quotes, stamp, account sources)."},
-        "room_id": {**room, "description": "Room id (default=this task's room); '*'=open rooms, 'conversations'=unsealed conversations, 'late_reviews'=unreleased host review marks, 'notes'=unsealed notes."},
-        "after_seq": {"type": "integer", "minimum": 0, "description": "Room records/marks after sequence (previous next_after_seq)."},
-        "rows": {"type": "boolean", "description": "true: verbatim room chat rows in stored order (filter with from/to, task_id, period)."},
+        "members": {"type": "boolean", "description": "true: list what stands under room_id or node_id."},
+        "words": {"type": "array", "items": string, "description": "members: keep records whose own text or one correction matches an item (word prefixes, any order; quotes exact)."},
+        "story": {"type": "boolean", "description": "true: list every current page, part and selected account with its id and reader; continue with start."},
+        "owner_words": {"type": "boolean", "description": "true: my human's words section for this work, which its reviewers and plan council render; their packets append the run's schedule text. The same rows (those that marks in force target among them), each verbatim and dated, a store that could not be read named as a gap, else the host's marker that none are recorded. No objective, plan, brief or schedule text in this reader; continue with start."},
+        "fingerprint": {"type": "string", "description": "rows=true, start>0: use the fingerprint after start= on the previous long-row page. If changed, restart at start=0 without a fingerprint. For source versions use the read header's fingerprint. A changed list refuses position_mismatch."},
+        "source": {"type": "string", "description": "A memory text: identity, world, workpad (this task's project) or workpad:<project id>."},
+        "version": {"type": "string", "description": "source: the revision of the version to read (not a chronicle record's)."},
+        "node_id": {"type": "string", "description": "One record: as it acts now — its coverage as counts, its text, the corrections and decisions under it, then the host stamp one line per task and its sources."},
+        "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
+        "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and the marks placed in it after this sequence (the previous page's next_after_seq)."},
+        "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row. from/to, task_id and period filter stored order, also used by next: from=. Imported earlier rows appear by send time in the room view and chat_history but retain stored positions here.'},
         "from": address, "to": address,
-        "task_id": {"type": "string", "description": "rows: filter to task lineage."},
+        "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},
         "source_ref": source,
-        "start": {"type": "integer", "minimum": 0, "description": "Char offset to continue record/source/long row (previous next_start)."},
-        "revision": {"type": "string", "description": "node_id: read record as of this revision (original + corrections up to it)."},
+        "start": {"type": "integer", "minimum": 0, "description": "Character position to continue a record, source or long row from (the previous page's next_start or start)."},
+        "revision": {"type": "string", "description": "node_id: read the record as of this revision (its own id, or one of its correction ids, as an account's sources name them): the original and the corrections up to it; later ones are named, not shown."},
     }
     mark = {
         "text": {"type": "string", "description": "What matters, in my own words."},
-        "node_id": {"type": "string", "description": "Target chronicle record."},
+        "node_id": {"type": "string", "description": "Target: a chronicle record."},
         "address": address,
-        "task_id": {"type": "string", "description": "Target task (quote checked against final chat words)."},
+        "task_id": {"type": "string", "description": "Target: a task (a quote is checked against its final words in chat)."},
         "source_ref": source,
-        "quote": {"type": "string", "description": "Optional exact substring of target."},
-        "room_id": {**room, "description": "Room chat id ('1'=Main; default=record's room or this task's room)."},
+        "quote": {"type": "string", "description": "Optional exact substring of the target, kept beside the mark."},
+        "room_id": {**room, "description": "Room address: its chat id as text (1 is Main). Default: the record's room for a node_id target, else this task's own room."},
         "scope": {"type": "string", "enum": ["room", "global"]},
-        "mark_id": {"type": "string", "description": "Change active mark's visibility with reason."},
+        "mark_id": {"type": "string", "description": "Change an active mark's visible detail with visibility and reason."},
         "visibility": {"type": "string", "enum": ["full", "meaning"]},
         "release_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True,
-                        "description": "Release active mark ids with one reason (history stays)."},
+                        "description": "Release these active marks with one reason; returns released ids and each refusal. Their history stays."},
         "reason": string,
         "anchor": {"type": "object", "additionalProperties": False,
-                   "description": "Optional trigger ({tool, text?} or {path}) showing this mark on the first matching tool result per task (literal match, never refuses).",
+                   "description": "Optional action whose first result in a task also carries this mark's words: {tool, text?} is a tool name, optionally with text its call's arguments must contain; {path} is a file or directory path a call names. The host adds the mark's words to the result of the first such call in each task (a room mark: that room's work only); it compares literally and never refuses the call.",
                    "properties": {"tool": string, "text": string, "path": string}},
     }
 
@@ -1427,25 +1427,14 @@ def chronicle_tools() -> List[ToolEntry]:
     return [
         ToolEntry("chronicle_write", schema(
             "chronicle_write",
-            LEAD_RULE + "\n\n" + (
-                "Write immutable chronicle records (page, part, note, correction, decision, account, selection). "
-                "A delegated child or nanny publishes pages and parts only as drafts signed in its own name for the integrating mind "
-                "(part folds only legacy sections/own drafts; other kinds refuse: not_integrator). "
-                "Refusals return current revision/head and conflicting ids."
-            ),
+            LEAD_RULE + "\n\n" + "Write my own chronicle record: seal a page over a room's closed arcs (the host expands covers into the exact row set, stamps each covered task with its recorded outcome and checks quotes), fold adjacent records into a part, keep a note for my future self, correct a record (a signed revision under its own words wherever it is shown; to say it anew, fold it into a part), accept a helper draft or withdraw a draft, my own page or part, or a draft I accepted, write an account connecting experience of several rooms over the exact source versions I read (sources; nothing sealed or folded), or select an account for the common view in place of the records it names (replaces; the latest selection acts, shown=false withdraws). A delegated child or nanny publishes pages and parts only as drafts signed in its own name for the integrating mind to accept or reject; its part folds only legacy sections and its own drafts (its note, correction, decision, account or selection, or a part over other records, is refused: not_integrator). Records are never rewritten. A refusal returns the current revision or room head and the conflicting ids; read them with memory_read.",
             write, ["kind"]), _chronicle_write),
         ToolEntry("memory_read", schema(
             "memory_read",
-            "Read memory by address as paged text (line 2 names next_after_seq, next: from=… or next_start): "
-            "room records+marks (room_id), single record (node_id, optional revision), verbatim chat rows (rows=true), "
-            "retained source (source_ref), human's words for this work (owner_words=true), members=true with room_id or node_id "
-            "(words filters records; runs of rows are not filtered), story index (story=true), or memory text versions "
-            "(source=identity, world, workpad or workpad:<project id>; version=<revision> reads exact version, else list newest first; need no chronicle).",
+            "Read memory by address, as text: a room's records and the marks placed in it (first line: room, head and how many global marks are in force — they are in my view, not repeated), one record: what identifies it, its text, then its corrections, quotes and stamp (node_id; an account also names each source's version, what changed in it since, and the accounts a record informs; revision= reads a record as of one revision), a room's chat rows verbatim (rows=true with from/to, task_id or period), a retained source (source_ref), or my human's words section for this work which its reviewers and plan council render (owner_words=true; their packets append the run's schedule text). members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its opening and readers. words keeps records whose own text or one correction matches; runs of rows are not filtered. A memory text's versions (source=identity, world, workpad or workpad:<project id>; version=<revision> reads one exactly, the current one too; without it, the list newest first, each line naming the version its write replaced) need no chronicle. Every page fits one tool result and its second line names the continuation (next_after_seq, next: from=…, or next_start): records older to newer, chat rows in stored order, a source's versions newest first. Choose the depth yourself.",
             read, []), _memory_read),
         ToolEntry("memory_mark", schema(
             "memory_mark",
-            "Place, adjust visibility (mark_id), or release (release_ids) marks on one target (node_id, address, task_id, or source_ref; optional exact quote and action anchor). "
-            "Room marks (default) appear in that room's foci/helpers/sessions; global marks appear everywhere (never in owner chat or Safety checks) and propagate to running native work at next round (never waking waits/sessions/realtime). "
-            "Marking a human chat row also carries that verbatim dated row into owner_words for matching work until released.",
+            "Mark one target in my own words: chronicle node_id, chat address, task_id or retained source_ref. A quote must match an exact target substring. An optional action anchor shows the mark in that action's result. A room mark (the default scope) is in view of every integrating focus and of that room's helpers and session starts, a global one of every focus, helper and session start: each view, mine included, gets the mark text, quote in full visibility and target address; a mark adds nothing to my human's chat. A mark on a chat row of my human's own words also carries that row, verbatim and dated, among my human's words for the work to every helper, session, plan council and reviewer (never to a Safety check) of each work in the mark's room (a Main mark: each work outside the Projects; a global mark: every work). A mark, a change of its visible detail and its release also reach the works already running in its room (a global one: in every room) at their next round of the loop: roots, Main turns, wakes, Presence turns, helpers and nannies; the work that made one has it in its own result. A work parked in a wait reads it when it resumes; a mark wakes nobody. An external session a nanny supervises and the realtime live conversation do not receive them. Change a mark's visible detail (mark_id, visibility full/meaning, reason) or release marks (release_ids, one reason) when they no longer hold. If I release a mark on my human's row, it stops bringing the row when the host next gathers their words for a work; other sources may still carry it, and I can read the row and the mark by address. Only a chat-row target carries one of my human's rows, a source addressed by a row included; a mark on a task or a record carries none. A later word of my human's changes an earlier one only where it actually does; what still holds, where and why, is my judgment.",
             mark, []), _memory_mark),
     ]

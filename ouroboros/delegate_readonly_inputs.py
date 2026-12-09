@@ -42,9 +42,13 @@ ADDRESS_HEX = 16  # the content folder is the sha256's first 16 hex (receipts ke
 INPUT_FILE_ROOTS = ("active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store",
                     "user_files", "subagent_projects", "deliverables")
 INPUT_FILES_CONTRACT = (
-    "Mandatory read-only inputs: {path, root?} (root inferred from abs path else active_workspace) or "
-    "{git_range:{base,head,root?,repository?,path?}} (full local patch). Nonempty replaces folderless lineage "
-    "(bound folders get abs paths); omit/[]=keep lineage. Not a read; engine docs use attachment_paths.")
+    "Read-only inputs, every entry mandatory. Select a file {path, root?} from "
+    + ", ".join(INPUT_FILE_ROOTS) + " (skill_payload and others refuse); omitted root is inferred from an absolute "
+    "path, else active_workspace. Or select {git_range:{base,head,root?,repository?,path?}}: two local commits "
+    "in your repository; empty repository/path use the defaults. Complete patch and manifest, never a preview. "
+    "Nonempty input_files replaces folderless lineage; omit, null or [] keeps it. A bound folder or plan thread "
+    "keeps its scope and receives absolute paths subject to native read reach. Preparation is not a read. "
+    "Engine documents use attachment_paths.")
 
 
 class InputSelectionError(ValueError):

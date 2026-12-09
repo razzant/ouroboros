@@ -1539,7 +1539,7 @@ def get_tools() -> List[ToolEntry]:
                 "*** Begin Patch\n*** Update File: path.py\n@@ optional_anchor\n context\n-old\n+new\n"
                 "*** Add File: new.py\n+line\n*** Delete File: old.py\n*** End Patch\n"
                 "Optional @@ sets a lower-bound search line; context must match uniquely. Delete File saves bytes as a task artifact first. "
-                "Repo Python/JSON syntax errors warn after write (SYNTAX_WARNING)."
+                "A repo Python/JSON syntax error (Add File included) is reported as SYNTAX_WARNING after it is applied, never refused."
             ),
             "parameters": {"type": "object", "properties": {
                 "patch": {"type": "string", "description": "Patch text (envelope lines optional)."},

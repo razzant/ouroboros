@@ -933,7 +933,7 @@ def get_tools() -> list[ToolEntry]:
                 "task_id": {"type": "string"},
                 "reason": {"type": "string", "default": "", "description": "Recorded rationale."},
                 "accept_unknown": {"type": "array", "items": {"type": "string"},
-                                   "description": "acceptable_unknown IDs from mailbox refusal (+reason; start becomes lookup-only)."},
+                                   "description": "acceptable_unknown IDs from mailbox refusal (+reason; the start may still run and spend money; request becomes lookup-only)."},
             }, "required": ["task_id"]},
         }, _resume_child_task),
         ToolEntry("cancel_task", {

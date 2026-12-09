@@ -420,16 +420,17 @@ def test_owner_max_or_its_recorded_reason_reaches_what_the_person_sees(main_loop
         raise _FirstSendGap(f"{tokens + plan.output_reserve_tokens + room - window} tokens past the window")
 
 
-@pytest.mark.parametrize("window", [40_000, 160_000, 1_000_000])
+@pytest.mark.parametrize("window", [40_000, 140_000, 1_000_000])
 def test_an_environment_only_install_starts_in_its_factory_max_or_records_why(tmp_path, monkeypatch, window):
     """Audit item 23(g): no settings document, the provider, its key and the model from the environment alone (a
     Docker unit's shape), the production start with its own route probe against a free model stub. The selected
     mode is the factory Max; the outcome is that mode or a recorded reason. The probe must have read the stub's
     window: a failed route keeps Max, so an unread window would pass as a held start. At 1M the Body Map leaves
-    Max ample room; at 160k the Map fits beside the core and what the request itself carries (the factory tool
+    Max ample room; at 140k the Map fits beside the core and what the request itself carries (the factory tool
     schemas) tips it (``request``; whole books could not fit there before the resident Map: ``route``); 40k is not
-    pinned beyond a recorded reason or the named refusal, so book growth never turns it red. Since #4818's smaller
-    standing schemas Max holds at 200k (need 187,187); the request tips it from about 175k (zero need 175,119)."""
+    pinned beyond a recorded reason or the named refusal, so book growth never turns it red. After lossless
+    built-in schema deduplication Max holds at 175k (need 169,290) and 160k is memory-tipped (zero need 159,750);
+    the request tips it cleanly at 140k (floor need 126,888 <= 140,000 < zero need 154,750)."""
     from ouroboros import config, context
     from ouroboros.agent_dispatch import _context_capacity_terminal
     from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
@@ -464,7 +465,7 @@ def test_an_environment_only_install_starts_in_its_factory_max_or_records_why(tm
     assert (mode == "max") is (not cause)  # never a lower start without its recorded reason
     if window == 1_000_000:
         assert plan.start == ("max", "")  # ample room beside the Body Map: the selected mode holds
-    elif window == 160_000:
+    elif window == 140_000:
         room = plan.projection(mode).memory_facts["max_room"]
         assert mode == "low" and cause == "request"  # the factory tool schemas tip it; the Map and core fit
         assert room["floor_need"] <= room["window"] < room["zero_need"]

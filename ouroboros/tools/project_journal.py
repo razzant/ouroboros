@@ -990,14 +990,22 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "update_focus",
                 "description": (
-                    "Publish one short live progress line for this root (visible to owner and other live roots while unsettled; "
-                    "working thought, not a directive). source_ref names a reader whose answer is retained as evidence."
+                    "Optionally publish one short line about this live root's work, the place for routine "
+                    "progress. Your context facts repeat "
+                    "its dated text as working thought, never an owner directive; revise it when your focus changes. "
+                    "OTHER live roots see it, and the owner reads it under the work's name, while this task is "
+                    "unsettled (waits included), until replaced; "
+                    "after settlement it is history. It is task-scoped, not a project-level record; "
+                    "journal/workpad writes do not publish it and nothing refreshes it. source_ref names a "
+                    "reader whose current answer is retained as evidence."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "text": {"type": "string", "description": "Short focus text (<=280 chars)."},
-                        "work_name": {"type": "string", "description": "Only when Continue says work is unnamed: short persistent subject name."},
+                        "work_name": {"type": "string", "description": (
+                            "Only when your Continue work order says the work has no name yet: a short name of its "
+                            "subject that stays across Continues, never its status. The answer says if it was taken.")},
                         "source_ref": {
                             "type": "object",
                             "description": "Reference to an existing bounded reader; this carries no content or path.",
@@ -1099,11 +1107,17 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "workpad_write",
                 "description": (
-                    "Write the project's workpad (working plans/links/state; durable facts->knowledge_write, history->journal_write). "
-                    "mode='edit': edits=[{old_str, new_str}, ...] (or old_str+content), all or none; mode='overwrite' (default) replaces all; "
-                    "mode='revert' restores version. expected_revision is required for edit and revert (stale refuses with diff); "
-                    "an overwrite without it still lands (warning if replacing another task's write). "
-                    "Receipt states size (enters every request of its project whole) and links memory_read(source='workpad:<project id>', version=...) and revert."
+                    "Write the current project's workpad, a working page for plans, links and state (durable facts "
+                    "belong in knowledge_write, history in journal_write). Change parts with mode='edit': "
+                    "edits=[{old_str, new_str}, ...] (or one old_str with content), each old_str exact text found "
+                    "once in the revision I read, all or none; mode='overwrite' (default) replaces the whole page "
+                    "with content; mode='revert' puts back version=<revision>. expected_revision (shown under the "
+                    "resident page and by workpad_read) is required for edit and revert; an overwrite without it "
+                    "still lands, and replacing a version this task did not write answers with a warning. A stale "
+                    "revision writes nothing and returns what changed since. reason is kept in the page's history. "
+                    "The receipt states the page's size (it enters every request of its project whole), what it "
+                    "replaced and the calls that read it (memory_read(source='workpad:<project id>', version=...)) "
+                    "and put it back."
                 ),
                 "parameters": {
                     "type": "object",

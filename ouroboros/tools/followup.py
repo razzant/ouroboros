@@ -425,7 +425,7 @@ def get_tools() -> List[ToolEntry]:
                     "Create a one-shot (run_at ISO-8601, naive=UTC) or recurring (5-field cron + optional IANA timezone) "
                     "future root task or owner chat note (notify=true, verbatim objective, no model call; root tasks only; Presence cannot leave notes). "
                     "Fires only while Ouroboros runs (1 catch-up after downtime). "
-                    "relation='related' preserves this work's budget/deadline/Stop; 'independent' is separate (notes are always independent; Presence independent requires destination). "
+                    "relation='related' preserves this work's budget/deadline/Stop; 'independent' is separate (notes are always independent; Presence independent names destination. Elsewhere omit it.). "
                     "Future tasks can read this task's drive/artifact_store one hop read-only. Manage via manage_schedules."
                 ),
                 "parameters": {
@@ -433,7 +433,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "name": {"type": "string", "description": "Optional schedule label."},
                         "relation": {"type": "string", "enum": ["related", "independent"], "description": "related (shares budget/deadline) or independent (required for notes)."},
-                        "destination": {"type": "string", "enum": ["place", "owner"], "description": "Presence independent only: 'place' (schedules place promise); for owner work use start_task(destination='owner')."},
+                        "destination": {"type": "string", "enum": ["place", "owner"], "description": "Presence independent only: 'place' (schedules place promise); for owner work use start_task(destination='owner', owner_quote=...)."},
                         "run_at": {"type": "string", "description": "One-shot ISO-8601 instant (naive=UTC)."},
                         "cron": {"type": "string", "description": "Recurring 5-field cron (exclusive with run_at)."},
                         "timezone": {"type": "string", "description": "Optional IANA timezone for cron (put offset in run_at instead)."},
@@ -474,7 +474,7 @@ def get_tools() -> List[ToolEntry]:
                 "relation": {"type": "string", "enum": ["related", "independent"], "description": "Resolve legacy unknown relation on restore."},
                 "offset": {"type": "integer", "minimum": 0, "description": "List offset."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "List page size (1–20)."},
-                "owner_words": {"type": "string", "description": "Update: cite verbatim human request/fresh label for new objective/context."},
+                "owner_words": {"type": "string", "description": "Update (new objective/context): " + _OWNER_WORDS_PARAM},
                 "mine": {"type": "boolean", "description": "Update: mark new objective/context as own work (waits if Consciousness Off)."},
             }, "required": ["action"], "additionalProperties": False},
         }, _manage_schedules, timeout_sec=30),

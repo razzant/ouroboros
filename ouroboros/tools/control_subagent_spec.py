@@ -49,18 +49,35 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "description": "Optional enabled API actor id to supervise an agent-session child (omit=inherit current send binding; session rows cannot supervise).",
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
-            "inherit (default) keeps row access; readonly/workspace_write only lower it (API rows ignore). Select readonly for read-only session execution. Evidence-only copies owe no integrate_delegated_patch."},
-        "objective": {"type": "string", "description": "Focused outcome/scope (not a step-by-step script)."},
+            (
+                "inherit (default) keeps owner-selected session access; readonly/workspace_write may only lower it "
+                "(API rows ignore with disclosure). Select readonly for read-only session execution. write_surface "
+                "controls native child/nanny authority. With no task or product-write authority, an evidence-only "
+                "private checking copy owes no apply: do not call integrate_delegated_patch to apply or reject its changes."
+            )},
+        "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script (scripted objectives can read as native orders on harness-dispatched children)."},
         "expected_output": {"type": "string", "description": "Child's concrete handoff."},
         "role": {"type": "string", "description": "Optional UI/lineage role label (e.g. architecture-reviewer)."},
-        "context": {"type": "string", "description": "Optional reference context (purpose, decisions, paths, details; goes in session work order)."},
+        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
-                "All children receive owner words, active marks, knowledge outline and authority (native also gets SYSTEM/BIBLE/body map). "
-                "shared (default): normal work — adds room/linked note heads, identity, life account (not nannies), room page, assignment and attachments. "
-                "declared: deliberate blind first position/judge — omits auto note heads/autobiography/dialogue/parent context/attachments; supply raw material in objective/context/constraints. "
-                "A declared parent inherits declared and refuses shared; lasts the task (not access isolation)."
+                "Every child starts with my human's words for the work verbatim and dated, the marks in force and "
+                "the knowledge outline, plus task authority. Native children/nannies also receive full SYSTEM/BIBLE "
+                "and the body map. Omit or shared: normal research, implementation and review. Native adds "
+                "room-claiming and linked note heads, my identity, life's top-level account (except nannies), room "
+                "page, full assignment and attachments. Session leaves get the work order and those heads. Each "
+                "fresh start or Continue may repeat eligible linked sources' complete rows from recorded link "
+                "positions, including other people's words. See delegate_start for fit/refusals. declared: only for "
+                "an independent first position or judge kept deliberately blind. Supply "
+                "objective/context/constraints without automatically loaded note heads or other shared memory "
+                "(identity, life account, room page), dialogue, inherited parent context or attachments. Give the "
+                "question and common raw material without my answer or peers' conclusions. Either choice can select "
+                "knowledge_notes: whole notes for the first session start, addresses only for API children. Other "
+                "knowledge stays one read away. A declared parent passes declared by omission and refuses shared. "
+                "Selection lasts this task. The assignment defines retention/collaboration; results/messages may "
+                "broaden input. It prescribes no exchange sequence or transport, provides no access isolation and "
+                "implies nothing about provider context or priors."
             ),
         },
         "constraints": {"type": "string", "description": "Optional effect/scope limits (writes, running code, services, publication)."},
@@ -68,14 +85,14 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "object",
             "description": (
                 "Optional widening by field: story (bool), room_page, room_lanes, origin_words, other_conversations, "
-                "marks (all|room_and_global), knowledge, owner_words. Widens only (owner_words=false and marks='none' refuse; story=false omits story). "
-                "Unknown keys/values refuse."
+                "marks (all|room_and_global), knowledge, owner_words. Widens only (owner_words=false and marks='none' refuse; "
+                "story=false omits story). Unknown keys refuse here; an unknown value falls back at child start to the role default with one event."
             ),
         },
         "memory_mode": {
             "type": "string",
             "enum": sorted(VALID_SUBTASK_MEMORY_MODES),
-            "description": "Execution-drive seed: forked (default, copies identity/WORLD/registry/knowledge except Project knowledge) or empty (blank drive; governance/shared memory still governed by input_sources).",
+            "description": "Execution-drive seed: forked (default, copies stable identity/WORLD/registry/knowledge, except knowledge for Project children) or empty (blank drive; canonical governance and shared data-root memory follow input_sources).",
         },
         "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's; omit for genesis)."},
         "write_surface": {
@@ -88,7 +105,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             # self_worktree (the trap behind the read-only-audit cancel-storm). It is NOT
             # an acting VALID_WRITE_SURFACES member — it normalizes to the omit path.
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
-            "description": "read_only (default/omitted) keeps child read-only; acting surfaces require mutative subagents enabled (see tool description).",
+            "description": "read_only (default/omitted) keeps child read-only; acting surfaces require mutative subagents enabled (external_workspace: native children write shared files directly; see tool description).",
         },
         "write_root": {"type": "string", "description": "external_workspace directory (never runtime data/skills; omit for new shared Git tree; ignored by other surfaces)."},
         "directory_strategy": {
@@ -105,7 +122,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         },
         **attachment_parameters("Agent-session first start only (API children refuse; with declared, only these copy)."),
         **input_files_parameter("Read-only children only (checked before queue; API reads via read_file; first session start verifies retained bytes)."),
-        **knowledge_notes_parameter("First session start receives whole notes; API receives addresses; works with declared; []/omit=none."),
+        **knowledge_notes_parameter("First session start receives whole notes; API receives addresses; selections work with declared input; []/omit=none."),
         "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow protected-path edits in self_worktree (Pro needs it, Cyber Pro doesn't, lower modes refuse; re-checked at integration)."},
         "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names granted to a mutative child (denied by default)."},
         "allowed_origins": {
@@ -115,7 +132,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "delegation_intent": {"type": "string", "description": "Guidance on further delegation (propagates; default parent's)."},
         "may_mutate": {"type": "boolean", "default": False, "description": "Allow this child acting descendants (normal gates/caps still apply)."},
         "may_fan_out": {"type": "boolean", "default": True, "description": "False limits child to at most one lifetime direct child."},
-        "max_children": {"type": "integer", "default": 0, "description": "Lifetime direct-child cap (0=inherit, never higher)."},
+        "max_children": {"type": "integer", "default": 0, "description": "Direct-child cap over the child's whole lifetime (0=inherit, never higher)."},
         "requested_depth": {
             "type": "integer", "default": 0,
             "description": "Recorded intended depth from root=0 (never raises configured caps; 0=none).",

@@ -211,18 +211,30 @@ def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str
 
 
 def _json_strict_equal(left: Any, right: Any) -> bool:
-    """JSON structural equality where booleans never alias ints/floats (True != 1, False != 0)."""
-    if isinstance(left, bool) or isinstance(right, bool):
-        return type(left) is type(right) and left == right
-    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return left == right
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_json_strict_equal(left[k], right[k]) for k in left)
-    if isinstance(left, list):
-        return len(left) == len(right) and all(_json_strict_equal(a, b) for a, b in zip(left, right))
-    return left == right
+    """Iterative JSON structural equality where booleans never alias ints/floats (True != 1, False != 0)."""
+    stack = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        if isinstance(a, bool) or isinstance(b, bool):
+            if type(a) is not type(b) or a != b:
+                return False
+        elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            if a != b:
+                return False
+        elif type(a) is not type(b):
+            return False
+        elif isinstance(a, dict):
+            if a.keys() != b.keys():
+                return False
+            for k in a:
+                stack.append((a[k], b[k]))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            stack.extend(zip(a, b))
+        elif a != b:
+            return False
+    return True
 
 
 def _expected_matches(out: str, expected: str, mode: str) -> bool:
@@ -1044,30 +1056,30 @@ def get_tools() -> List[ToolEntry]:
             "name": "verify_and_record",
             "description": (
                 "Run a check command or observe deliverable paths and record the observed result in the task receipt ledger. "
-                "Base criteria on the task's own statement and materials, your human's words, or your own checks. "
+                "Base criteria on the task's own statement and materials, your human's words, installed oracles, or your own checks. "
                 "A passing receipt attests only this check, not an outcome the check could have passed without. "
                 "Test plausible failure modes on the real consumer surface rather than a happy-path stub. "
-                "Kinds: visible_verifier/explicit_command (exit 0 + optional expected); explicit_metric (requires expected or bytes_equal); "
-                "artifact_observation (path existence); no_visible_machine_contract (proxy + risk); "
+                "Run kinds (require `check`): visible_verifier/explicit_command (exit 0 + optional expected), explicit_metric (requires expected or bytes_equal). "
+                "Other kinds: artifact_observation (path existence/size), no_visible_machine_contract (proxy + risk), "
                 "delegation_zero_run (configured actor whose leaf never started)."
             ),
             "parameters": {"type": "object", "properties": {
                 "contract_kind": {"type": "string", "enum": list(_CONTRACT_KINDS), "description": "Verification kind; host never guesses."},
                 "criterion_id": {"type": "string", "default": "", "description": "Optional task_contract.acceptance_claims id."},
-                "criterion_source": {"type": "string", "enum": ["task_stated", "agent_defined"], "default": "agent_defined", "description": "task_stated (from prompt/human) or agent_defined (your own check; default)."},
+                "criterion_source": {"type": "string", "enum": ["task_stated", "agent_defined"], "default": "agent_defined", "description": "task_stated (from prompt/human) or agent_defined (your own check; default — double-check it matches the actual requirement)."},
                 "criterion_basis": {"type": "string", "default": "", "description": "Optional line explaining why an agent_defined check covers the requirement."},
                 "zero_run_decision": {"type": "string", "enum": list(_ZERO_RUN_DECISIONS), "description": "delegation_zero_run only: decision when no physical leaf started."},
-                "zero_run_basis": {"type": "string", "description": "delegation_zero_run only: concise host-visible blocker/evidence."},
+                "zero_run_basis": {"type": "string", "description": "Required for delegation_zero_run: concise host-visible blocker/evidence (never inferred from final prose)."},
                 "check": {"description": "Argv array or shell string. Required for run kinds.", "type": ["array", "string"], "items": {"type": "string"}},
                 "expected": {"type": "string", "default": "", "description": "Expected output string/metric (required for explicit_metric unless bytes_equal)."},
-                "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Output matcher: substring (default), exact, exact_line, json_equals (strict JSON types, key-order agnostic), or bytes_equal (compares artifact_paths=[a,b] after check, no expected)."},
-                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "Paths for artifact_observation (readable roots only; outside returns refused_out_of_scope) or post-check existence probe on run kinds."},
+                "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Prefer strict matching for exact outputs and worked examples: substring (default), exact (whole trimmed output), exact_line (any trimmed line equals expected), json_equals (strict JSON types, key-order agnostic), or bytes_equal (compares artifact_paths=[a,b] after check, reports first-divergence hexdump, takes no expected)."},
+                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "cwd-relative/readable paths for artifact_observation (existence/size only; orchestrating parents can confirm subagent_projects/deliverables, child/readonly profiles lack these roots; outside returns refused_out_of_scope) or non-fatal post-check existence probe on run kinds."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: env var → saved setting key (masked)."},
                 SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
                 "cwd": {"type": "string", "default": "", "description": "Run kinds: omit for active_workspace; or system_repo[/sub], skill_payload[/sub] (with bucket+skill_name), or allowed path."},
                 "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Skill bucket for cwd=skill_payload."},
                 "skill_name": {"type": "string", "description": "Skill name for cwd=skill_payload."},
-                "timeout_sec": {"type": "integer", "description": "Optional per-call timeout in seconds."},
+                "timeout_sec": {"type": "integer", "description": "Optional per-call timeout in seconds (a value this platform cannot wait on is refused)."},
             }, "required": ["contract_kind"]},
         }, _verify_and_record, is_code_tool=True, timeout_sec=900, mutates_worktree=True),
     ]

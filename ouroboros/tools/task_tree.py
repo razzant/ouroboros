@@ -91,18 +91,28 @@ def get_tools() -> List[ToolEntry]:
         _MAX_TEXT_CHARS,
     )
 
-    # The schema is where the model learns WHEN to choose each value, stated once in
-    # payload.description instead of duplicated across single and batch branches.
-    disposition_schema = {"type": "string", "enum": sorted(CHILD_RESULT_DISPOSITIONS)}
+    # The schema is where the model learns WHEN to choose each value, stated concisely
+    # once here (shared by single and batch) instead of repeating full prose in payload.
+    disposition_schema = {
+        "type": "string",
+        "enum": sorted(CHILD_RESULT_DISPOSITIONS),
+        "description": (
+            "integrated (consumed, closes), irrelevant (not needed, kept as evidence, closes), or "
+            "deferred (STILL OWED; terminal reads degraded/best_effort until re-dispositioned); "
+            "integrated/irrelevant release child disposable scratch (stay deferred or save files still read by path)."
+        ),
+    }
 
     return [
         ToolEntry("tree_note", {
             "name": "tree_note",
             "description": (
-                "Post a coordination entry, parent beacon, or child-result disposition to the SHARED task-tree ledger "
+                "Post a coordination entry, child->parent beacon, or child-result disposition to the SHARED task-tree ledger "
                 "(scoped to root_task_id; visible to parent and siblings). Publish the shared frame BEFORE fanning out "
-                "interdependent children. Beacon kinds (blocker/question/interface_contract/review_requested/"
-                "delegation_constraint) or needs_parent_attention=true trigger an early parent wait return. "
+                "interdependent children. kind: contract|decision|fact|note (coordination; domain-agnostic 'contract' = "
+                "this task's seam) or milestone|partial_finding|blocker|question|interface_contract|review_requested|"
+                "delegation_constraint (beacons; blocker/question/interface_contract/review_requested/delegation_constraint "
+                "or needs_parent_attention=true return the parent's wait early; milestone/partial_finding do not). "
                 "Keep entries short; put bulk detail in artifacts."
             ),
             "parameters": {"type": "object", "required": ["kind", "text"], "properties": {
@@ -111,18 +121,14 @@ def get_tools() -> List[ToolEntry]:
                 # constant keeps the schema from becoming a false promise on drift.
                 "text": {"type": "string", "maxLength": _MAX_TEXT_CHARS,
                          "description": f"Short coordination text (<={_MAX_TEXT_CHARS} chars)."},
-                "needs_parent_attention": {"type": "boolean", "default": False, "description": "Force early parent wait return (implied by beacon kinds)."},
+                "needs_parent_attention": {"type": "boolean", "default": False, "description": "Force early parent wait return (implied by blocker/question/interface_contract/review_requested/delegation_constraint)."},
                 "payload": {
                     "type": "object",
                     "description": (
-                        "review_requested: exact {evidence_ref, evidence_sha256} (non-blocking). "
+                        "review_requested: exact {evidence_ref, evidence_sha256} (non-blocking; only a parent-launched check enters accounting/dedup). "
                         "delegation_constraint: required payload. "
                         "Child disposition (type=child_result_disposition, tree_note text is the rationale.): single "
-                        "{child_task_id, disposition, child_result_sha256} or batch children=[...]. "
-                        "disposition: integrated (consumed, closes), irrelevant (not needed; kept as evidence, closes), "
-                        "deferred (STILL OWED; terminal reads degraded/best_effort until re-dispositioned). "
-                        "integrated/irrelevant release child disposable scratch (stay deferred or save files while "
-                        "another step/sibling still reads its path)."
+                        "{child_task_id, disposition, child_result_sha256} or batch children=[...] with the same validation per child."
                     ),
                     "properties": {
                         "type": {"type": "string", "enum": ["child_result_disposition"]},

@@ -1432,7 +1432,7 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("write_file", {
             "name": "write_file",
             "description": (
-                "Create, overwrite or append UTF-8 files (path+content or files=[...]; canonical outputs use root=artifact_store). "
+                "Create, overwrite or append UTF-8 files (path+content or files=[...]; canonical outputs use root=artifact_store, created lazily; use mode='append' for chunks). "
                 "Repo overwrites return a diff; invalid Python/JSON blocks unless force=true."
             ),
             "parameters": {"type": "object", "properties": {

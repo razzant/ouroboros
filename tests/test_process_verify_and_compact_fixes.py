@@ -136,15 +136,22 @@ def test_bugfix6_compact_context_keep_last_n_zero_and_one(tmp_path):
 
 
 def test_runtime_selection_header_never_splits_verifier_stdout_literal():
-    body = (
-        "verify_and_record [explicit_command] PASS: exit=0; root=r, cwd=c; "
-        "criterion_source=agent_defined (self-authored check). Host-attested receipt recorded.\n\n"
-        "Preamble line from verifier\nSTDOUT:\nreal verifier payload"
-    )
-    attached = _attach_runtime_selection_header(body, {"selected_path": "/usr/bin/python3", "source": "system"})
-    first_line, _, rest = attached.partition("\n")
-    assert "Runtime selection: /usr/bin/python3" in first_line
-    assert rest == "\nPreamble line from verifier\nSTDOUT:\nreal verifier payload"
+    for body in (
+        (
+            "verify_and_record [explicit_command] recorded: exit=0 (no output comparison); root=r, cwd=c; "
+            "criterion_source=agent_defined (self-authored check). Receipt recorded.\n\n"
+            "Preamble line from verifier\nSTDOUT:\nreal verifier payload"
+        ),
+        (
+            "verify_and_record [explicit_command] PASS: exit=0; root=r, cwd=c; "
+            "criterion_source=agent_defined (self-authored check). Host-attested receipt recorded.\n\n"
+            "Preamble line from verifier\nSTDOUT:\nreal verifier payload"
+        ),
+    ):
+        attached = _attach_runtime_selection_header(body, {"selected_path": "/usr/bin/python3", "source": "system"})
+        first_line, _, rest = attached.partition("\n")
+        assert "Runtime selection: /usr/bin/python3" in first_line
+        assert rest == "\nPreamble line from verifier\nSTDOUT:\nreal verifier payload"
 
 
 def test_verify_and_record_artifact_observation_fail_shows_criterion_source(tmp_path):

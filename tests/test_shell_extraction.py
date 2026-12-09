@@ -138,7 +138,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for #5201 (static-prefix prose trim across shell schemas; 643cacce... / 5a787f4e... before).
     # Rolled again for lossless prose deduplication across shell schemas (0 structure drift; 72b81900... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "25d997639588f964558f30efdd47218e291817d1d4bf009e4d159b12ae325042"
+        "248bc91fb5dd63dc7ab68e2f56690417d59a80df9e6af813cc639fe7c7b7948a"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -159,7 +159,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "28e2aacf76cf722b66c55b8061a6fd817af26cf8fef647c7389df09a808eefc4"
+        "4fc3d7d0b8927e1e40196870297edc96c1e42185497bbb06b66fd58014300f09"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

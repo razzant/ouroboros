@@ -88,7 +88,8 @@ _DONE_WHEN_SCHEMA = {
 _SCHEMA = {
     "name": "plan_task",
     "description": (
-        "Record a plan or consult a council (READ with no args=$0; WRITE goal/done_when/affected_paths/plan=$0, "
+        "Record a plan or consult a council for code, research, deliverables, computer use or action in the world "
+        "(READ with no args=$0; WRITE goal/done_when/affected_paths/plan=$0, "
         "first revision requires affected_paths ([]=no files); ASK is the only paid act). "
         "ask='council' asks the review pool; ask=[ids] asks named pool seats or unticked catalog advisers "
         "(first own-body ask outside Cyber Pro needs ticked reviewers + reason if narrowed). "

@@ -720,57 +720,86 @@ def get_tools() -> List[ToolEntry]:
     # module list already names it, and tools/chronicle.py has no get_tools of its own.
     from ouroboros.tools.chronicle import chronicle_tools
 
-    topic = {"type": "string", "description": "Shelf-relative path without .md (nested/Unicode ok; no global/ or project/ prefix)."}
-    scope = {"type": "string", "description": "global or project:<id> (omitted=current project else global; overview/patterns/improvement-backlog always global; people/cross-project belong in global)."}
+    topic = {"type": "string", "description": "Shelf-relative topic path without .md; nested paths and Unicode names are supported; no scope prefixes (global/, project/)."}
+    scope = {"type": "string", "description": "global or project:<exact project id>. Omitted uses this task's project shelf, otherwise global. Global knowledge remains explicitly reachable from a project. Understanding of people and relationships, and anything that should outlive the project, belongs in global. The topics overview, patterns and improvement-backlog always resolve to global."}
     return [
         ToolEntry("knowledge_read", {
             "name": "knowledge_read",
-            "description": (
-                "Read a knowledge note (active or archived) with state, address and revision. "
-                "view='outline' lists headings with start_char..end_char ranges; view='history' lists versions newest first; "
-                "version=<revision> reads an earlier version verified by sha256."
-            ),
+            "description": ("Read the current complete knowledge note, active or archived, with its state, canonical address "
+                            "and exact source revision. Paths and relative Markdown links survive archival. Read current "
+                            "understanding before revising it. view='outline' shows its summary, revision, state, size and "
+                            "every heading with its line and the start_char..end_char range of its section; view='history' "
+                            "lists its versions newest first: who wrote each, when, in which mode, why, and what left; a "
+                            "later page passes the fingerprint its first page names. "
+                            "version=<revision> reads that earlier version exactly (verified by its sha256), as the note or "
+                            "with view='outline' as its outline."),
             "parameters": {"type": "object", "properties": {"topic": topic, "scope": scope,
-                "start_char": {"type": "integer", "description": "Inclusive char offset (default 0; pages note/outline/history)."},
-                "end_char": {"type": "integer", "description": "Exclusive char offset (omitted or 0/0=full; clamps to end)."},
-                "view": {"type": "string", "enum": ["note", "outline", "history"], "description": "note (default), outline, or history."},
-                "version": {"type": "string", "description": "Earlier revision to read (from view='history' or receipt)."},
-                "fingerprint": {"type": "string", "description": "view='history' pagination fingerprint from page 1 (changed list refuses)."}},
+                "start_char": {"type": "integer", "description": "Optional half-open character range start in the exact complete note (omitted = 0). Use ranges to read a large source in parts."},
+                "end_char": {"type": "integer", "description": "Exclusive range end (omitted = the end; a value past the end is lowered to it); complete_chars and revision are returned with every view. Omit both bounds, or pass 0 and 0, for the full note."},
+                "view": {"type": "string", "enum": ["note", "outline", "history"], "description": "note (default): the note itself; outline: its headings with section ranges, to read one section with start_char/end_char; history: its versions, newest first. start_char/end_char page the outline and history text like a note's."},
+                "version": {"type": "string", "description": "The revision of an earlier version of this note (view='history' or a write receipt names it): read that version instead of the current note."},
+                "fingerprint": {"type": "string", "description": "view='history', a later page: the fingerprint its first page's header names; a changed list is refused."}},
                 "required": ["topic"]},
         }, _knowledge_read),
         ToolEntry("knowledge_write", {
             "name": "knowledge_write",
             "description": (
-                "Create, revise, append, revert or archive durable Markdown notes. YAML stores type, summary, and optional title, "
-                "keys ([{provider, namespace, id}] exact external IDs, no authority), claims (exact situation names room:<id>/place:<id>/conversation:…/thread:…: "
-                "active global note heads above first '## ' stay resident in matching integrating foci), and sources (global [{source, to}] links; "
-                "a name or link holds once create, overwrite or a YAML-only edit sets it; unknown YAML survives). "
-                "summary names the note's enduring scope and when to open it, not a dated log of the latest edit (stays resident in index; running work keeps start index). "
-                "mode is required and has no default: overwrite (merges YAML), append, edit (exact unique {old_str, new_str} edits or old_str+content/new_str; "
-                "YAML-only content sets only its fields), revert (restores version bytes; refuses across archive state), archive (requires reason), restore (clears archive). "
-                "Text a write removes stays in the note's history (knowledge_read view='history' or version=...; put back (mode='revert')). "
-                "expected_revision required for existing writes except bare append (stale refuses with diff); overview stays active."
-            ),
+                "Create, revise, append, revert or reversibly archive durable Markdown understanding. YAML carries type, "
+                "an authored summary and optional title, keys, claims and sources; unknown metadata survives. keys are exact outside "
+                "names of the note's subject (an account, an email), each {provider, namespace, id}: a place turn states its "
+                "speaker's key and the global notes holding it; equality alone joins them and grants no authority. claims "
+                "lists exact situation names as knowledge_read and knowledge_write state them (room:<id>, place:<id>, "
+                "conversation:…, thread:…; not the label in parentheses): where one is present, every integrating focus "
+                "holds this active global note's head, the body above its first `## ` line. No mode shortens a held head; "
+                "only the window can, to my summary and an exact reader, or in an emergency the reader alone. A name "
+                "or link holds once a create, an overwrite or a YAML-only edit sets it. Each active summary stays "
+                "resident in "
+                "the index's whole view (a global note's in every room and place I work in, a project note's in that "
+                "project), never in a Safety check; body text never replaces it. A write does not refresh a built context: a "
+                "running work keeps the index it started with. Under physical window pressure, the outline names every active "
+                "topic and keeps type person summaries; others stay readable with knowledge_list. A summary names the "
+                "note's enduring scope and when to open it, and is not a dated log of the latest edit. "
+                "mode is required and has no default; a call without it writes nothing. "
+                "overwrite replaces the note with content; its frontmatter fields merge with the retained ones. "
+                "append adds content at the end. edit replaces exact body text of the revision you read: one old_str by "
+                "content (or new_str), or edits, a list of {old_str, new_str} items; YAML-only content sets only its "
+                "fields. Each old_str must occur exactly "
+                "once in that revision's body (never in an earlier item's result); items may touch but not overlap; all "
+                "apply or none; an empty new_str deletes; a refused item is named by its number. "
+                "revert puts back an earlier version byte for byte: version is its revision. Text a write removes stays "
+                "in the note's history, which I can read (knowledge_read with view='history' or version=...) and put "
+                "back (mode='revert'). archive and restore own only the archive field and keep the body bytes; archive "
+                "requires reason. Archive hides default navigation rows; direct reads and explicit Presence topics stay "
+                "available. Restore removes even malformed archive metadata from readable YAML in CURRENT text, "
+                "including later edits. Other writes keep the archive field; a revert across "
+                "archive states refuses. summary may ride with overwrite, append or edit (alone with edit). reason, "
+                "optional on every mode, is kept in the note's history, never in its body. expected_revision (from "
+                "knowledge_read, a receipt or a refusal) is required to replace an existing note: overwrite, edit, "
+                "revert, archive, restore and an append with summary; creating a note and a bare append need none. A "
+                "stale revision writes nothing and returns every change since that version in whole lines when the note's "
+                "recent history holds it and one reply carries them all, else the current note. A receipt names the version "
+                "it replaced, who wrote it, and the calls that read it and, for content writes, revert to it. The "
+                "overview always stays active. Legacy index prose stays until an authored global overview retires it."),
             "parameters": {"type": "object", "properties": {
                 "topic": topic, "scope": scope,
-                "content": {"type": "string", "description": "Markdown with optional YAML (merges). Body for overwrite/append, replacement for old_str (empty deletes), or YAML-only for mode=edit (omit for archive/restore/revert/edits/summary-only)."},
-                "mode": {"type": "string", "enum": list(_MODES), "description": "Required (no default): overwrite, append, edit, revert, archive, restore (only overwrite/append create)."},
-                "reason": {"type": "string", "description": "Optional (required for archive); stored in history, never body."},
-                "old_str": {"type": "string", "description": "mode=edit single replacement: exact unique body substring (replace with content or new_str)."},
-                "new_str": {"type": "string", "description": "mode=edit replacement for old_str (empty deletes; pass content or new_str)."},
-                "edits": {"type": "array", "minItems": 1, "description": "mode=edit atomic non-overlapping {old_str, new_str} replacements against read revision (empty new_str deletes).",
+                "content": {"type": "string", "description": "Markdown with optional YAML; supplied fields merge. Body for overwrite/append or replacement of one old_str (empty deletes it); omit for archive, restore, revert, edits and summary-only edit. No generated summary. For YAML-only changes use mode=edit. Global sources lists {source, to}: exact conversation: or thread: → room:, conversation: or thread: (not place:); [] clears links. A surviving link keeps its start; remove then re-add in separate writes for a new position. Eligible native work holding this note gets whole rows at its next step, with a reader for any window cut. Each fresh shared session start or Continue can carry those whole rows from the recorded position again, growing the input. Links neither grant access nor wake work."},
+                "mode": {"type": "string", "enum": list(_MODES), "description": "Required, with no default: overwrite, append, edit, revert, archive or restore, as this tool's description explains. Missing notes are created by overwrite/append only. The overview always stays active."},
+                "reason": {"type": "string", "description": 'Optional except for archive, which also stores it in the archive field. Kept in history, outside body text. No automatic classification or summarization.'},
+                "old_str": {"type": "string", "description": "mode=edit, one pair: non-empty exact body text that occurs once; content (or new_str) replaces it (empty text deletes it). Omit both to change only the summary; edits replaces several places at once."},
+                "new_str": {"type": "string", "description": "mode=edit with old_str: its replacement, the same as content (empty text deletes it). Pass one of the two."},
+                "edits": {"type": "array", "minItems": 1, "description": 'mode=edit: atomic {old_str, new_str} replacements against the read revision. Each old_str matches its body exactly once. Spans may touch without overlap. Empty new_str deletes.',
                           "items": {"type": "object", "additionalProperties": False, "required": ["old_str", "new_str"],
                                     "properties": {"old_str": {"type": "string"}, "new_str": {"type": "string"}}}},
-                "summary": {"type": "string", "description": "Enduring scope and when to open (not an edit log); updates with overwrite/append/edit (alone on edit; omit to keep)."},
-                "expected_revision": {"type": "string", "description": "Current revision (required for existing overwrite/edit/revert/archive/restore or append+summary; omit for create/bare append; '' creates missing only)."},
-                "version": {"type": "string", "description": "mode=revert: earlier revision from knowledge_read(view='history')."},
+                "summary": {"type": "string", "description": 'In the resident index, name enduring scope and when to open this note rather than the latest edit. Under window pressure this summary can represent a held head. The whole note remains readable. With overwrite, append or edit, replace the summary in the same revision-checked write. edit may set it alone. Omit to retain it.'},
+                "expected_revision": {"type": "string", "description": 'Current revision from knowledge_read, receipt or refusal. Required for existing-note overwrite, edit, revert, archive, restore or append with summary. Omit it for a bare append or to create a note; pass empty only to create a missing note. Stale writes change nothing.'},
+                "version": {"type": "string", "description": "mode=revert: the revision of an earlier version of this note (knowledge_read(view='history') lists them); its exact stored bytes become the current note."},
             }, "required": ["topic", "mode"]},
         }, _knowledge_write),
         ToolEntry("knowledge_list", {
             "name": "knowledge_list",
-            "description": "List knowledge notes with authored summaries and source links (optional exact topics or dir/ prefixes). Active view shows archive count; archived/all include archive metadata.",
+            "description": "List current knowledge with authored summaries and source links. Optional topics select exact topics or directory prefixes ending in /. Default active view includes the archive count and address; archived/all reveal archived notes with archive time and reason. Legacy index prose can still mention archived notes until an authored global overview retires it.",
             "parameters": {"type": "object", "properties": {"scope": scope,
-                "topics": {"type": "array", "items": {"type": "string"}, "description": "Optional exact topics or dir/ prefixes (omitted=whole shelf)."},
-                "view": {"type": "string", "enum": ["active", "archived", "all"], "description": "active (default), archived, or all."}}, "required": []},
+                "topics": {"type": "array", "items": {"type": "string"}, "description": "Optional exact topic paths or directory prefixes ending in /; omitted lists the whole shelf."},
+                "view": {"type": "string", "enum": ["active", "archived", "all"], "description": "active (default), archived only, or complete inventory."}}, "required": []},
         }, _knowledge_list),
     ] + chronicle_tools()

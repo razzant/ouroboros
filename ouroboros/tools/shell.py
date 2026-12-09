@@ -730,7 +730,7 @@ def _run_script(
 def get_tools() -> List[ToolEntry]:
     _outputs_param = {
         "type": "array", "items": {"type": "string"}, "default": [],
-        "description": "Capture outputs=['report.txt'] to task artifact_store (success: even unchanged; failure: only created/changed; system_repo outside Cyber Pro needs uncommitted changes; relative '../' allowed).",
+        "description": "Capture outputs=['report.txt'] to task artifact_store (success: even unchanged; failure: only created/changed; system_repo outside Cyber Pro needs uncommitted changes; relative '../' allowed; do not move files to an assumed store path).",
     }
     _scratch_param = {
         "type": "array", "items": {"type": "string"}, "default": [],
@@ -755,8 +755,8 @@ def get_tools() -> List[ToolEntry]:
                 "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; or system_repo[/sub], skill_payload[/sub] (with bucket+skill_name), task_drive, artifact_store, user_files, or allowed absolute/Docker alias path."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Env var -> Settings key (masked)."},
                 SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
-                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Skill bucket for cwd=skill_payload.[/sub]"},
-                "skill_name": {"type": "string", "description": "Skill name for cwd=skill_payload.[/sub]"},
+                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Skill bucket for cwd=skill_payload[/sub]."},
+                "skill_name": {"type": "string", "description": "Skill name for cwd=skill_payload[/sub]."},
                 "outputs": dict(_outputs_param),
                 "scratch": dict(_scratch_param),
                 "timeout_sec": {"type": "integer", "description": "Optional per-call timeout seconds (alias: timeout; narrowed by deadline/budget)."},
@@ -772,14 +772,14 @@ def get_tools() -> List[ToolEntry]:
             ),
             "parameters": {"type": "object", "properties": {
                 "script": {"type": "string"},
-                "interpreter": {"type": "string", "default": "python3", "description": "Executable accepting a script file path (python3, node, perl, zsh, lua; receives script path + args)."},
+                "interpreter": {"type": "string", "default": "python3", "description": "Executable accepting a script filename (python3, node, perl, zsh, lua; receives script path + args)."},
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: force .mjs ('esm') or .cjs ('commonjs'); omit for package.json rules."},
                 "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; or system_repo[/sub], skill_payload[/sub] (with bucket+skill_name), or Docker alias inside active_workspace."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Env var -> Settings key (masked)."},
                 SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
-                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Skill bucket for cwd=skill_payload.[/sub]"},
-                "skill_name": {"type": "string", "description": "Skill name for cwd=skill_payload.[/sub]"},
+                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Skill bucket for cwd=skill_payload[/sub]."},
+                "skill_name": {"type": "string", "description": "Skill name for cwd=skill_payload[/sub]."},
                 "outputs": dict(_outputs_param),
                 "scratch": dict(_scratch_param),
                 "timeout_sec": {"type": "integer", "description": "Optional per-call timeout seconds (alias: timeout; narrowed by deadline/budget)."},

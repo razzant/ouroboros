@@ -195,7 +195,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for #5201 (static-prefix prose trim across built-in core schemas; d5662d98... before).
     # Rolled again for lossless prose deduplication across built-in core schemas (0 structure drift; 6193b54b... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b5f1eab93aae031d132d87e72c72a8928d5c05882528625f4add23552c3c52be"
+        "76cc9e3c740c221c0f4504ea9695d5ec8dfbd04474962ab5ac349fb62c327dce"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

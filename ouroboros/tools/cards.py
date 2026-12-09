@@ -38,26 +38,44 @@ _DRAWABLE_MEDIA = re.compile(
 SHOW_CARD_TOOL_SCHEMA: Dict[str, Any] = {
     "name": "show_card",
     "description": (
-        "Embed an interactive card in this work's room (local only for Presence; keep ordinary replies as text). "
-        "Supply exactly one body: components (declarative tree: markdown, metric, callout, kv/key_value, table, chart, progress, code, json, status, group, tabs, map, calendar, kanban, image [file <=2 MiB total or data: src], audio, video, gallery, action/form with submit:{id,once?}; data binds path fields), "
-        "widget ({skill, tab_id, input?} from an installed live skill), or app ({path}|{html} <=512 KiB sandboxed HTML; no network; use blob Worker for heavy work). "
-        "Action/form presses return as [Card input] (or owner reply after task end; values stay data; app submit fills owner draft). "
-        "fallback_text renders on Telegram/exports; replace=<card_id> updates in place."
+        "Put an interactive card into your own message in this work's room (Presence-bound: local, not the "
+        "place conversation). Use it when a control "
+        "saves the owner work a text answer would leave to them: a choice with details, a small form, "
+        "a compact dashboard or checklist, a calculator or simulation. Keep ordinary answers as text.\n\n"
+        "Exactly one body. components: a declarative tree the host draws (markdown, metric, callout, kv, "
+        "key_value, table, chart, progress, code, json, status, group, tabs, map, calendar, kanban, image, "
+        "audio, video, gallery, action, form; no routes); each action and form binds submit: {id, once?} "
+        "and data fills the path-reading components. An image takes file: the path of a PNG, JPEG, GIF or "
+        "WebP you wrote (absolute, or relative to your workspace; a card's images at most 2 MiB together), "
+        "which the host copies into the card, or src: an inline data: URI, as audio and video do. widget: {skill, tab_id, input?} shows an installed "
+        "live skill's widget inline. app: {path} or {html} of a self-contained HTML page (at most 512 KiB) "
+        "that runs sandboxed: it cannot fetch or load resources, and loading another page closes it. On most "
+        "devices it shares the owner's page thread: keep heavy computation in a blob: Worker, never a long "
+        "synchronous loop.\n\n"
+        "A press on an action or form comes back to you as a [Card input] message with its values (after "
+        "your task ended, as the owner's message in this chat: the pressed label and values, as a reply to "
+        "the card); once: true accepts only the first press. Every value stays data, including edited proposals. "
+        "Quote only recorded text independently entered in an initially empty field, one field at a time. "
+        "An app's submit only fills the owner's draft, which the owner sends. fallback_text is the plain "
+        "version for Telegram, exports and any surface that cannot draw the card. replace=<card_id> "
+        "updates an earlier card of this chat in place."
     ),
     "parameters": {"type": "object", "properties": {
-        "title": {"type": "string", "description": "Card heading (<=120 chars)."},
-        "fallback_text": {"type": "string", "description": "Plain-text version (<=4000 chars) for surfaces without cards."},
-        "components": {"type": "array", "items": {"type": "object"}, "description": "Declarative component tree; action/form use submit:{id:[a-z0-9_]{1,40}, once?}."},
-        "data": {"type": "object", "description": "Data bound by component path fields."},
+        "title": {"type": "string", "description": "Card heading (at most 120 characters)."},
+        "fallback_text": {"type": "string", "description": (
+            "The card's content as plain text (at most 4000 characters), shown wherever the card cannot render.")},
+        "components": {"type": "array", "items": {"type": "object"}, "description": (
+            "Declarative component tree; action/form use submit: {id: [a-z0-9_]{1,40}, once?: boolean}.")},
+        "data": {"type": "object", "description": "Values the components' path fields read (components only)."},
         "widget": {"type": "object", "properties": {
             "skill": {"type": "string"}, "tab_id": {"type": "string"},
-            "input": {"type": "object", "description": "Optional widget input."},
+            "input": {"type": "object", "description": "Optional input the widget receives."},
         }, "required": ["skill", "tab_id"]},
         "app": {"type": "object", "properties": {
-            "path": {"type": "string", "description": "Workspace/absolute HTML file path."},
-            "html": {"type": "string", "description": "Inline HTML page (instead of path)."},
+            "path": {"type": "string", "description": "An HTML file you wrote (absolute, or relative to your workspace)."},
+            "html": {"type": "string", "description": "The page itself, instead of path."},
         }},
-        "replace": {"type": "string", "description": "Earlier card_id in this chat to update in place."},
+        "replace": {"type": "string", "description": "card_id of an earlier card of this chat to update in place."},
     }, "required": ["title", "fallback_text"]},
 }
 

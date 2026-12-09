@@ -1428,31 +1428,33 @@ def get_tools() -> List[ToolEntry]:
     from ouroboros.review_doctrine import AUTHOR_DISPOSITION_SCHEMA
     from ouroboros.review_waiting import wake_on_schema
     reviewed_commit_contract = (  # one contract, two leads: the older name keeps it whole for callers that see only that name
-        "free deterministic checks, pre-commit tests, and review panel. Every outcome returns before commit/tag/push; "
-        "finish via review_reference + author_disposition. Optional preflight_reviewer buys 1 early look (shares review allowance). "
-        "Omitted reviewers=whole pool (outside Cyber Pro need >=1 ticked + reason if narrowed; unticked advisers don't count). "
-        "Outcomes include code_review_allowance."
+        "free deterministic checks, the tests preflight, then the review panel (both questions). Every outcome, PASS and "
+        "pending included, returns before commit/tag/push and the commit is your explicit "
+        "continuation (review_reference + author_disposition). preflight_reviewer optionally buys ONE named row's early look at the worktree first (review_change surface=preflight): it informs, never "
+        "gates, and its record never answers the panel; it spends the same paid allowance as the panel, so a new look is not bought when only the new panel's wave is left (recorded not_performed with its reason). Without it the commit records preflight not_performed, "
+        "a fact rather than a bypass. Omitted reviewers mean the whole pool; outside Cyber Pro name at least one ticked reviewer "
+        "and give a reason when you name fewer than all; Cyber Pro composes freely. Unticked advisers never count. "
+        "Its review outcomes and read-only readbacks carry code_review_allowance: the work's one paid code-review count."
     )
-    reviewed_commit_description = "Commit already-changed Ouroboros body files (system_repo) through the reviewed commit workflow: " + reviewed_commit_contract
-    legacy_commit_description = "Alias of commit_reviewed: " + reviewed_commit_contract
+    reviewed_commit_description = "Commit already-changed files of Ouroboros's own body (system_repo) through the unified reviewed commit workflow: " + reviewed_commit_contract
+    legacy_commit_description = "Older name of commit_reviewed: commit changes to Ouroboros's own body through the same reviewed workflow. It runs " + reviewed_commit_contract
     commit_properties = {
         "wake_on": wake_on_schema(),
         **widening_properties(),
-        "root": {"type": "string", "enum": ["system_repo"], "default": "system_repo", "description": "system_repo only (other repos use review_change + git)."},
+        "root": {"type": "string", "enum": ["system_repo"], "default": "system_repo", "description": "The reviewed commit lands in Ouroboros's own body only; review any other root with review_change and commit it with ordinary git."},
         "commit_message": {"type": "string"},
-        "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths (empty never stages all)."},
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths. Omitted computes candidates (with author_disposition: the reviewed paths); empty never stages the whole tree."},
         "skip_tests": {"type": "boolean", "default": False, "description": "Skip pre-commit tests."},
-        "review_rebuttal": {"type": "string", "default": "", "description": "New content-hashed rebuttal buying 1 paid re-review within cap (carried to later code reviews)."},
-        "preflight_reviewer": {"type": "string", "default": "", "description": "One enabled catalog row for an optional early informational look (not with skip_advisory_review or author_disposition)."},
-        "reviewers": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Enabled catalog ids/handles (omitted=whole pool; outside Cyber Pro >=1 ticked)."},
-        "reason": {"type": "string", "default": "", "description": "Required when narrowing panel outside Cyber Pro."},
-        "skip_advisory_review": {"type": "boolean", "default": False, "description": "Record deliberate skip of preflight (tests & panel still run)."},
-        "goal": {"type": "string", "default": "", "description": "High-level goal for panel coupling questions."},
-        "scope": {"type": "string", "default": "", "description": "Declared scope boundary for coupling questions."},
-        "review_reference": {"type": "object", "description": "Returned reference (+author_disposition=free explicit commit decision on current bytes; alone reads back or resumes exact staged bytes; +continue_seats continues stopped seats)."},
-        "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": "With review_reference (no author_disposition): " + CONTINUE_SEATS_SCHEMA["description"]},
+        "review_rebuttal": {"type": "string", "default": "", "description": "A NEW content-hashed counter-argument buys one paid re-review within capacity; every later code review of this task reads it, whichever copy or checkout it reviews."},
+        "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle; a review-pool member or not) for an early informational look at the worktree before the panel, a new look is bought only when the paid review allowance covers it beside a new panel wave; unknown or disabled, or named beside skip_advisory_review=True or an author continuation, is TOOL_ARG_ERROR before anything is staged."},
+        "reviewers": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Enabled catalog ids/handles. Omitted means the whole pool; outside Cyber Pro name at least one ticked reviewer. Cyber Pro composes freely. Unticked advisers are heard, not counted; unknown or disabled is TOOL_ARG_ERROR."},
+        "reason": {"type": "string", "default": "", "description": "Why these reviewers; required outside Cyber Pro when you name fewer than all. Missing reason refuses at $0 before staging."},
+        "skip_advisory_review": {"type": "boolean", "default": False, "description": "Record that this commit deliberately goes without a preflight (preflight: skipped). The deterministic checks, the tests (see skip_tests) and the panel still run; the opposite of preflight_reviewer."},
+        "goal": {"type": "string", "default": "", "description": "High-level goal of this change. Used by the panel's coupling questions to judge completeness."}, "scope": {"type": "string", "default": "", "description": "Declared scope boundary. Without a goal it is the intended transformation the panel's coupling questions judge the change against (completeness, forgotten adjacent surfaces)."},
+        "review_reference": {"type": "object", "description": "Exact reference a prior commit call of this task, or of the predecessor its recorded Continue continues, returned. With author_disposition: your own free explicit decision on the current bytes. Without it: only this task's own reference whose reviewed bytes are exactly staged resumes that paid gate under its ordinary checks before Git; a predecessor's reference, or any when the index differs, is read back without staging or committing. It sends nothing but a continuation recorded for it and not yet sent; continue_seats records and sends a new one over the original reviewed subject."},
+        "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": "With review_reference and no author_disposition: " + CONTINUE_SEATS_SCHEMA["description"]},
         "author_disposition": AUTHOR_DISPOSITION_SCHEMA,
-        "since_review": {"type": "string", "default": "", "description": "Prior review_record_id of same repo to show delta since (no PASS/finding carries over)."},
+        "since_review": {"type": "string", "default": "", "description": "A review_record_id of an earlier change review of this repository (another task, or a copy such as a reviewed candidate) to compare with: the panel is shown what changed since its subject, its verdict only as a label of those earlier bytes; no PASS or finding carries over. Unknown, foreign or unreadable is a stated comparison gap. Omitted: this task's earlier reviews of this checkout."},
         "frames_manifest": FRAMES_MANIFEST_SCHEMA,
     }
     return [

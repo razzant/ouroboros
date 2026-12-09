@@ -594,18 +594,43 @@ def mind_tool_entries() -> list:
                        "required": ["reason"]},
     }, _continue_in_background),
         ToolEntry("pause_task", _list_schema(_control_schema("pause_task",
-             "Pause listed root work(s) (task_id or task_ids; self-pause refuses — use await_messages/escalate). "
-             "Write a plain one-sentence owner-visible reason without ids: why paused, whose decision, and what returns it. "
-             "Already-paused roots keep their first pause. Outcome arrives in mailbox.")), _pause_task),
+             "Request Pause of a listed work through the owner's tree-pause control. "
+             "The owner reads your reason under the work's name: say plainly, in one short sentence without ids, "
+             "why you paused it, whose decision it was and what returns it: a time, an event, or only the word of "
+             "whoever decided it. Later foci that list live work, consciousness included, see that sentence "
+             "beside it; a press on work already paused keeps its first sentence. Started reviews may finish while "
+             "the task pauses. "
+             "Self-pause is refused: sleep with await_messages or escalate. To pause several roots at once (a "
+             "general word to pause everything, say), name them in task_ids: one sentence for all, one outcome per "
+             "root. A root already paused keeps its earlier Pause, author and sentence. "
+             "The outcome arrives in your task mailbox.")), _pause_task),
         ToolEntry("resume_task", _accepting_schema(_list_schema(_control_schema("resume_task",
-             "Resume paused root work(s) under existing grants (preserves spend/clocks/reviews; children refuse: not_a_root_task). "
-             "List resume (task_ids) lifts Ouroboros's own/releasable pauses while keeping owner/unknown-author pauses; "
-             "lift an owner-named pause alone by task_id when the owner names it. Only owner lifts Panic (unless Drive state delegates chosen_hold on wake). "
-             "Outcome arrives in mailbox."))), _resume_task),
+             "Request Resume of listed paused work through the owner's existing grants. "
+             "A technical pause waits for the named billing or control record to become readable. "
+             "The host rechecks the saved task's controls then. Resume a deliberate Pause when its named return "
+             "has come or its author asks. A sleep wakes on what it chose. Your human's general word to "
+             "continue returns what their general request paused; work they paused by name waits for their word "
+             "about it or the return they named. "
+             "It preserves spent money, clocks and review history; capacity and holds still apply. "
+             "Only the owner can release a Panic hold. When your Drive state says your human left you the choice "
+             "of the work Panic stopped, a wake of your own clock may resume one work it names, alone by task_id "
+             "with its chosen_hold. "
+             "A list Resume (task_ids) is a general return: it lifts "
+             "the Pauses Ouroboros itself placed and every other saved stop you may release, and keeps every Pause "
+             "Ouroboros did not itself place, whoever is shown as its author now: the owner's "
+             "(owner_paused_by_name) and one whose press declared no author (pause_author_unknown, often the "
+             "owner's own from an older window). To lift such a Pause, name it alone by task_id when the owner's "
+             "word names it. A child is its root's to choose (not_a_root_task). "
+             "The outcome arrives in your task mailbox."))), _resume_task),
         ToolEntry("continue_task", _control_schema("continue_task",
-             "Start one successor episode for interrupted or author-stopped (finish_task action=stop) root work "
-             "(ordinary finishes, owner Stop/Panic, hard money/deadline stops, unknown execution remainder, and interrupted deep reviews refuse). "
-             "Carries unspent remainder; repeats reuse the one successor. Outcome arrives in mailbox."), _continue_task),
+             "Request one successor episode of listed work that was interrupted or that its author stopped "
+             "as unfinished (finish_task action=stop), through the same Continue action as the owner's button. "
+             "An ordinary finished answer, owner Stop/Panic and hard money/deadline stops refuse. A finite execution budget carries only its recorded unspent "
+             "remainder; when that remainder cannot be read the request refuses as execution_budget_unknown "
+             "and starts no successor, never with fresh time. An interrupted deep self-review saves no midpoint "
+             "and refuses as deep_review_restart_required: request_deep_self_review starts a new one. "
+             "Repeated delivery of this call reuses its one "
+             "successor. The outcome arrives in your task mailbox."), _continue_task),
         ToolEntry("set_task_cost_cap", {
             "name": "set_task_cost_cap",
             "description": (
