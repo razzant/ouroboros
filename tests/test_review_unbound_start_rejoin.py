@@ -150,17 +150,25 @@ def test_a_lost_start_reply_stays_owed_until_its_living_author_binds_the_accepte
 
 
 def test_an_ended_author_settles_the_same_unbound_start_as_unknown_under_that_true_cause(lost_reply):
+    from ouroboros.review_state import _attempt_has_active_review_custody
+
     a, engine = lost_reply
     reference = _leave(a)
-    # The author's task ends after the seat's start was sent and before its notifier reads it: nobody collects it.
-    engine.on_lost_reply = lambda: write_task_result(a.data, TASK, "completed", chat_id=7, result="Finished.")
+    tokens = []
+
+    def the_author_ends():  # after the seat's start was sent and before its notifier reads it: nobody collects it
+        tokens.append(_session_row(a).get("pending_invocation_id"))  # the seat's start, taken before its author ends
+        write_task_result(a.data, TASK, "completed", chat_id=7, result="Finished.")
+    engine.on_lost_reply = the_author_ends
     a.reviewer.release()
     a.release.set()
     until(lambda: _seat(a, reference)[0]["state"] == "settled")
     record, seat = _seat(a, reference)
     assert seat["operation_state"] == "custody_lost" and seat["reported_cause"].endswith(AUTHOR_ENDED)
     assert {row["seat_id"]: row["status"] for row in record["rows"]}["first"] == "responded"
-    assert [key for key, _body in engine.posts] == [_session_row(a)["pending_invocation_id"]], "nothing re-sent"
+    until(lambda: not _attempt_has_active_review_custody(load_state(a.data).attempts[-1]))  # the after-end close
+    assert tokens[0] and [key for key, _body in engine.posts] == tokens, "nothing re-sent against that start"
+    assert not _session_row(a).get("pending_invocation_id"), "the seat released its pending custody"
 
 
 def _producer(a):
