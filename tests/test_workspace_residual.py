@@ -1127,7 +1127,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     # 4. A write into the copy during the container writes: the capture holds what it read, and the copy goes.
     wt_post = tmp_path / "wt_post_edit"
     _git(parent_repo, "worktree", "add", "-b", "post-edit-br", str(wt_post), base_sha)
-    (wt_post / "tracked.txt").write_text("before publish\n", encoding="utf-8")
+    (wt_post / "tracked.txt").write_bytes(b"before publish\n")
     seed_result(data, "t-post-edit", {"id": "t-post-edit", "task_id": "t-post-edit", "status": "completed"})
     real_put_bytes = wr._put_verified_bytes
     flipped = []
@@ -1575,7 +1575,7 @@ def test_the_inventory_diffs_and_commits_of_every_repository_layout_are_captured
     _git(copy, "add", "committed.txt")
     _git(copy, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "own commit")
     (copy / "tracked.txt").write_text("edited\n", encoding="utf-8")
-    (copy / "new.txt").write_text("untracked work\n", encoding="utf-8")
+    (copy / "new.txt").write_bytes(b"untracked work\n")
 
     work = wr.safe_checkout_work(copy)
     assert work["tracked"] == ["tracked.txt"] and work["untracked"] == ["new.txt"]
@@ -1645,7 +1645,7 @@ def test_a_copy_owned_by_another_user_is_captured_and_a_copy_without_git_never_r
 
     owned = tmp_path / "owned"
     _git(repo, "worktree", "add", "-q", "-b", "owned", str(owned), base_sha)
-    (owned / "work.txt").write_text("work of another owner\n", encoding="utf-8")
+    (owned / "work.txt").write_bytes(b"work of another owner\n")
     seed_result(data, "t-owned", {"id": "t-owned", "task_id": "t-owned", "status": "completed"})
     row = {"path": str(owned), "branch": "owned", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
            "task_id": "t-owned"}
