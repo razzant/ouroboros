@@ -139,11 +139,11 @@ def _publish_blob_file(path: pathlib.Path, raw: bytes, *, keep: bool = True) -> 
         return False
 
 
-def call_body_address(sha256: str, kind: str, *, shared: bool = False) -> str:
-    """Where a call body lives, relative to its drive's ``observability/``: ``blobs/<sha256>.<kind>``, a request
-    view's skeleton ``blobs/<sha256>.json.shared``. Its loose file is this address plus ``.gz``; its row in the
-    task's private call container is the address itself (raw bytes: the container compresses)."""
-    return f"blobs/{sha256}.{kind}{'.shared' if shared else ''}"
+def call_body_name(sha256: str, kind: str, *, shared: bool = False) -> str:
+    """The name of a call body: ``<sha256>.<kind>``, a request view's skeleton ``<sha256>.json.shared``. Its loose
+    file is ``observability/blobs/<name>.gz``; its row in the task's private call container is the name itself (raw
+    bytes: the container compresses)."""
+    return f"{sha256}.{kind}{'.shared' if shared else ''}"
 
 
 def _call_task(task_id: Any) -> str:
@@ -160,7 +160,7 @@ def _call_task(task_id: Any) -> str:
 
 
 def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, bytes], *, source_id: str = "") -> set:
-    """Store one call's bodies (``call_body_address`` -> raw bytes); return the addresses stored for the first time.
+    """Store one call's bodies (``call_body_name`` -> raw bytes); return the names stored for the first time.
 
     A real task's bodies go to its private call container (``task_source_store.call_container_path``) in one
     transaction. A taskless scope's are published as loose gzip files under ``observability/blobs/``, and so are a
@@ -176,8 +176,8 @@ def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, byte
             container.parent.mkdir(exist_ok=True)
             _chmod_private_dir(container.parent)
             stored = tss.put_sources(drive_root, task, [
-                {"path": address, "data": raw, "category": tss.OBSERVABILITY_BLOB_CATEGORY, "source_id": source_id}
-                for address, raw in bodies.items()], container_path=container)
+                {"path": name, "data": raw, "category": tss.OBSERVABILITY_BLOB_CATEGORY, "source_id": source_id}
+                for name, raw in bodies.items()], container_path=container)
             _chmod_private(container)
             return {row["path"] for row in stored if row["stored_delta"]}
         except (sqlite3.Error, OSError, tss.SourceContainerError) as exc:
@@ -188,16 +188,16 @@ def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, byte
     directory = root / "blobs"
     directory.mkdir(exist_ok=True)
     _chmod_private_dir(directory)
-    return {address for address, raw in bodies.items() if _publish_blob_file(root / f"{address}.gz", raw)}
+    return {name for name, raw in bodies.items() if _publish_blob_file(directory / f"{name}.gz", raw)}
 
 
 def _blob_ref(drive_root: pathlib.Path, digest: str, kind: str, size: int, task_id: Any = "", *,
               shared: bool = False) -> Dict[str, Any]:
     """A body's ref: its identity, its canonical loose address and, for a task's body, the task (whose call
     container a reader asks); ``compressed_size`` is the size of the loose file that holds it, 0 when none does."""
-    root = _observability_dir(pathlib.Path(drive_root))
-    path = root / f"{call_body_address(digest, kind)}.gz"
-    held = root / f"{call_body_address(digest, kind, shared=shared)}.gz"
+    directory = _observability_dir(pathlib.Path(drive_root)) / "blobs"
+    path = directory / f"{call_body_name(digest, kind)}.gz"
+    held = directory / f"{call_body_name(digest, kind, shared=shared)}.gz"
     task = _call_task(task_id)
     return {"sha256": digest, "path": str(path), "kind": kind, "encoding": "gzip", "size": size,
             "compressed_size": held.stat().st_size if held.exists() else 0, **({"task_id": task} if task else {})}
@@ -207,7 +207,7 @@ def _whole_body(payload: Any, kind: str, bodies: Dict[str, bytes]) -> Tuple[str,
     """Add ``payload``'s exact bytes to ``bodies``; ``(digest, kind, size, shared)`` for its ref."""
     raw = _json_bytes(payload) if kind == "json" else str(payload).encode("utf-8", errors="replace")
     digest = hashlib.sha256(raw).hexdigest()
-    bodies[call_body_address(digest, kind)] = raw
+    bodies[call_body_name(digest, kind)] = raw
     return digest, kind, len(raw), False
 
 
@@ -217,7 +217,7 @@ def _view_body(drive_root: pathlib.Path, payload: Any, parts: Dict[str, Dict[str
 
     Every dict element of a list reached through dicts (``shared_values``: the messages, the
     tool schemas) becomes an ordinary body of its own bytes, and the view lives as a skeleton,
-    ``call_body_address(<whole sha256>, "json", shared=True)``, that ``evidence_packs.blob_bytes``
+    ``call_body_name(<whole sha256>, "json", shared=True)``, that ``evidence_packs.blob_bytes``
     splices back into the exact whole. The ref keeps the whole's identity and its canonical loose
     address (promotion and the retained-root reader resolve that name); ``parts`` collects the
     refs of the parts the view names, for the manifest that keeps them reachable. A view with
@@ -229,15 +229,15 @@ def _view_body(drive_root: pathlib.Path, payload: Any, parts: Dict[str, Dict[str
     if tokenized is None:
         return _whole_body(payload, "json", bodies)
     digest, size = tokenized.whole_digest()
-    if (_observability_dir(pathlib.Path(drive_root)) / f"{call_body_address(digest, 'json')}.gz").exists():
+    if (_observability_dir(pathlib.Path(drive_root)) / "blobs" / f"{call_body_name(digest, 'json')}.gz").exists():
         return digest, "json", size, False
     task = _call_task(task_id)
     for key, raw in tokenized.parts.items():
         if key not in parts:
-            bodies[call_body_address(key, "json")] = raw
+            bodies[call_body_name(key, "json")] = raw
             parts[key] = {"sha256": key, "kind": "json", "encoding": "gzip", "size": len(raw),
                           **({"task_id": task} if task else {})}
-    bodies[call_body_address(digest, "json", shared=True)] = tokenized.skeleton
+    bodies[call_body_name(digest, "json", shared=True)] = tokenized.skeleton
     return digest, "json", size, True
 
 
@@ -246,14 +246,14 @@ def _count_new_parts(stored: set, parts: Dict[str, Dict[str, Any]]) -> None:
     from ouroboros.context_timing import counted
 
     for digest, ref in parts.items():
-        if call_body_address(digest, "json") in stored:
+        if call_body_name(digest, "json") in stored:
             counted("new_parts", int(ref["size"]), key=digest)
 
 
 def write_blob_bytes(drive_root: pathlib.Path, raw: bytes, *, kind: str = "json", task_id: Any = "") -> Dict[str, Any]:
     """Persist exact bytes as a content-addressed body: the one CAS write (``_store_bodies``)."""
     digest = hashlib.sha256(raw).hexdigest()
-    _store_bodies(drive_root, task_id, {call_body_address(digest, kind): raw})
+    _store_bodies(drive_root, task_id, {call_body_name(digest, kind): raw})
     return _blob_ref(drive_root, digest, kind, len(raw), task_id)
 
 
@@ -273,7 +273,7 @@ def write_parts(drive_root: pathlib.Path, parts: Dict[str, bytes], *, task_id: A
     task = _call_task(task_id)
     refs = {digest: {"sha256": digest, "kind": "json", "encoding": "gzip", "size": len(raw),
                      **({"task_id": task} if task else {})} for digest, raw in parts.items()}
-    _count_new_parts(_store_bodies(drive_root, task_id, {call_body_address(digest, "json"): raw
+    _count_new_parts(_store_bodies(drive_root, task_id, {call_body_name(digest, "json"): raw
                                                          for digest, raw in parts.items()}), refs)
     return refs
 
@@ -371,24 +371,24 @@ def container_blob_bytes(
         if conn is None:
             return None
 
-        def row(address: str, limit: int | None) -> Optional[bytes]:
-            snapshot = tss._read_snapshot_chunks(conn, address, include_retired=False)
+        def row(name: str, limit: int | None) -> Optional[bytes]:
+            snapshot = tss._read_snapshot_chunks(conn, name, include_retired=False)
             try:
-                return None if snapshot is None else tss._snapshot_bytes(snapshot, address, max_bytes=limit)
+                return None if snapshot is None else tss._snapshot_bytes(snapshot, name, max_bytes=limit)
             except tss.SourceSizeExceeded as exc:
                 raise ValueError("blob exceeds byte limit") from exc
             except ValueError as exc:
-                raise EvidenceCorrupt(f"evidence_corrupt: call body {address} failed verification") from exc
+                raise EvidenceCorrupt(f"evidence_corrupt: call body {name} failed verification") from exc
 
         def part(digest: str) -> bytes:
-            raw = row(call_body_address(digest, "json"), max_bytes)
+            raw = row(call_body_name(digest, "json"), max_bytes)
             if raw is None:
                 raise FileNotFoundError(f"call body part {digest[:12]} is not in {container}")
             return raw
 
-        raw = row(call_body_address(sha256, kind), max_bytes)
+        raw = row(call_body_name(sha256, kind), max_bytes)
         if raw is None and kind == "json":
-            skeleton = row(call_body_address(sha256, kind, shared=True), None)
+            skeleton = row(call_body_name(sha256, kind, shared=True), None)
             if skeleton is not None:
                 raw = splice_chunks((skeleton,), part, limit=max_bytes, context=f"view {sha256[:12]}")
     if raw is None:
