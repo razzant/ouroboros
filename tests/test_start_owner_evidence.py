@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_store
+from ouroboros import chat_chain, dialogue_store, subagent_work_order
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chat_uploads import staging_specs, store_upload, stored_refs
 from ouroboros.context import build_user_content
@@ -286,7 +286,7 @@ def test_what_arrives_while_the_start_is_composed_rides_its_tail_under_its_own_s
     """The host's blocks are printed, its closing tail not yet: a new delivery of a printed message and a printed row under
     another destination each keep their own stamp there and name the body above. The same words in a mail that records no
     message of my human's are another row, whole. The next placement finds the tail's rows said too."""
-    work, real = _Work(tmp_path, monkeypatch), delegate.session_host_references
+    work, real = _Work(tmp_path, monkeypatch), subagent_work_order.session_host_references
     _said(tmp_path, LATER, "later", 6)
     write_owner_message(tmp_path, VALUE, "root", msg_id="delivery-1")
 
@@ -296,7 +296,7 @@ def test_what_arrives_while_the_start_is_composed_rides_its_tail_under_its_own_s
         _drain(ctx)
         _context(tmp_path, ctx, "third-work")
         return real(ctx, **facts)
-    monkeypatch.setattr(delegate, "session_host_references", tail)
+    monkeypatch.setattr(subagent_work_order, "session_host_references", tail)
     work.start(before=lambda ctx: _context(tmp_path, ctx, "other-work"))
     assert [_copies(work.text, body) for body in (ASKED, LATER, VALUE)] == [1, 1, 2], work.text
     blocks, _heading, closing = work.text.rpartition("MY HUMAN'S WORDS")

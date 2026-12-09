@@ -329,7 +329,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
     doc.defaultView.addEventListener('blur', onBlur);
     // The anchor's middle: a row that lifts under its long-press menu (style.css, a scale about its middle) keeps it.
     const middle = (box) => box && { x: box.left + (box.width || 0) / 2, y: box.top + (box.height || 0) / 2 };
-    const openedAt = middle(anchor?.getBoundingClientRect());
+    let openedAt = middle(anchor?.getBoundingClientRect());
     const position = bindPopoverPosition(menu, {
         anchor, point, align, onAnchorScroll: () => {
             const now = middle(anchor?.getBoundingClientRect());
@@ -341,5 +341,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
         },
     });
     if (initialFocus) items()[0]?.focus();
-    return { close, reposition: position.reposition, destroy: cleanup };
+    // An owner that changed its own anchor places the menu again, from where the anchor stands now.
+    const reposition = () => { position.reposition(); openedAt = middle(anchor?.getBoundingClientRect()); };
+    return { close, reposition, destroy: cleanup };
 }

@@ -11,6 +11,7 @@ from ouroboros.reference_books import (
     load_reference_book,
     read_book_section,
 )
+from ouroboros.safety_evidence import GIVEN_ONCE
 
 REPO = pathlib.Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -219,6 +220,8 @@ PROMPT_NON_TOOL_IDENTIFIERS = frozenset({
     "done",
     # runtime-context fact (build_runtime_section -> update_letter.official_update_projection)
     "official_update",
+    # the host's key on a Safety evidence row whose words stand elsewhere in the bundle, by its owner's constant
+    GIVEN_ONCE,
 })
 
 

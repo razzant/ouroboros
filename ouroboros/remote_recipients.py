@@ -1032,7 +1032,7 @@ def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: An
 def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, category: str = "", *, own: bool = False,
                         role: str = "", waiter: Any = None, task: Optional[Mapping[str, Any]] = None,
                         project_id: str = "", consciousness: bool = False, durable: bool = False,
-                        place: bool = False, main_chat: bool = False) -> str:
+                        place: bool = False, main_chat: bool = False, owner_facing: Optional[bool] = None) -> str:
     """Refusal sentence for a remote start, cited switch, tactical switch or card return/wait ("" when allowed). A start
     that will speak for a place (``place``) needs consciousness' consent there beside its own, as its sends will."""
     if not (engine := _remote_engine(model, use_local)):
@@ -1065,8 +1065,9 @@ def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, ca
                 return ""
     except Exception:
         log.warning("Consent for a server engine unreadable; the request is refused", exc_info=True)
+    for_owner = own if owner_facing is None else owner_facing
     return ("This work's route reaches a server engine that requires confirmation for this context (or a valid saved confirmation for this work on the same recipient). Nothing changed."
-            if own else "This work's model would send its conversation to a server engine that is not confirmed for it. Your human confirms that where they choose the model (this room's or Main's model sheet, this work's card); a request in chat cannot confirm it. Nothing changed.")
+            if for_owner else "This work's model would send its conversation to a server engine that is not confirmed for it. Your human confirms that where they choose the model (this room's or Main's model sheet, this work's card); a request in chat cannot confirm it. Nothing changed.")
 
 def verify_work_recipient(raw: Any, model: str = "", *, use_local: bool = False, purpose: str = "work") -> Optional[Dict[str, str]]:
     """Verify a work-card ``raw_lead`` recipient (``model=''``) or a confirmed act recipient against active engines."""

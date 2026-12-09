@@ -765,13 +765,15 @@ def session_service_directories(ctx: Any, gateway: Any, route: Any, authority: A
     of an in-place run, which has no copy: at full access it gets its own scratch, named and never
     granted, in a private child of the home where it qualifies (``private``); a ``workspace_write``
     one gets none, since that would be a new grant. A skill payload,
-    an engine directory copy and any other session without a copy get none; a retry replays
-    recorded old paths and never comes here, even if the original task's drive or the OS already
+    an engine directory copy and any other session without a copy get none, as does a start in an engine's
+    declared remote workspace, which works there and is sent no folder beside it (``remote_workspace``); a retry
+    replays recorded old paths and never comes here, even if the original task's drive or the OS already
     retired them."""
     from ouroboros.tool_access_paths import canonical_data_root
     from ouroboros.workspace_preflight import ServiceDirectories, session_service_directories as prepare
 
-    if payload or (snapshot is None and not (in_place and authority.access == "full")):
+    declared = getattr(gateway, "stages_workspace", False) and (getattr(gateway, "engine_ref", None) or {}).get("workspace")
+    if payload or declared or (snapshot is None and not (in_place and authority.access == "full")):
         return ServiceDirectories()
     return prepare(gateway, route.route_id, access=authority.access, mode=authority.mode,
                    data_root=canonical_data_root(ctx), drive_root=getattr(ctx, "drive_root", ""),
@@ -1262,7 +1264,8 @@ def session_memory_references(ctx: Any, named: str = "", prompt_heads: list | No
 def session_host_references(ctx: Any, *, target_root: str, source_root: str,
                             private_copy: bool = False, payload_skill: str = "", service: Any = None,
                             start_owner_rows: dict | None = None, named_notes: str = "",
-                            prompt_heads: list | None = None, selection: Any = _CURRENT_SESSION) -> str:
+                            prompt_heads: list | None = None, selection: Any = _CURRENT_SESSION,
+                            gateway: Any = None) -> str:
     """Host references pinned in a session's start request, computed once at first start.
 
     Own-body DESIGN (bible whole, the rest by headings) and BIBLE path, the owner's standing rules for every session
@@ -1302,7 +1305,8 @@ def session_host_references(ctx: Any, *, target_root: str, source_root: str,
         root, body = _own_body_source(ctx, target_root, source_root)  # the copy's repository root
         root = root if body else git_ancestor(start) or start
         return text + session_environment_facts(root, data_root=canonical_data_root(ctx), body=body, write_root=start,
-                                                **({"service": service} if service is not None else {})) + tail
+                                                **({"service": service} if service is not None else {}),
+                                                remote=bool(getattr(gateway, "stages_workspace", False))) + tail
     return text + tail
 
 
@@ -1372,13 +1376,16 @@ def check_ordinary_ask_input(request: dict) -> None:
 
 
 def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: str, source_root: str,
-                         payload_skill: str = "", snapshot: Any = None) -> dict:
+                         payload_skill: str = "", snapshot: Any = None, service: Any = None,
+                         evidence_copy: bool = False) -> dict:
     """For an engine that cannot read this computer (``gateway.stages_workspace``; ``{}`` for any other, so a local
     start's request stays as it was), the typed manifest of host files a start's text names for its work, beside
     that text: host-only (``remote_workspace`` sends each, and every engine POST drops the key):
     ``input`` rows are this run's prepared inputs (``ReadonlyInputs.sources``, host-minted copies), ``reference``
     rows the governance files ``session_host_references`` names (the own body's DESIGN and BIBLE, installed
-    instruction skills, a payload builder's skill contract). The same owners select both; no text is parsed."""
+    instruction skills, a payload builder's skill contract). The same owners select both; no text is parsed.
+    ``evidence_copy``: an evidence-only engine copy of a folderless start's prepared folder, whose files come home as
+    its results and never into a folder (``remote_engines``' admission of a remote directory run reads it)."""
     from pathlib import Path
 
     from ouroboros.skill_catalogue import session_skill_reference_dirs
@@ -1402,6 +1409,12 @@ def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: st
     rows += [{"path": p, "kind": "reference", "type": typ, **({"root": base} if base else {})}
              for p, typ, base in dict.fromkeys(references) if Path(p).exists()]
     out = {"_host_inputs": rows} if rows else {}
+    scratch = str(getattr(service, "scratch", "") or "")
+    roots = set(getattr(service, "roots", ()) or ())
+    if scratch and scratch not in roots:  # a declared remote workspace has none (``session_service_directories``)
+        out["_host_scratch"] = scratch
+    if evidence_copy:
+        out["_evidence_copy"] = True
     # The private checkout may be wider than the investigation's selected starting folder. Keep that difference
     # in the producer's own names; only the selected part is an input to the remote run.
     if snapshot is not None and getattr(snapshot, "snapshot_id", ""):
@@ -1414,6 +1427,27 @@ def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: st
             out["_prepared_copy"] = {"snapshot_id": str(snapshot.snapshot_id), "copy_root": root, "folder": folder,
                                      "provenance": "start_folder" if folder else "copy"}
     return out
+
+
+def session_host(ctx: Any, gateway: Any, inputs: Any, *, target_root: str, source_root: str, snapshot: Any = None,
+                 reference: Any = None, payload_skill: str = "", service: Any = None,
+                 start_owner_rows: dict | None = None, named_notes: str = "",
+                 prompt_heads: list | None = None, selection: Any = _CURRENT_SESSION) -> tuple[str, dict]:
+    """A new start's host references (``session_host_references``, with a continuation's ``prompt_heads`` and the
+    start's one final memory ``selection``) and their typed manifest for an engine on another
+    host (``session_host_sources``), from one reading of its facts: a private copy (``snapshot``) gets its environment
+    facts, and a run whose ``reference`` records this start's own prepared folder (``inputs.scope_root``) as its engine
+    copy's source (``delegate_directory.prepare_directory_execution``) is that evidence copy whose files come home as
+    its results. Only a read-only run or an investigation prepares inputs, and only an investigation's engine copies
+    that folder."""
+    staged = str(getattr(inputs, "scope_root", "") or "")
+    text = session_host_references(ctx, target_root=target_root, source_root=source_root, private_copy=snapshot is not None,
+                                   payload_skill=payload_skill, service=service, start_owner_rows=start_owner_rows,
+                                   named_notes=named_notes, prompt_heads=prompt_heads, selection=selection,
+                                   gateway=gateway)
+    return text, session_host_sources(ctx, gateway, inputs, target_root=target_root, source_root=source_root,
+                                      payload_skill=payload_skill, snapshot=snapshot, service=service,
+                                      evidence_copy=bool(staged) and (reference or {}).get("source_root") == staged)
 
 
 def start_binding_fingerprints(ctx: Any, prompt: str) -> tuple[str, str]:

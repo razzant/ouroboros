@@ -854,3 +854,22 @@ def test_old_version_on_an_address_without_ps_needs_program_evidence(install_htt
         assert not any(path.endswith("completions") for _, path in compatible.paths)
     else:
         assert client.chat(MESSAGES, model=target["capability_route"]["model"])[0]["content"] == "from llama.cpp"
+
+
+def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatch):
+    """``_client_options``: at a loopback address, with ``no_proxy`` or with no proxy configured, every request opens its
+    own connection, recorded where it opens (``net_transport.cuttable_transport``), sync and async; a private address
+    behind a configured proxy keeps the default transport, whose environment mounts reach it."""
+    from ouroboros import llm_ollama, net_transport
+
+    loopback, lan = dict(TARGET), {**TARGET, "base_url": "http://192.168.1.30:11434"}
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: False)
+    for target in (loopback, lan):
+        for asynchronous, backend in ((False, net_transport._RecordingBackend), (True, net_transport._RecordingAsyncBackend)):
+            options = llm_ollama._client_options(target, False, 5.0, async_client=asynchronous)
+            assert type(options["transport"]._pool._network_backend) is backend
+            assert options["follow_redirects"] is False and options["trust_env"] is True
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: True)
+    assert "transport" in llm_ollama._client_options(loopback, False, 5.0)
+    assert "transport" not in llm_ollama._client_options(lan, False, 5.0)
+    assert "transport" in llm_ollama._client_options(lan, True, 5.0)  # a forked worker's own no-proxy read

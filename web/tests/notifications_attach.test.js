@@ -14,7 +14,7 @@ import {
 
 const ON = { ...DEFAULT_NOTIFY_PREFS, enabled: true, main_reply: true };
 
-function fixture({ prefs = ON, projects = [2] } = {}) {
+function fixture({ prefs = ON, projects = [2], onUnknownRoom } = {}) {
     const handlers = new Map();
     const disposed = [];
     const ws = {
@@ -45,6 +45,7 @@ function fixture({ prefs = ON, projects = [2] } = {}) {
     const release = notifier.attach({
         ws,
         ownerVisibleChat: (id) => id === 1 || projects.includes(id),
+        onUnknownRoom,
     });
     const send = (event, frame) => handlers.get(event)?.(frame);
     return { notifier, ws, handlers, disposed, built, release, send, titles: () => built.map((n) => n.title) };
@@ -94,6 +95,57 @@ test('an external owner transport notifies; another Project room does not leak',
     fx.send('chat', { role: 'system', system_type: 'task_summary', task_id: 'other',
                       chat_id: 777, project_thread: true });
     assert.equal(fx.built.length, 1);
+});
+
+// A room can be registered without `projects_changed` (a direct turn into an absent room), and the page learns its
+// rooms from its state reads: a frame stamped as a room it has not learned asks the page for one read (app.js).
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+const finished = (chatId, taskId, frame = {}) => ({ role: 'system', system_type: 'task_summary', task_id: taskId,
+    chat_id: chatId, project_thread: true, ...frame });
+
+test('a Project room the page has not learned asks for one read, then its frame rings once', async () => {
+    const projects = [2], asked = [];
+    let answer;
+    const fx = fixture({ projects, onUnknownRoom: (id) => { asked.push(id); return new Promise((r) => { answer = r; }); } });
+    fx.send('chat', finished(77, 'in-a-new-room'));
+    assert.deepEqual(asked, [77], 'asked at once, for that room');
+    await settled();
+    assert.deepEqual(fx.titles(), [], 'nothing rings while the read is out');
+    projects.push(77);  // the read taught the page its rooms
+    answer();
+    await settled();
+    assert.deepEqual(fx.titles(), ['Task finished'], 'the same frame, routed once more');
+    assert.deepEqual(asked, [77], 'one read for the frame');
+});
+
+test('a room still unknown after its read stays out, and its frame never asks twice', async () => {
+    const asked = [];
+    const fx = fixture({ onUnknownRoom: async (id) => { asked.push(id); } });
+    fx.send('log', { chat_id: 78, project_thread: true, data: { type: 'task_done', task_id: 't-78', status: 'completed' } });
+    await settled();
+    assert.deepEqual(asked, [78]);
+    assert.deepEqual(fx.titles(), []);
+});
+
+test('machine traffic, known rooms and unstamped conversations never ask for a read', async () => {
+    const asked = [];
+    const fx = fixture({ onUnknownRoom: async (id) => { asked.push(id); } });
+    fx.send('chat', finished(0, 'hidden'));
+    fx.send('chat', finished(-7, 'a2a'));
+    fx.send('chat', finished(2, 'known'));
+    fx.send('chat', finished(994321, 'telegram', { project_thread: false }));
+    await settled();
+    assert.deepEqual(asked, []);
+    assert.deepEqual(fx.titles(), ['Task finished', 'Task finished'], 'the known room and the owner transport ring');
+});
+
+test('a read that throws or fails stays inside the notifier', async () => {
+    for (const onUnknownRoom of [() => { throw new Error('boom'); }, () => Promise.reject(new Error('read failed'))]) {
+        const fx = fixture({ onUnknownRoom });
+        assert.doesNotThrow(() => fx.send('chat', finished(79, 'lost')));
+        await settled();
+        assert.deepEqual(fx.titles(), [], 'still unknown: dropped as before');
+    }
 });
 
 test('banner activation preserves the producer Main route for real Telegram transport and legacy Main', async () => {

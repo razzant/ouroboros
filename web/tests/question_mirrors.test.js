@@ -1111,3 +1111,137 @@ test('a copy mounted during a socket break was never offered: its answered read 
         assert.equal(fx.removed.length, 3, 'an offered copy keeps its interval');
     } finally { fx.decision.destroy(); fx.restore(); }
 }));
+
+test('a census copy offers its Project row\'s Reply from the first show without a read; a copy without it waits for its row', () => {
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const fx = mainFixture({ stampReply });
+    const own = 'row:23@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';
+    try {
+        // A waiting work's `required_question` names the card's row in its Project: Reply is there on first show.
+        fx.decision.appendActivityQuestion({ ...WAITING, row_address: own });
+        const [card] = fx.cards();
+        assert.deepEqual([stamped, card.parentNode.dataset.rowAddress, fx.calls.length], [[own], own, 0]);
+        // The next census and the history row name the same row; another row never replaces it.
+        fx.decision.syncCurrentQuestions([{ ...WAITING, row_address: own }], true);
+        fx.add({ ...WAITING, row_address: 'row:23@2026-09-18T22:00:00+00:00#bbbbbbbbbbbb' });
+        assert.deepEqual([stamped, card.parentNode.dataset.rowAddress], [[own], own]);
+        // A copy whose census found no publication stays without Reply until a source names its row; its draft stays.
+        fx.decision.appendActivityQuestion({ ...WAITING, quiz_id: 'qz-legacy', ts: ASKED[1] });
+        const legacy = fx.cards()[1];
+        const field = legacy.querySelector('.chat-quiz-comment');
+        field.value = 'half-typed';
+        assert.deepEqual([stamped.length, legacy.parentNode.classList.contains('has-reply')], [1, false]);
+        fx.add({ ...WAITING, quiz_id: 'qz-legacy', ts: ASKED[1], row_address: 'row:23@2026-09-18T22:00:07+00:00#cccccccccccc' });
+        assert.deepEqual([stamped.length, legacy.parentNode.dataset.rowAddress, legacy.querySelector('.chat-quiz-comment') === field,
+            field.value, fx.calls.length], [2, 'row:23@2026-09-18T22:00:07+00:00#cccccccccccc', true, 'half-typed', 0]);
+    } finally { fx.restore(); }
+});
+
+test('a census copy that names no row takes its card\'s row from one detail read on opening; the copy stays as it is', async () => {
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const own = 'row:23@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';  // a card published before cards were named
+    let reads = 0;
+    const fx = mainFixture({ stampReply, fetchDetail: async () => {
+        reads += 1;
+        return { task_id: 't-1', owner_quiz: { 'qz-1': { quiz_id: 'qz-1', state: 'open', question: 'Merge **now**?',
+            options: ['Yes', 'No'], wait_for_answer: true, asked_at: ASKED[0] } },
+        owner_wait: { quiz_id: 'qz-1', state: 'waiting' },
+        question_rooms: { 'qz-1': { state: 'known', project_id: 'p1', chat_id: 23, row_address: own } } };
+    } });
+    try {
+        fx.decision.appendActivityQuestion({ ...WAITING });
+        const [card] = fx.cards();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'half-typed';
+        assert.deepEqual([reads, stamped], [0, []], 'mounting reads nothing');
+        await fx.decision.addressQuestion('t-1', 'qz-1');
+        assert.deepEqual([reads, stamped, card.parentNode.dataset.rowAddress], [1, [own], own]);
+        assert.deepEqual([fx.cards()[0] === card, card.querySelector('.chat-quiz-comment') === field, field.value],
+            [true, true, 'half-typed']);
+        assert.equal(fx.decision.addressQuestion('t-1', 'qz-1'), null);
+        assert.equal(reads, 1, 'a copy with its row is not read again');
+    } finally { fx.restore(); }
+});
+
+test('the row menu\'s first gesture on a census copy that names no row takes the one detail read; Reply only for a row it names', async () => {
+    const stamped = [];
+    const stampReply = (bubble, row) => {
+        stamped.push(row.row_address); bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply');
+    };
+    const own = 'row:1@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';  // published in Main before cards were named
+    let reads = 0;
+    let named = '';
+    const fx = mainFixture({ stampReply, fetchDetail: async () => {
+        reads += 1;
+        return { task_id: 't-1', owner_quiz: { 'qz-1': { quiz_id: 'qz-1', state: 'open', question: 'Merge **now**?',
+            options: ['Yes', 'No'], wait_for_answer: true, asked_at: ASKED[0] } },
+        owner_wait: { quiz_id: 'qz-1', state: 'waiting' },
+        question_rooms: { 'qz-1': { state: 'known', project_id: 'p1', chat_id: 23, ...(named ? { row_address: named } : {}) } } };
+    } });
+    try {
+        fx.decision.appendActivityQuestion({ ...WAITING });
+        const [card] = fx.cards();
+        const bubble = card.parentNode;
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'half-typed';
+        assert.equal(reads, 0, 'mounting reads nothing');
+        assert.equal(await fx.decision.addressRow(bubble), true, 'the bubble still holds this question');
+        assert.deepEqual([reads, stamped, bubble.dataset.rowAddress], [1, [], undefined],
+            'a detail that cannot place the card names none: no guessed row');
+        named = own;
+        assert.equal(await fx.decision.addressRow(bubble), true);
+        assert.deepEqual([reads, stamped, bubble.dataset.rowAddress], [2, [own], own]);
+        assert.deepEqual([fx.cards()[0] === card, card.querySelector('.chat-quiz-comment') === field, field.value,
+            card.dataset.state], [true, true, 'half-typed', 'open'], 'the read is a read: the form and its draft stay');
+        assert.equal(fx.decision.addressRow(bubble), null, 'a row that names itself: nothing to read, the menu opens at once');
+        assert.equal(fx.decision.addressRow(new NodeStub()), null, 'any other row reads nothing');
+        assert.equal(reads, 2);
+    } finally { fx.restore(); }
+});
+
+test('a copy without its question\'s text offers no Reply until one detail read draws the question in it', async () => {
+    const own = 'row:23@2026-09-18T22:00:00+00:00#aaaaaaaaaaaa';
+    const stampReply = (bubble, row) => { bubble.dataset.rowAddress = row.row_address; bubble.classList.add('has-reply'); };
+    const detail = (quizId, row_address) => ({ task_id: 't-1', owner_quiz: { [quizId]: { quiz_id: quizId, state: 'open',
+        question: 'Tea or coffee?', options: ['Tea', 'Coffee'], wait_for_answer: true, asked_at: ASKED[0] } },
+    owner_wait: { quiz_id: quizId, state: 'waiting' },
+    question_rooms: { [quizId]: { state: 'known', project_id: 'p1', chat_id: 23, ...(row_address ? { row_address } : {}) } } });
+    const { owner } = readingOwner();
+    let answer = null, reads = 0;
+    const fx = mainFixture({ stampReply, reading: () => owner, fetchDetail: async () => { reads += 1; return answer; } });
+    const bare = (quizId, extra = {}) => ({ ...WAITING, quiz_id: quizId, question: undefined, options: undefined,
+        option_details: undefined, ...extra });
+    try {
+        // An older copy: neither text nor row. A modern partial one names its row (the real frame stamps it at once,
+        // chat_media.bubbleFrame) and still has nothing to quote: no Reply, whichever way the bubble was named.
+        fx.add(bare('legacy'));
+        fx.add(bare('partial', { row_address: own }));
+        const [legacy, partial] = fx.cards().map((card) => card.parentNode);
+        assert.deepEqual([legacy.dataset.rowAddress, partial.dataset.rowAddress, reads], [undefined, own, 0]);
+        assert.deepEqual([legacy, partial].map((bubble) => bubble.classList.contains('has-reply')), [false, false]);
+        const shows = (bubble) => [text(bubble, 'chat-quiz-question'), bubble.dataset.rowAddress];
+
+        answer = detail('legacy', own);
+        assert.equal(await fx.decision.addressRow(legacy), true, 'the same bubble holds the question');
+        assert.deepEqual(shows(legacy), ['Tea or coffee?', own], 'the first read draws the question and names its row');
+        assert.equal(fx.decision.addressRow(legacy), null);
+
+        // Under a finger the form is not replaced: the read answers only once the question stands.
+        answer = detail('partial');  // the row the copy already knows
+        owner.resting = false;
+        let held = null;
+        const reading = fx.decision.addressRow(partial).then((same) => { held = same; });
+        await turn();
+        assert.deepEqual([held, shows(partial)], [null, ['Open the original question for its text.', own]]);
+        owner.rest();
+        await reading;
+        assert.deepEqual([held, shows(partial), reads], [true, ['Tea or coffee?', own], 2]);
+        assert.equal(partial.classList.contains('has-reply'), true, 'Reply arrives with the text, on the row the copy already named');
+    } finally { fx.restore(); }
+});

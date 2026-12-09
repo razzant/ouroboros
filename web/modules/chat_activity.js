@@ -1463,26 +1463,33 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         chip ? executorIdentityMarkup(chip, { model: fact }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
         effortChipMarkup(record.effort),
         ...[
-            record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
-            !record.finished && record.projectHoldDetail || '',
-            record.historyRetentionProblem || '',
-            record.reviewGateLine || '',
+            ...[
+                record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
+                !record.finished && record.projectHoldDetail || '',
+                record.historyRetentionProblem || '',
+                record.reviewGateLine || '',
+            ].filter(Boolean).map(text),
             // Under a Done chip the block's own rows name the errors; this line does not repeat them (DESIGN principle 7).
             toolErrors > 0 && !(record.finished && record.phaseEl?.dataset?.phase === 'done')
-                ? `${toolErrors} error${toolErrors === 1 ? '' : 's'}` : '',
-            Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
-            !supervision && count > 0 ? toolCalls : '',
-            ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
-            ...cost,
-            headClock ? '' : clock,
-        ].filter(Boolean).map(text),
+                ? `<span class="chat-live-meta-text chat-live-meta-error">${escapeHtml(`${toolErrors} error${toolErrors === 1 ? '' : 's'}`)}</span>` : '',
+            ...[
+                Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
+                !supervision && count > 0 ? toolCalls : '',
+                ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
+                ...cost,
+                headClock ? '' : clock,
+            ].filter(Boolean).map(text),
+        ].filter(Boolean),
     ]);
     const clockChanged = paintHeadClock(record, headClock ? clock : '');
     const factsChanged = paintLiveFacts(record, portal ? [] : [
         ['Executor', escapeHtml(executorTitle(chip))],
         // Provenance and billing are recorded facts (chosen_by / coordinator_provenance / coordinator_billing), never
-        // inferred here; a session child's coordinator is named here only.
-        [session ? 'Coordinator' : 'Agent model', escapeHtml(coordinatorLine(cardCoordinator(record, chip, session, coordinator)))],
+        // inferred here; a session child's coordinator is named here only. A live root's full acting route
+        // (source, connection, model, computer) enriches this row without adding a duplicate Model row.
+        [session ? 'Coordinator' : 'Agent model', !session && record.leadModelDetail
+            ? `<span data-i18n-skip>${escapeHtml(record.leadModelDetail)}</span>`
+            : escapeHtml(coordinatorLine(cardCoordinator(record, chip, session, coordinator)))],
         [tr('task.fact.requested', 'Requested'), escapeHtml(requestedFact(record.requestedExecutor, chip, model, record.modelExecution))],
         // A session child's solve response belongs to its coordinator; never label it as the delegated result's model.
         [session ? (execution?.observed ? tr('task.fact.coordinator_solve', 'Last coordinator solve response') : tr('task.fact.coordinator_execution',
