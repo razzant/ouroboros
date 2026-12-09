@@ -538,33 +538,32 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
     assert not (canonical / "task_results" / "artifacts" / tid / "workspace_residual/copy-1/manifest.json").exists()
     assert tss.get_source_bytes(canonical, tid, "workspace_residual/copy-1/manifest.json") == b'{"ok":true}'
 
-    # Simulated switch_or_reset container materialization error returns UnappliedSwitch cleanly.
+    # A failed container export at switch_or_reset is recorded and never refuses the switch.
     res_err = None
-    orig_mat = tse.materialize_containers_for_older_body
+    orig_exp = tse.export_for_older_body
     orig_needs = store_switch.switch_needs
     orig_wake = store_switch.lacks_wake_chain_reader
     orig_bind = store_switch.lacks_bindings_reader
-    orig_src = store_switch.lacks_source_container_reader
     try:
         def _boom(*_a, **_k):
             raise OSError("disk full")
 
-        tse.materialize_containers_for_older_body = _boom
+        tse.export_for_older_body = _boom
         store_switch.switch_needs = lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False}
         store_switch.lacks_wake_chain_reader = lambda *_a: False
         store_switch.lacks_bindings_reader = lambda *_a: False
-        store_switch.lacks_source_container_reader = lambda *_a: True
         res_err = store_switch.switch_or_reset(
             canonical, repo, target_sha=_git(repo, "rev-parse", "HEAD").strip(), target_ref="HEAD",
             reason="test", door="ui_rollback", reset=lambda: (True, "ok"),
         )
     finally:
-        tse.materialize_containers_for_older_body = orig_mat
+        tse.export_for_older_body = orig_exp
         store_switch.switch_needs = orig_needs
         store_switch.lacks_wake_chain_reader = orig_wake
         store_switch.lacks_bindings_reader = orig_bind
-        store_switch.lacks_source_container_reader = orig_src
-    assert res_err[0] is False and "disk full" in res_err[1]
+    assert res_err[0] is True, res_err
+    sup = (canonical / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
+    assert "source_containers_export_failed" in sup and "disk full" in sup
 
 
 def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tmp_path):
@@ -671,7 +670,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     monkeypatch.undo()
     assert out2["status"] == "removed" and tss.get_source_bytes(data, "t-cust", "workspace_residual/late.json") == b'{"late":1}'
 
-    # 8. Deferred store_switch with needs["handles"]=True AND lacks_source_container_reader exports the checkpoint
+    # 8. Deferred store_switch with needs["handles"]=True exports the checkpoint
     # rows; a residual capture stays in the container.
     with store.open_store(data, write=True):
         pass
@@ -682,7 +681,6 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": True, "threads": False, "dialogue": False})
     monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
-    monkeypatch.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
     seam_res = store_switch.run_switch_seam(data, repo_dir=repo, owner=lambda _i: (True, "ok"), restore_handles=lambda _r: {"status": "restored", "packs": 0, "handles": 0, "bytes": 0})
     assert seam_res["status"] == "switched"
     sw_dir = artifacts.task_artifacts_dir(data, "t-sw-both", create=False)
@@ -996,7 +994,10 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     _git(err_area, "add", "tracked.txt")
     (err_area / "tracked.txt").write_text("work after add\n", encoding="utf-8")
     monkeypatch.undo()
-    assert wr.prepare_review_seat_release(data, "t-seat-err", err_area, err_area.parent) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
+    released = wr.prepare_review_seat_release(data, "t-seat-err", err_area, err_area.parent)  # a damaged container:
+    assert released["ok"] is True, released  # the capture lands as loose files beside it, which stays as it was
+    assert (artifacts.task_artifact_dir_path(data, "t-seat-err", create=False) / "workspace_residual").is_dir()
+    assert db_corrupt.read_bytes() == b"not a sqlite db"
 
     # 3. assume-unchanged edit is still observed & captured; zero-write preview never calls tempfile.mkdtemp on benign repo.
     au_wt = tmp_path / "au_wt"
