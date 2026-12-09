@@ -216,7 +216,7 @@ def test_the_lower_pin_warning_says_what_the_restarts_start_runs_from_the_engine
 
 @pytest.mark.parametrize("record", [False, True], ids=["no record", "record"])
 def test_an_engine_answering_in_recovery_only_proves_no_floor_in_the_restart_warning(world, monkeypatch, record):
-    """Astra rvd1 should-fix 1: an engine that answers in recovery only may never have opened its store, so it proves no
+    """An engine that answers in recovery only may never have opened its store, so it proves no
     floor. Without a record the warning keeps the conditional words ("may refuse"); with one it says the standing; a
     normal-mode answer without a record proves the floor ("cannot start")."""
     from ouroboros import engine_pin_policy

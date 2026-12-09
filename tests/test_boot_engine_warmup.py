@@ -120,7 +120,7 @@ def test_a_boot_that_inherited_an_adoption_leaves_the_warm_up_to_the_first_calle
 
 @pytest.mark.parametrize("phase,outcome", [("switched", "superseded"), ("authorized", "not_applied")])
 def test_an_adoption_the_real_finalizer_did_not_accept_warms_nothing(boot, monkeypatch, phase, outcome):
-    """Astra rvd1 blocker 4, through the real finalizer: it archives an unarmed adoption (``not_applied``) and a
+    """Through the real finalizer: it archives an unarmed adoption (``not_applied``) and a
     candidate whose checkout moved (``superseded``) before its supervisor-ready check, so no handoff remains though
     nothing was accepted; the boot that inherited it warms nothing."""
     from ouroboros import body_adoption

@@ -577,7 +577,7 @@ def test_an_unreadable_record_behind_a_silent_engine_is_unchecked_and_a_resoluti
 @pytest.mark.parametrize("engine", ["no descriptor", "silent", "recovery_only"])
 def test_apply_and_replace_stand_in_for_a_stopped_or_recovering_engine_as_restore_does(scene, monkeypatch, tmp_path,
                                                                                         engine):
-    """Astra rvd1 should-fix 2: Apply and Replace say a lower target pin's cost from the one stand-in Restore uses: a
+    """Apply and Replace say a lower target pin's cost from the one stand-in Restore uses: a
     normal-mode handshake, else the record of what served this data (said as having served it), else this process's
     pin, conditionally; a fresh home (no descriptor, no record) says nothing on any door."""
     from ouroboros import config

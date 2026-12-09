@@ -1140,7 +1140,7 @@ def test_an_attach_that_releases_the_latch_before_the_classification_finishes_wi
 
 
 def test_a_live_attach_during_mains_route_read_leaves_nothing_said(monkeypatch, tmp_path):
-    """Astra rvd1 blocker 5: the settle has classified the floor refusal and is reading Main's route (outside the
+    """The settle has classified the floor refusal and is reading Main's route (outside the
     manager's lock) when a live engine attaches and releases the latch; the notice it prepared is registered only under
     the lock that replaces the latch, while that attempt still holds it, so nothing is said."""
     from ouroboros import engine_pin_policy
@@ -1162,7 +1162,7 @@ def test_a_live_attach_during_mains_route_read_leaves_nothing_said(monkeypatch, 
 
 
 def test_an_attachs_own_settle_of_a_floor_refused_child_says_nothing_and_releases_its_latch(monkeypatch, tmp_path):
-    """Neon rvd1 F2: this manager's child is refused on the floor while nobody waits; the next caller finds a live
+    """This manager's child is refused on the floor while nobody waits; the next caller finds a live
     engine (started by anyone) and attaches. Its own settle rows the attempt and latches only to release it
     (``cleared_by="live_daemon_attached"``); Main, which has an engine, is told nothing."""
     stand = _floor_stand(monkeypatch, tmp_path)
@@ -1181,7 +1181,7 @@ def test_an_attachs_own_settle_of_a_floor_refused_child_says_nothing_and_release
 
 
 def test_an_administered_deployment_is_told_to_ask_for_a_newer_ouroboros(monkeypatch, tmp_path):
-    """Neon rvd1 NIT 2: where the deployment's administrator owns the body, the notice's step is theirs; the plain
+    """Where the deployment's administrator owns the body, the notice's step is theirs; the plain
     install's ``update_ouroboros`` is pinned by the test above."""
     from ouroboros import deployment_policy
 

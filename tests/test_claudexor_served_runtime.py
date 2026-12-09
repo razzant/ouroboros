@@ -254,7 +254,7 @@ def test_a_record_that_cannot_be_read_under_the_lock_keeps_its_bytes(home, monke
 
 def test_a_newer_stamp_is_left_intact_and_costs_no_lock(home, monkeypatch):
     """A record a newer writer stamped keeps its bytes, under the lock (a write that raced the snapshot) and, seen in the
-    snapshot, without taking the lock on every handshake (Fable rvd1 N2)."""
+    snapshot, without taking the lock on every handshake."""
     import ouroboros.utils as utils
 
     path = home / served.SERVED_ENGINE_FILE
@@ -494,7 +494,7 @@ def test_anything_else_falls_through_to_the_pin_and_downloads_nothing_unpinned(w
 def test_a_kept_probe_answering_undecodable_bytes_is_a_failed_verification_and_the_pin_starts(world, monkeypatch,
                                                                                               caplog):
     """A damaged kept copy whose own ``--probe`` exits 1 with one byte that is not UTF-8 is refused like any other
-    failed verification (Astra rvd1 blocker 1): one WARNING naming the typed probe refusal, then the pin's path (its
+    failed verification: one WARNING naming the typed probe refusal, then the pin's path (its
     preparation runs and the pin starts); nothing escapes the selection and the kept build is not spawned."""
     real_run, pinned = subprocess.run, ["fixture-pin-node", "fixture-pin-entry"]
 
@@ -584,7 +584,7 @@ def test_a_live_engine_above_the_pin_is_attached_without_preparing_the_lower_pin
 @pytest.mark.parametrize("record", [False, True], ids=["no record", "record above the pin"])
 def test_a_live_engine_below_a_forward_pin_still_stages_it(world, monkeypatch, record):
     """6.6.2 answers under the pin 6.6.3: the attach runs the pin's ``ensure`` as the base did, also when a record of
-    6.6.4 (a backup overlay) sits above both (Astra rvd1 should-fix 7): the kept build is a cold start's only, so it
+    6.6.4 (a backup overlay) sits above both: the kept build is a cold start's only, so it
     is never probed on an attach."""
     real_run, probed = subprocess.run, []
 
@@ -604,7 +604,7 @@ def test_a_live_engine_below_a_forward_pin_still_stages_it(world, monkeypatch, r
 
 @pytest.mark.parametrize("home_kind", ["owned", "attached"])
 def test_the_wake_never_prepares_a_lower_pin_beside_a_newer_engine(world, monkeypatch, home_kind):
-    """'Check accounts' (``/api/claudexor/wake``) is the base's wake again (Astra rvd1 blockers 2 and 3): through the
+    """'Check accounts' (``/api/claudexor/wake``) is the base's wake again: through the
     real ``ensure_owned_gateway`` it attaches to the kept 6.6.4 serving above the pin, owned or attach-only, and
     prepares nothing: opening Accounts never downloads a lower pin; the remote installer's own press prepares it."""
     import asyncio
@@ -627,7 +627,7 @@ def test_the_wake_never_prepares_a_lower_pin_beside_a_newer_engine(world, monkey
 
 
 def test_a_kept_build_on_the_apps_bundled_node_alone_is_one_answer_for_start_standing_and_stop(world, monkeypatch):
-    """No managed Node generation, only the app's bundled Node (a seed that failed), Astra should-fix 5 and Fable N1:
+    """No managed Node generation, only the app's bundled Node (a seed that failed):
     the start runs the kept build on it, and the standing and the stop's CLI find that Node where the start looks, in
     its order, from files alone; without it nothing is kept, all three agree again."""
     import ouroboros.platform_layer as platform
@@ -651,7 +651,7 @@ def test_a_kept_build_on_the_apps_bundled_node_alone_is_one_answer_for_start_sta
 
 @pytest.mark.parametrize("case", ["pin_normal", "pin_recovery_only", "pin_release_other_build", "lower_release"])
 def test_only_the_pins_own_normal_service_lowers_a_stale_record(world, monkeypatch, case):
-    """Record 6.6.4, pin 6.6.3 (Fable rvd1 N3): the pin's own build answering in normal mode proves this data's floor is
+    """Record 6.6.4, pin 6.6.3: the pin's own build answering in normal mode proves this data's floor is
     at or below the pin, so the record follows it down and nothing says the pin cannot start; the pin in recovery
     only, the pin's release under another build, or a lower release prove nothing and leave the record."""
     from ouroboros import context_runtime_facts, engine_pin_policy
@@ -824,7 +824,7 @@ def test_accounts_reads_a_stopped_engine_through_the_standing(world, monkeypatch
 
 @pytest.mark.parametrize("case", ["failed_preparation", "override_error", "pin_error", "damaged_pin_tree"])
 def test_a_failed_lower_pin_preparation_never_hides_a_running_newer_engine(world, monkeypatch, case):
-    """The real ``status_dict`` while the kept 6.6.4 serves above the pin (Neon rvd1 F1, Astra should-fix 4): one failed
+    """The real ``status_dict`` while the kept 6.6.4 serves above the pin: one failed
     preparation of the lower pin (an offline remote-installer press) leaves ``newer_serving`` and the standing beside
     it, though nothing retries that preparation; an invalid ``OUROBOROS_CLAUDEXOR_BIN``, the pin's own error and a
     damaged pin tree still ask for repair."""
@@ -945,7 +945,7 @@ def _deliverable_pin(world, monkeypatch):
 
 
 def test_a_remote_check_prepares_the_missing_pinned_cli_and_runs_it(world, monkeypatch):
-    """The kept 6.6.4 serves above the pin and the pin's tree was pruned (Astra rvd1 blocker 2, Neon F3 option B): the
+    """The kept 6.6.4 serves above the pin and the pin's tree was pruned: the
     owner's Check of a remote engine prepares this version's pinned CLI itself (one ``ensure``) and runs exactly that
     CLI; the Install that follows finds it present and prepares nothing."""
     from tests.test_remote_placement import _DIGEST

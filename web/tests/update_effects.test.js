@@ -37,7 +37,7 @@ test('a backward pin says the server sentence Restore says, and replacement uses
 });
 
 test('the server sentence is said whenever it is sent, also for an engine that is stopped or recovering', () => {
-    // Astra rvd1 should-fix 2: with no live backward direction (the engine stopped, or answering in recovery only) the
+    // With no live backward direction (the engine stopped, or answering in recovery only) the
     // server stands in with the record of what served this data; its lines are said, never gated on the live pin rule.
     const recorded = ["Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). The selected "
         + 'version pins the older 6.6.3.', 'Once it stops, 6.6.3 cannot start with the data 6.6.4 used.'];

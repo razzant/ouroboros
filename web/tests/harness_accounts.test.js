@@ -1863,7 +1863,7 @@ test('the server says where the engine stands after going back, in place of the 
 });
 
 test('every stopped line says the server standing in place of its local guess, and keeps its words without one', () => {
-    // Astra rvd1 should-fix 3, Neon F4: a missing descriptor (a partial restore) and a failed lower-pin preparation
+    // A missing descriptor (a partial restore) and a failed lower-pin preparation
     // still carry the standing; first-install copy and "Connect retries automatically" are said only without it.
     const said = "Claudexor 4.3.1 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). This version "
         + 'pins the older 4.3.0. Once the engine stops, 4.3.0 cannot start with the data 4.3.1 used and no copy of 4.3.1 '
