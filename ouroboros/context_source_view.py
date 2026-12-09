@@ -893,26 +893,17 @@ def emergency_address_view(
     rebuilt, capsule_refs, reclaimed = messages, [], base_delta
     selected: List[_AtomicUnit] = []
     source_refs: List[Dict[str, Any]] = []
+    pending: List[_AtomicUnit] = []
+    pending_delta = reclaimed
     cursor = 0
-    while cursor < len(profitable) and reclaimed < goal:
-        needed = max(1, goal - reclaimed)
-        batch: List[_AtomicUnit] = []
-        est_gain = 0
-        while cursor < len(profitable) and (est_gain < needed or not batch):
-            u, gain = profitable[cursor]
-            cursor += 1
-            batch.append(u)
-            est_gain += gain
-        if not batch:
-            break
-        trial_selected = [*selected, *batch]
-        candidate, refs, s_refs = _build_candidate(trial_selected)
-        delta = before_tokens - measure(candidate)
-        if delta > reclaimed:
-            selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
-        elif len(batch) > 1:
-            # Rare fallback when a custom measure_candidate prices a unit non-linearly: keep only helpful units.
-            for u in batch:
+
+    def _flush_pending() -> None:
+        nonlocal selected, rebuilt, capsule_refs, source_refs, reclaimed, pending, pending_delta
+        if not pending:
+            return
+        # Rare fallback when a custom measure_candidate penalizes one unit inside a multi-unit batch.
+        if measure_candidate is not None and len(pending) > 1:
+            for u in pending:
                 one_selected = [*selected, u]
                 c_one, r_one, sr_one = _build_candidate(one_selected)
                 d_one = before_tokens - measure(c_one)
@@ -920,6 +911,36 @@ def emergency_address_view(
                     selected, rebuilt, capsule_refs, source_refs, reclaimed = one_selected, c_one, r_one, sr_one, d_one
                     if reclaimed >= goal:
                         break
+        pending, pending_delta = [], reclaimed
+
+    while cursor < len(profitable) and reclaimed < goal:
+        if pending and pending[-1].end + 1 != profitable[cursor][0].start:
+            _flush_pending()
+            if reclaimed >= goal:
+                break
+        needed = max(1, goal - (pending_delta if pending else reclaimed))
+        batch: List[_AtomicUnit] = []
+        est_gain = 0
+        while cursor < len(profitable) and (est_gain < needed or not batch):
+            u, gain = profitable[cursor]
+            if (pending or batch) and (batch[-1] if batch else pending[-1]).end + 1 != u.start:
+                break
+            cursor += 1
+            batch.append(u)
+            est_gain += gain
+        if not batch:
+            break
+        trial_selected = [*selected, *pending, *batch]
+        candidate, refs, s_refs = _build_candidate(trial_selected)
+        delta = before_tokens - measure(candidate)
+        if delta > reclaimed:
+            selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
+            pending, pending_delta = [], reclaimed
+        else:
+            # Keep accumulating within the same contiguous run so adjacent units share the real capsule envelope.
+            pending.extend(batch)
+            pending_delta = delta
+    _flush_pending()
     if reclaimed <= 0:  # no measurable shrink: the receipt names no unit, as none left the view
         return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection,
                                   checkpoint_ref=checkpoint_ref, fit=_dominant_host_section_fit(messages))

@@ -135,8 +135,8 @@ def producer_parts(messages, tool_schemas, *, plan=None, active_effort="", densi
         messages, tool_schemas, provider=provider, reasoning_effort=active_effort, api_surface=surface,
         base_url=getattr(plan, "route_base_url", ""), schema_reference=schema_reference)
     parts = split_reasoning_parts(
-        messages, units, weights, provider=provider, first_user=first_user, system_origins=system_origins,
-        producer_kind=_producer_kind, block_label=block_label, compact_json=_compact_json)
+        messages, units, weights, provider=provider, api_surface=surface, first_user=first_user,
+        system_origins=system_origins, producer_kind=_producer_kind, block_label=block_label, compact_json=_compact_json)
     return reconcile_prompt_parts(parts, body, schemas, total, density)
 
 

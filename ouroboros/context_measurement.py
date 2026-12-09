@@ -35,7 +35,9 @@ def _compact_json(value: Any) -> str:
 
 def resolved_api_surface(route: Any) -> str:
     """The API of the already resolved dispatch target, not an inference from model or account names."""
-    return str((route.get("_resolved_target") or {}).get("api_surface") or "")
+    target = route.get("_resolved_target") or {}
+    from ouroboros.llm_ollama_policy import saved_native_ollama
+    return str(target.get("api_surface") or "") or ("ollama/chat" if saved_native_ollama(target) else "")
 
 
 def _custom_ladder(provider: str, reasoning_effort: str, api_surface: str = "") -> bool:
@@ -374,7 +376,8 @@ def _prompt_estimator_shapes(messages, tools, *, provider="", reasoning_effort="
               TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY}
 
     def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        cleaned = [project_wire_reasoning({k: v for k, v in m.items() if k not in hidden}, provider=provider) for m in rows]
+        cleaned = [project_wire_reasoning({k: v for k, v in m.items() if k not in hidden},
+                                          provider=provider, api_surface=api_surface) for m in rows]
         return [{**message, "content": [
             {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
             if isinstance(block, dict) else block for block in message["content"]]}

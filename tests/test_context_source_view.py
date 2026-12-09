@@ -644,6 +644,21 @@ def test_a_facts_row_every_candidate_carries_is_paid_once_by_adjacent_bodies_tog
     assert receipt.reclaimed_tokens == reclaimed == final_measure(messages) - final_measure(rebuilt)
 
 
+def test_adjacent_small_units_share_real_capsule_overhead_even_when_singletons_lose(tmp_path):
+    """Four adjacent 500-char tool outputs each lose individually to the real capsule envelope,
+    but sharing one merged capsule recovers net positive tokens for a small physical goal."""
+    messages = _prefix()
+    for n in range(4):
+        messages += _tool(f"call-{n}", invocation=f"occurrence-{n}", text="x" * 500, facts={"status": "ok"})
+    rebuilt, receipt = emergency_address_view(
+        messages, _request(messages, 32), rung="bodies",
+        observation=_observation(messages), drive_root=tmp_path, task_id="source-view",
+    )
+    assert receipt.status == "applied" and receipt.goal_reached and receipt.reclaimed_tokens >= 32
+    assert len(receipt.selected_unit_ids) == 4
+    _assert_exact_restore(tmp_path, messages, _request(messages, 32), receipt)
+
+
 def test_failed_checkpoint_does_not_publish_any_emergency_view(tmp_path, monkeypatch):
     messages = [*_prefix(), *_tool(invocation="known", facts={"status": "ok"})]
     original = deepcopy(messages)

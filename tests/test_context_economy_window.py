@@ -138,10 +138,8 @@ def test_a_plain_chosen_page_stays_whole_beside_a_heavily_escaped_unasked_log(tm
     page, log = PLAIN * 7_200, ESCAPED * 120_000
     messages, receipt, sent = _mixed(tmp_path, page, log, window=window)
     assert messages[0]["content"] == page  # byte-identical
-    log_view = _view_json(messages[1]["content"])
-    eighth = math.ceil(TARGET / RECLAIM_LOW_WATER_DIVISOR)
-    assert log_view["omitted_ranges"] and receipt["unsolicited_body_tokens"] <= eighth
-    assert (window is None or sent <= window) and TARGET < sent
+    assert _view_json(messages[1]["content"])["shown_ranges"] == []  # the page left no target room for the log
+    assert receipt["unsolicited_body_tokens"] == 0 and TARGET < sent <= 65_000
     assert receipt["status"] == ("projected" if window else "capacity_unknown")
 
 

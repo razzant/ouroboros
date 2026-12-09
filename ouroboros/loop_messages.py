@@ -1057,26 +1057,26 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     from ouroboros.lead_fact import model_fact_words
     from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
     carried, over_active, cue_shown = facts_delta_baseline(ctx.messages)
-    scoped_rebuild = bool(getattr(ctx, SCOPED_SANCTION_ATTR, None))
+    scoped_rebuild = bool(getattr(tool_ctx, SCOPED_SANCTION_ATTR, None) or getattr(ctx, SCOPED_SANCTION_ATTR, None))
     if scoped_rebuild or (usage.get("_context_anchor_rewritten") and anchor_round is not None
                           and int(anchor_round) == int(ctx.round_idx) - 1):
         carried, over_active, cue_shown = {}, False, ""
     mode_seg = f"mode {mode_words(getattr(ctx, 'context_fit_plan', None), ctx.active_context_mode)}"
     model_seg = model_fact_words(tool_ctx, ctx.active_model)
-    delta_state: Dict[str, Any] = {"mode": mode_seg, "model": model_seg}
+    delta_state: Dict[str, Any] = {}
     parts = [_round_fact(ctx, tool_ctx)]
-    if carried.get("mode") != mode_seg:
-        parts.append(mode_seg)
-    if carried.get("model") != model_seg:
-        parts.append(model_seg)
+    for key, seg in (("mode", mode_seg), ("model", model_seg)):
+        if carried.get(key) != seg:
+            parts.append(seg)
+            delta_state[key] = seg
     notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted else "",
                                f"refused at ~{int(refused):,}" if refused else "") if note]
     largest = f" ({'; '.join(notes)})" if notes else ""
     source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens")) if measured else ""
     window_seg = (source or ("window unknown" if capacity is None else f"window {int(capacity):,}")) + largest
-    delta_state["window"] = window_seg
     if carried.get("window") != window_seg:
         parts.append(window_seg)
+        delta_state["window"] = window_seg
     parts.extend(filter(None, [memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages)]))
     effective_target = target_input if target_input is not None else target
     capped = False
@@ -1084,9 +1084,9 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
         capped = target_input is not None and target is not None and int(target_input) < int(target)
         target_seg = (f"target {int(effective_target):,} (Low {int(target):,} capped by window)"
                       if capped else f"target {int(effective_target):,}")
-        delta_state["target"] = target_seg
         if carried.get("target") != target_seg:
             parts.append(target_seg)
+            delta_state["target"] = target_seg
     if estimate is None:
         parts.append("input unmeasured")
     else:
@@ -1120,14 +1120,17 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
                     tools_obj = getattr(ctx, "tools", None)
                     compact_callable = "compact_context" in (tools_obj.available_tools() if tools_obj is not None and hasattr(tools_obj, "available_tools") else ())
                 cue = over_target_cue(input_only=input_only, compact_callable=compact_callable, window_capped=capped)
-                cue_suffix = f" ({cue})" if cue and (not over_active or cue_shown != cue) else ""
+                emit_cue = bool(cue and (not over_active or cue_shown != cue))
+                cue_suffix = f" ({cue})" if emit_cue else ""
                 floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
                 parts.append(f"over target {excess:,}{cue_suffix}{floor_suffix}")
-                delta_state.update(over_target_active=True, over_target_cue_shown=cue or cue_shown)
+                delta_state["over_target_active"] = True
+                if emit_cue:
+                    delta_state["over_target_cue_shown"] = cue
             else:
                 floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
                 parts.append(f"target room {-excess:,}{floor_suffix}")
-                delta_state.update(over_target_active=False, over_target_cue_shown="")
+                delta_state["over_target_active"] = False
     parts.append("largest by kind " + largest_parts_text(largest_parts(ctx, measured=measured)))
     from ouroboros.context_compaction import _capsule_metadata
     # The mind's own folds stay countable to it (17.10.2026: after 42 folds it told the owner it never folded).
@@ -1165,14 +1168,11 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     tariff_seg = cached_tariff_text(ctx.active_model, _prov, usage.get("_context_prompt_estimate"),
                                     unknown="", served_provider=_prev_up, routing=_eff_routing)
     prev_tariff = carried.get("tariff")
-    if tariff_seg:
+    if tariff_seg and prev_tariff != tariff_seg:
+        parts.append(tariff_seg)
         delta_state["tariff"] = tariff_seg
-        if prev_tariff != tariff_seg:
-            parts.append(tariff_seg)
-    elif prev_tariff and prev_tariff != "tariff unavailable":
-        delta_state["tariff"] = "tariff unavailable"
+    elif not tariff_seg and prev_tariff and prev_tariff != "tariff unavailable":
         parts.append("tariff unavailable")
-    elif prev_tariff == "tariff unavailable":
         delta_state["tariff"] = "tariff unavailable"
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
@@ -1187,10 +1187,10 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     parts.append(_tool_results_fact(usage))
     parts.extend(filter(None, [focus_fact, reasoning_retirement_fact(usage, ctx.round_idx), superseded_host_fact(ctx.messages)]))
     mode_fact = subagents_fact_line() if subagents_fact is None else subagents_fact
-    if mode_fact:
+    if mode_fact and carried.get("subagents") == mode_fact:
+        mode_fact = ""
+    elif mode_fact:
         delta_state["subagents"] = mode_fact
-        if carried.get("subagents") == mode_fact:
-            mode_fact = ""
     line = f"{CONTEXT_FACTS_HEADER} " + " | ".join(parts) + ("\n" + mode_fact if mode_fact else "")
     return line, delta_state
 

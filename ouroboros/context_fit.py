@@ -1096,8 +1096,8 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 
     sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
     def work():
-        t = limits(mode)[0]
-        return math.ceil(min(boundary or window, ((t + reserve if mode == "low" else t) if t else None) or window) / context_budget.RECLAIM_LOW_WATER_DIVISOR) * levels
+        return context_budget.request_context_budget(window_tokens=window, output_reserve_tokens=reserve, non_memory_tokens=0,
+            target_tokens=limits(mode)[0], margin_count=levels, boundary_tokens=boundary, target_input_only=mode == "low")["working_margin_tokens"]
 
     if (kept is None or start_work) and mode == "max":
         forms = section_views(sections[mode], receipts)

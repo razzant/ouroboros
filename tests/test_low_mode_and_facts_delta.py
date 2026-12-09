@@ -367,27 +367,166 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     assert "compact_context folds" not in line2
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line2, extra={FACTS_DELTA_KEY: state2}))
 
-    # Scoped system/tools prefix rebuild resets baseline once!
-    ctx.round_idx = 3
-    setattr(ctx, SCOPED_SANCTION_ATTR, {"tools": "ceiling_changed"})
-    line3, _ = _build_context_facts(ctx, now=1_700_000_180.0)
-    assert " | window " in line3 and "compact_context folds" in line3
-    delattr(ctx, SCOPED_SANCTION_ATTR)
+    # Scoped system/tools prefix rebuild stamped on ToolContext (production slot) resets baseline once!
+    from ouroboros.transcript_prefix import sanction_rewrite
 
-    # Window-capped Low (W - R < 250K) never claims "nothing in view is evicted for it".
+    ctx.round_idx = 3
+    sanction_rewrite(ctx.tools._ctx, "ceiling_changed", scope="tools")
+    line3, state3 = _build_context_facts(ctx, now=1_700_000_180.0)
+    assert " | window " in line3 and "compact_context folds" in line3
+    assert "mode" in state3 and "window" in state3 and state3.get("over_target_cue_shown")
+    delattr(ctx.tools._ctx, SCOPED_SANCTION_ATTR)
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", line3, extra={FACTS_DELTA_KEY: state3}))
+    # Ordinary Round 4 resumes delta suppression once the scoped sanction is consumed.
+    ctx.round_idx = 4
+    line4, state4 = _build_context_facts(ctx, now=1_700_000_210.0)
+    assert " | window " not in line4 and "compact_context folds" not in line4
+    assert "window" not in state4 and "over_target_cue_shown" not in state4
+
+    # Retiring earlier visible baseline rows while a sparse follow-up row survives must NOT hide re-emission!
+    ctx.messages = [
+        bound_host_row("ouroboros_host_state_retired", "[HOST STATE RETIRED] earlier facts retired"),
+        bound_host_row("ouroboros_context_facts", line4, extra={FACTS_DELTA_KEY: state4}),
+    ]
+    ctx.round_idx = 5
+    line5, state5 = _build_context_facts(ctx, now=1_700_000_225.0)
+    assert " | mode " in line5 and " | window " in line5 and "compact_context folds" in line5
+    assert state5.get("window") and state5.get("over_target_cue_shown")
+
+    # Window-capped Low (W - R < 250K or input-only < 250K) reports window cap accurately without guessing reply reserve.
     ctx.messages.clear()
     ctx.round_idx = 1
     ctx.accumulated_usage["_context_capacity_total_tokens"] = 200_000
     ctx.accumulated_usage["_context_target_input_tokens"] = 134_464
     ctx.accumulated_usage["_context_prompt_estimate"] = 140_000
     line_cap, _ = _build_context_facts(ctx, now=1_700_000_240.0)
-    assert "capped by this window's reply reserve" in line_cap
+    assert "Low's 250K target is capped by this window" in line_cap
+    assert "window's reply reserve" not in line_cap
     assert "nothing in view is evicted for it" not in line_cap
 
     # Tool-less route (empty sent schemas) omits compact_context suggestion.
     ctx.tool_schemas = []
     line_notools, _ = _build_context_facts(ctx, now=1_700_000_300.0)
     assert "compact_context folds" not in line_notools
+
+
+def test_facts_row_with_structured_delta_metadata_stays_foldable_dialogue_unit():
+    from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row
+    from ouroboros.context_compaction import context_units
+
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "assignment"},
+        bound_host_row(
+            "ouroboros_context_facts",
+            "[CONTEXT_FACTS] round 1 | mode low | window 1,000,000",
+            extra={FACTS_DELTA_KEY: {"mode": "mode low", "window": "window 1,000,000"}},
+        ),
+    ]
+    units = context_units(messages, scope="dialogue")
+    assert any(u.start == 2 and u.end == 2 for u in units)
+
+
+def test_native_ollama_keeps_reasoning_while_generic_compatible_drops_flat_reasoning():
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+    from ouroboros.context_view_facts import producer_parts
+    from ouroboros.reasoning_artifacts import project_wire_reasoning
+
+    thought = "T" * 8000
+    msg = {
+        "role": "assistant",
+        "content": "Done.",
+        "reasoning": thought,
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}],
+    }
+    assert project_wire_reasoning(msg, provider="openai-compatible", api_surface="ollama/chat").get("reasoning") == thought
+    assert "reasoning" not in project_wire_reasoning(msg, provider="openai-compatible", api_surface="")
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}, msg, {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+    ollama_tok = estimate_context_prompt_tokens(msgs, [], provider="openai-compatible", api_surface="ollama/chat")
+    compat_tok = estimate_context_prompt_tokens(msgs, [], provider="openai-compatible", api_surface="")
+    assert ollama_tok - compat_tok >= 1800
+    parts = producer_parts(msgs, [], provider="openai-compatible", api_surface="ollama/chat", mode="low")
+    r_tokens = sum(tok for kind, _name, _rows, tok in parts if kind == "reasoning")
+    assert r_tokens >= 1800
+
+
+def test_anthropic_native_custody_and_utf8_json_reasoning_weight_parity():
+    from ouroboros.anthropic_native_custody import retain_native_assistant_content
+    from ouroboros.context_measurement import _compact_json
+    from ouroboros.context_view_facts import producer_parts
+    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.openai_responses_custody import retain_items
+    from ouroboros.reasoning_artifacts import reasoning_row_chars
+
+    # 1. Direct Anthropic native custody thinking + redacted_thinking blocks split into reasoning.
+    native_msg = retain_native_assistant_content(
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "tool_calls": [{"id": "tu_1", "type": "function", "function": {"name": "run_command", "arguments": '{"cmd":"ls"}'}}],
+        },
+        [
+            {"type": "thinking", "thinking": "Step by step reasoning " * 120, "signature": "sig_abc"},
+            {"type": "redacted_thinking", "data": "R" * 1200},
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "tu_1", "name": "run_command", "input": {"cmd": "ls"}},
+        ],
+        {"provider": "anthropic", "resolved_model": "claude-opus-4-6", "base_url": "https://api.anthropic.com"},
+    )
+    assert reasoning_row_chars(native_msg, _compact_json, raw_row=native_msg) >= 3500
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}, native_msg, {"role": "tool", "tool_call_id": "tu_1", "content": "ok"}]
+    parts = producer_parts(msgs, [], provider="anthropic", mode="low")
+    assert sum(tok for kind, _n, _r, tok in parts if kind == "reasoning") >= 800
+
+    # 2. OpenAI Responses Cyrillic reasoning summary matches UTF-8 byte weight (2 bytes per Cyrillic char).
+    cyr = "Д" * 1000
+    resp_msg = retain_items(
+        {"role": "assistant", "content": "ok", "tool_calls": [{"id": "fc_2", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}]},
+        [
+            {"type": "reasoning", "id": "rs_2", "summary": [{"type": "summary_text", "text": cyr}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]},
+            {"type": "function_call", "call_id": "fc_2", "name": "run_command", "arguments": "{}"},
+        ],
+        {"provider": "openai", "resolved_model": "gpt-5.4", "api_surface": "responses", "base_url": "https://api.openai.com/v1"},
+        "completed",
+    )
+    assert reasoning_row_chars(resp_msg, _compact_json, raw_row=resp_msg) >= 2000
+
+    # 3. Local _display reasoning preamble counts serialized JSON length (newlines escaped as \n = 2 chars).
+    local_msg = {
+        "role": "assistant",
+        "content": "<think>" + ("a\n" * 50) + "</think>ok",
+        DISPLAY_KEY: {"text": "ok"},
+    }
+    expected_delta = len(_compact_json(local_msg["content"])) - len(_compact_json("ok"))
+    assert reasoning_row_chars(local_msg, _compact_json, raw_row=local_msg) == expected_delta
+
+
+def test_low_request_context_budget_and_floor_allowances_under_tight_and_saturated_windows():
+    from ouroboros.context_budget import request_context_budget
+    from ouroboros.memory_floor import floor_allowances
+
+    # 320K window, 65,536 reserve, 2 margins, 252K fixed input: no contradiction between free and target_deficit.
+    b320 = request_context_budget(
+        window_tokens=320_000, output_reserve_tokens=65_536, non_memory_tokens=252_000,
+        target_tokens=250_000, margin_count=2, target_input_only=True,
+    )
+    assert b320["free_tokens"] == -2_000 and b320["target_deficit_tokens"] == 2_000
+    assert b320["with_margin_tokens"] == 0 and b320["without_margin_tokens"] == 0
+
+    # 260K window, 65,536 reserve, 210K fixed input: effective input is 194,464 -> deficit 15,536.
+    b260 = request_context_budget(
+        window_tokens=260_000, output_reserve_tokens=65_536, non_memory_tokens=210_000,
+        target_tokens=250_000, margin_count=2, target_input_only=True,
+    )
+    assert b260["free_tokens"] == -15_536 and b260["target_deficit_tokens"] == 15_536
+
+    # Saturated 400K window (310K fixed > 400K - 65,536 - 100K): budget must remain non-None (no 0 < 0 clamp bug).
+    fa = floor_allowances(
+        window_tokens=400_000, output_reserve_tokens=65_536, non_memory_tokens=310_000,
+        target_tokens=250_000, work_room_levels=2, target_input_only=True,
+    )
+    assert fa["budget"] == 0 and fa["window"] == 0
 
 
 def test_bugfix3_unit_facts_uses_shown_content_and_responses_display_reasoning_split():

@@ -1260,7 +1260,7 @@ def _maps(cause: str) -> dict:
 
 def _low_missed() -> dict:
     row = _sent("low", preferred="low", work="synthetic-work-l", at="2026-01-05T10:12:00+00:00")
-    row["context_attempt"].update(books="maps", target_missed=True, no_memory_tokens=532_173)
+    row["context_attempt"].update(books="maps", target_missed=True, no_memory_tokens=532_173, target_input_tokens=250_000)
     return row
 
 

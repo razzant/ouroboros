@@ -84,7 +84,7 @@ def over_target_cue(*, input_only: bool, compact_callable: bool, window_capped: 
     fold = "compact_context folds finished stages with notes and exact addresses"
     if not input_only:
         return fold if compact_callable else ""
-    base = ("Low's 250K target is capped by this window's reply reserve" if window_capped
+    base = ("Low's 250K target is capped by this window" if window_capped
             else "this mode's input target is economy, not a limit — nothing in view is evicted for it")
     return f"{base}; {fold}" if compact_callable else base
 
@@ -150,7 +150,10 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
                         carried[key] = val
             if "over_target_active" in structured:
                 over_active = bool(structured.get("over_target_active"))
-                cue_shown = str(structured.get("over_target_cue_shown") or "") if over_active else ""
+                if not over_active:
+                    cue_shown = ""
+                elif structured.get("over_target_cue_shown"):
+                    cue_shown = str(structured["over_target_cue_shown"])
             continue
         first, _, rest = str(content or "").partition("\n")
         if first.startswith("[CONTEXT_FACTS] "):
@@ -404,32 +407,35 @@ def request_context_budget(
             phys_input = max(0, win - reserve)
             phys_margin = math.ceil((min(win, boundary_tokens) if boundary_tokens else win) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
             tgt_margin = math.ceil((min(tgt, boundary_tokens) if boundary_tokens else tgt) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
+            effective_input = min(tgt, phys_input)
             if (tgt - tgt_margin) < (phys_input - phys_margin):
-                boundary, effective_input, margin = min(tgt, win), min(tgt, phys_input), tgt_margin
+                boundary, margin, margined_input = min(tgt, win), tgt_margin, tgt - tgt_margin
             else:
-                boundary, effective_input, margin = win, phys_input, phys_margin
+                boundary, margin, margined_input = win, phys_margin, phys_input - phys_margin
         else:
             boundary, effective_input = tgt, tgt
             margin = math.ceil((min(tgt, boundary_tokens) if boundary_tokens else tgt) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
+            margined_input = tgt - margin
         free: Optional[int] = effective_input - measured
-        target_deficit: Optional[int] = max(0, measured - tgt)
+        target_deficit: Optional[int] = max(0, measured - effective_input)
     else:
         known = [v for v in (tgt, win) if v is not None]
         boundary = min(known) if known else None
         effective_input = boundary - reserve if boundary is not None else None
         margin = (math.ceil((min(boundary, boundary_tokens) if boundary_tokens else boundary) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
                   if boundary is not None else 0)
+        margined_input = (effective_input - margin) if effective_input is not None else None
         free = effective_input - measured if effective_input is not None else None
         target_deficit = max(0, measured + reserve - tgt) if tgt is not None else None
 
-    def allowance(extra: int) -> Optional[int]:
-        return (max(0, math.floor((effective_input - extra) / ratio) - non_memory_tokens)
-                if effective_input is not None else None)
+    def allowance(cap: Optional[int]) -> Optional[int]:
+        return (max(0, math.floor(cap / ratio) - non_memory_tokens) if cap is not None else None)
+    margined_cap = min(effective_input, margined_input) if (effective_input is not None and margined_input is not None) else margined_input
     return {"boundary_tokens": boundary, "target_tokens": target_tokens, "window_tokens": window_tokens,
             "output_reserve_tokens": output_reserve_tokens, "reserve_known": output_reserve_tokens is not None,
             "working_margin_tokens": margin, "non_memory_tokens": non_memory_tokens,
             "calibrated_input_tokens": measured, "calibration_ratio": ratio, "free_tokens": free,
-            "with_margin_tokens": allowance(margin), "without_margin_tokens": allowance(0),
+            "with_margin_tokens": allowance(margined_cap), "without_margin_tokens": allowance(effective_input),
             "target_deficit_tokens": target_deficit,
             "capacity_deficit_tokens": (max(0, measured + reserve - win) if win is not None else None)}
 

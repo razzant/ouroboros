@@ -221,9 +221,11 @@ def floor_allowances(*, window_tokens: Optional[int], output_reserve_tokens: Opt
     start = context_budget.request_context_budget(window_tokens=window_tokens, target_tokens=target_tokens, target_input_only=target_input_only, **frame)
     # A target names its cuts only where it is tighter than the window's own start bound, never the window's cut
     window = physical["with_margin_tokens"]  # None: an unknown window, the target alone bounds the start
-    budget = start["with_margin_tokens"] if target_tokens and (window is None or start["with_margin_tokens"] < window) else None
+    bounds = context_budget.target_bounds_start(
+        target_tokens, window_tokens, output_reserve_tokens,
+        margin_count=work_room_levels, boundary_tokens=boundary_tokens, input_only=target_input_only)
     return {"margin": start["with_margin_tokens"], "physical": physical["without_margin_tokens"], "window": window,
-            "budget": budget}
+            "budget": start["with_margin_tokens"] if bounds else None}
 
 
 def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, governance: Iterable[str], *, story: int, fixed: int,

@@ -471,6 +471,8 @@ _TEXT_NAMES = {
     "constitution": "BIBLE.md",
     "prompts": "Prompts",
     BODY_MAP_TEXT: "Body Map",
+    "first_request_low": "Assembled first request (Low)",
+    "first_request_max": "Assembled first request (Max)",
     "first_request_low_max": "Assembled first request (Low/Max)",
     "first_request_nano": "Assembled first request (Nano)",
 }

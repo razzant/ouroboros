@@ -69,13 +69,16 @@ def redundant_reasoning_text(message: Dict[str, Any]) -> bool:
             and "".join(entry["text"] for entry in details) == flat)
 
 
-def project_wire_reasoning(message: Any, *, provider: str = "", keep_reasoning_details: Optional[bool] = None) -> Any:
+def project_wire_reasoning(message: Any, *, provider: str = "", api_surface: str = "",
+                           keep_reasoning_details: Optional[bool] = None) -> Any:
     """Project one message to the reasoning fields that actually travel on ``provider``'s wire.
 
     Shared by the OpenRouter wire builder and the canonical context estimator so canonical ``P``
     never double-counts reasoning carriers the wire omits:
     - ``openrouter`` keeps ``reasoning_details``, strips ``reasoning_content`` and redundant flat ``reasoning``;
     - ``deepseek`` keeps ``reasoning_content``, strips ``reasoning`` and ``reasoning_details``;
+    - native Ollama (``provider == "openai-compatible"`` with ``api_surface == "ollama/chat"``) replays flat
+      ``reasoning`` as ``thinking`` and drops ``reasoning_content`` and ``reasoning_details``;
     - generic ``openai-compatible`` keeps ``reasoning_content``, strips ``reasoning`` and (unless
       ``keep_reasoning_details`` is true) ``reasoning_details``;
     - ``minimax`` keeps ``reasoning_content`` and ``reasoning_details``, strips redundant flat ``reasoning``;
@@ -85,9 +88,14 @@ def project_wire_reasoning(message: Any, *, provider: str = "", keep_reasoning_d
     if not isinstance(message, dict) or message.get("role") != "assistant":
         return message
     prov = str(provider or "").strip().lower()
-    drop_rc = prov in _NON_ECHO_REASONING_CONTENT_PROVIDERS and "reasoning_content" in message
+    surface = str(api_surface or "").strip().lower()
+    native_ollama = prov == "openai-compatible" and surface in {"ollama/chat", "ollama_native", "ollama"}
+    drop_rc = (prov in _NON_ECHO_REASONING_CONTENT_PROVIDERS or native_ollama) and "reasoning_content" in message
     if prov == "deepseek":
         drop_flat = "reasoning" in message
+        drop_details = "reasoning_details" in message
+    elif native_ollama:
+        drop_flat = False
         drop_details = "reasoning_details" in message
     elif prov == "openai-compatible":
         drop_flat = "reasoning" in message
@@ -108,10 +116,10 @@ def project_wire_reasoning(message: Any, *, provider: str = "", keep_reasoning_d
 
 
 def reasoning_row_chars(row: Any, compact_json, *, raw_row: Any = None) -> int:
-    """Compact JSON characters contributed by reasoning carriers on one canonical row.
+    """Compact JSON characters / UTF-8 proxy bytes contributed by reasoning carriers on one canonical row.
 
-    Accounts for Chat reasoning fields, thinking/reasoning content blocks, OpenAI Responses native
-    reasoning receipt items (without exposing opaque payloads), and local ``_display`` reasoning preambles.
+    Accounts for Chat reasoning fields, thinking/reasoning content blocks, native Anthropic and OpenAI
+    Responses reasoning receipt sizes (without exposing opaque payloads), and local ``_display`` preambles.
     """
     if not isinstance(row, dict) or row.get("role") != "assistant":
         return 0
@@ -131,26 +139,26 @@ def reasoning_row_chars(row: Any, compact_json, *, raw_row: Any = None) -> int:
             ]
         total_r += max(0, len(compact_json(row)) - len(compact_json(stripped)))
     src = raw_row if isinstance(raw_row, dict) else row
-    from ouroboros.openai_responses_custody import RESPONSES_RECEIPT_KEY, validated_items
+    from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY, reasoning_receipt_bytes as anthropic_r_bytes
+    if ANTHROPIC_NATIVE_RECEIPT_KEY in src:
+        total_r += anthropic_r_bytes(src)
+    from ouroboros.openai_responses_custody import RESPONSES_RECEIPT_KEY, reasoning_receipt_bytes as responses_r_bytes
     if RESPONSES_RECEIPT_KEY in src:
-        validated = validated_items(src)
-        if validated is not None:
-            r_items = [item for item in validated[1] if isinstance(item, dict) and item.get("type") == "reasoning"]
-            if r_items:
-                total_r += len(compact_json(r_items))
+        total_r += responses_r_bytes(src)
     from ouroboros.llm_messages import DISPLAY_KEY
     display = src.get(DISPLAY_KEY)
-    if isinstance(display, dict) and isinstance(src.get("content"), str) and isinstance(display.get("text"), str):
-        extra = len(src["content"]) - len(display["text"])
+    if isinstance(display, dict) and isinstance(row.get("content"), str) and isinstance(display.get("text"), str):
+        extra = len(compact_json(row["content"])) - len(compact_json(display["text"]))
         if extra > 0:
             total_r += extra
     return total_r
 
 
 def split_reasoning_parts(messages, units, weights, *, provider: str, first_user: int, system_origins,
-                          producer_kind, block_label, compact_json):
+                          producer_kind, block_label, compact_json, api_surface: str = ""):
     """Build ``(kind, name, rows, chars)`` parts with assistant reasoning split into its own ``reasoning`` kind."""
-    r_chars = [reasoning_row_chars(project_wire_reasoning(m, provider=provider), compact_json, raw_row=m) for m in messages]
+    r_chars = [reasoning_row_chars(project_wire_reasoning(m, provider=provider, api_surface=api_surface),
+                                   compact_json, raw_row=m) for m in messages]
     covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
     parts = []
     for unit in units:

@@ -28,6 +28,29 @@ import json, os, pathlib, re, sys, tempfile
 from types import SimpleNamespace
 
 repo_dir = pathlib.Path(sys.argv[1]).resolve()
+
+# Establish entry-point absence directly from the exported source BEFORE importing so that a
+# broken transitive dependency inside a present assembler propagates as UnmeasuredText instead
+# of being silently misclassified as "absent".
+_REQUIRED_ENTRYPOINTS = (
+    ("ouroboros/context.py", ("def _capture_context_core", "_build_context_fit_plan")),
+    ("ouroboros/context_fit.py", ("def build_context_fit_plan",)),
+    ("ouroboros/tool_policy.py", ("def initial_tool_schemas",)),
+    ("ouroboros/settings_integrity.py", ("def task_settings_scope", "def task_settings_snapshot")),
+    ("ouroboros/loop_messages.py", ("def context_facts_line",)),
+    ("ouroboros/context_measurement.py", ("def measure_main_fit",)),
+)
+for _rel, _symbols in _REQUIRED_ENTRYPOINTS:
+    _p = repo_dir / _rel
+    if not _p.is_file():
+        print(json.dumps({"absent": True, "reason": f"missing entry file {_rel}"}))
+        raise SystemExit(0)
+    _src = _p.read_text(encoding="utf-8", errors="replace")
+    for _sym in _symbols:
+        if _sym not in _src:
+            print(json.dumps({"absent": True, "reason": f"missing entry symbol {_sym} in {_rel}"}))
+            raise SystemExit(0)
+
 sys.path.insert(0, str(repo_dir))
 
 with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _td:
@@ -53,27 +76,12 @@ with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _
     os.environ["OUROBOROS_PYTEST_ACTIVE"] = "1"
     os.environ["TZ"] = "UTC"
 
-    try:
-        from ouroboros import context, context_fit
-        from ouroboros.memory import Memory
-        from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
-        from ouroboros.tool_policy import initial_tool_schemas
-        from ouroboros.tools.registry import ToolContext, ToolRegistry
-    except ModuleNotFoundError as exc:
-        if str(getattr(exc, "name", "") or "").startswith("ouroboros."):
-            print(json.dumps({"absent": True, "reason": f"{type(exc).__name__}: {exc}"}))
-            raise SystemExit(0)
-        raise
-    except ImportError as exc:
-        if any(tok in str(exc) for tok in ("task_settings_scope", "initial_tool_schemas", "_capture_context_core")):
-            print(json.dumps({"absent": True, "reason": f"{type(exc).__name__}: {exc}"}))
-            raise SystemExit(0)
-        raise
-
-    if not (hasattr(context, "_capture_context_core") and hasattr(context, "_build_context_fit_plan")
-            and callable(initial_tool_schemas)):
-        print(json.dumps({"absent": True, "reason": "revision lacks first-request context fit API"}))
-        raise SystemExit(0)
+    from ouroboros import context, context_fit, loop, loop_messages
+    from ouroboros.context_measurement import measure_main_fit
+    from ouroboros.memory import Memory
+    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
 
     # Pin environment-dependent probes identically across checkout (tip) and git-archive (base)
     # so .git presence, branch name length, and live host disk free space never bias comparisons.
@@ -130,11 +138,12 @@ with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _
     def _path_variants(p: pathlib.Path) -> list[str]:
         forms = []
         for s in (str(p), p.as_posix()):
-            j1 = json.dumps(s)[1:-1]
-            j2 = json.dumps(j1)[1:-1]
-            for cand in (j2, j1, s):
-                if cand and cand not in forms:
-                    forms.append(cand)
+            for ensure_ascii in (False, True):
+                j1 = json.dumps(s, ensure_ascii=ensure_ascii)[1:-1]
+                j2 = json.dumps(j1, ensure_ascii=ensure_ascii)[1:-1]
+                for cand in (j2, j1, s):
+                    if cand and cand not in forms:
+                        forms.append(cand)
         return sorted(forms, key=len, reverse=True)
 
     path_tokens = _path_variants(tmp_root) + _path_variants(repo_dir)
@@ -152,14 +161,29 @@ with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _
     results = {}
     with task_settings_scope(snapshot):
         core = context._capture_context_core(env, memory, task, None, ctx, tool_registry=reg)
-        for mode, key in (("low", "first_request_low_max"), ("nano", "first_request_nano")):
+        for mode, key in (("low", "first_request_low"), ("max", "first_request_max"), ("nano", "first_request_nano")):
             schemas = initial_tool_schemas(reg, context_mode=mode)
             plan = context._build_context_fit_plan(
                 env, core, task, preferred_mode=mode, tool_schemas=schemas, route_resolver=route_resolver,
             )
-            msgs = plan.messages_for(mode)
+            msgs = list(plan.messages_for(mode))
+            disp = measure_main_fit(plan, msgs, schemas, profile=f"owner_{mode}", rendered_mode=mode, round_id="ratchet:round:1")
+            usage = {}
+            facts_ctx = SimpleNamespace(
+                round_idx=1, active_context_mode=mode, active_model="openai/gpt-5.4",
+                active_effort="medium", messages=msgs, context_fit_plan=plan,
+                tools=reg, tool_schemas=schemas, accumulated_usage=usage,
+            )
+            loop._remember_main_fit(facts_ctx, disp)
+            facts_line = loop_messages.context_facts_line(
+                facts_ctx, money={"wallet": None, "tree": None, "cost_ceiling": None},
+                measured=True, focus_fact="", subagents_fact=loop_messages.subagents_fact_line(),
+                now=1767225600.0,
+            )
+            msgs.append({"role": "user", "content": facts_line})
             payload = _normalize(json.dumps({"messages": msgs, "tools": schemas}, ensure_ascii=False, sort_keys=True))
             results[key] = len(payload.encode("utf-8"))
+        results["first_request_low_max"] = results["first_request_low"]
     print(json.dumps(results))
 '''
 
@@ -201,7 +225,8 @@ def _extract_tar_bytes(raw: bytes, dest: pathlib.Path) -> None:
         root = dest.resolve()
         members = []
         for member in tf.getmembers():
-            if member.name.startswith(("ouroboros/mermaid_env/", "docs/assets/")):
+            if member.name.startswith(("ouroboros/mermaid_env/", "docs/assets/", "docs/llm-rating/",
+                                       "docs/ui/", "docs/examples/", "docs/fonts/")):
                 continue
             target = (dest / member.name).resolve()
             if root != target and root not in target.parents:
