@@ -1018,7 +1018,7 @@ def test_a_lost_retirement_wake_stays_owed_beside_an_unchanged_hold_and_is_sched
 
 
 def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, monkeypatch):
-    from ouroboros import maintenance_retirement, session_scratch, task_custody
+    from ouroboros import maintenance_retirement, session_scratch
 
     base = data / "state" / "custody_trash"
     (base / "held-0123456789ab").mkdir(parents=True)
@@ -1043,16 +1043,16 @@ def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, mo
     # A previously stuck entry confirmed gone must wake retirement once even if Stop interrupts.
     entry = base / "stuck-0123456789ab"
     entry.mkdir()
-    real_remove = task_custody._remove_entry
+    real_remove = maintenance_retirement._remove_entry
 
     def held_open(path):
         raise PermissionError(13, "a file in it is held open", str(path))
 
-    monkeypatch.setattr(task_custody, "_remove_entry", held_open)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", held_open)
     assert maintenance.run_job(data, "custody_trash") == {"state": "failed", "items": 0}
     failed = maintenance_jobs.job(data, "custody_trash")
     assert set(failed["stuck"]) == {entry.name}
-    monkeypatch.setattr(task_custody, "_remove_entry", real_remove)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", real_remove)
     before = maintenance_jobs.job(data, maintenance_retirement.JOB)
     with monkeypatch.context() as ordered:
         paths = type(base).iterdir
