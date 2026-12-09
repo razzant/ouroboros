@@ -92,7 +92,9 @@ def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
 
 
 def test_maintenance_job_order_and_promotion_slice_cursor(tmp_path, monkeypatch):
-    assert maintenance.JOB_NAMES.index("child_ref_promotion") < maintenance.JOB_NAMES.index("runtime_retirement")
+    # Promotion runs in a lane of its own, never in the ordinary lane's order before retirement.
+    assert maintenance.lane_of("child_ref_promotion") == "promotion"
+    assert maintenance.lane_of("runtime_retirement") == "ordinary"
 
     parent = tmp_path / "data"
     parent.mkdir()

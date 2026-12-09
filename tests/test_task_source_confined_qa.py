@@ -16,17 +16,17 @@ import pytest
 from ouroboros import artifacts, confined_files, evidence_packs as packs
 from ouroboros.task_results import write_task_result
 from tests import _legacy_packs as legacy
+from tests._source_store_helpers import delete_source
 
 
 def _packed(root, task="wanted"):
-    from ouroboros import task_source_store as tss
 
     raw = b"exact checkpoint bytes"
     ref = artifacts.store_actor_source_bytes(root, task, category="context_checkpoints", source_id="record",
                                              data=raw, extension="json")
     loose = artifacts.task_artifact_dir_path(root, task) / ref["path"]
     pack, sidecar = legacy.write_pack(root, task, 1, [legacy.member(raw, path=ref["path"])])
-    tss.delete_source(root, task, ref["path"])
+    delete_source(root, task, ref["path"])
     return ref, raw, loose, pack, sidecar
 
 

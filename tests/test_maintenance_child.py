@@ -149,8 +149,9 @@ def test_child_ref_promotion_rests_on_its_second_run(tmp_path, opened, monkeypat
     from the store, never from module memory) reads no evidence and no body and commits nothing."""
     parent = tmp_path / "canonical"
     child = _promotion_member(parent, "member")
-    assert "child_ref_promotion" in maintenance.due(parent)
-    assert maintenance.run_job(parent, "child_ref_promotion")["state"] == "done"
+    assert maintenance.due(parent, lane="promotion") == ["child_ref_promotion"]  # its own lane, never the ordinary one
+    assert "child_ref_promotion" not in maintenance.due(parent, lane="ordinary")
+    assert maintenance.run(parent, lane="promotion")["jobs"]["child_ref_promotion"]["state"] == "done"
     assert "child_ref_promotion" not in maintenance.due(parent)
     before, decodes = _revision(parent), _decodes(monkeypatch)
     opened.clear()
@@ -374,10 +375,10 @@ def _setup_job(name, data, monkeypatch):
         os.utime(orphan, (time.time() - 7200,) * 2)
     elif name == "sqlite_analyze":
         write_task_result(data, "task", "completed", result="answer")
-    elif name == "evidence_packing":
-        from tests.test_evidence_packs import _task
+    elif name == "evidence_index":
+        from tests import _legacy_packs as legacy
 
-        _task(data, "settled", blobs=1)
+        legacy.write_pack(data, "settled", 1, [legacy.member(b'"packed"')])  # a frozen archive whose index is owed
     elif name == "record_compression":
         write_task_result(data, "settled", "completed", result="answer")
         evidence = data / "task_results" / "artifacts" / "settled" / "delegated_runs" / "run" / "evidence" / "out.log"
@@ -437,7 +438,7 @@ def test_every_job_rests_on_unchanged_inputs(name, data, opened, monkeypatch):
     inputs reads only its facts (no history file opened, no task body decoded, nothing
     committed), and a fresh server process's dispatcher finds nothing due."""
     _setup_job(name, data, monkeypatch)
-    outcomes = [maintenance.run_job(data, name) for _ in range(3)]  # a packing pass that unlinked owes one look
+    outcomes = [maintenance.run_job(data, name) for _ in range(3)]
     assert outcomes[0] is not None and outcomes[-1] is None, outcomes
     before, decodes = _revision(data), _decodes(monkeypatch)
     opened.clear()
@@ -454,7 +455,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     maintenance child through the custodied spawn (own module, session custody, own group)."""
     import threading
 
-    from ouroboros import evidence_packer, observability, process_custody, server_maintenance as sm, task_custody, temp_sweep
+    from ouroboros import evidence_packs, observability, process_custody, server_maintenance as sm, task_custody, temp_sweep
     from tests.test_evidence_packs import REPO, _FakeChild
 
     ran = []
@@ -465,8 +466,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
             raise AssertionError(f"{name} ran in the server process")
         return run
 
-    monkeypatch.setattr(evidence_packer, "packing_pending", refuse("evidence discovery"))
-    monkeypatch.setattr(evidence_packer, "run_pass", refuse("evidence packing"))
+    monkeypatch.setattr(evidence_packs, "ensure_index", refuse("evidence index rebuild"))
     monkeypatch.setattr(observability, "retry_pending_child_ref_promotions", refuse("child-ref promotion"))
     monkeypatch.setattr(task_custody, "remove_custody_trash", refuse("trash removal"))
     sweep = temp_sweep.sweep_stale_temp_files
@@ -807,9 +807,11 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
 
 def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, monkeypatch):
     assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",),
-                                     "packing": ("evidence_packing",)}
+                                     "promotion": ("child_ref_promotion",)}
+    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion")
     assert [maintenance.lane_jobs(lane) for lane in maintenance.OWN_LANES] == list(maintenance.OWN_LANES.values())
-    assert not {"custody_trash", "wal_checkpoint", "evidence_packing"} & set(maintenance.lane_jobs("ordinary"))
+    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & set(maintenance.lane_jobs("ordinary"))
+    assert "evidence_index" in maintenance.lane_jobs("ordinary")
     assert sorted(job for lane in maintenance.LANES for job in maintenance.lane_jobs(lane)) == sorted(maintenance.JOB_NAMES)
     assert maintenance.lane_jobs() == maintenance.JOB_NAMES
     with pytest.raises(ValueError):
@@ -827,10 +829,15 @@ def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, m
     monkeypatch.setattr(maintenance, "_store_facts", lambda root: facts_reads.append(root) or real_facts(root))
     for lane, (job,) in maintenance.OWN_LANES.items():
         ran.clear()
+        facts_reads.clear()
         assert set(maintenance.run(data, lane=lane)["jobs"]) == {job} and ran == [job]
-        assert facts_reads == [], f"a {lane}-only pass read the store facts and would replay ordinary producers"
+        if lane == "promotion":  # the promotion inventory is a store fact its own look reads
+            assert facts_reads, "the promotion lane's look read no promotion inventory"
+        else:
+            assert facts_reads == [], f"a {lane}-only pass read the store facts and would replay ordinary producers"
     ran.clear()
-    assert not {"custody_trash", "wal_checkpoint"} & {*maintenance.run(data, lane="ordinary")["jobs"], *ran}
+    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & {
+        *maintenance.run(data, lane="ordinary")["jobs"], *ran}
     ran.clear()
     maintenance.run(data)
     assert ran == list(maintenance.JOB_NAMES)
@@ -858,17 +865,18 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
             assert release.wait(10)
         return _FakeChild(quiet)
 
-    monkeypatch.setitem(maintenance.JOBS, "evidence_packing", (lambda *_: True, maintenance._packing_run))
+    promote = maintenance.JOBS["child_ref_promotion"][1]
+    monkeypatch.setitem(maintenance.JOBS, "child_ref_promotion", (lambda *_: True, promote))
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
     unit = maintenance.MaintenanceChildren()
     assert unit.tick(data, REPO) and entered.wait(10)
-    for lane in (unit.trash, unit.checkpoint, unit.packing):
+    for lane in (unit.trash, unit.checkpoint, unit.promotion):
         lane._thread.join(10)
         assert not lane._thread.is_alive() and lane._lane in spawns, f"the busy ordinary lane held the {lane._lane} lane"
     assert not unit.ordinary.tick(data, REPO), "one child per lane"
     release.set()
     unit.ordinary._thread.join(10)
-    assert sorted(spawns) == ["checkpoint", "ordinary", "packing", "trash"] and unit.live_children() == []
+    assert sorted(spawns) == ["checkpoint", "ordinary", "promotion", "trash"] and unit.live_children() == []
 
 
 @pytest.mark.parametrize("report,looks,spawned,rows", [

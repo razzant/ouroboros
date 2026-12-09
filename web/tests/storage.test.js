@@ -318,30 +318,12 @@ test('each place says who removes it and how its last pass or change ended, unkn
         'Compression: 3 files compressed', 'an unreported saving is left out, never zero');
     assert.equal(removerLine([{ id: 'record_compression', state: 'pending', at, compressed: 1204, saved_bytes: 2.1e9 }], NOW),
         'Compression: 1,204 files compressed, 2.1 GB saved, in progress', 'an unfinished pass is said as such');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'never', at: null }], NOW), 'Evidence packing: not run yet');
-    const seen = '2026-10-17T15:41:00Z';
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'running', at, observed_at: seen, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: running, seen ${whenLabel(seen, NOW)}`,
-        'when its process was looked at, never the row\'s last write; an earlier error does not speak over it');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'unconfirmed', at, observed_at: seen, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: could not tell if it is running, looked ${whenLabel(seen, NOW)}`, 'unknown is neither running nor ended');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at }], NOW), 'Evidence packing: waiting to continue');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 3 }], NOW),
-        'Evidence packing: waiting to continue, 3 left');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 3, index_retry: 'space' }], NOW),
-        'Evidence packing: waiting for disk space, 3 left');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 0, index_retry: 'lock' }], NOW),
-        'Evidence packing: waiting for the archive index');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'done', at, waiting: 0 }], NOW), 'Evidence packing: done');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'done', at, waiting: 2 }], NOW),
-        'Evidence packing: pass finished, 2 still pending', 'a finished pass stands; its owed work waits');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 2, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: stopped by an error (OSError, ${whenLabel(at, NOW)})`,
-        'a stopped pass keeps its error ahead of the waiting words');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'done', at, waiting: 0, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: stopped by an error (OSError, ${whenLabel(at, NOW)})`, 'an error is never said as done');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'unavailable', at: null }], NOW),
-        'Evidence packing: unknown, its record could not be read');
+    // A job's shared words: an error is what its line says, never done; an unreadable record is unknown, never zero.
+    assert.equal(removerLine([{ id: 'runtime_retirement', state: 'never', at: null }], NOW), 'Retirement: not run yet');
+    assert.equal(removerLine([{ id: 'runtime_retirement', state: 'done', at, last_error: { class: 'OSError', at } }], NOW),
+        `Retirement: stopped by an error (OSError, ${whenLabel(at, NOW)})`, 'an error is never said as done');
+    assert.equal(removerLine([{ id: 'runtime_retirement', state: 'unavailable', at: null }], NOW),
+        'Retirement: unknown, its record could not be read');
     // Another job keeps its own rule: a throw leaves its state, and the error is what its line says.
     assert.equal(removerLine([{ id: 'record_compression', state: 'running', at, last_error: { class: 'OSError', at } }], NOW),
         `Compression: stopped by an error (OSError, ${whenLabel(at, NOW)})`);

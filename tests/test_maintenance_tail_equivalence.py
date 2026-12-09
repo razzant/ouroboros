@@ -18,7 +18,7 @@ from ouroboros import startup_historical_audit as audit
 def test_maintenance_completion_contract(tmp_path, monkeypatch, kind, case):
     module = maintenance if kind == "maintenance" else audit
     job = maintenance.MaintenanceChild() if kind == "maintenance" else audit.HistoricalAudit()
-    counters = ({"jobs": {"evidence_packing": {"state": "done", "items": 1}}}
+    counters = ({"jobs": {"evidence_index": {"state": "done", "items": 1}}}
                 if kind == "maintenance" else
                 {"facts_written": 1, "manifests_checked": 2, "wall_seconds": 0, "cpu_seconds": 0})
     status = case if case in {"unknown", "failed"} else "completed"
@@ -76,7 +76,7 @@ def test_maintenance_completion_contract(tmp_path, monkeypatch, kind, case):
 
     monkeypatch.setattr(module, "spawn_maintenance_job", spawn)
     if kind == "maintenance":
-        monkeypatch.setattr(maintenance, "due", lambda _root: ["evidence_packing"])
+        monkeypatch.setattr(maintenance, "due", lambda _root: ["evidence_index"])
         monkeypatch.setattr(maintenance, "_record", record)
     else:
         monkeypatch.setattr(job, "_record", record)

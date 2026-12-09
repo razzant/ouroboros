@@ -624,7 +624,7 @@ def test_pack_sql_holds_the_index_owner_lock(ctx, monkeypatch, tier):
 def test_the_minds_sql_meeting_index_damage_marks_it_and_a_failed_statement_does_not(ctx, monkeypatch):
     """The mind's SQL on the evidence index (``db=packs`` through the real child process) answers a failed
     statement as ``query_failed`` either way; only SQLite's verdict that the file is damaged leaves the damage
-    mark, so the packing job owes the rebuild that heals it and the same SELECT answers again, while a mistyped
+    mark, so the index job owes the rebuild that heals it and the same SELECT answers again, while a mistyped
     column on a sound index marks nothing."""
     import contextlib
 
@@ -650,8 +650,8 @@ def test_the_minds_sql_meeting_index_damage_marks_it_and_a_failed_statement_does
         handle.write(b"\0" * size)
     broken = run(ctx, query, db="packs", timeout_sec=60.0)
     assert (broken["status"], broken["code"]) == ("error", "query_failed") and "malformed" in broken["message"], broken
-    assert mark.exists() and "evidence_packing" in maintenance.due(ctx.drive_root)
-    assert maintenance.run_job(ctx.drive_root, "evidence_packing")["state"] == "done" and not mark.exists()
+    assert mark.exists() and "evidence_index" in maintenance.due(ctx.drive_root)
+    assert maintenance.run_job(ctx.drive_root, "evidence_index")["state"] == "done" and not mark.exists()
     assert run(ctx, query, db="packs", timeout_sec=60.0)["data"]["rows"] == [[6]]
 
 
@@ -659,19 +659,19 @@ def test_damage_met_inside_the_sql_of_a_retained_child_enrolls_its_rebuild(tmp_p
     """SQLite's verdict met by the statement itself (behind ``open_index``'s own checks) marks a retained child's
     index and records the parent's debt for it once the index lock is released, as a damaged open does; a caller's
     failed statement records nothing."""
-    from ouroboros import evidence_packer, evidence_packs as packs, obligations, store_import
+    from ouroboros import evidence_index_retry, evidence_packs as packs, obligations, store_import
     from ouroboros.install_identity import acting_as
     from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
-    child, real_enroll, free = tmp_path / "state/headless_tasks/child/data", evidence_packer.enroll_observed_child, []
+    child, real_enroll, free = tmp_path / "state/headless_tasks/child/data", evidence_index_retry.enroll_observed, []
 
     def enroll(drive, **kwargs):
         with store.name_lock(drive, packs.INDEX_LOCK_NAME, timeout_sec=0):  # the SQL read let the index lock go
             free.append(drive)
         return real_enroll(drive, **kwargs)
 
-    monkeypatch.setattr(evidence_packer, "enroll_observed_child", enroll)
+    monkeypatch.setattr(evidence_index_retry, "enroll_observed", enroll)
     with acting_as(tmp_path):
         for drive in (tmp_path, child):
             store_import.ensure_current_store(drive, with_children=False)
@@ -684,4 +684,4 @@ def test_damage_met_inside_the_sql_of_a_retained_child_enrolls_its_rebuild(tmp_p
                 with sql._source(child, "packs", sql._Budget(5)):
                     raise ValueError("query failed") from cause
             assert packs.index_owed(child) is owed and free == ([child] if owed else [])
-            assert bool(obligations.members(tmp_path, evidence_packer.CHILD_INDEX)) is owed
+            assert bool(obligations.members(tmp_path, evidence_index_retry.CHILD_INDEX)) is owed

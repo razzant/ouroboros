@@ -374,7 +374,6 @@ def test_unusable_frame_map_allows_read_and_restore(root, monkeypatch):
     (directory / packs.DAMAGED_MARK).touch()
     assert packs.ensure_index(root)["unreadable"] == 0
     assert packs.blob_bytes(root, refs[0]) == b"blob"
-    assert packs.pending_restore_bytes(root) == len(prefix) + len(b"tail")
     assert packs.handle_bytes(root, task, tail["path"]) == b"tail"
     assert packs.restore_checkpoint_handles(root)["handles"] == 2
     assert first_path.read_bytes() == prefix and tail_path.read_bytes() == b"tail"
@@ -396,9 +395,7 @@ def test_invalid_sidecar_structure_refuses_restore_and_preflight(root, damage):
     else:
         sidecar["members"][1]["offset"] = 0
     path.write_text(json.dumps(sidecar), encoding="utf-8")
-    for operation in (packs.pending_restore_bytes, packs.restore_checkpoint_handles):
-        with pytest.raises(packs.SidecarCorrupt, match="evidence_corrupt"):
-            operation(root)
+    with pytest.raises(packs.SidecarCorrupt, match="evidence_corrupt"):
+        packs.restore_checkpoint_handles(root)
     path.write_bytes(original)
-    assert packs.pending_restore_bytes(root) > 0
     assert packs.restore_checkpoint_handles(root)["handles"] == 1

@@ -26,9 +26,8 @@ def test_bad_sidecar_refuses_restore_without_hiding_neighbour(root, damage):
     sidecar = directory / "broken.members.json"
     intact = sidecar.read_bytes()
     sidecar.write_text(damage, encoding="utf-8")
-    for operation in (packs.pending_restore_bytes, packs.restore_checkpoint_handles):
-        with pytest.raises(OSError, match="evidence_corrupt"):
-            operation(root)
+    with pytest.raises(OSError, match="evidence_corrupt"):
+        packs.restore_checkpoint_handles(root)
     assert (directory / "broken.xz").read_bytes() == original
     (directory / packs.INDEX_NAME).unlink()  # no cache could vouch for either task's members
     assert packs.blob_bytes(root, other[0], task_id="healthy").startswith(b'{"message"')
@@ -42,7 +41,6 @@ def test_bad_sidecar_refuses_restore_without_hiding_neighbour(root, damage):
             packs.blob_bytes(root, refs[0], **task)
 
     sidecar.write_bytes(intact)
-    assert packs.pending_restore_bytes(root) > 0
     assert packs.restore_checkpoint_handles(root)["handles"] >= 1
     assert _handle_path(root, "broken", handle).exists()
 
@@ -118,8 +116,10 @@ def test_unpacker_readme_is_in_wheel_package_data():
     )
 
 
-def test_switch_preflight_refuses_corrupt_sidecar_before_export_or_owner(root, monkeypatch):
-    from ouroboros import store, store_import, store_switch
+def test_a_corrupt_sidecar_fails_the_switch_at_its_handle_restore_before_the_owner(root, monkeypatch):
+    """The preflight sums no handles any more: the restore of packed handles meets the corrupt sidecar, the export
+    fails with it and the switching owner is never called."""
+    from ouroboros import store_import, store_switch
 
     _task(root, "switch", blobs=1)
     assert legacy.pack_settled(root)["packed"] == 1
@@ -128,14 +128,11 @@ def test_switch_preflight_refuses_corrupt_sidecar_before_export_or_owner(root, m
     sidecar.write_text("{", encoding="utf-8")
     store_import.ensure_current_store(root)
     monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": True, "money": False, "facts": True})
-    monkeypatch.setattr(store_import, "export_facts", lambda *a: pytest.fail("export before corrupt-sidecar refusal"))
     store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test", door="ui_rollback")
     report = store_switch.run_switch_seam(root, repo_dir=root, owner=lambda *a: pytest.fail("owner called"))
-    assert report["status"] == "refused" and "SidecarCorrupt" in report["reason"]
-    with store.open_store(root, write=False) as txn:
-        assert txn.phase() == store.PUBLISHED
+    assert report["status"] == "failed" and "SidecarCorrupt" in report["error"], report
     sidecar.write_bytes(original)
-    assert packs.pending_restore_bytes(root) > 0
+    assert packs.restore_checkpoint_handles(root)["handles"] == 1
 
 
 @pytest.mark.parametrize("kind", ["txt", "json"])

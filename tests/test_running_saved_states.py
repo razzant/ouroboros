@@ -16,7 +16,7 @@ import pytest
 from ouroboros.startup_migrations import prepare_startup_state
 from ouroboros.task_results import write_task_result
 from tests import _legacy_packs as legacy
-from tests._source_store_helpers import retained_source_exists
+from tests._source_store_helpers import delete_source, retained_source_exists
 from tests.test_worked_copy_retirement import DAYS, SHA, _file, _iso, _ledger
 
 TASK = "run"
@@ -544,7 +544,7 @@ def test_a_tasks_only_unreadable_pack_sidecar_holds_its_states_and_the_pass_keep
 
 
 def test_the_passs_own_read_of_a_wait_head_is_no_change_and_a_new_write_is(root, monkeypatch):
-    from ouroboros import evidence_packs, saved_state_retirement, task_source_store as tss
+    from ouroboros import evidence_packs, saved_state_retirement
 
     _running(root, attempt=1)
     _read, read = _park(root, attempt=1)
@@ -552,7 +552,7 @@ def test_the_passs_own_read_of_a_wait_head_is_no_change_and_a_new_write_is(root,
     for target in (read, written):
         rel = f"source_handles/context_checkpoints/{target.name}"
         evidence_packs.materialize_handle(root, TASK, rel)
-        tss.delete_source(root, TASK, rel)
+        delete_source(root, TASK, rel)
     write_task_result(root, TASK, "running", task_attempt=2)
     _park(root, attempt=2, state="resumed")
     _pass(root)

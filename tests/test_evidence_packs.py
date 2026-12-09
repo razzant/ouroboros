@@ -29,6 +29,7 @@ from ouroboros import evidence_packs as packs
 from ouroboros import observability as obs
 from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes, task_artifact_dir_path
 from tests import _legacy_packs as legacy
+from tests._source_store_helpers import delete_source
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 CHECKPOINTS = "source_handles/context_checkpoints"
@@ -345,7 +346,6 @@ def test_restore_checkpoint_handles_decodes_only_the_prefix(root, monkeypatch):
     _, child_handle = _task(child, "task-a", blobs=1, handle=b"# child focus\n")
     _run(root)
     _run(child)
-    assert packs.pending_restore_bytes(root) == handle["size"] + child_handle["size"]
     import builtins
 
     pack = packs.packs_dir(root) / "task-a.xz"
@@ -386,7 +386,6 @@ def test_restore_checkpoint_handles_decodes_only_the_prefix(root, monkeypatch):
     assert consumed.keys() == prefix_budget.keys()
     assert all(0 < count <= prefix_budget[path] for path, count in consumed.items()), consumed
     assert not _loose(refs[0])  # blobs stay packed
-    assert packs.pending_restore_bytes(root) == 0
     assert packs.restore_checkpoint_handles(root)["handles"] == 0  # skip-if-present
     with pack.open("r+b") as packed:
         packed.truncate(20)  # the stream header only: no member decodes
@@ -499,7 +498,6 @@ def test_the_unpacker_task_selection_keeps_its_wording_without_new_str_methods()
 
 
 def test_unpacker_opens_only_candidate_sidecars_for_one_task(root, monkeypatch, capsys):
-    from ouroboros import task_source_store as tss
 
     checkpoint = b"# exact checkpoint\n"
     handle = store_actor_source_bytes(root, "a", category="context_checkpoints", source_id="unpack",
@@ -515,7 +513,7 @@ def test_unpacker_opens_only_candidate_sidecars_for_one_task(root, monkeypatch, 
         legacy.write_pack(root, task, generation, members)
         blob.unlink()
         sources.append((blob, raw))
-    tss.delete_source(root, "a", handle["path"])
+    delete_source(root, "a", handle["path"])
     packs.write_unpacker(root)
     directory = packs.packs_dir(root)
     script = directory / packs.UNPACKER_NAME
@@ -615,7 +613,7 @@ def test_maintenance_tick_spawns_one_supervised_child_then_rests(root, monkeypat
     from ouroboros import maintenance, process_custody
 
     seen = []
-    report = json.dumps({"status": "completed", "jobs": {"evidence_packing": {"state": "done", "items": 1}}}).encode()
+    report = json.dumps({"status": "completed", "jobs": {"evidence_index": {"state": "done", "items": 1}}}).encode()
     gate = threading.Event()
 
     def fake_spawn(cmd, **kwargs):
@@ -628,6 +626,8 @@ def test_maintenance_tick_spawns_one_supervised_child_then_rests(root, monkeypat
     monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "sess-1")
     (root / "logs").mkdir()
     _task(root, "task-a", blobs=1)
+    legacy.write_pack(root, "archived", 1, [legacy.member(b'"packed"')])  # a frozen archive whose index is owed
+    assert "evidence_index" in maintenance.due(root)
     unit = maintenance.MaintenanceChild()
     assert unit.tick(root, REPO) is True
     assert unit.tick(root, REPO) is False  # one child at a time
@@ -640,13 +640,9 @@ def test_maintenance_tick_spawns_one_supervised_child_then_rests(root, monkeypat
     assert kwargs["env"]["OUROBOROS_DATA_DIR"] == str(root) and "OUROBOROS_UNRELATED" not in kwargs["env"]
     rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [row["phase"] for row in rows if row.get("type") == "maintenance"] == ["started", "completed"]
-    assert [row["phase"] for row in rows if row.get("type") == "storage_pack"][-1:] == ["completed"]
-    # The pass unlinked: one more look is owed (it records the moved directories' stamps), then quiet.
-    assert maintenance.due(root) == ["evidence_packing"]
-    assert unit.tick(root, REPO) is True
-    unit._thread.join(10)
-    assert len(seen) == 2 and maintenance.due(root) == []
-    # Quiet: the facts the look recorded hold, so the next tick spawns nothing and writes no row.
+    assert [row["phase"] for row in rows if row.get("type") == "storage_pack"][-1:] == ["index_rebuilt"]
+    assert maintenance.due(root) == []
+    # Quiet: the facts the look reads hold, so the next tick spawns nothing and writes no row.
     log = (root / "logs" / "supervisor.jsonl").read_bytes()
     monkeypatch.setattr(process_custody, "spawn_supervised", lambda *a, **k: pytest.fail("quiet root spawned"))
     assert unit.tick(root, REPO) is True
@@ -659,7 +655,9 @@ def test_maintenance_tick_spawns_one_supervised_child_then_rests(root, monkeypat
 def test_child_main_runs_the_due_jobs_and_prints_the_report(root, monkeypatch):
     from ouroboros import maintenance
 
+    raw = b'"packed"'
     _task(root, "task-a", blobs=1)
+    legacy.write_pack(root, "archived", 1, [legacy.member(raw)])  # a frozen archive whose index is owed
     from ouroboros import process_custody
     monkeypatch.setattr(process_custody, "adopt_session_id", lambda *a, **k: None)
     monkeypatch.setattr(process_custody, "start_parent_lifeline", lambda *a, **k: None)
@@ -669,11 +667,13 @@ def test_child_main_runs_the_due_jobs_and_prints_the_report(root, monkeypatch):
     monkeypatch.setattr(sys, "stdout", out)
     assert maintenance.main(["--data-root", str(root), "--custody-session", "s"]) == 0
     report = json.loads(out.getvalue())
-    assert report["status"] == "completed" and report["jobs"]["evidence_packing"]["state"] == "done"
-    assert packs.published_generations(root, "task-a")
+    assert report["status"] == "completed" and report["jobs"]["evidence_index"]["state"] == "done"
+    assert not packs.index_owed(root)
+    assert packs.blob_bytes(root, {"sha256": hashlib.sha256(raw).hexdigest(), "kind": "json", "encoding": "gzip",
+                                   "size": len(raw)}) == raw  # a read by sha alone: the rebuilt index answers
     fields = maintenance._report_fields(out.getvalue().encode())
-    assert fields["jobs"]["evidence_packing"] == {"state": "done", "items": 1}
+    assert fields["jobs"]["evidence_index"] == {"state": "done", "items": 1}
     assert maintenance._report_fields(b"garbage") == {}
     assert maintenance._report_fields(json.dumps({"status": "completed", "jobs": {"unknown_job": {}}}).encode()) == {}
     assert maintenance._report_fields(json.dumps(
-        {"status": "completed", "jobs": {"evidence_packing": {"state": "done", "items": -1}}}).encode()) == {}
+        {"status": "completed", "jobs": {"evidence_index": {"state": "done", "items": -1}}}).encode()) == {}

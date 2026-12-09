@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ouroboros import evidence_packs as packs
 from ouroboros import store
+from ouroboros.evidence_xz import FRAME_KEY
 from ouroboros.utils import utc_now_iso
 
 CHECKPOINT_FOLDER = packs.CHECKPOINTS_REL
@@ -82,7 +83,7 @@ def write_pack(root: Any, task_id: str, generation: int,
                "packed_total": len(data), "pack_sha256": hashlib.sha256(data).hexdigest(), "created_at": utc_now_iso(),
                "members": recorded}
     if len(frames) > 1:
-        sidecar[packs.FRAME_KEY] = frames
+        sidecar[FRAME_KEY] = frames
     pack_path.write_bytes(data)
     with open(sidecar_path, "x", encoding="utf-8") as handle:
         json.dump(sidecar, handle, ensure_ascii=False, indent=1)

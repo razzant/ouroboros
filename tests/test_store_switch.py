@@ -403,8 +403,8 @@ def test_preflight_refusals_move_nothing_and_repeat_honestly(switch_root, target
 
     root, (repo, old, _new) = switch_root, target_repo
     before = state(root)
-    # the space the export needs: 0 handle bytes (before the packing stage) + the money store file
-    # (the journal's bound) + the LARGEST single result file (one atomic temp file at a time), no corpus multiple
+    # the space the export needs: the money store file (the journal's bound) + the LARGEST single result file (one
+    # atomic temp file at a time), no corpus multiple; no handles term (a full disk in their restore raises OSError)
     roots, largest = [root, *drives_of(root)], 0
     for drive in roots:
         with store.open_store(drive, write=False) as txn:

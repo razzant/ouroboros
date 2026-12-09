@@ -1167,7 +1167,7 @@ def test_a_malformed_knowledge_history_line_is_a_named_gap_and_later_rows_still_
 def test_a_packed_blob_behind_an_index_of_another_lock_tier_answers_typed_until_its_rebuild(ctx, monkeypatch):
     """After a move to another filesystem the packs index's header names the old lock tier: ``op=blob`` answers the
     typed ``evidence_unavailable`` with reason ``tier_mismatch``, neither damage nor absence, and marks nothing; the
-    boot, the index's canonical writer, owes the rebuild, and the packing job's next run makes the same call return
+    boot, the index's canonical writer, owes the rebuild, and the index job's next run makes the same call return
     the exact bytes."""
     from ouroboros import evidence_packs as packs, maintenance, store_journal
     from tests import _legacy_packs as legacy
@@ -1185,7 +1185,7 @@ def test_a_packed_blob_behind_an_index_of_another_lock_tier_answers_typed_until_
     assert not packs.index_owed(ctx.drive_root)
     store_journal.prepare_archive(ctx.drive_root)
     assert packs.index_owed(ctx.drive_root)
-    assert maintenance.run_job(ctx.drive_root, "evidence_packing")["state"] == "done"
+    assert maintenance.run_job(ctx.drive_root, "evidence_index")["state"] == "done"
     answered = call(ctx, op="blob", sha256=sha, blob_kind="json", save_as="moved.json")
     assert answered["status"] == "ok" and saved(ctx, answered) == raw, answered
     assert store.header_tier(packs.packs_dir(ctx.drive_root) / packs.INDEX_NAME, packs._APPLICATION_ID) == store.TIER_NAME

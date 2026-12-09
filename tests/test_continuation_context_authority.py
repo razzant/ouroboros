@@ -8,6 +8,7 @@ import json
 import pytest
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+from tests._source_store_helpers import delete_source
 
 
 def _ref(task_id: str) -> dict:
@@ -617,8 +618,7 @@ def _plan_predecessor(root, task_id: str, damage: str) -> dict:
     spec, plan = _record_plan(root, task_id)
     wave, fields = plan["waves"][-1], {}
     if damage == "spec_missing":
-        from ouroboros import task_source_store as tss
-        tss.delete_source(root, task_id, wave["spec_source_ref"]["path"])
+        delete_source(root, task_id, wave["spec_source_ref"]["path"])
     elif damage == "dialogue_missing":  # read after the spec, unwrapped: a raw OSError
         wave["dialogue_source_ref"] = {"kind": "task_source", "root": "artifact_store", "size": 1, "sha256": "0" * 64,
                                        "path": "source_handles/context_checkpoints/plan-dialogue-gone.jsonl"}
@@ -698,14 +698,13 @@ def test_a_named_predecessor_whose_row_reads_back_empty_refuses_the_start(tmp_pa
 
 def test_the_current_tasks_own_unreadable_plan_source_still_refuses_typed(tmp_path):
     """Owner answer 2A: only a predecessor's plan becomes a gap; the task's own plan still refuses."""
-    from ouroboros import task_source_store as tss
     from ouroboros.agent_startup_checks import validate_task_authority_sources
     from tests.test_doc_context import _make_env_and_memory
     from tests.test_task_source_carrier_identity import _record_plan
 
     env, _memory = _make_env_and_memory(tmp_path)
     _spec, plan = _record_plan(env.drive_root, "own-plan")
-    tss.delete_source(env.drive_root, "own-plan", plan["waves"][-1]["spec_source_ref"]["path"])
+    delete_source(env.drive_root, "own-plan", plan["waves"][-1]["spec_source_ref"]["path"])
 
     refusal = validate_task_authority_sources(env, {"id": "own-plan", "title": "Cat plan", "text": "continue"})
 
@@ -715,14 +714,13 @@ def test_the_current_tasks_own_unreadable_plan_source_still_refuses_typed(tmp_pa
 
 def test_the_runtime_gap_of_the_current_tasks_plan_comes_from_the_same_constructor(tmp_path):
     """context.py and the predecessor projection share one gap: one shape, one rule text."""
-    from ouroboros import task_source_store as tss
     from ouroboros.context import _task_authority_projection, build_llm_messages
     from tests.test_doc_context import _make_env_and_memory
     from tests.test_task_source_carrier_identity import _record_plan
 
     env, memory = _make_env_and_memory(tmp_path)
     _spec, plan = _record_plan(env.drive_root, "own-plan")
-    tss.delete_source(env.drive_root, "own-plan", plan["waves"][-1]["spec_source_ref"]["path"])
+    delete_source(env.drive_root, "own-plan", plan["waves"][-1]["spec_source_ref"]["path"])
     task = {"id": "own-plan", "type": "task", "text": "continue"}
 
     assert _task_authority_projection(env, task)["plan_review_authority"] == {
