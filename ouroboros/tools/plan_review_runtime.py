@@ -145,7 +145,9 @@ def slot_is_session(slot: Any) -> bool:
 
 
 def plan_wave_budget_gate(ctx, slots, prompt_chars, default_chars):
-    """All callable seats consume the work's allowance. Only API seats have an API tariff to project."""
+    """All callable seats consume the work's allowance. Only API seats have an API tariff to project. The ask's
+    admission binds (a refused ask writes nothing), so at a reached global limit it reads an API seat's tariff its
+    process has not loaded on the tool's thread, as the commit gate does (``fetch_tariffs``, #5202)."""
     from ouroboros.review_substrate import review_usage_category
     from ouroboros.tools.review_helpers import review_wave_budget_gate
     from ouroboros.usage_admission import review_slot_wave_fields
@@ -154,7 +156,7 @@ def plan_wave_budget_gate(ctx, slots, prompt_chars, default_chars):
     return review_wave_budget_gate(
         ctx, surface="plan_review", **wave, categories=review_usage_category("plan_review"),
         prompt_chars=[prompt_chars.get(slot_id, default_chars) for slot_id in wave["slot_ids"]],
-        max_completion_tokens=PLAN_REVIEW_MAX_TOKENS)
+        max_completion_tokens=PLAN_REVIEW_MAX_TOKENS, fetch_tariffs=True)
 
 
 def slot_retrieves(slot: Any) -> bool:

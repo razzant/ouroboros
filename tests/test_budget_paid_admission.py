@@ -1175,6 +1175,34 @@ def test_the_commit_gates_binding_wave_never_prices_by_an_expired_catalog(data_r
     assert catalog_reads == [previous] + [current] * reads
 
 
+@pytest.mark.parametrize("budget, root_cap, model, admitted, reads", [
+    ("1", None, "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
+    ("1", None, "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused
+    ("100", 1.0, "vendor/free-model", False, 0),  # the work's own spent cap refuses a known $0 too: nothing read
+    ("100", None, "vendor/paid-model", True, 0),  # funded: cached tariffs only, nothing read
+], ids=["reached-free", "reached-paid", "task-cap-free", "funded"])
+def test_a_plan_asks_wave_reads_an_unknown_seats_tariff_once_before_refusing(data_root, monkeypatch, tariffs, budget,
+                                                                             root_cap, model, admitted, reads):
+    """#5202: a plan ask's admission binds (a refused ask writes nothing, its plan included) and its worker starts with
+    no reviewer tariff, so at the reached global limit it reads each unknown API seat's tariff once on the tool's
+    thread, as the commit gate does. A reached per-task cap still refuses every seat; a funded ask reads none."""
+    import threading
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.tools import review_helpers
+    from ouroboros.tools.plan_review_runtime import plan_wave_budget_gate
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known, spent under the root "root"
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    seat = SimpleNamespace(slot_id="critic", model=model, route=ReviewRouteKind.API_CHAT, use_local=False,
+                           processing_preference="")
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="planner", root_task_id="root",
+                                      root_limit_usd=root_cap)):
+        admission = plan_wave_budget_gate(SimpleNamespace(task_id="planner"), [seat], {}, 400)
+    assert (admission is None) is admitted, admission
+    assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)] * reads
+
+
 @pytest.mark.parametrize("member_routes, refused", [
     ((), False),  # review-only late work: the answered root runs nothing again, its unsent review is never sent
     ((SUBSCRIPTION, "small-model (local)"), False),  # every member it lets start is free

@@ -800,10 +800,11 @@ def review_wave_admission(
     has no API estimate but still checks the root and original-group limits; an empty wave checks nothing.
     Review API seats use the default LLMClient's resolver. A caller using a different client
     supplies its bound resolver. Preflight reads only cached tariffs; the older
-    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: the commit gate's binding
-    wave, on its own thread, prices fresh rows only (a catalog past its TTL is unknown, never its old price; a passive
-    caller keeps the cached estimate) and, refused by the reached global limit on an unknown seat price, reads each
-    such seat's tariff once, as that seat's reservation would, and decides again (#5062); a funded wave reads none.
+    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: a binding wave (the commit
+    gate's, a plan ask's), on its own thread, prices fresh rows only (a catalog past its TTL is unknown, never its old
+    price; a passive caller keeps the cached estimate) and, refused by the reached global limit on an unknown seat
+    price, reads each such seat's tariff once, as that seat's reservation would, and decides again (#5062); a funded
+    wave reads none.
     """
     from ouroboros import usage_accounting as ua
 
