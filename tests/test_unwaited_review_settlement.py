@@ -1286,6 +1286,41 @@ def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path
     assert newer_row.review_record_id == second and (later == "bound" or newer_row.status != "reviewed"), newer_row
 
 
+def test_a_duty_naming_only_its_attempt_number_reads_that_row_after_a_rejoin_bound_a_record_to_it(tmp_path, monkeypatch):
+    """A commit author left its wave on mail while the ledger write failed, so its duty names attempt 1 and no record;
+    its rejoin then wrote a record, bound it to that same row and collected the seats. The attempt number stays the
+    wave's identity: once the task ended the duty reads that row and its mark keeps each seat's answer, never a gap."""
+    import json
+
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.review_state import update_state
+    from ouroboros.tools.commit_gate import _bind_attempt_record_id, watch_left_commit_review
+    from ouroboros.tools.review_change_custody import settle_collected_attempt
+
+    world = _commit_world(tmp_path, monkeypatch)
+    update_state(world.data, lambda state: setattr(state.attempts[-1], "review_record_id", ""))
+    world.ctx._current_review_retry_key, world.ctx._current_review_attempt_number = "round-1", 1
+    world.ctx._current_review_record_id = ""  # the gate's ledger write failed
+    world.ctx._review_detached_operations = [{"retry_key": "round-1", "slot_id": "s2", "operation_id": "op-s2",
+                                              "attempt_key": "k-s2", "reason": review_pause.ADDRESSED_EVENT}]
+    monkeypatch.setattr(review_pause, "notify_when_settled", lambda *_a, **_k: False)
+    assert watch_left_commit_review(world.ctx)
+    [duty] = _owed_rows(world.data).values()
+    assert (duty["left_review"]["attempt"], duty["left_review"]["record_id"]) == (1, "")
+    _bind_attempt_record_id(world.ctx, world.record_id)  # the rejoin's record, on the same row
+    settle_collected_attempt(world.data, _saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)],
+                             rl.load_record(world.data, world.record_id))
+    _end(world)
+
+    assert replay_owed_late_reviews(world.data)["settled"] == 1
+    [mark] = _left_marks(world)
+    source = json.loads(read_actor_source_bytes(world.data, TASK, mark["target_ref"]))
+    assert source["gap"] == "" and source["record_id"] == "" and source["attempt_row"]["review_record_id"] == world.record_id
+    assert [(seat["slot_id"], seat["raw_text"]) for seat in source["seats"]] == [("s1", _two_part_pass()), ("s2", FAIL_TEXT)]
+    assert replay_owed_late_reviews(world.data)["settled"] == 0 and len(_left_marks(world)) == 1
+
+
 @pytest.mark.parametrize("task_drive", ["bound_row", "no_row"])
 def test_an_unreadable_root_is_remembered_while_the_duty_reads_its_other_root(tmp_path, task_drive):
     """A duty's attempt row is looked up on every root it admits: with the canonical review state unreadable, the row

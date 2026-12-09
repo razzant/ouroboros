@@ -762,9 +762,10 @@ def _left_attempt(record: Dict[str, Any], *, strict: bool = False) -> Any:
     """The left wave's own attempt row, the whole roster its author left; ``LookupError`` when it is gone. A wave is its
     panel record when it has one, else its attempt number: a duty naming a record matches the row bound to it (a row with
     no record id only while no admitted root holds that row: a legacy row), never one bound to another record; a duty
-    naming none matches only a row with no record id, of its attempt number when it names one; the newest wins a tie.
-    ``strict`` (the final collection): a state file that cannot be read is remembered while the other root is searched
-    and raised (``OSError``, a read to retry, never an empty state) unless a row was matched positively there."""
+    naming none matches the row of its attempt number whatever record was bound to that row later, and at attempt 0
+    only a row with no record id; the newest wins a tie. ``strict`` (the final collection): a state file that cannot be
+    read is remembered while the other root is searched and raised (``OSError``, a read to retry, never an empty state)
+    unless a row was matched positively there."""
     from ouroboros.review_state import _load_state_unlocked, load_state
 
     surface, task_id, retry_key = str(record["surface"]), _left_task_id(record), str(record["retry_key"])
@@ -783,7 +784,8 @@ def _left_attempt(record: Dict[str, Any], *, strict: bool = False) -> Any:
                  and record.get("tool_name") in (None, row.tool_name) and row.task_id == task_id
                  and record.get("attempt_record_id") in (None, row.review_record_id) and row.review_retry_key == retry_key]
     bound = [row for row in rows if wanted and row.review_record_id == wanted]
-    unbound = [row for row in rows if not row.review_record_id and attempt_no in (0, int(row.attempt or 0))]
+    unbound = [row for row in rows if (int(row.attempt or 0) == attempt_no if attempt_no and not wanted
+                                       else not row.review_record_id and attempt_no in (0, int(row.attempt or 0)))]
     found = bound or ([] if wanted and failure else unbound)
     if not found:
         raise failure or LookupError("its attempt row is not in the review state")
