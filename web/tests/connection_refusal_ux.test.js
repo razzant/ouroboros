@@ -136,6 +136,7 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
         });
         ctrl.observe('t-fail', {
             type: 'task_done',
+            task_attempt: 1,
             status: 'failed',
             reason_code: 'provider_unavailable',
             completion_notice: {
@@ -148,8 +149,8 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
                 },
             },
         });
-        const host = root.children.find((c) => c.dataset.terminalConnectionRefusal === '1');
-        assert.ok(host, 'failed card should mount terminal connection refusal host');
+        let host = root.children.find((c) => c.dataset.terminalConnectionRefusal === '1');
+        assert.ok(host, 'failed card with task_attempt=1 should mount terminal connection refusal host');
         const row = host.children[0];
         const btn = row.children.flatMap((c) => c.children).find((c) => c.dataset.terminalRefusalSettings);
         assert.ok(btn, 'owner key refusal should render Open Accounts and keys button');
@@ -157,9 +158,10 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
         btn.click();
         assert.deepEqual(opened, ['accounts/key/openrouter/or-anth']);
 
-        // Org-managed fixed key omits the edit/open button and shows admin guidance instead.
+        // Retry (task_attempt=2) failing again on org-managed fixed key still mounts (not wiped by attemptChanged) and omits edit button.
         ctrl.observe('t-fail', {
             type: 'task_done',
+            task_attempt: 2,
             status: 'failed',
             reason_code: 'provider_unavailable',
             completion_notice: {
@@ -172,10 +174,40 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
                 },
             },
         });
+        host = root.children.find((c) => c.dataset.terminalConnectionRefusal === '1');
+        assert.ok(host, 'retry attempt=2 terminal refusal should still mount host');
         const orgRow = host.children[0];
         const orgBtn = orgRow.children.flatMap((c) => c.children).find((c) => c.dataset.terminalRefusalSettings);
         assert.equal(orgBtn, undefined);
         assert.ok(orgRow.children.some((c) => /contact your administrator/.test(c.textContent)));
+
+        // Transition from a live model_wait host -> terminal refusal must replace the host cleanly (never strip [data-wait-rows] from a live host).
+        const liveHost = makeEl('section');
+        liveHost.className = 'model-waits';
+        root.append(liveHost);
+        const ctrl2 = createModelWaitController({
+            getRecord: () => ({ root, timelineEl, finished: true }),
+            openSettings: (path) => { opened.push(path); },
+            onDomWrite: (fn) => fn(),
+        });
+        ctrl2.observe('t-live-to-fail', {
+            type: 'task_done',
+            task_attempt: 1,
+            status: 'failed',
+            reason_code: 'provider_unavailable',
+            completion_notice: {
+                connection_refusal: {
+                    connection_id: 'openrouter@or-anth',
+                    connection_display: 'OpenRouter · Claude credits',
+                    status_code: 404,
+                    words: 'No endpoints available',
+                    org_fixed: false,
+                },
+            },
+        });
+        const host2 = root.children.find((c) => c.dataset.terminalConnectionRefusal === '1');
+        assert.ok(host2 && host2 !== liveHost, 'terminal refusal must mark its own host with terminalConnectionRefusal=1');
+        ctrl2.destroy();
         ctrl.destroy();
     } finally {
         globalThis.document = origDoc;

@@ -391,3 +391,55 @@ test('saving a new Main model from its wait card says once, before Apply, that M
     main(3, 'light');
     assert.doesNotMatch(scope(), /tier/);
 });
+
+test('live wait -> terminal refusal -> retry live wait transitions cleanly and deep-links key path', (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    const opened = [];
+    const record = { root, timelineEl, finished: false };
+    const controller = createModelWaitController({
+        getRecord: () => record,
+        openSettings: (path) => { opened.push(path); },
+    });
+    t.after(() => controller.destroy());
+
+    // 1. Live wait on attempt 1 deep-links row.connection when Settings is clicked.
+    controller.observe('task', {
+        model_waits: { 'wait-1': row({ wait_id: 'wait-1', task_attempt: 1, connection: 'openrouter@or-anth' }) },
+    });
+    root.querySelector('[data-wait-settings]').click();
+    assert.equal(opened.at(-1), 'accounts/key/openrouter/or-anth');
+
+    // 2. Task terminates on attempt 1 with connection_refusal -> mounts dedicated terminal host with Open Accounts and keys.
+    record.finished = true;
+    controller.observe('task', {
+        type: 'task_done',
+        task_attempt: 1,
+        status: 'failed',
+        reason_code: 'provider_unavailable',
+        completion_notice: {
+            connection_refusal: {
+                connection_id: 'openrouter@or-anth',
+                connection_display: 'OpenRouter · Claude credits',
+                status_code: 404,
+                words: 'No endpoints available',
+                org_fixed: false,
+            },
+        },
+    });
+    const refusalHost = root.querySelector('[data-terminal-connection-refusal="1"]');
+    assert.ok(refusalHost, 'terminal refusal host must replace live wait host');
+    refusalHost.querySelector('[data-terminal-refusal-settings]').click();
+    assert.equal(opened.at(-1), 'accounts/key/openrouter/or-anth');
+
+    // 3. Retry (attempt 2) enters a fresh live wait cleanly without throwing on missing [data-wait-rows].
+    record.finished = false;
+    controller.observe('task', {
+        model_waits: { 'wait-2': row({ wait_id: 'wait-2', task_attempt: 2, revision: 1 }) },
+    });
+    assert.equal(root.querySelector('[data-terminal-connection-refusal="1"]'), null);
+    assert.ok(root.querySelector('[data-wait-rows] [data-wait-id="wait-2"]'));
+});

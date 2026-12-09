@@ -195,7 +195,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         if (!ref || !ref.connection_id || !card?.root) { clearViews(task); return Boolean(record); }
         for (const view of task.views.values()) { view.editor?.destroy(); view.node.remove(); }
         task.views.clear();
-        if (task.host?.parentElement !== card.root) {
+        if (task.host?.parentElement !== card.root || task.host.dataset.terminalConnectionRefusal !== '1') {
             task.host?.remove();
             task.host = getDoc().createElement('section');
             task.host.className = 'model-waits';
@@ -539,14 +539,12 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
             const attempt = Number.isInteger(value?.task_attempt) ? value.task_attempt : 0;
             if (attempt && attempt < (tasks.get(taskId)?.attempt || 0)) return false;
             if (taskId && taskDoneIsTerminal(value)) {
-                const refusal = value?.completion_notice?.connection_refusal;
-                if (refusal && typeof refusal === 'object' && refusal.connection_id) {
-                    const entry = taskEntry(taskId);
-                    entry.terminalRefusal = refusal;
-                }
                 const changed = adopt(taskId, value?.model_waits || (isModelWaitReference(value) && value.wait_id
                     ? { [value.wait_id]: value } : {}), attempt);
-                this.finish(taskId); return changed;
+                const refusal = value?.completion_notice?.connection_refusal;
+                const hasRefusal = Boolean(refusal && typeof refusal === 'object' && refusal.connection_id);
+                if (hasRefusal) taskEntry(taskId).terminalRefusal = refusal;
+                this.finish(taskId); return Boolean(changed || hasRefusal);
             }
             if (value?.model_waits) return adopt(taskId, value.model_waits, attempt);
             if (isModelWaitReference(value) && value.wait_id) return adopt(taskId, { [value.wait_id]: value }, attempt);
