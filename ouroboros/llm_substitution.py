@@ -807,8 +807,6 @@ class CapabilityRetry:
 
     @staticmethod
     def announce(invocation: Any, error: Any) -> None:
-        from ouroboros.model_wait import announce_capability_refusal
-
         announce_capability_refusal(error, drive_root=invocation.root)
 
     def disclose(self, answer: tuple[dict, dict]) -> tuple[dict, dict]:
@@ -817,3 +815,55 @@ class CapabilityRetry:
             usage["ledger_attempt_ids"] = list(dict.fromkeys(
                 [*self.attempts, *usage.get("ledger_attempt_ids", [])]))
         return message, usage
+
+
+def _enqueue_owner_route_notice(*, root: Any, delivery_id: str, text: str,
+                                event_queue: Any = None, notice_fields: dict | None = None,
+                                label: str = "") -> None:
+    """Single durable-outbox producer for ``model_capability_notice`` (engine and API connection episodes)."""
+    from supervisor.schedule_notes import owner_chat_id
+    from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
+
+    body = text + (f"\nFirst seen in {label}." if label else "")
+    payload = {
+        "type": "send_message", "chat_id": owner_chat_id(root), "task_id": "",
+        "text": body, "role": "system",
+        "system_type": "model_capability_notice", "delivery_id": delivery_id,
+    }
+    if notice_fields:
+        payload["progress_meta"] = dict(notice_fields)
+    enqueue_terminal_delivery_outcome(root, payload, event_queue=event_queue)
+
+
+def announce_capability_refusal(error: Exception, *, drive_root: Any) -> None:
+    """One owner notice per account/model episode when no account can serve a model.
+
+    An account-service fact, not a helper's answer and not a timer: the engine's
+    typed facts decide (``capability_notice``), its episode is the delivery id, and
+    the unchanged durable outbox sends one row however many helpers hit it; a
+    successful differential call never enters here. The task that first saw it is
+    named, not part of the id. A bare library caller gets the same diagnostics on
+    its error and no chat side effect.
+    """
+    from ouroboros.model_wait import current_model_wait
+
+    owner = current_model_wait()
+    if owner is None or owner.closed:
+        return
+    notice = capability_notice(getattr(error, "problem", None) or {})
+    if notice is None:
+        return
+    delivery_id, text = notice
+    root = owner.canonical_root or drive_root
+    try:
+        from ouroboros.projects_registry import task_presentation_snapshot
+
+        label = task_presentation_snapshot(root, owner.task_id, task=owner.task).get("target_label") or ""
+    except Exception:
+        label = ""  # the notice outranks its label
+    try:
+        _enqueue_owner_route_notice(root=root, delivery_id=delivery_id, text=text,
+                                    event_queue=owner.event_queue, label=label)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("Capability refusal notice could not be queued", exc_info=True)
