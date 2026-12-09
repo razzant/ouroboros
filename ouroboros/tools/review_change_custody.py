@@ -674,9 +674,10 @@ def close_recordless_attempt(root, attempt, seats, details, *, ledger=None):
     ``details`` saying it records no verdict of its own and where its answers are), never as a returned outcome a
     commit could continue from (``reviewed``/``review_only``) and never ``late_wait``; no ledger record is written. Each
     of ``seats`` (collected, or closed lost by its caller) merges (``_merge_seat``). Under the review-state lock, and
-    only while the row is still the row that was read: a row a writer changed meanwhile is left for the next pass."""
+    only while the row is still the row that was read and still holds review custody: a row a writer changed meanwhile
+    is left for the next pass, and one that already closed with its own outcome is left as it is (nothing to close)."""
     from dataclasses import replace
-    from ouroboros.review_state import ReviewStateMutation, _utc_now, update_state
+    from ouroboros.review_state import ReviewStateMutation, _attempt_has_active_review_custody, _utc_now, update_state
     from ouroboros.review_state_records import _attempt_identity_tuple
 
     def mutate(state):
@@ -684,7 +685,7 @@ def close_recordless_attempt(root, attempt, seats, details, *, ledger=None):
                       if _attempt_identity_tuple(row) == _attempt_identity_tuple(attempt)), None)
         if index is None:
             raise LookupError("the paid attempt disappeared before its closure was saved")
-        if state.attempts[index] != attempt:
+        if state.attempts[index] != attempt or not _attempt_has_active_review_custody(state.attempts[index]):
             return ReviewStateMutation(None, changed=False)
         stamp = _utc_now()
         state.attempts[index] = replace(_settled_row(attempt, seats, {"record_id": attempt.review_record_id}),

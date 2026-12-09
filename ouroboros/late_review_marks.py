@@ -342,11 +342,11 @@ def publish_late_review(drive_root: Any, record: Mapping[str, Any]) -> LateRevie
         outcome = _publish(pathlib.Path(drive_root), mark_id, facts)
     except Exception as exc:  # a store that cannot serve (StoreError, …): the publication stays owed
         outcome = LateReviewMark("failed", mark_id, "", f"{type(exc).__name__}: {exc}")
-    if outcome.status in KEPT_OWED:  # an unchanged frozen row is not rewritten, so its warning is logged once
+    if outcome.status in KEPT_OWED:  # warned when its frozen row is written (or refused), not on unchanged passes
         kept = _keep_owed(drive_root, mark_id, {"record": facts, "status": outcome.status})
         if kept is None:
             outcome = LateReviewMark("failed", mark_id, outcome.room_id, f"{outcome.detail}; its owed row was not kept")
-        if not kept:
+        if kept is not False:
             log.warning("late review %s of task %s kept no mark in view: %s (%s)", facts["publication_id"],
                         facts["task_id"], outcome.status, outcome.detail)
     elif outcome.status not in {"saved", "unchanged"}:

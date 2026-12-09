@@ -894,7 +894,7 @@ def _left_wave(tmp_path, monkeypatch, rows):
     for sub in ("logs", "locks", "state"):
         (tmp_path / sub).mkdir(parents=True, exist_ok=True)
     attempt = SimpleNamespace(root_task_id=TASK, review_contract_fingerprint="cf", review_record_id="", attempt=1)
-    monkeypatch.setattr(review_pause, "_left_attempt", lambda _record: attempt)
+    monkeypatch.setattr(review_pause, "_left_attempt", lambda _record, **_: attempt)
     monkeypatch.setattr(review_pause, "_left_rows", lambda _attempt: [("change", row["slot_id"], row) for row in rows])
     published = []
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
@@ -910,8 +910,9 @@ def _pending(slot_id):
 
 
 def test_stop_is_asked_between_the_seats_of_a_final_collection(tmp_path, monkeypatch):
-    """The after-end pass hands Stop to its collector: asked before each seat it would read, it leaves the wave as it
-    was (``waiting``, its duty owed, nothing published); with no Stop the same wave is read whole and published."""
+    """The after-end pass hands Stop to its collector: asked before each seat it would read and once after the last,
+    it leaves the wave as it was (``waiting``, its duty owed, nothing published); with no Stop the same wave is read
+    whole and published."""
     from ouroboros import review_pause
 
     record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1"), _pending("s2")])
@@ -920,26 +921,41 @@ def test_stop_is_asked_between_the_seats_of_a_final_collection(tmp_path, monkeyp
         identity["row"]["slot_id"]) or {"status": "ok", "raw_text": "[]", "operation_state": "settled"})
     assert review_pause.ended_left_review(record, stop=lambda: bool(read)) == "waiting"
     assert read == ["s1"] and published == []
+    read.clear()
+    assert review_pause.ended_left_review(record, stop=lambda: read == ["s1", "s2"]) == "waiting"
+    assert read == ["s1", "s2"] and published == [], "Stop asked during the last read: nothing published"
     assert review_pause.ended_left_review(record, stop=lambda: False) == "saved"
-    assert read == ["s1", "s1", "s2"] and len(published) == 1
+    assert read == ["s1", "s2", "s1", "s2"] and len(published) == 1
 
 
-@pytest.mark.parametrize("failure", [PermissionError("busy volume"), LookupError("its attempt row is not in the review state")])
+@pytest.mark.parametrize("failure", ["store_busy", "state_unreadable", "row_gone"])
 def test_a_read_that_may_succeed_later_keeps_the_final_duty_owed(tmp_path, monkeypatch, failure):
-    """A transient read failure (an ``OSError``) of the final collection is ``failed``: the duty stays owed and no mark
-    closes it on that gap; a definite gap (the row is gone) is told in the mark as before."""
+    """A read of the final collection that may succeed later (the store busy on a later seat, a review-state file that
+    cannot be read, read strictly) is ``failed``: the duty stays owed and nothing is published or closed on that gap. A
+    definite gap (the state reads and the row really is not there) is told in the mark as before."""
     from ouroboros import review_pause
+    from ouroboros.store import StoreBusy
 
-    record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1")])
-
-    def unreadable(_record):
-        raise failure
-    monkeypatch.setattr(review_pause, "_left_attempt", unreadable)
-    status = review_pause.ended_left_review(record)
-    if isinstance(failure, OSError):
-        assert status == "failed" and published == []
+    real_attempt = review_pause._left_attempt
+    record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1"), _pending("s2")])
+    closed = []
+    monkeypatch.setattr("ouroboros.tools.review_change_custody.close_recordless_attempt",
+                        lambda *a, **_k: closed.append(a))
+    if failure == "store_busy":
+        def collect(_root, **identity):
+            if identity["row"]["slot_id"] == "s2":
+                raise StoreBusy("current store busy: database is locked", reason="contention")
+            return {"status": "ok", "raw_text": "[]", "operation_state": "settled"}
+        monkeypatch.setattr("ouroboros.review_operation.collect_recorded_review_actor", collect)
     else:
+        monkeypatch.setattr(review_pause, "_left_attempt", real_attempt)
+        if failure == "state_unreadable":
+            (tmp_path / "state" / "advisory_review.json").mkdir()
+    status = review_pause.ended_left_review(record)
+    if failure == "row_gone":
         assert status == "saved" and "could not be read" in published[0]["lines"][0]
+    else:
+        assert status == "failed" and published == [] and closed == []
 
 
 def test_a_seat_saved_on_a_remote_engine_is_final_with_its_cause_and_its_wave_is_delivered(tmp_path, monkeypatch):

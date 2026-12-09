@@ -318,23 +318,21 @@ def _uncollected_duty(drive_root: Any, attempt: Any, surface: str, reason: str) 
 
 def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, stop: Any = None) -> Dict[str, int]:
     """The late-review duty no row names (``late_review_marks.replay_owed_late_reviews`` passes the rows it read): every
-    paid wave the canonical review state still holds, with a retry key, that no owed ``left_review`` row names (by
-    surface, attempt task, retry key and attempt number, never by mark id) and whose author can no longer collect it
-    (``_uncollected_reason``) goes to its producer, ``review_pause.settle_left_review``, as the duty its author never
+    paid wave the canonical review state still holds, with a retry key, that no owed row names (a duty or a publication
+    kept owed, by surface, attempt task, retry key and attempt number, never by mark id: ``_wave_named``) and whose
+    author can no longer collect it (``_uncollected_reason``) goes to its producer, ``review_pause.settle_left_review``, as the duty its author never
     wrote (``left="uncollected"``, its owner process as controller). Nothing is written for it here: the wave's own
     mark, or its typed closure, ends the derivation. A commit attempt kept on a separate task drive is not read here.
     Stop is asked between waves; ``{settled, waiting, failed}`` counts."""
     from ouroboros import review_pause
     from ouroboros.chronicle_store import ChronicleStore  # D06->D15 is lazy-only
     from ouroboros.review_operation import attempt_owner_controller
-    from ouroboros.review_state import load_state
+    from ouroboros.review_state import _load_state_unlocked
 
     report = {"settled": 0, "waiting": 0, "failed": 0}
-    named = {(str(duty.get("surface") or ""), review_pause._left_task_id(duty), str(duty.get("retry_key") or ""),
-              int(duty.get("attempt") or 0)) for duty in (row.get("left_review") for row in owed_rows.values())
-             if isinstance(duty, dict) and duty.get("task_id")}
-    try:
-        attempts = load_state(pathlib.Path(drive_root)).get_active_attempts()
+    named = set(filter(None, map(_wave_named, owed_rows.values())))
+    try:  # read strictly, once: each wave is handed its own row (``held_attempt``)
+        attempts = _load_state_unlocked(pathlib.Path(drive_root)).get_active_attempts()
     except Exception:
         log.warning("held review attempts are unreadable; their late reviews wait", exc_info=True)
         return report
@@ -350,7 +348,7 @@ def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, st
         if not reason:
             continue
         try:
-            record = _uncollected_duty(drive_root, attempt, surface, reason)
+            record = {**_uncollected_duty(drive_root, attempt, surface, reason), "held_attempt": attempt}
             if ChronicleStore(drive_root).get(review_pause._left_mark_id({**record, "attempt": 0})) is not None:
                 record["attempt"] = 0  # a duty that named no attempt number already placed this wave's mark
             status = review_pause.settle_left_review(drive_root, {"left_review": record, "controller": owner}, stop=stop)
@@ -359,6 +357,21 @@ def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, st
             status = "failed"
         report["settled" if status in ("saved", "unchanged", "collected") else "failed" if status == "failed" else "waiting"] += 1
     return report
+
+
+def _wave_named(row: Dict[str, Any]) -> Any:
+    """``(surface, attempt task, retry key, attempt number)`` of the wave an owed row names: its duty's, or, for a
+    publication kept owed (``record``), its subject's; ``None`` when it names no left wave."""
+    from ouroboros import review_pause
+
+    duty, frozen = row.get("left_review"), row.get("record")
+    if isinstance(duty, dict) and duty.get("task_id"):
+        return (str(duty.get("surface") or ""), review_pause._left_task_id(duty), str(duty.get("retry_key") or ""),
+                int(duty.get("attempt") or 0))
+    subject = frozen.get("subject") if isinstance(frozen, dict) else None
+    surface = next((left for left, mark in review_pause._LEFT_SURFACES.items() if isinstance(subject, dict)
+                    and mark == frozen.get("surface") and subject.get("retry_key")), "")
+    return (surface, str(frozen.get("task_id") or ""), str(subject["retry_key"]), int(subject.get("attempt") or 0)) if surface else None
 
 
 def held_review_notice(roots: Iterable[Any], task_id: str) -> str:

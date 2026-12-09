@@ -182,3 +182,28 @@ def test_a_death_closed_wave_whose_task_wrote_no_row_does_not_wait_for_one(tmp_p
         with store.open_store(tmp_path, write=False) as txn:
             [row] = txn.set_rows(OWED_SET).values()
         assert "the process that bought it ended and no task holds it" in row["record"]["lines"][0]
+
+def _late_marks(root):
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+
+    return [mark for mark in ChronicleStore(root).active_marks(None) if is_late_review_mark(mark)]
+
+
+def test_a_publication_with_no_proven_room_is_placed_once_its_room_is_proven(tmp_path):
+    """No room is frozen into a publication while none is proven: kept owed, each replay resolves the room again, and
+    once the work's room is provable the mark is placed, once."""
+    from ouroboros import late_review_marks, store
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.task_results import write_task_result
+
+    _dead_owners_paid_wave(tmp_path)
+    assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
+    late_review_marks.replay_owed_late_reviews(tmp_path)  # the task wrote no row: its buyer is gone, no room proven
+    with store.open_store(tmp_path, write=False) as txn:
+        [row] = txn.set_rows(late_review_marks.OWED_SET).values()
+    assert row["status"] == "not_activated" and "room_id" not in row["record"] and _late_marks(tmp_path) == []
+    write_task_result(tmp_path, "dead-author", "completed", chat_id=1)
+    assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 1
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    [mark] = _late_marks(tmp_path)
+    assert mark["room_id"] == "1"

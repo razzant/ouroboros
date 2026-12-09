@@ -356,3 +356,39 @@ def test_a_recordless_closure_leaves_a_row_a_writer_changed_meanwhile(tmp_path, 
     close_recordless_attempt(tmp_path, read, [lost], "details")
     after = rs.load_state(tmp_path).attempts[-1]
     assert (after.status, rs._attempt_has_active_review_custody(after)) == (("reviewing", True) if changed else ("failed", False))
+
+
+@pytest.mark.parametrize("status,phase,reason", [("succeeded", "commit", ""), ("blocked", "blocking_review", "critical_findings"),
+                                                 ("reviewing", "late_wait", "")])
+def test_a_recordless_closure_leaves_a_row_that_already_closed_with_its_own_outcome(tmp_path, status, phase, reason):
+    """A record-less paid commit row its author's duty still names: one that already closed with its own outcome (a
+    landing, its own FAIL block) holds no review custody and keeps that outcome; one still held closes as
+    infrastructure, counting as kept only the seats that answered (not the unsent or failed one)."""
+    from ouroboros import late_review_marks, review_pause
+    from ouroboros.task_results import write_task_result
+
+    for sub in ("logs", "locks", "state"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    answer = '[{"item": "bug", "verdict": "FAIL", "severity": "critical", "reason": "the amount is wrong"}]'
+    rows = [{"slot_id": f"s{n}", "model_id": f"m{n}", "status": "ok", "operation_id": f"op-s{n}", "operation_state": "settled",
+             "late_result_pending": False, "raw_text": answer} for n in (1, 2)] + [
+        {"slot_id": "s3", "model_id": "m3", "status": "not_dispatched", "operation_id": "op-s3",
+         "operation_state": "not_dispatched", "late_result_pending": False, "raw_text": ""},
+        {"slot_id": "s4", "model_id": "m4", "status": "error", "operation_id": "op-s4", "operation_state": "settled",
+         "late_result_pending": False, "raw_text": "", "error": "provider refused"}]
+    rs.update_state(tmp_path, lambda state: state.record_attempt(rs.CommitAttemptRecord(
+        ts="2026-12-01T10:00:00+00:00", commit_message="candidate", status=status, phase=phase, block_reason=reason,
+        block_details="its own outcome", task_id="author", repo_key="/repo", tool_name="commit_reviewed", attempt=1,
+        paid=True, late_result_pending=status == "reviewing", review_retry_key="round-1", review_record_id="",
+        finished_ts="2026-12-01T10:05:00+00:00", triad_raw_results=rows)))
+    assert review_pause._owe_left_review({"surface": "commit", "task_id": "author", "attempt": 1, "record_id": "",
+                                          "retry_key": "round-1", "unknown_seats": 0, "msg_id": "commit-review-settled:t",
+                                          "drive_root": str(tmp_path), "canonical_root": str(tmp_path)})
+    write_task_result(tmp_path, "author", "completed", chat_id=1)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    after = rs.load_state(tmp_path).attempts[-1]
+    if status == "reviewing":  # only the two seats that answered count as kept; the mark was placed in its room
+        assert (after.status, after.phase, after.block_reason) == ("failed", "infra", "infra_failure")
+        assert "2 seat(s) kept an answer" in after.block_details and "in room 1" in after.block_details, after.block_details
+    else:
+        assert (after.status, after.phase, after.block_reason, after.block_details) == (status, phase, reason, "its own outcome")

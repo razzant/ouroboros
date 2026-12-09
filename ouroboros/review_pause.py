@@ -758,18 +758,31 @@ def _custody_root(record: Dict[str, Any]) -> pathlib.Path:
     return pathlib.Path(record.get("canonical_root") or record["drive_root"])
 
 
-def _left_attempt(record: Dict[str, Any]) -> Any:
-    """The left wave's own attempt row, the whole roster its author left; ``LookupError`` when it is gone."""
-    from ouroboros.review_state import load_state
+def _left_attempt(record: Dict[str, Any], *, strict: bool = False) -> Any:
+    """The left wave's own attempt row, the whole roster its author left; ``LookupError`` when it is gone. A duty that
+    names its record matches no attempt bound to another record. ``strict`` (the final collection): a state file that
+    cannot be read raises ``OSError``, a read to retry, never an empty state. The row the derived pass already read
+    (``held_attempt``) is that row."""
+    from ouroboros.review_state import _load_state_unlocked, load_state
 
+    def read(root: pathlib.Path) -> Any:
+        try:
+            return _load_state_unlocked(root) if strict else load_state(root)
+        except OSError:
+            raise
+        except Exception as exc:
+            raise OSError(f"its review state is unreadable: {exc}") from exc
+    if record.get("held_attempt") is not None:
+        return record["held_attempt"]
     surface, task_id, retry_key = str(record["surface"]), _left_task_id(record), str(record["retry_key"])
     attempt_no = int(record.get("attempt") or 0)
     # Change attempts moved to canonical custody; a pre-move legacy row is still read until this wave re-enters through its
     # author's context. A row already located by its record (an attach: ``attempt_record_id``) is that row on its drive alone.
     roots = (_left_review_root(record),) if record.get("attempt_root") else dict.fromkeys((_left_review_root(record), pathlib.Path(record["drive_root"])))
-    attempt = next((row for root in roots for row in reversed(load_state(root).attempts)
+    attempt = next((row for root in roots for row in reversed(read(root).attempts)
                     if row.tool_name in _LEFT_TOOLS.get(surface, ()) and record.get("tool_name") in (None, row.tool_name)
                     and row.task_id == task_id and record.get("attempt_record_id") in (None, row.review_record_id)
+                    and row.review_record_id in ("", record.get("record_id") or row.review_record_id)
                     and row.review_retry_key == retry_key and attempt_no in (0, int(row.attempt or 0))), None)
     if attempt is None:
         raise LookupError("its attempt row is not in the review state")
@@ -907,10 +920,11 @@ def _close_left_attempt(record: Dict[str, Any], attempt: Any, seats: List[Dict[s
     from ouroboros.tools.review_change_custody import close_recordless_attempt
 
     mark, room = getattr(placed, "mark_id", "") or _left_mark_id(record), getattr(placed, "room_id", "")
-    kept = sum(1 for seat in seats if not _seat_unknown(seat))
+    kept = sum(map(_kept_answer, seats))
     details = ("Its author ended before this paid review formed a panel record; this attempt records no verdict of its "
                f"own. {kept} seat(s) kept an answer; they are in its late-review mark {mark} "
-               + (f"in room {room}" if room else "(room not proven: the mark stays owed)")
+               + (f"in room {room}" if room and getattr(placed, "status", "") in {"saved", "unchanged"}
+                  else "(not placed yet: its publication stays owed)")
                + (f", and its full source is retained at {source}." if source else "."))
     try:
         close_recordless_attempt(_left_review_root(record), attempt, [_lost_closed(seat) if _seat_unknown(seat) else seat
@@ -948,16 +962,17 @@ def _formed_no_record(record: Dict[str, Any], attempt: Any) -> bool:
 def _left_seats(record: Dict[str, Any], *, final: bool = False, stop: Any = None) -> Tuple[Any, List[Dict[str, Any]], str]:
     """``(attempt row, seats, gap)`` of one left wave: every seat of its recorded roster with its own
     recorded outcome, a still-owed seat collected at $0; ``gap`` names an unreadable record. The final collection
-    (``final``, ``ended_left_review``) asks ``stop`` before each seat it collects, collects unattended (Settings' last
-    execution stays), and lets a read that may succeed later (an ``OSError`` other than a missing file) raise: its duty
-    stays owed rather than closing on that gap."""
+    (``final``, ``ended_left_review``) asks ``stop`` before each seat it collects and once after the last, collects
+    unattended (Settings' last execution stays), reads the attempt strictly, and lets a read that may succeed later (an
+    ``OSError`` other than a missing file, a busy store) raise: its duty stays owed rather than closing on that gap."""
+    from ouroboros import store
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_operation import collect_recorded_review_actor
 
     task_id, retry_key, drive = _left_task_id(record), str(record["retry_key"]), _custody_root(record)
     attempt, seats, gap = None, [], ""
     try:
-        attempt = _left_attempt(record)
+        attempt = _left_attempt(record, strict=True) if final else _left_attempt(record)
         if _compacted_roster(attempt):
             return attempt, [], "its attempt row was compacted and keeps no seat roster"
         for kind, slot_id, row in _left_rows(attempt):
@@ -967,8 +982,10 @@ def _left_seats(record: Dict[str, Any], *, final: bool = False, stop: Any = None
                 drive, task_id=task_id, surface=kind, row=row, retry_key=retry_key,
                 root_task_id=str(attempt.root_task_id or ""), review_contract=str(attempt.review_contract_fingerprint or ""),
                 attempt=attempt, unattended=final) if _row_is_pending(row) else row))
+        if final and stop is not None and stop():  # once more after the last read, before anything durable
+            raise _StopAsked
     except Exception as exc:  # an unreadable record: every seat stays unknown, said in the mark itself
-        if final and (isinstance(exc, _StopAsked) or isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)):
+        if final and (isinstance(exc, (_StopAsked, store.StoreError)) or isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)):
             raise
         gap = f"{type(exc).__name__}: {exc}"
     return attempt, seats, gap
@@ -980,6 +997,15 @@ def _left_seat(kind: str, slot_id: str, row: Dict[str, Any], actor: Dict[str, An
     parts = (actor.get("outcome") or {}).get("parts") or row.get("parts") or (row.get("review_plan") or {}).get("parts") or ()
     return {"surface": kind, "slot_id": slot_id, "parts": list(parts), **{key: actor.get(key) for key in _SEAT_FACTS},
             "model": actor.get("model") or actor.get("model_id"), "raw_text": actor.get("raw_text") or actor.get("text") or ""}
+
+
+def _kept_answer(seat: Dict[str, Any]) -> bool:
+    """Whether a seat kept an answer, read as its projection reads one (``_left_seat``): its words, a saved response,
+    or a saved outcome not read yet."""
+    from ouroboros.review_operation import UNREAD_OUTCOME
+
+    return bool(str(seat.get("raw_text") or seat.get("text") or "").strip() or seat.get("response_ref")
+                or seat.get("failure_code") == UNREAD_OUTCOME)
 
 
 def _seat_unknown(seat: Dict[str, Any]) -> bool:

@@ -1209,3 +1209,70 @@ def test_the_mark_lands_before_the_row_closes_and_a_crash_between_converges_with
     assert _held(world) and len(_left_marks(world)) == 1
     assert replay_owed_late_reviews(world.data)["settled"] == 1 and not _held(world)
     assert len(_left_marks(world)) == 1 and replay_owed_late_reviews(world.data)["settled"] == 0
+
+
+def test_a_publication_kept_owed_names_its_wave_so_its_held_attempt_yields_one_mark(tmp_path, monkeypatch):
+    """The author's attempt-0 duty publishes into a store that cannot serve: its row becomes the frozen publication
+    and the attempt stays held. That frozen row still names the wave, so later passes derive no second duty under
+    the attempt's own number: when the store recovers, the wave has ONE mark and its row closes."""
+    from ouroboros import late_review_marks
+
+    world = _commit_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
+    assert review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1", record_id=world.record_id)
+    _end(world)
+    with monkeypatch.context() as busy:
+        busy.setattr(late_review_marks, "_publish", lambda _root, mark_id, _facts: late_review_marks.LateReviewMark(
+            "failed", mark_id, "", "StoreBusy"))
+        for _ in range(2):
+            late_review_marks.replay_owed_late_reviews(world.data)
+    from ouroboros import store
+
+    with store.open_store(world.data, write=False) as txn:
+        assert len(txn.set_rows(late_review_marks.OWED_SET)) == 1 and _held(world)
+    for _ in range(3):
+        late_review_marks.replay_owed_late_reviews(world.data)
+    assert len(_left_marks(world)) == 1 and not _held(world)
+
+
+def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path):
+    """The same material bought again after a wave with no usable verdict is a new attempt under the same retry key;
+    the first purchase's duty (attempt 0, its record named) reads its own attempt, never the newer one's answers."""
+    import json
+
+    from ouroboros import review_state
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolContext
+
+    for sub in ("state", "logs", "locks"):
+        (tmp_path / sub).mkdir()
+    old = rl.build_wave_record(_facts([_raw("s1", "m1", "error", operation_id="old-op")], task_id=TASK),
+                               surface="change", drive_root=tmp_path)
+    old.state, old.verdict = "settled", {**old.verdict, "aggregate": "QUORUM_FAILED"}
+    rl.write_record(tmp_path, old)
+    newer = rl.build_wave_record(_facts([_raw("s1", "m1", "pending", operation_id="new-op", operation_state="in_flight")],
+                                        task_id=TASK, pending=True), surface="change", drive_root=tmp_path)
+    rl.write_record(tmp_path, newer)
+
+    def purchase(number, record_id, operation, status, raw):
+        return review_state.CommitAttemptRecord(
+            ts=f"2026-12-0{number}T10:00:00+00:00", commit_message="review", task_id=TASK, tool_name="review_change",
+            repo_key="/synthetic", attempt=number, paid=True, status=status, phase="review", review_retry_key="same-round",
+            review_record_id=record_id, triad_raw_results=[{"slot_id": "s1", "model_id": "m1", "operation_id": operation,
+                                                            "operation_state": "settled", "status": "responded", "raw_text": raw}])
+    review_state.update_state(tmp_path, lambda state: state.record_attempt(purchase(1, old.record_id, "old-op", "reviewed",
+                                                                                     "first paid answer")))
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=TASK)
+    assert review_pause.owe_unwaited_review(ctx, surface="change", retry_key="same-round", record_id=old.record_id)
+    review_state.update_state(tmp_path, lambda state: state.record_attempt(purchase(2, newer.record_id, "new-op", "reviewing",
+                                                                                     "second paid answer")))
+    write_task_result(tmp_path, TASK, "completed", chat_id=1)
+    replay_owed_late_reviews(tmp_path)
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+
+    [mark] = [m for m in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(m)
+              and m["review"]["subject"]["record_id"] == old.record_id]
+    source = json.loads(read_actor_source_bytes(tmp_path, TASK, mark["target_ref"]))
+    assert source["attempt_row"]["attempt"] == 1 and source["seats"][0]["raw_text"] == "first paid answer"

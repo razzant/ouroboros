@@ -873,7 +873,8 @@ def test_a_pseudo_owners_wave_is_judged_by_its_owner_process_alone_and_its_unpla
         assert report["waiting"] == report["settled"] == 0 and world.held() and _owed_rows(world.data) == {}
         return
     assert report == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0} and not world.held()
-    assert _saved(world).phase == "infra" and "room not proven" in _saved(world).block_details
+    assert _saved(world).phase == "infra" and "its publication stays owed" in _saved(world).block_details
+    assert "in room" not in _saved(world).block_details, "a mark is said to be in a room only once it was placed"
     [(mark_id, row)] = _owed_rows(world.data).items()
     assert row["status"] == "not_activated" and "the process that bought it ended" in row["record"]["lines"][0]
     assert "finishes requested setup" not in row["record"]["lines"][0], "the job that would have died with its process"
@@ -899,18 +900,26 @@ def test_a_wave_with_no_task_row_waits_until_the_process_that_bought_it_is_gone(
         assert "none can be formed from these answers now; a new review is a new purchase" in row["record"]["lines"][0]
 
 
-def test_a_publication_waiting_for_memory_is_placed_once_memory_is_activated(tmp_path, monkeypatch):
+def test_a_publication_waiting_for_memory_is_placed_once_memory_is_activated(tmp_path, monkeypatch, caplog):
+    """Kept owed as its frozen row, warned once when that row is written and not on the passes that find it unchanged,
+    then placed once memory is activated."""
+    import logging
+
     from ouroboros.late_review_marks import replay_owed_late_reviews
 
     shared.world(tmp_path)
     seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
     record = _record(tmp_path, "main1", 1, "WAITING-FOR-MEMORY")
-    with monkeypatch.context() as inactive:
+
+    def warned():
+        return sum("kept no mark in view" in entry.getMessage() for entry in caplog.records)
+    with monkeypatch.context() as inactive, caplog.at_level(logging.WARNING, logger="ouroboros.late_review_marks"):
         inactive.setattr(ChronicleStore, "ensure_activated", lambda self: {"kind": "import_failed", "reason": "x"})
         first = publish_late_review(tmp_path, record)
-        assert first.status == "memory_not_activated"
+        assert first.status == "memory_not_activated" and warned() == 1
         assert _owed_rows(tmp_path)[first.mark_id]["status"] == "memory_not_activated"
         assert replay_owed_late_reviews(tmp_path)["waiting"] == 1 and list(_owed_rows(tmp_path)) == [first.mark_id]
+        assert replay_owed_late_reviews(tmp_path)["waiting"] == 1 and warned() == 1
     assert replay_owed_late_reviews(tmp_path)["settled"] == 1 and _owed_rows(tmp_path) == {}
     assert [mark["id"] for mark in _late_marks(tmp_path)] == [first.mark_id]
 
