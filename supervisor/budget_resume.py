@@ -8,13 +8,14 @@ An interrupted unconsumed grant returns to the same pause. A failed revocation k
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 import time
 import uuid
 from typing import Any, Dict, List, Optional
 
-from ouroboros.control_actor import observed_control_stop, resume_author
+from ouroboros.control_actor import observed_control_stop, owner_door_bound, resume_author
 from ouroboros.delegate_recovery import owner_restart_in_progress
 from ouroboros.work_stop import (
     SELECTION_KEY, clear_refusal, continuation_refusal, hold_fact, release_refusal, retain_consumed_selection,
@@ -47,6 +48,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     from ouroboros.owner_pause import fence_closed, read_fence
     from ouroboros.sleep_custody import RETAINED_REASONS
     from ouroboros.task_results import load_task_result
+    from ouroboros.usage_admission import global_limit_refusals
     from supervisor.continuation_admission import action_writers
 
     tree = str(task.get("root_task_id") or task_id)
@@ -54,6 +56,9 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
         fence = read_fence(result_root, tree)
     except Exception:
         return None, {"ok": False, "error": "owner_pause_custody_unreadable"}
+    with contextlib.suppress(Exception):  # off Q, only at a reached limit: the owner's own door reads the tariff of
+        # what this Resume starts on its thread, so the grant under Q decides on the cache (and gives the answer)
+        global_limit_refusals({"": task}, root=q.DRIVE_ROOT, read="fetch" if owner_door_bound() else "warm")
     reason = str(task["_budget_pause"].get("reason") or "")
     closed = fence_closed(fence)
     owner_paused = closed or reason == "owner"  # the owner's fence can overlay a budget/sleep checkpoint
@@ -685,21 +690,25 @@ def _warm_pause_clock_at(clock, wait):
     return parked.timestamp() if parked else None
 
 
-def _global_money_refusal(q: Any, budget_remaining: Any,
-                          starts: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+def _global_money_refusal(q: Any, budget_remaining: Any, starts: List[Dict[str, Any]], *,
+                          read: str = "") -> Optional[Dict[str, Any]]:
+    """A reached global limit refuses paid admission only: a Resume proceeds when nothing it ``starts`` needs it (owner
+    2A's one question, ``usage_admission.global_limit_refusals``; a money pause asks it too), and their every send
+    still meets the reservation. The owner's own door (``owner_door_bound``) reads a tariff on its request's thread;
+    any other caller (the supervisor loop, a grant under Q) reads the cache, warms a cold tariff in the background and
+    answers ``tariff_reading`` meanwhile."""
+    from ouroboros.usage_admission import TARIFF_READING, global_limit_refusals
+
     try:
         # Authoritative, never the admit-only stale snapshot: a grant is money.
         remaining = budget_remaining(q.load_state(), strict=True, allow_stale=False)
+        refused = list(global_limit_refusals(dict(enumerate(starts)), root=q.DRIVE_ROOT, read=read or (
+            "fetch" if owner_door_bound() else "warm")).values()) if remaining <= 0 else []
     except Exception:
         return {"ok": False, "error": "monetary_authority_unavailable"}
-    from supervisor.worker_assignment import needs_paid_admission
-
-    # A reached global limit refuses paid admission only: a Resume proceeds when nothing it ``starts`` needs it,
-    # and their every send still meets the reservation. Without ``starts`` (a money pause names a refused paid
-    # send) it refuses.
-    if remaining <= 0 and (starts is None or any(needs_paid_admission(task) for task in starts)):
+    if any(refused):
         return {"ok": False, "error": "budget_still_exhausted", "action": "increase_budget_then_resume"}
-    return None
+    return {"ok": False, "error": TARIFF_READING, "action": "resume_again"} if None in refused else None
 
 
 def _exact_tree_money_required(pause, reason, external):
@@ -1004,8 +1013,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         return refusal
     check_tree = _exact_tree_money_required(pause, row.get("reason"), external)
     money = (_panic_money_refusal(panic_money, check_tree=check_tree) if panic_only else
-             _global_money_refusal(q, budget_remaining,
-                                   None if str(row.get("reason") or "budget") == "budget" else [task]))
+             _global_money_refusal(q, budget_remaining, [task], read="warm"))  # under Q: the observed tariff
     if money:
         return money
     # Dispatch revalidates the queue row's lineage, including for older pause records.
@@ -1099,7 +1107,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
                 return {"ok": False, "error": "deadline_passed"}
             if any(cancel_pending(result_root, tid, strict=True) for tid in {root_task_id, task_id}):
                 return {"ok": False, "error": "cancel_intent_active"}
-            if refusal := _global_money_refusal(q, budget_remaining, [task]):
+            if refusal := _global_money_refusal(q, budget_remaining, [task], read="warm"):
                 return refusal
             if technical and (refusal := _root_money_refusal(result_root, task, root_task_id)):
                 return refusal

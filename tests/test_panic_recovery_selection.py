@@ -280,6 +280,7 @@ def test_group_press_keeps_independent_authority(gateway, monkeypatch, case, err
         row.update(execution_timeout_sec=5, _execution_handoff_sec=6)
     elif case == "money":
         monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 0.0)
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     else:
         request_cancel(gateway.root, row["id"], reason="fixture Stop", source="http", requested_by="owner")
     prior = copy.deepcopy(row)
