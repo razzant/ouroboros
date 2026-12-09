@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import json
 import os
 import pathlib
@@ -402,6 +403,58 @@ def test_the_call_container_reader_answers_like_the_loose_reader(tmp_path):
     with pytest.raises(PermissionError, match="not admitted"):
         container_blob_bytes(tmp_path, ref, admit=refuse)
     assert seen == [tmp_path / "observability" / "call_containers" / "task-r.sqlite"]
+
+
+def test_a_call_container_body_reads_through_the_reader_chain_with_and_without_a_task_hint(tmp_path):
+    refs = persist_call(tmp_path, task_id="task-chain", call_id="c1", call_type="llm_request", payload=_request_view(3))
+    manifest = json.loads(pathlib.Path(refs["manifest_ref"]["path"]).read_text(encoding="utf-8"))
+    body, projection = manifest["full_payload_ref"], refs["redacted_projection_ref"]
+    assert not pathlib.Path(body["path"]).exists() and body["task_id"] == "task-chain"
+    unhinted = {key: value for key, value in body.items() if key != "task_id"}
+    assert read_blob_ref(tmp_path, body) == _request_view(3), "the ref names its task"
+    assert read_blob_ref(tmp_path, unhinted, task_id="task-chain") == _request_view(3), "the caller names it"
+    assert read_blob_ref(tmp_path, projection)["messages"][1]["content"] == "turn 3: inspect the project"
+    with pytest.raises(FileNotFoundError):
+        read_blob_ref(tmp_path, unhinted)  # no task named: no container is guessed
+    seen = []
+
+    def refuse_the_container(path):
+        seen.append(pathlib.Path(path))
+        if pathlib.Path(path).suffix == ".sqlite":
+            raise PermissionError("not admitted")
+
+    with pytest.raises(PermissionError, match="not admitted"):
+        read_blob_ref(tmp_path, body, admit=refuse_the_container)
+    assert seen[-1] == tmp_path / "observability" / "call_containers" / "task-chain.sqlite"
+
+
+@pytest.mark.parametrize("skeleton_in", ["container", "loose"])
+def test_a_view_whose_parts_lie_loose_in_the_container_and_in_a_legacy_pack_reads_byte_exact(tmp_path, skeleton_in):
+    from ouroboros import evidence_packs as packs
+    from ouroboros.shared_values import tokenize
+
+    view = {"messages": [{"role": "system", "content": "loose " * 300}, {"role": "user", "content": "packed " * 300},
+                         {"role": "assistant", "content": "in the container " * 300}]}
+    tokenized = tokenize(view, observability._json_bytes)
+    digest, size = tokenized.whole_digest()
+    loose_part, packed_part, held_part = [hashlib.sha256(observability._json_bytes(message)).hexdigest()
+                                          for message in view["messages"]]
+    name = observability.call_body_name
+    observability._store_bodies(tmp_path, "", {name(loose_part, "json"): tokenized.parts[loose_part],
+                                               name(packed_part, "json"): tokenized.parts[packed_part]})
+    packs.write_pack(tmp_path, "older-task", 1, [{"sha256": packed_part, "kind": "json",
+                                                   "size": len(tokenized.parts[packed_part])}])
+    packs.ensure_index(tmp_path)
+    (tmp_path / "observability" / "blobs" / f"{name(packed_part, 'json')}.gz").unlink()
+    held = {name(held_part, "json"): tokenized.parts[held_part]}
+    skeleton = {name(digest, "json", shared=True): tokenized.skeleton}
+    observability._store_bodies(tmp_path, "task-mix", {**held, **skeleton} if skeleton_in == "container" else held)
+    if skeleton_in == "loose":
+        observability._store_bodies(tmp_path, "", skeleton)
+    ref = {"sha256": digest, "kind": "json", "encoding": "gzip", "size": size, "task_id": "task-mix",
+           "path": str(tmp_path / "observability" / "blobs" / f"{name(digest, 'json')}.gz")}
+    raw = observability.read_blob_ref(tmp_path, ref, raw_bytes=True)
+    assert raw == observability._json_bytes(view) and len(raw) == size
 
 
 @pytest.mark.parametrize("scope", ["llm", "review", "system:ui_translation"])
