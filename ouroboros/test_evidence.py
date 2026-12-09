@@ -22,6 +22,9 @@ from ouroboros.test_environment import EVIDENCE_POINTER
 from ouroboros.utils import write_bytes_atomic
 
 EVIDENCE_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT"
+# Beside EVIDENCE_ENV when the host chose that parent as a default (a bound candidate's shell), not the author:
+# a parent that cannot be created then falls back like the implicit default (``safe_test_supervisor``).
+EVIDENCE_DEFAULT_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT_IS_DEFAULT"
 # The owner's persisted durations table (tests/ci_verdicts.py spells the same key, stdlib-only): every session
 # an owner starts reads it for its weights and folds its files' seconds into it at its end.
 TEST_DURATIONS_ENV = "OUROBOROS_TEST_DURATIONS"
@@ -325,24 +328,33 @@ def _source_record(repo, destination, git) -> dict:
 
 
 def _record_or_none(path):
+    """A run record's object; ``None`` when the file does not exist; ``ValueError`` when it exists and cannot be
+    read as one (never confused with a record not written yet)."""
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
-    return value if isinstance(value, dict) else None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{Path(path).name} could not be read ({type(exc).__name__})") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{Path(path).name} is not an object")
+    return value
 
 
 def _run_facts(run: Path, command: list, result) -> dict:
-    """What one run's ``result.json`` states (``None``: still running or unreadable), each fact only when recorded:
-    whether the command started (``execution`` ``not_run`` or a launch error: it did not, and has no exit), its
-    exit, a stop, process containment and duration."""
+    """What one run's ``result.json`` states (``None``: not written, the run still going or stopped before it),
+    each fact only when recorded: whether the command started (``execution`` ``not_run`` or a launch error alone:
+    it did not; ``attempted``: its process was created and setup then failed, outcome unknown), the child's exit
+    only where its return was observed (after a timeout or interrupt the status is the supervisor's,
+    ``supervisor_status``), a stop, process containment and duration."""
     if result is None:
         return {"run": run, "command": command, "outcome": "no_terminal"}
-    stopped, launch = str(result.get("stopped") or ""), str(result.get("launch_error") or "")
-    started = not launch and result.get("execution") != "not_run"
-    return {"run": run, "command": command, "outcome": "stopped" if started and stopped else "exited" if started
-            else "not_started", **({"exit": result["returncode"]} if started and type(result.get("returncode")) is int
-                                   else {}),
+    stopped, launch, execution = (str(result.get(key) or "") for key in ("stopped", "launch_error", "execution"))
+    started = execution != "attempted" and not launch and execution != "not_run"
+    code = {"supervisor_status" if stopped else "exit": result["returncode"]} if type(result.get("returncode")) is int \
+        else {}
+    return {"run": run, "command": command, "outcome": "attempted" if execution == "attempted" else "stopped" if (
+            started and stopped) else "exited" if started else "not_started", **(code if started else {}),
             **({"stopped_by": stopped} if started and stopped else {}), **({"launch_error": launch} if launch else {}),
             **({"containment": str(result["containment_error"] or "") or "clean"} if "containment_error" in result
                else {}), "scratch": result.get("scratch"),
@@ -352,28 +364,32 @@ def _run_facts(run: Path, command: list, result) -> dict:
 def recorded_runs(parent) -> list[dict]:
     """The command runs ``scripts/safe_test.py`` recorded directly beneath ``parent`` (one task's evidence), in
     the order they started: each run's folder, command and terminal facts (``_run_facts``) and
-    ``source/source.json`` (``None`` when unreadable). A run of ``safe_test`` (it wrote ``owner.json``) whose
-    records name no command is ``{"run", "unreadable"}``, never dropped. Runs of other owners (the hermetic
-    gate's record a verdict, not a command) and runs nested inside a run are not read.
-    A parent that cannot be listed raises ``OSError``."""
+    ``source/source.json`` (``None`` when not written). A run of ``safe_test`` (it wrote ``owner.json``) with a
+    record that exists but cannot be read, or whose records name no command, is ``{"run", "unreadable"}``, never
+    dropped. Runs of other owners (the hermetic gate's record a verdict, not a command) and runs nested inside a
+    run are not read. A parent that cannot be listed raises ``OSError``."""
     try:
         folders = [path for path in Path(parent).iterdir() if path.name.startswith("run-")]
     except FileNotFoundError:
         return []
     runs = []
     for run in folders:
-        owner, result = _record_or_none(run / "owner.json"), _record_or_none(run / "result.json")
-        command = next((record["command"] for record in (result, owner)
-                        if record and isinstance(record.get("command"), list)), None)
         try:
             started = (run / "owner.json").stat().st_mtime
         except OSError:
             started = None
-        if command is not None:
-            runs.append((started or 0.0, run.name, {**_run_facts(run, command, result),
-                                                     "source": _record_or_none(run / "source" / "source.json")}))
-        elif started is not None:
-            runs.append((started, run.name, {"run": run, "unreadable": "its records name no command"}))
+        try:
+            owner, result = _record_or_none(run / "owner.json"), _record_or_none(run / "result.json")
+            command = next((record["command"] for record in (result, owner)
+                            if record and isinstance(record.get("command"), list)), None)
+            if command is None:
+                raise ValueError("its records name no command")
+            found = {**_run_facts(run, command, result), "source": _record_or_none(run / "source" / "source.json")}
+        except ValueError as exc:
+            if started is None:
+                continue  # not a safe_test run
+            found = {"run": run, "unreadable": str(exc)}
+        runs.append((started or 0.0, run.name, found))
     return [found for _started, _name, found in sorted(runs, key=lambda item: item[:2])]
 
 

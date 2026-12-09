@@ -11,6 +11,7 @@ import logging
 import pathlib
 from typing import Any, Dict, List, Optional, Sequence
 
+from ouroboros.preflight_receipts import exhibit_handback
 from ouroboros.review_cycles import (REASON_REVIEW_CYCLES_EXHAUSTED, allowance_field, allowance_words,
                                      code_review_allowance, paid_review_pool, review_max_cycles)
 from ouroboros.review_owner_custody import stamp_paid_review_owner
@@ -990,9 +991,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
-    from ouroboros.preflight_receipts import exhibit_summary
     from ouroboros.review_continuation import record_with_continuation_candidates
-    from ouroboros.review_projection import seat_verdicts
     from ouroboros.tools.review_collection import offered_now, shown_field
 
     root = pathlib.Path(ctx.drive_root)
@@ -1032,13 +1031,9 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     offers = offered_now(ctx, root, row, record) if record else {}
     if offers.get("continuable_seats"):
         choice += COMMIT_SEAT_CHOICE + " "
-    wave = _recorded_review(ctx, reference.get("review_record_id"))
-    seats = seat_verdicts(wave) if wave else []
     text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
-            **({"seat_verdicts": seats} if seats else {}),
-            "tests_exhibit": exhibit_summary(wave.get("preflight_execution") or getattr(ctx, "_preflight_execution", None),
-                                             this_call=getattr(ctx, "_commit_tests_this_call", "")),
+            **_recorded_review(ctx, reference.get("review_record_id")),
             "review_outcome": asdict(row) if row is not None else {}, **offers,
             **allowance_field(ctx, resolve_root_task_id(ctx), _current_review_tool_name(ctx))},
             ensure_ascii=False, default=str))
@@ -1047,17 +1042,18 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
 
 
 def _recorded_review(ctx: ToolContext, record_id: Any) -> Dict[str, Any]:
-    """This attempt's ledger record: who answered what (``review_projection.seat_verdicts``, nothing reduced here)
-    and the tests exhibit its seats were shown; ``{}`` when the attempt names no record or it cannot be read."""
-    if not record_id:
-        return {}
-    try:
-        from ouroboros import review_ledger
+    """This attempt's ledger record in the handback: who answered what (``review_projection.seat_verdicts``, the
+    record's own per-seat verdicts; omitted when unreadable) and its frozen tests exhibit (``exhibit_handback``)."""
+    from ouroboros import review_ledger
+    from ouroboros.review_projection import seat_verdicts
 
-        return review_ledger.load_record(review_ledger.ledger_root(ctx), str(record_id)) or {}
+    record, seats = {}, []
+    try:
+        record = review_ledger.load_record(review_ledger.ledger_root(ctx), str(record_id)) or {} if record_id else {}
+        seats = seat_verdicts(record)
     except Exception:
-        log.debug("review record %s unavailable", record_id, exc_info=True)
-        return {}
+        log.debug("seat verdicts unavailable for review record %s", record_id, exc_info=True)
+    return {**({"seat_verdicts": seats} if seats else {}), **exhibit_handback(record, ctx)}
 
 
 def watch_left_commit_review(ctx: ToolContext) -> bool:
@@ -1212,9 +1208,9 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
     from ouroboros.tools.review_collection import SHOWN_OUTCOMES, reference_for
     from ouroboros.review_waiting import publish_delivery, shown_outcomes
 
-    payload = {**result, "review_reference": {**reference_for(record, attempt),
-                                              SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
-               **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
+    payload = {**result, **exhibit_handback(record), "review_reference": {
+        **reference_for(record, attempt), SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
+        **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
     gap = str(result.get("collection_gap") or "")
     running = not gap and (payload.get("state") != "settled" or open_additional_seats(record))
     sent = ("the continuation choice concerns only the original wave over its frozen subject"

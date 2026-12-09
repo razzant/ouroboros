@@ -21,8 +21,8 @@ from ouroboros.test_environment import (
     isolated_environment, kept_facts, release_except_retained, retain_tree, retained_folders,
 )
 from ouroboros.test_evidence import (
-    EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory, retain_uncaptured_source,
-    source_evidence, write_record, remove_scratch_tree, report_diagnostic,
+    EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
+    retain_uncaptured_source, source_evidence, write_record, remove_scratch_tree, report_diagnostic,
 )
 
 _GRACE_SEC = 10  # an INT root's export window; SIGTERM to forced reap (GNU timeout --kill-after)
@@ -98,11 +98,12 @@ class _LiveDisplay(threading.Thread):
 
 
 def _evidence_directory(repo: Path, root: Path, explicit, owner_data_root=None) -> tuple[Path, str]:
-    """The run's evidence; only an unwritable DEFAULT parent falls back into retained scratch."""
+    """The run's evidence; only an unwritable DEFAULT parent (the implicit one, or one the host named as its
+    default: ``EVIDENCE_DEFAULT_ENV``) falls back into retained scratch."""
     try:
         return evidence_directory(repo, parent=explicit, owner_data_root=owner_data_root), ""
     except OSError as exc:
-        if explicit or os.environ.get(EVIDENCE_ENV):
+        if explicit or (os.environ.get(EVIDENCE_ENV) and not os.environ.get(EVIDENCE_DEFAULT_ENV)):
             raise  # A selected destination is never silently redirected.
         fallback = f"default evidence parent unwritable ({exc}); evidence kept inside retained scratch"
         if not retain_tree(root, fallback):
@@ -157,7 +158,9 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         if fallback:
             report_diagnostic(f"SAFE_TEST_EVIDENCE_FALLBACK {fallback}: {evidence}")
         (root / EVIDENCE_POINTER).write_text(str(evidence), encoding="utf-8")
-        env = {**os.environ, EVIDENCE_ENV: str(evidence)}
+        # The command's own runs record inside this run: an explicit parent, never a host default.
+        env = {**{key: value for key, value in os.environ.items() if key != EVIDENCE_DEFAULT_ENV},
+               EVIDENCE_ENV: str(evidence)}
         from ouroboros.node_runtime import carry_pinned_node
 
         # The caller's pinned Node, one executable read by its record, when its environment carried none

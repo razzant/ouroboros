@@ -157,7 +157,9 @@ def main() -> int:
             "OUROBOROS_CI_DURATIONS", "OUROBOROS_TEST_DURATIONS",
             # Opt-in native desktop qualification; ordinary runs remain skipped.
             "OUROBOROS_WINDOWS_DESKTOP_QA", "OUROBOROS_MACOS_DESKTOP_QA",
-            "OUROBOROS_TEST_EVIDENCE_ROOT", *environment["DIAGNOSTIC_OUTPUT_KEYS"],
+            # The evidence parent, and whether the host named it as its default (test_evidence.EVIDENCE_DEFAULT_ENV).
+            "OUROBOROS_TEST_EVIDENCE_ROOT", "OUROBOROS_TEST_EVIDENCE_ROOT_IS_DEFAULT",
+            *environment["DIAGNOSTIC_OUTPUT_KEYS"],
         ))
         # Each pytest controller claims its own fresh basetemp beneath this owned
         # root (tests/conftest.py): pytest deletes an EXISTING --basetemp, so no two

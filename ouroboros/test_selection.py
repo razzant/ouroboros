@@ -392,14 +392,15 @@ def bind_commit_test_request(ctx, kwargs) -> str:
     ctx._commit_call_notes = []  # a commit call's notes start here (``review_collection.note_commit_call``)
     request = {key: kwargs.pop(key, default) for key, default in
                (("extra_tests", []), ("full_tests", False), ("test_reason", ""))}
-    ctx._commit_test_words = {**request, "extra_tests": list(request["extra_tests"] or [])}  # as supplied: reviewers read them
-    skipped: list = []
+    supplied, skipped = dict(request), []
     try:
         request["extra_tests"] = validate_widening(Path(ctx.repo_dir), **{
             "extra_tests": request["extra_tests"], "full_tests": request["full_tests"], "reason": request["test_reason"]},
             skipped=skipped)
     except ValueError as exc:
         return f"⚠️ TOOL_ARG_ERROR: {exc}. Nothing was staged or reviewed."
+    # The words as supplied, in their order, once their shape is valid: reviewers read them.
+    ctx._commit_test_words = {**supplied, "extra_tests": list(supplied["extra_tests"])}
     if skipped:  # what the tests preflight cannot run is disclosed, never a refusal of the commit (06.11)
         ctx._commit_call_notes.append("extra_tests skipped (only Python test modules tests/test_*.py of this "
                                       f"repository run in the tests preflight): {', '.join(skipped)}.")

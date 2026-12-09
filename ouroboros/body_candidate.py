@@ -892,8 +892,9 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
 
     Reuses the test-environment owner: its own HOME, data root, settings, caches
     and temp beside the candidate, so candidate code never resolves the serving
-    ``DATA_DIR`` or repository; a process on this host is told only where its test
-    runs record (the copy owner's task evidence). ``None`` for every other cwd. When the cwd IS
+    ``DATA_DIR`` or repository; a process on this host is also told where its test runs
+    record (the copy owner's task evidence: the only data-root path this adds; a carried pinned
+    Node names its own). ``None`` for every other cwd. When the cwd IS
     inside the candidate and the isolated environment cannot be prepared, the
     refusal is typed (``CANDIDATE_ENVIRONMENT_UNAVAILABLE``): the process is not
     started with the serving environment instead.
@@ -931,7 +932,7 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
         if source is None:  # a process on this host; an executor's container runs its own runtime, never a host path
             from ouroboros.config import DATA_DIR
             from ouroboros.node_runtime import carry_pinned_node, forward_playwright_node
-            from ouroboros.test_evidence import EVIDENCE_ENV, private_copy_evidence_parent
+            from ouroboros.test_evidence import EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, private_copy_evidence_parent
 
             # The serving installation's pinned Node as one carried executable, never its store: the candidate's
             # lookups find it by its record (``claudexor_node_seed.generation_roots``), a nested safe_test keeps it.
@@ -940,9 +941,10 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
             carry_pinned_node(env, str(DATA_DIR))
             # Where this work's test runs record: the copy owner's task evidence in the data root that holds the
             # copy's record, which the commit gate's exhibit reads (``preflight_receipts._host_runs``). Only that
-            # folder is named; an unregistered copy keeps its checkout-parent default.
+            # folder is named, as the host's default (a parent that cannot be created falls back to retained
+            # scratch, unlike an author's explicit choice); an unregistered copy keeps its checkout-parent default.
             if evidence := private_copy_evidence_parent(candidate, str(_wt._data_dir())):
-                env[EVIDENCE_ENV] = str(evidence)
+                env[EVIDENCE_ENV], env[EVIDENCE_DEFAULT_ENV] = str(evidence), "1"
         return env
     except Exception as exc:
         log.warning("candidate process environment unavailable", exc_info=True)
