@@ -3,7 +3,7 @@
 // folders, Deliverables, the installed program), its date and the growth since the count before it.
 // `POST /api/storage/measure` starts one complete count in a server child; `GET /api/storage` is its passive
 // projection, polled only while counting, listing or freeing (including trash deletion, not an entry the
-// maintenance child reported stuck), or more slowly while a place's line says running, AND this tab is on screen.
+// maintenance child reported stuck), AND this tab is on screen.
 // The bar is drawn only for a finished count (the
 // owner's choice «Полоса и группы», 2026-10-05): five group shares that sum to the headline; a count replaces the saved
 // one only once its places finish, so the bar and the list stay while a new count runs. Each group
@@ -21,14 +21,13 @@ import { showToast } from './toast.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, durationLabel, formatBytes, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
-import { removerLine, removersRunning } from './storage_removers.js';
+import { removerLine } from './storage_removers.js';
 import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
 import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, doorOffered, excludedCount, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, resultSentences, savedGroups, trayHtml, trayState } from './storage_free.js';
 
 export { durationLabel, formatBytes, whenLabel };
 
 const POLL_MS = 1000;
-const WATCH_MS = 5000;  // a pass another process runs is only watched: its line's own look, and then its end
 const POOL_PAGE = 500;  // the contract's largest page: the pool is read whole before anything can be sent
 const LIST_PAGE = 100;
 const MANUAL_PAGE = 50;  // a copy's entry lists its fifty largest unsaved paths: smaller pages than the other lists
@@ -518,7 +517,6 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         stopPolling();
         if (disposed || !onScreen()) return;
         if (working()) timer = setTimeout(refresh, POLL_MS);
-        else if (removersRunning(response?.removers)) timer = setTimeout(refresh, WATCH_MS);
     }
 
     /** A read that names the count it holds gets no `count`: the held one stays. */

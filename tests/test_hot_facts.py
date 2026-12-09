@@ -1058,3 +1058,39 @@ def test_a_store_before_the_chat_step_reads_bodies_and_upgrades_without_a_body_d
         txn.conn.execute("UPDATE task_bodies SET body='{'")  # from here a body read would fail
     assert _lineage_chats(tmp_path, ["legacy", "other"]) == {"legacy": 4242, "other": None}  # the column answers
     assert not _server_looks(tmp_path) and maintenance.run_job(tmp_path, "hot_facts") is None
+
+
+def test_a_store_before_the_plan_reader_step_regains_the_column_and_its_indexes_and_derives_each_task(tmp_path):
+    """The ``legacy_plan_reader`` fact an earlier body's evidence packer selects by survives the upgrade of a store
+    of schema 15: the column and both its indexes come back, no body changes, each row stays underived (NULL) until
+    the derivation pass, which marks only a settled task with a plan wave still open. A task whose waves all closed,
+    or that never had one, is no such reader, and no closed wave is a pending review or plan collection."""
+    from ouroboros.store_import import upgrade_current_schema
+    from tests._store_shared import seed_result
+    from tests.test_plan_gate import _v2
+
+    tasks = {"open-wave": ("completed", _v2(closed=False, blocking=())), "closed-wave": ("completed", _v2(closed=True)),
+             "running-wave": ("running", _v2(closed=False, blocking=())), "no-wave": ("completed", None)}
+    for task, (status, state) in tasks.items():
+        seed_result(tmp_path, task, {"status": status, **({"plan_review_state": state} if state else {})})
+    readers = {"open-wave": 1, "closed-wave": 0, "running-wave": 0, "no-wave": 0}
+    with store.open_store(tmp_path, write=False) as txn:
+        assert {task: txn.row(task, "legacy_plan_reader") for task in tasks} == readers
+        assert txn.row("closed-wave", "review_collection_pending", "plan_collection_pending") == (0, 0)
+        bodies = {task: txn.body_text(task) for task in tasks}
+    with store.open_store(tmp_path, write=True) as txn:  # the earlier schema itself, not only its version stamp
+        txn.conn.execute("DROP INDEX tasks_underived_legacy_plan_reader")
+        txn.conn.execute("DROP INDEX tasks_legacy_plan_readers")
+        txn.conn.execute("ALTER TABLE tasks DROP COLUMN legacy_plan_reader")
+        txn.conn.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
+    upgrade_current_schema(tmp_path)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.meta("schema_version") == store.SCHEMA_VERSION
+        indexes = {row["name"] for row in txn.conn.execute("PRAGMA index_list(tasks)")}
+        assert {"tasks_underived_legacy_plan_reader", "tasks_legacy_plan_readers"} <= indexes
+        assert {task: txn.row(task, "legacy_plan_reader") for task in tasks} == dict.fromkeys(tasks)
+        assert {task: txn.body_text(task) for task in tasks} == bodies
+    assert hot.run_hot_facts(tmp_path)["state"] == "done"
+    with store.open_store(tmp_path, write=False) as txn:
+        assert {task: txn.row(task, "legacy_plan_reader") for task in tasks} == readers
+        assert txn.row("closed-wave", "review_collection_pending", "plan_collection_pending") == (0, 0)

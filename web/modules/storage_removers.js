@@ -81,7 +81,3 @@ export function removerLine(removers, now = new Date()) {
     const facts = Array.isArray(removers) ? removers.filter((fact) => fact && fact.id) : [];
     return facts.map((fact) => (fact.id === 'engine' ? engineLine(fact, now) : jobPhrase(fact, now))).join(' · ');
 }
-
-/** Whether a line says a process the server saw running: that look ages, so a page on screen reads again. */
-export const removersRunning = (removers) => Object.values(removers || {}).flat()
-    .some((fact) => fact?.state === 'running' && Boolean(fact.observed_at));

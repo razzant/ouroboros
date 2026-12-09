@@ -380,7 +380,7 @@ def test_unusable_frame_map_allows_read_and_restore(root, monkeypatch):
 
 
 @pytest.mark.parametrize("damage", ["wrong_total", "escaped_handle", "overlap"])
-def test_invalid_sidecar_structure_refuses_restore_and_preflight(root, damage):
+def test_invalid_sidecar_structure_refuses_the_checkpoint_restore(root, damage):
     _task(root, "shape", blobs=1)
     assert legacy.pack_settled(root)["packed"] == 1
     path = packs.packs_dir(root) / "shape.members.json"

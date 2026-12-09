@@ -49,7 +49,7 @@ from contextvars import ContextVar
 from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from ouroboros import confined_files as cf, evidence_packs, store, store_bindings, store_import, task_source_export, task_source_store, usage_store  # noqa: F401
+from ouroboros import evidence_packs, store, store_bindings, store_import, task_source_export, task_source_store, usage_store
 from ouroboros.git_selection import selected_git
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
 from ouroboros.usage_ledger import LEDGER_REL, UsageAccountingError
@@ -282,8 +282,8 @@ def _export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
 
 def _export_drive(drive: pathlib.Path, kind: str, report: Dict[str, Any]) -> None:
     """One drive's share of the export for an older body: its task containers' rows
-    (``task_source_export.export_for_older_body``). The call-body export of the drive's private call containers is
-    called here too, with ``(drive, kind, report)``, once call bodies live in them."""
+    (``task_source_export.export_for_older_body``) and the bodies of its private call containers
+    (``observability.export_call_bodies_for_older_body``), both for the same ``(drive, kind, report)``."""
     from ouroboros.observability import export_call_bodies_for_older_body
 
     task_source_export.export_for_older_body(drive, kind, report)
