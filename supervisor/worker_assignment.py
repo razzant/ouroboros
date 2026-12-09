@@ -17,11 +17,11 @@ from typing import Any, Dict, Optional
 
 from ouroboros.model_wait import budget_paused_seconds, native_sleep_started_at, settle_execution_carry
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT
+from ouroboros.usage_origin import payer_root
 from supervisor.events_budget import budget_fence_selected, budget_hold_fact
 from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
 from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
-from ouroboros.usage_admission import needs_paid_admission  # noqa: F401 -- the worker's start gate reads it here
 
 
 def _pool():
@@ -648,29 +648,69 @@ def _foreign_roots_refused(candidate) -> bool:
 
 
 _PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by task id (``_price_queue_at_limit``)
+# The (payer root, error type, a lock's reason, else the error's words) whose unanswered ledger the pass warned of: a
+# lock by its kind, its words carrying the wait a busy store measured (``usage_store._typed``). Never evicted.
+_UNANSWERED_LOGGED: set = set()
+
+
+def _payer(row: Dict[str, Any]) -> pathlib.Path:
+    """The ledger a queued row's money is decided on: its payer (``usage_origin.payer_root``: the row's, else its
+    metadata's, as its worker reads it), else the pool's own root."""
+    return pathlib.Path(payer_root(row, _pool().DRIVE_ROOT))
+
+
+def _asked(row: Dict[str, Any], remaining: float) -> bool:
+    """Whether this tick decides a queued row's money (``_price_queue_at_limit``): its payer is the pool's own root at
+    this tick's reached limit (``remaining``) or another root, whose own read answers; unless another owner decides it:
+    its pause, a hold (no second pause row over it; an admission's: no receipt), its owner wait (the checkpoint
+    restores; the loop keeps its budget stop) or the owner's fresh input, its worker's start gate's
+    (``usage_admission.start_gate_owns``)."""
+    named, pool = payer_root(row), _pool().DRIVE_ROOT  # a funded tick asks nothing of a row its pool pays
+    if remaining > 0 and (not named or str(named) == str(pool) or pathlib.Path(named) == pathlib.Path(pool)):
+        return False  # (a path only for the pool's root named in another spelling)
+    from ouroboros.usage_admission import start_gate_owns
+
+    return not (isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume") or start_gate_owns(row)
+                or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))
 
 
 def _price_queue_at_limit(remaining: float) -> bool:
-    """Off Q, once a tick and only at a reached limit: owner 2A's one question for every queued row no other hold keeps
-    (the pause sweep and the chooser skip those), in one ``usage_admission.global_limit_refusals`` (``read="warm"``: no
-    tariff is read on this thread). Under Q they read only this map: a row it does not name, or whose tariff is being
-    read, waits this tick. False: the money read failed, and the tick stops as for an unavailable money authority."""
+    """Off Q, once a tick: owner 2A's one question for every queued row this tick decides (``_asked``), on that row's
+    own payer root: one ``usage_admission.global_limit_refusals`` per distinct root (``read="warm"``: no tariff is read
+    on this thread), whose quick read answers a root with room with no tariff at all. Under Q the pause sweep and the
+    chooser read only this map: a row it does not name, or whose tariff is being read, waits this tick. Another payer's
+    ledger is read within the display wait, never the loop's exact deadline, and one that cannot answer leaves only its
+    own rows waiting, warned of once per root and error in this process (``_UNANSWERED_LOGGED``), its repeats at
+    debug. A row whose roots name another install is never priced: the chooser's ownership decision
+    (``install_identity.foreign_task_refusal``) comes first, so no read touches that install's ledger, and the chooser
+    refuses and names the row as before. False: the pool's own money read failed, and the tick stops as for an
+    unavailable money authority."""
+    from ouroboros.install_identity import foreign_task_refusal
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from ouroboros.usage_admission import global_limit_refusals
 
     _PAID_AT_LIMIT.clear()
-    if remaining > 0:
-        return True
+    pool = pathlib.Path(_pool().DRIVE_ROOT)
+    roots: Dict[pathlib.Path, Dict[str, Any]] = {}
     with _queue_lock:
-        rows = {str(row.get("id") or ""): dict(row) for row in _pool().PENDING if not (
-            isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume")
-            or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))}
-    if not rows:
-        return True  # nothing to answer: no read
-    try:
-        _PAID_AT_LIMIT.update(global_limit_refusals(rows, root=_pool().DRIVE_ROOT, read="warm"))
-    except Exception:
-        log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
-        return False
+        for row in _pool().PENDING:
+            if _asked(row, remaining):
+                roots.setdefault(_payer(row), {})[str(row.get("id") or "")] = dict(row)
+    for root, rows in roots.items():
+        rows = {key: row for key, row in rows.items() if foreign_task_refusal(row) is None}
+        if not rows:
+            continue  # no row to answer: no read
+        try:
+            _PAID_AT_LIMIT.update(global_limit_refusals(
+                rows, root=root, read="warm", wait=None if root == pool else USAGE_DISPLAY_LOCK_TIMEOUT_SEC))
+        except Exception as exc:
+            if root == pool:
+                log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
+                return False
+            seen = (str(root), type(exc).__name__, getattr(exc, "reason", None) or str(exc))
+            (log.debug if seen in _UNANSWERED_LOGGED else log.warning)(
+                "Queued rows paying from %s wait this tick: its ledger did not answer (%s)", root, exc)
+            _UNANSWERED_LOGGED.add(seen)
     return True
 
 
@@ -736,9 +776,10 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     if (_foreign_roots_refused(candidate) or not autonomous_work_enabled(candidate, _pool().DRIVE_ROOT)
             or not _pool().repo_writer_task_allowed(candidate)):
         return True
-    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt. The tick's off-Q
-    # answer decides (``_price_queue_at_limit``): a row it does not name, or whose tariff is being read, waits.
-    return remaining <= 0 and not candidate.get("_owner_wait_resume") and _PAID_AT_LIMIT.get(task_id) is not False
+    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt. The tick's off-Q answer
+    # on the row's own payer decides (``_price_queue_at_limit``): one it asks but does not name, or whose tariff is
+    # being read, waits.
+    return _asked(candidate, remaining) and _PAID_AT_LIMIT.get(task_id) is not False
 
 
 def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
@@ -853,18 +894,12 @@ def _assign_before_capacity():
     if not _price_queue_at_limit(remaining):
         return None
     with _queue_lock:
-        if remaining <= 0:
+        if any(answer is True for answer in _PAID_AT_LIMIT.values()):  # a payer's reached limit refuses a row
             planned = []
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
-                if isinstance(task.get("_budget_pause"), dict):
-                    continue
-                if budget_hold_fact(task) is not None or continuation_refusal(task) or task.get(ADMISSION_RECEIPT_HOLD):
-                    continue  # Held, not paused: no second pause row over the hold (an admission's: no receipt).
-                if task.get("_owner_wait_resume"):
-                    continue  # Restore the checkpoint; the loop still owns its budget stop.
-                if _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
@@ -876,10 +911,7 @@ def _assign_before_capacity():
                     queue.persist_queue_snapshot(reason="budget_exact_resume_revoked")
                     continue
                 task_id = str(task.get("id") or "")
-                cost_fields = _pool().reconstruct_task_cost(
-                    task_id, fields=True,
-                    drive_root=pathlib.Path(task.get("budget_drive_root") or _pool().DRIVE_ROOT),
-                )
+                cost_fields = _pool().reconstruct_task_cost(task_id, fields=True, drive_root=_payer(task))
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
                     return None
@@ -914,7 +946,7 @@ def _assign_before_capacity():
             newly_paused, held_ids, terminal_ids = [], [], []
             for task, pause, cost_fields in planned:
                 task_id = str(task.get("id") or "")
-                result_root = pathlib.Path(task.get("budget_drive_root") or _pool().DRIVE_ROOT)
+                result_root = _payer(task)
                 try:
                     if pause["replay_safe"]:
                         task["_budget_pause"] = pause

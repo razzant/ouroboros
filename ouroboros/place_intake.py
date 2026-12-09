@@ -225,9 +225,9 @@ def allowance_attention(root: Path, task: Mapping | None = None) -> tuple[str, d
 def budget_asked_at_door(task: Mapping) -> bool:
     """A fresh place turn whose door and carrier asked the total budget for its built focus before its RUNNING write
     (``allowance_attention``), so its first reservation is its fence and the direct lane's prestart money gate need not
-    ask again. A call asks no total-budget question there (its realtime route checks its own money), and a turn the
-    owner resumed after a budget pause, or any other continuation, retry or reissue (``owner_wait.fresh_input``), met
-    neither question: each keeps that gate."""
+    ask again. That gate judges fresh input only (``owner_wait.fresh_input``): a call, which asks no total-budget
+    question there (its realtime route checks its own money), and a turn the owner resumed after a budget pause before
+    it started met neither question and keep it; a continuation, retry or reissue meets none, its loop parks it."""
     from ouroboros.owner_wait import fresh_input
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}

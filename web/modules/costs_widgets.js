@@ -75,9 +75,11 @@ async function readPlacements(client, controller) {
 }
 
 /**
- * Mount the placed widgets into `host`; returns `{ show, leave, refresh, destroy }`, the page's verbs: `show` reads the
- * list and starts what starts on show, `leave` stops every frame and ends the read out, `refresh` reads again while
- * shown. `ws` brings lifecycle, reconnect and the skills' own events; `mountTab` and `holds` are seams for tests.
+ * Mount the placed widgets into `host`; returns `{ show, leave, settled, refresh, destroy }`, the page's verbs: `show`
+ * reads the list and starts what starts on show, `leave` stops every frame and ends the read out, `settled` answers a
+ * promise while a start or a stop is still under way (null when none is: the cards may move, and a moved frame
+ * reloads), `refresh` reads again while shown. `ws` brings lifecycle, reconnect and the skills' own events; `mountTab`
+ * and `holds` are seams for tests.
  */
 export function mountCostsWidgets(host, { ws = null, client = apiClient, holds = getHolds(), openWidgets = openSkillWidgets,
     mountTab = mountWidgetTab } = {}) {
@@ -370,9 +372,13 @@ export function mountCostsWidgets(host, { ws = null, client = apiClient, holds =
         ws.on('open', () => { read(); }),
     ] : [];
 
+    const settled = () => (mounting.size || stopping.size
+        ? Promise.allSettled([...[...mounting.values()].map((start) => start.promise), ...stopping.values()]).then(settled) : null);
+
     return {
         show() { if (destroyed) return; shown = true; read(); },
         leave,
+        settled,
         refresh: read,
         destroy() {
             leave();

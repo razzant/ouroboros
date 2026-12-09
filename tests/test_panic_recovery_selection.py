@@ -354,8 +354,8 @@ def test_owner_panic_return_reads_current_money_outside_queue_and_launch_locks(g
         with launch_lock(gateway.root, row["id"], wait=False):
             reads.append(name)
 
-    def global_money(_state, *, strict, allow_stale):
-        assert strict and not allow_stale
+    def global_money(_state, *, strict, allow_stale, drive_root):
+        assert strict and not allow_stale and drive_root == gateway.root  # the payer's own ledger
         observe("global")
         return 1.0
 

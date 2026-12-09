@@ -28,7 +28,7 @@ def door(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(queue, "QUEUE_SEQ_COUNTER_REF", {"value": 0})
     state.update_state(lambda live: live.update(owner_chat_id=1))
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     sent: list = []
     monkeypatch.setattr(queue, "send_with_budget",
                         lambda chat_id, text, **kw: sent.append((chat_id, text, kw.get("system_type"))) or notices.append(

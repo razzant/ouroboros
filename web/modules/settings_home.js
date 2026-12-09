@@ -1,7 +1,8 @@
 /** The home of Settings (docs/DESIGN.md "Settings"): Ouroboros's card, search, then six groups of rows, each a
- * question with its current answer; a row opens its page, or leaves Settings by its door (↗). The shell
- * (settings.js) shows it alone, or beside the page opened from it in the wide layout, where the row of that page is
- * marked current.
+ * question with its current answer; a row opens its page (one of Settings' own, or one both lists show:
+ * live_pages.js), or leaves Settings by its door (↗). The shell (settings.js) shows it alone, or beside the page opened
+ * from it in the wide layout, where the row of that page is marked current and, for a page both lists show, says what
+ * that page says while it is on screen.
  *
  * Every answer comes from a read that is already made or passive: the settings document, the app's own `/api/state`
  * snapshot, the shared accounts store as it stands, and the status reads of tool servers, skills, places, updates,
@@ -24,6 +25,7 @@ import { getContributions } from './contributions.js';
 import { refreshActionKind, verificationBadge } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { getHostModules, pageModuleCases } from './host_modules.js';
+import { LIVE_PAGES, liveAnswer, watchLivePage } from './live_pages.js';
 import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, mcpStatusSeen, refreshStatus } from './mcp_settings.js';
@@ -38,6 +40,7 @@ import { policyValueLabel } from './settings_policy.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from './settings_rows.js';
 import { getSpeech } from './speech_providers.js';
 import { routeKeyProblem } from './route_editor_primitives.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { formatBytes } from './storage_format.js';
@@ -223,7 +226,7 @@ export function homeAnswers(facts = {}) {
     };
     say('models', settings, modelsAnswer);
     say('agents', settings, agentsWords);
-    say('dashboard:consciousness', state, (s) => {
+    say('consciousness', state, (s) => {
         const snapshot = normalizeConsciousness(s.bg_consciousness_state || {}, { enabled: s.bg_consciousness_enabled });
         // Its position by meaning (owner 15.11, 5A); the host's line while the next move is the owner's.
         const headline = headlineView(snapshot);
@@ -233,11 +236,11 @@ export function homeAnswers(facts = {}) {
         const showDetail = owner || !position;
         return { text: showDetail ? headline.text : position, owner, ...(showDetail && headline.composed ? { composed: true } : {}) };
     });
-    say('dashboard:evolution', state, (s) => fmt(s.evolution_enabled === true ? 'On' : s.evolution_enabled === false ? 'Off' : 'State unknown'));
+    say('evolution', state, (s) => fmt(s.evolution_enabled === true ? 'On' : s.evolution_enabled === false ? 'Off' : 'State unknown'));
     say('page:circles', places, (p) => (Array.isArray(p.places) ? count(p.places.length, '{n} place', '{n} places') : fmt(NOT_CHECKED)));
     say('rules', settings, (s) => fmt(String(s.OUROBOROS_SAFETY_OWNER_RULES ?? '').trim() ? 'Written' : 'Empty'));
     say('permissions', settings, accessWords);
-    say('dashboard:costs', state, (s) => {
+    say('costs', state, (s) => {
         const budget = headerBudgetPresentation(s);
         return { text: budget.label, owner: budget.attention === true };
     });
@@ -254,9 +257,9 @@ export function homeAnswers(facts = {}) {
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
     say('voice', device.dictation, (engine) => (engine ? fmt('Dictation: {engine}', { engine }) : fmt('Dictation not chosen')));
     // Until the update status answers, the row says the version that runs, which the state snapshot already holds.
-    if (update === undefined && state?.version) out['dashboard:updates'] = { text: fmt('Version {version}', { version: String(state.version) }), owner: false };
-    else say('dashboard:updates', update, updateWords);
-    say('dashboard:storage', storage, (s) => (s.count ? formatBytes(s.count.bytes) : fmt('Not measured')));
+    if (update === undefined && state?.version) out.updates = { text: fmt('Version {version}', { version: String(state.version) }), owner: false };
+    else say('updates', update, updateWords);
+    say('storage', storage, (s) => (s.count ? formatBytes(s.count.bytes) : fmt('Not measured')));
     const computer = autostart === undefined ? undefined : computerWords(autostart, settings);
     if (computer !== undefined) out.computer = { text: computer, owner: false };
     return out;
@@ -529,10 +532,12 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => {
             const to = row.dataset.settingsOpen;
             // A row whose fact is not read yet keeps what it shows. Extensions alone says nothing then: its last
-            // page-module case can go before its own reads settle, and its count must go with it.
-            const answer = answers[to] || (to === 'page:skills' ? { text: '', owner: false } : null);
+            // page-module case can go before its own reads settle, and its count must go with it. The row of a page on
+            // screen beside it says what that page says, as its Dashboard row does (live_pages.js).
+            const answer = liveAnswer(to, answers[to]) || (to === 'page:skills' ? { text: '', owner: false } : null);
             const words = answer && row.querySelector('[data-settings-answer]');
-            if (words && words.textContent !== answer.text) words.textContent = answer.text;
+            const said = words && (answer.say ? answer.say(words) : answer.text);
+            if (words) writeTextInPlace(words, said ?? '');  // in place: a selection keeps the words it held (dashboard.js paintAnswers)
             if (answer) paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
             paintRowMark(row, glyphs);
             if (to === current) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');
@@ -741,6 +746,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     const offStore = store.subscribe((view) => { readAccounts(view); paintCard(); paintRows(); }, { visible: () => false });
     // A page module that stops, is held or is started again, while the home or the card is on screen or not.
     const offModules = modules?.onFactsChange?.(() => { facts.pageModules = modules.pageModuleFacts(); paint(); });
+    // A page both lists show came on screen here, left, or said something new for its row.
+    const offLive = LIVE_PAGES.map((name) => watchLivePage(name, null, { shown: paintRows, hidden: paintRows, said: paintRows }));
     const offCatalog = watchModelCatalog((catalog) => {
         facts.modelSources = Array.isArray(catalog?.model_sources) ? catalog.model_sources : [];
         if (!hidden) paintMarks();
@@ -765,6 +772,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onWhere);
     const DEVICE_EVENTS = ['click', 'keydown', 'change'];
     DEVICE_EVENTS.forEach((type) => globalThis.window?.addEventListener?.(type, onDevice));
+    // Another dictionary says each row again from the facts and the pages' answers the home holds: no read is made for it.
+    globalThis.window?.addEventListener?.('ouro:language-changed', paintRows);
     paint();
     return {
         // The row of the page that is open: of the open levels (top first), the first whose page the list has a row for.
@@ -791,6 +800,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             hide();
             offStore();
             offModules?.();
+            offLive.forEach((off) => off());
             offCatalog();
             offs.forEach((off) => off?.());
             root.removeEventListener('click', onClick);
@@ -802,6 +812,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             globalThis.window?.removeEventListener?.('ouro:mcp-status-updated', onTools);
             globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onWhere);
             DEVICE_EVENTS.forEach((type) => globalThis.window?.removeEventListener?.(type, onDevice));
+            globalThis.window?.removeEventListener?.('ouro:language-changed', paintRows);
         },
     };
 }

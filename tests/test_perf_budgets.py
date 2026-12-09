@@ -151,8 +151,7 @@ def test_api_state_warm_path_replays_ledger_zero_times_and_projects_once(
     from ouroboros.gateway.state import api_state
     from supervisor import queue, state, workers
 
-    root = _seeded_accounting_root(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
+    root = _seeded_accounting_root(tmp_path, monkeypatch)  # TOTAL_BUDGET=7.5 in its environment
     monkeypatch.setattr(state, "DRIVE_ROOT", str(root))
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})

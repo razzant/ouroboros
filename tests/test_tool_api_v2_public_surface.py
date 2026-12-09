@@ -1550,10 +1550,10 @@ def test_unchanged_output_whose_source_changes_during_its_capture_fails_explicit
     _write(registry, "task_drive", "report.md", "# report v2\n")  # the capture is stale: it must be refreshed
     source, original = (drive / "report.md").resolve(), artifacts.copy_artifact_file
 
-    def changing(path, destination, *, expected=None):  # the copier's own answer to an unstable source
+    def changing(path, destination, **kwargs):  # the copier's own answer to an unstable source
         if pathlib.Path(path).resolve() == source:
             raise OSError(f"artifact source changed during read: {path}")
-        return original(path, destination, expected=expected)
+        return original(path, destination, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", changing)
     result = registry.execute_result("run_command", {"cmd": [sys.executable, "-c", "print('verified')"],

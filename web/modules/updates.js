@@ -15,6 +15,7 @@ import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './c
 import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
+import { livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { bindScrollFade, restoreFocusWithoutReveal, syncFoldStops } from './scroll_fade.js';
 
 // Known non-state warnings are folded into their verdict states; everything
@@ -691,6 +692,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             <div class="dashboard-settings-cards" data-updates-settings></div>
     `;
     mount.appendChild(page);
+    mountLivePage('updates', { state, body: page });  // the one body both lists show (live_pages.js)
     // The channel: a card of choices drawn once, out of every repaint below. Each settings read marks the chosen one.
     const channelCard = page.querySelector('[data-updates-settings]');
     mountTabSettings(channelCard, 'updates', { state, cards: [{ label: 'Which updates', solo: true }], onSaved: () => channelSaved(),
@@ -1557,11 +1559,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         if (letterRefreshError && checkedSince(status.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null;
         render();
     });
-    const readInView = (options = { preservePhase: true }) => { if (state.activePage === 'dashboard' && state.dashboardActiveSubtab === 'updates' && mount.getClientRects().length && !statusRefreshPromise) loadStatus(options); };
-    window.addEventListener('ouro:page-shown', (event) => { if (event.detail?.page === 'dashboard') queueMicrotask(readInView); }); // beside its list a visit has no tab event (costs.js): it reads under what is shown; a door's tab event reads first
-    window.addEventListener('ouro:dashboard-subtab-shown', (event) => {
-        if (event.detail?.tab !== 'updates' || state.activePage !== 'dashboard') return;
+    const readInView = (options = { preservePhase: true }) => { if (livePageShown('updates') && page.parentElement.getClientRects().length && !statusRefreshPromise) loadStatus(options); };
+    // The page on screen under either list is this one reader (live_pages.js). Opened (its tab, its Settings row, a door) it
+    // reads; returned to beside its list, a visit no tab event announces, it reads under what is shown, a door's own
+    // opening first. What such a read may say over a restart asked for or owed is the read's own rule (loadStatus `kept`).
+    watchLivePage('updates', state, { shown(how) {
+        if (how === 'returned') return void queueMicrotask(readInView);
         loadStatus({ fetchRemote: false });
         versions.load();
-    });
+    } });
 }
