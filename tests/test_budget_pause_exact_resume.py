@@ -302,6 +302,79 @@ def test_a_resume_reads_the_money_of_its_payer_root(tmp_path, monkeypatch, spent
     assert (refusal or {}).get("error") == ("budget_still_exhausted" if spent == "payer" else None)
 
 
+def _two_roots(tmp_path, monkeypatch, model):
+    """A supervisor whose own data root is ``own`` and a payer root beside it (a split-root row's
+    ``budget_drive_root``), a $5 total budget from the environment and ``model`` as Main; the payer's exact pause."""
+    from ouroboros import usage_store
+
+    own = tmp_path / "supervisor"
+    payer = own / "payer"
+    payer.mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(own))
+    queue, _state, workers = _install_queue(own, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", own / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    for root in (own, payer):
+        (root / "state").mkdir(exist_ok=True)
+        usage_store.migrate_from_journal(root)
+    task, _row = _parked(payer, monkeypatch, extra={"budget_drive_root": str(payer)})
+    return queue, workers, own, payer, task
+
+
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_an_exact_resume_reads_a_tariff_only_where_its_payer_is_spent(tmp_path, monkeypatch, spent):
+    """B2 (#5062): the owner's exact Resume reads, off the queue lock and on its request's thread, the tariff of what it
+    starts only at its payer's reached limit, the ledger its grant decides on: a $0 route spent on the payer is granted
+    at the first press from that read, never answered ``tariff_reading``; a funded payer reads no tariff, whatever the
+    supervisor's own root has spent."""
+    import threading
+
+    from ouroboros.control_actor import owner_door
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    queue, _workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/free-model")
+    _charge_elsewhere(payer if spent == "payer" else own, 5)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    with owner_door("api_task_resume"):
+        answer = queue.resume_budget_paused_task(task["id"])
+    assert tariffs.settled()
+    assert answer.get("ok") is True, answer
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == (
+        [("vendor/free-model", threading.current_thread().name)] if spent == "payer" else [])
+
+
+@pytest.mark.parametrize("spent", ["supervisor_root", "payer_after_grant"])
+def test_the_queue_decides_a_granted_resume_on_its_payer_root(tmp_path, monkeypatch, spent):
+    """B3 (#5062): the queue's at-limit pass decides each row on its own payer root: an exact Resume granted on a funded
+    payer keeps its grant through assignment though the supervisor's own root is spent, and a payer whose money is
+    spent after the grant returns it to its exact pause though the supervisor's root is funded."""
+    from ouroboros import budget_pause
+    from ouroboros.control_actor import owner_door
+    from tests._budget_pause_exact_helpers import _idle_worker
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    queue, workers, own, payer, task = _two_roots(tmp_path, monkeypatch, "vendor/paid-model")
+    if spent == "supervisor_root":
+        _charge_elsewhere(own, 5)
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    with owner_door("api_task_resume"):
+        assert queue.resume_budget_paused_task(task["id"]).get("ok") is True
+    if spent == "payer_after_grant":
+        _charge_elsewhere(payer, 5)
+    _idle_worker(workers, [])
+    for _ in range(2):  # a cold tariff is warmed by the first tick and answers the second
+        workers.assign_tasks()
+        assert tariffs.settled()
+    pause = budget_pause.budget_pause_row(payer, task["id"])
+    if spent == "supervisor_root":
+        assert pause["state"] in (budget_pause.STATE_RESUME_GRANTED, budget_pause.STATE_RESUMED), pause
+    else:
+        assert pause["state"] == budget_pause.STATE_PAUSED, pause
+        assert (pause.get("grant") or {}).get("revoke_reason") == "budget_exhausted_before_dispatch", pause
+
+
 def test_resume_refuses_while_money_is_still_exhausted(tmp_path, monkeypatch):
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # a paid route: unknown price on an API provider

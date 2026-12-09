@@ -649,34 +649,41 @@ def _foreign_roots_refused(candidate) -> bool:
 _PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by task id (``_price_queue_at_limit``)
 
 
+def _payer(row: Dict[str, Any]) -> pathlib.Path:
+    """The ledger a queued row's money is decided on: its own payer root (``budget_drive_root``), else the pool's."""
+    return pathlib.Path(row.get("budget_drive_root") or _pool().DRIVE_ROOT)
+
+
 def _asked(row: Dict[str, Any], remaining: float) -> bool:
-    """Whether this tick decides a queued row's money (``_price_queue_at_limit``): at this tick's reached limit
-    (``remaining``), unless another owner decides it: its pause, a hold (no second pause row over it; an admission's:
-    no receipt), its owner wait (the checkpoint restores; the loop keeps its budget stop) or the owner's fresh input,
-    its worker's start gate's (``usage_admission.start_gate_owns``)."""
+    """Whether this tick decides a queued row's money (``_price_queue_at_limit``): its payer is the pool's own root at
+    this tick's reached limit (``remaining``) or another root, whose own read answers; unless another owner decides it:
+    its pause, a hold (no second pause row over it; an admission's: no receipt), its owner wait (the checkpoint
+    restores; the loop keeps its budget stop) or the owner's fresh input, its worker's start gate's
+    (``usage_admission.start_gate_owns``)."""
     from ouroboros.usage_admission import start_gate_owns
 
-    return remaining <= 0 and not (
+    return (remaining <= 0 or _payer(row) != pathlib.Path(_pool().DRIVE_ROOT)) and not (
         isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume") or start_gate_owns(row)
         or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))
 
 
 def _price_queue_at_limit(remaining: float) -> bool:
-    """Off Q, once a tick and only at a reached limit: owner 2A's one question for every queued row this tick decides
-    (``_asked``), in one ``usage_admission.global_limit_refusals`` (``read="warm"``: no tariff is read on this thread).
-    Under Q the pause sweep and the chooser read only this map: a row it does not name, or whose tariff is being read,
-    waits this tick. False: the money read failed, and the tick stops as for an unavailable money authority."""
+    """Off Q, once a tick: owner 2A's one question for every queued row this tick decides (``_asked``), on that row's
+    own payer root: one ``usage_admission.global_limit_refusals`` per distinct root (``read="warm"``: no tariff is read
+    on this thread), whose quick read answers a root with room with no tariff at all. Under Q the pause sweep and the
+    chooser read only this map: a row it does not name, or whose tariff is being read, waits this tick. False: a money
+    read failed, and the tick stops as for an unavailable money authority."""
     from ouroboros.usage_admission import global_limit_refusals
 
     _PAID_AT_LIMIT.clear()
-    if remaining > 0:
-        return True
+    roots: Dict[pathlib.Path, Dict[str, Any]] = {}
     with _queue_lock:
-        rows = {str(row.get("id") or ""): dict(row) for row in _pool().PENDING if _asked(row, remaining)}
-    if not rows:
-        return True  # nothing to answer: no read
+        for row in _pool().PENDING:
+            if _asked(row, remaining):
+                roots.setdefault(_payer(row), {})[str(row.get("id") or "")] = dict(row)
     try:
-        _PAID_AT_LIMIT.update(global_limit_refusals(rows, root=_pool().DRIVE_ROOT, read="warm"))
+        for root, rows in roots.items():  # no row to answer: no read
+            _PAID_AT_LIMIT.update(global_limit_refusals(rows, root=root, read="warm"))
     except Exception:
         log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
         return False
@@ -746,8 +753,9 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     if (_foreign_roots_refused(candidate) or not autonomous_work_enabled(candidate, _pool().DRIVE_ROOT)
             or not _pool().repo_writer_task_allowed(candidate)):
         return True
-    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt. The tick's off-Q
-    # answer decides (``_price_queue_at_limit``): a row it asks but does not name, or whose tariff is being read, waits.
+    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt. The tick's off-Q answer
+    # on the row's own payer decides (``_price_queue_at_limit``): one it asks but does not name, or whose tariff is
+    # being read, waits.
     return _asked(candidate, remaining) and _PAID_AT_LIMIT.get(task_id) is not False
 
 
@@ -863,7 +871,7 @@ def _assign_before_capacity():
     if not _price_queue_at_limit(remaining):
         return None
     with _queue_lock:
-        if remaining <= 0:
+        if any(answer is True for answer in _PAID_AT_LIMIT.values()):  # a payer's reached limit refuses a row
             planned = []
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
@@ -880,10 +888,7 @@ def _assign_before_capacity():
                     queue.persist_queue_snapshot(reason="budget_exact_resume_revoked")
                     continue
                 task_id = str(task.get("id") or "")
-                cost_fields = _pool().reconstruct_task_cost(
-                    task_id, fields=True,
-                    drive_root=pathlib.Path(task.get("budget_drive_root") or _pool().DRIVE_ROOT),
-                )
+                cost_fields = _pool().reconstruct_task_cost(task_id, fields=True, drive_root=_payer(task))
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
                     return None
@@ -918,7 +923,7 @@ def _assign_before_capacity():
             newly_paused, held_ids, terminal_ids = [], [], []
             for task, pause, cost_fields in planned:
                 task_id = str(task.get("id") or "")
-                result_root = pathlib.Path(task.get("budget_drive_root") or _pool().DRIVE_ROOT)
+                result_root = _payer(task)
                 try:
                     if pause["replay_safe"]:
                         task["_budget_pause"] = pause

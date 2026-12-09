@@ -782,7 +782,7 @@ class OuroborosAgent:
             else None,
             workspace_mode=str(task.get("workspace_mode") or ""),
             memory_mode=str(task.get("memory_mode") or ""),
-            budget_drive_root=str(task.get("budget_drive_root") or ""),
+            budget_drive_root=str(task_metadata.get("budget_drive_root") or ""),  # the payer bound at start
             project_id=_resolved_project_id,
             task_metadata=task_metadata,
             executor_ref=task_metadata.get("executor_ref") if isinstance(task_metadata.get("executor_ref"), dict) else {},
@@ -910,8 +910,7 @@ class OuroborosAgent:
         try:
             from ouroboros.usage_accounting import usage_projection
 
-            budget_root_text = str(task.get("budget_drive_root") or "").strip()
-            budget_root = pathlib.Path(budget_root_text) if budget_root_text else self.env.drive_root
+            budget_root = pathlib.Path(ctx.budget_drive_root) if ctx.budget_drive_root else self.env.drive_root
             total_budget = resolve_total_budget_usd()
             projection = usage_projection(budget_root, global_limit_usd=total_budget)
             if total_budget is not None:  # the reservation's own room above KNOWN spend: 0 where its fence says reached

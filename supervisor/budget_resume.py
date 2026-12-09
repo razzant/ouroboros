@@ -44,9 +44,9 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
         fence = read_fence(result_root, tree)
     except Exception:
         return None, {"ok": False, "error": "owner_pause_custody_unreadable"}
-    with contextlib.suppress(Exception):  # off Q, only at a reached limit: the owner's own door reads the tariff of
-        # what this Resume starts on its thread, so the grant under Q decides on the cache (and gives the answer)
-        global_limit_refusals({"": task}, root=q.DRIVE_ROOT, read="fetch" if owner_door_bound() else "warm")
+    with contextlib.suppress(Exception):  # off Q, at its payer's reached limit only: the owner's own door reads the
+        # tariff of what this Resume starts on its thread, so the grant under Q decides on the cache and answers
+        global_limit_refusals({"": task}, root=result_root, read="fetch" if owner_door_bound() else "warm")
     reason = str(task["_budget_pause"].get("reason") or "")
     closed = fence_closed(fence)
     owner_paused = closed or reason == "owner"  # the owner's fence can overlay a budget/sleep checkpoint
