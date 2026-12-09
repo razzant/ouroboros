@@ -1036,7 +1036,8 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
     r_loose = artifacts.store_actor_source_bytes(data, "task-loose", category="context_checkpoints", source_id="pe", data=existing, extension="txt", loose=True)
     assert loose_p.is_file() and loose_p.read_bytes() == existing and r_loose == r_ex
 
-    # 4. Damaged legacy loose checkpoint is repaired into container from incoming bytes; corrupt SQLite fails closed.
+    # 4. Damaged legacy loose checkpoint is repaired into container from incoming bytes; a container SQLite calls
+    #    damaged takes no row, and the write lands as the loose file at its address instead.
     tid_rep = "task-rep-loose"
     good = b"known-good-repair-bytes"
     ref_rep = artifacts.actor_source_reference(category="context_checkpoints", source_id="rep", data=good, extension="json")
@@ -1047,9 +1048,9 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
     bad_db = tss.container_path_for_task(data, "task-corrupt-db")
     bad_db.parent.mkdir(parents=True, exist_ok=True)
     bad_db.write_bytes(b"not a valid sqlite database at all")
-    with pytest.raises(OSError) as refused:  # the write is unavailable, with the readers' own class
-        tsv.store_checkpoint_if_absent(data, "task-corrupt-db", ref_rep["path"], good, source_id="rep", fence=lambda: None)
-    assert isinstance(refused.value.__cause__, sqlite3.DatabaseError)
+    tsv.store_checkpoint_if_absent(data, "task-corrupt-db", ref_rep["path"], good, source_id="rep", fence=lambda: None)
+    assert (artifacts.task_artifacts_dir(data, "task-corrupt-db") / ref_rep["path"]).read_bytes() == good
+    assert bad_db.read_bytes() == b"not a valid sqlite database at all"
 
     # 5. Real piece damage (bit flip, bad codec, missing piece) -> source_identity_mismatch / digest_mismatch.
     for idx_p, sql_stmt in enumerate((
@@ -1321,6 +1322,61 @@ def test_a_tasks_private_call_container_stores_and_reads_outside_every_public_vi
     for root in (data, task_dir):
         matches, *_rest = tsv.search_container_sources(root, "private needle", regex=False)
         assert matches == [], matches
+
+
+def _damage_span_index(db_path):
+    """Garbage over the root page of the span index: rows still read by their keys; a new span cannot be inserted."""
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        root_page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'idx_span_piece'").fetchone()[0]
+    with open(db_path, "r+b") as handle:
+        handle.seek((root_page - 1) * page_size)
+        handle.write(b"\xa5" * page_size)
+
+
+def test_a_damaged_container_does_not_block_new_checkpoints_and_its_readable_rows_keep_reading(tmp_path, monkeypatch,
+                                                                                             caplog):
+    import hashlib
+    import logging
+
+    data, tid = tmp_path / "data", "task-damaged"
+    old = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="old",
+                                             data=b'{"fully readable before":1}', extension="json")
+    db_path = tss.container_path_for_task(data, tid)
+    _damage_span_index(db_path)
+    damaged = db_path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):  # the damage SQLite reports on a new span
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            conn.execute("INSERT INTO span(rel_path, seq, piece_sha) VALUES ('x', 0, 'y')")
+    caplog.set_level(logging.WARNING, logger="ouroboros.task_source_store")
+    news = [b'{"new value":%d}' % index for index in range(2)]
+    refs = [artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id=f"new{index}",
+                                               data=raw, extension="json") for index, raw in enumerate(news)]
+    assert [artifacts.read_actor_source_bytes(data, tid, ref) for ref in refs] == news
+    assert (artifacts.task_artifact_dir_path(data, tid, create=False) / refs[0]["path"]).read_bytes() == news[0]
+    assert tss.verify_source_sha256(data, tid, refs[0]["path"], hashlib.sha256(news[0]).hexdigest(), len(news[0]))
+    assert tss.get_source_bytes(data, tid, old["path"]) == b'{"fully readable before":1}'
+    assert db_path.read_bytes() == damaged
+    assert len([r for r in caplog.records if "damaged" in r.getMessage()]) == 1  # once per container per process
+
+    def full(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as mp:  # a full disk is not damage: it raises as before
+        mp.setattr(tss, "_store_chunk_iter", full)
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            tss.put_source(data, tid, "source_handles/context_checkpoints/full.json", b"{}",
+                           category="context_checkpoints", source_id="full")
+    task_dir = artifacts.task_artifact_dir_path(data, tid, create=False)
+    assert not (task_dir / "source_handles/context_checkpoints/full.json").exists()
+
+    child, child_tid = data / "task_drives" / "child-damaged", "child-damaged"  # in a child drive the write fails
+    tss.put_source(child, child_tid, "source_handles/context_checkpoints/a.json", b'{"a":1}',
+                   category="context_checkpoints", source_id="a")
+    _damage_span_index(tss.container_path_for_task(child, child_tid))
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        tss.put_source(child, child_tid, "source_handles/context_checkpoints/b.json", b'{"b":1}',
+                       category="context_checkpoints", source_id="b")
 
 
 def test_the_container_family_is_reserved_under_source_handles_and_nowhere_else():

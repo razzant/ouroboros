@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, os, pathlib, sqlite3, stat, threading, time, weakref, zlib
+import contextlib, errno, hashlib, io, logging, os, pathlib, sqlite3, stat, threading, time, weakref, zlib
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.task_results import validate_task_id
-from ouroboros.utils import assert_test_data_path, fsync_folder
+from ouroboros.utils import _atomic_overwrite, assert_test_data_path, fsync_folder
+
+log = logging.getLogger(__name__)
 
 SOURCE_CONTAINER_NAME = "sources.sqlite"
 SOURCE_CONTAINER_FILES = frozenset({
@@ -56,6 +58,7 @@ class _LockBox:
 
 
 _DB_LOCKS_GUARD = threading.Lock()
+_LOOSE_FALLBACK_LOGGED: set = set()  # the damaged containers this process already reported
 _DB_LOCKS: "weakref.WeakValueDictionary[str, _LockBox]" = weakref.WeakValueDictionary()
 
 _SCHEMA_SQL = (
@@ -409,27 +412,12 @@ def _find_anchor(haystack: Any, mv: memoryview, scan: int, limit: int) -> int:
     return limit
 
 
-def _chunk_bytes(data: bytes) -> Iterator[bytes]:
-    """C-stdlib Anchor-CDC splitting on ``b','`` with 32-byte rolling CRC32 window."""
-    length = len(data)
-    if length == 0:
-        return
-    mv = memoryview(data)
-    pos = 0
-    while pos < length:
-        if length - pos <= MIN_CHUNK_BYTES:
-            yield bytes(mv[pos:length])
-            break
-        cut = _find_anchor(data, mv, pos + MIN_CHUNK_BYTES, min(pos + MAX_CHUNK_BYTES, length))
-        yield bytes(mv[pos:cut])
-        pos = cut
-
-
-def _iter_file_chunks(file_path: pathlib.Path) -> Iterator[bytes]:
-    """Stream Anchor-CDC chunks from ``file_path`` with bounded memory matching ``_chunk_bytes``."""
+def _iter_chunks(source: Any) -> Iterator[bytes]:
+    """C-stdlib Anchor-CDC splitting on ``b','`` with 32-byte rolling CRC32 window, in bounded memory: the same cuts
+    for ``bytes`` and for a file (a ``pathlib.Path``), which is opened and closed here."""
     buf = bytearray()
     eof = False
-    with open(file_path, "rb") as stream:
+    with open(source, "rb") if isinstance(source, pathlib.Path) else io.BytesIO(source) as stream:
         while True:
             while not eof and len(buf) < MAX_CHUNK_BYTES:
                 if not (block := stream.read(_FILE_READ_BLOCK)):
@@ -558,17 +546,78 @@ def _put_with_chunks(
     container_path: Any = None,
     preserve_retired: bool = False, conflict_on_diff: bool = False,
 ) -> Dict[str, Any]:
-    """Write one source under the container lock; an identical active row is reused without reading it back."""
+    """Write one source under the container lock; an identical active row is reused without reading it back.
+
+    When SQLite calls a drive's own public container structurally damaged (``_structurally_damaged``; never busy,
+    full, I/O, permission, a foreign ``application_id`` or an unsupported schema), the source lands as a loose file at
+    its logical address instead (``_write_loose``): the damaged file stays in place and its readable rows keep
+    reading. A child drive's container, or any explicit ``container_path``, fails as before."""
     from ouroboros.task_custody import fence_publication
     db_path = _resolve_db_path(drive_root, task_id, container_path)
-    with _container_lock(db_path, create_parent=True):
-        fence_publication()
-        with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
-            assert conn is not None
-            with _rollback_on_error(conn):
-                return _write_row(conn, db_path, norm_rel, chunks_factory, digest=digest, size=size,
-                                  category=category, source_id=source_id, now=_utc_now_iso(),
-                                  preserve_retired=preserve_retired, conflict_on_diff=conflict_on_diff)
+    try:
+        with _container_lock(db_path, create_parent=True):
+            fence_publication()
+            with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
+                assert conn is not None
+                with _rollback_on_error(conn):
+                    return _write_row(conn, db_path, norm_rel, chunks_factory, digest=digest, size=size,
+                                      category=category, source_id=source_id, now=_utc_now_iso(),
+                                      preserve_retired=preserve_retired, conflict_on_diff=conflict_on_diff)
+    except sqlite3.DatabaseError as exc:
+        if not _structurally_damaged(exc) or container_path is not None or _child_drive_target(db_path) is not None:
+            raise
+        return _write_loose(db_path, norm_rel, chunks_factory, exc, digest=digest, size=size, category=category,
+                            source_id=source_id, conflict_on_diff=conflict_on_diff)
+
+
+def _structurally_damaged(exc: BaseException) -> bool:
+    """SQLite's own corruption verdict (a plain ``DatabaseError``, not one of its operational subclasses)."""
+    text = str(exc).lower()
+    return type(exc) is sqlite3.DatabaseError and ("malformed" in text or "not a database" in text)
+
+
+def _write_loose(
+    db_path: pathlib.Path, norm_rel: str, chunks_factory: Any, exc: BaseException, *,
+    digest: str, size: int, category: str, source_id: str, conflict_on_diff: bool,
+) -> Dict[str, Any]:
+    """The source as a loose file at ``norm_rel`` in the container's task folder, streamed through the atomic writer
+    and verified against ``digest`` and ``size`` before it replaces anything; the reader chain (loose, then container,
+    then pack) serves it. A present file with those bytes is kept; a differing one is replaced unless
+    ``conflict_on_diff``. Reported once per container per process."""
+    target = db_path.parent.parent.joinpath(*norm_rel.split("/"))
+    result = {"path": norm_rel, "category": str(category), "source_id": str(source_id), "sha256": digest, "size": size,
+              "stored_delta": 0, "container": str(db_path), "loose": True}
+    if os.path.lexists(target):
+        if target.is_file() and not target.is_symlink() and _file_digest(target) == (digest, size):
+            return result
+        if conflict_on_diff:
+            raise SourcePathConflict(f"conflicting source already exists at {norm_rel}")
+
+    def write(temporary: pathlib.Path) -> None:
+        hasher, seen = hashlib.sha256(), 0
+        with open(temporary, "wb") as out:
+            for chunk in chunks_factory():
+                hasher.update(chunk)
+                seen += len(chunk)
+                out.write(chunk)
+        if (hasher.hexdigest(), seen) != (digest, size):
+            raise ValueError(f"source bytes changed during write for {norm_rel}")
+
+    _atomic_overwrite(target, write)
+    if str(db_path) not in _LOOSE_FALLBACK_LOGGED:
+        _LOOSE_FALLBACK_LOGGED.add(str(db_path))
+        log.critical("Source container %s is damaged (%s); new sources of this task land as loose files beside it, "
+                     "and its readable rows keep reading", db_path, exc)
+    return result
+
+
+def _file_digest(path: pathlib.Path) -> Tuple[str, int]:
+    hasher, size = hashlib.sha256(), 0
+    with open(path, "rb") as stream:
+        while block := stream.read(1 << 20):
+            hasher.update(block)
+            size += len(block)
+    return hasher.hexdigest(), size
 
 
 def put_source(
@@ -580,7 +629,7 @@ def put_source(
     An existing identical row is reused without reading it back.
     """
     norm_rel, raw_bytes = _normalize_rel_path(rel_path), bytes(data)
-    return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _chunk_bytes(raw_bytes),
+    return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_chunks(raw_bytes),
                             digest=hashlib.sha256(raw_bytes).hexdigest(), size=len(raw_bytes),
                             category=category, source_id=source_id, container_path=container_path)
 
@@ -597,13 +646,8 @@ def put_source_file(
     """
     norm_rel, src = _normalize_rel_path(rel_path), pathlib.Path(file_path)
     if digest is None or size is None:
-        hasher, size = hashlib.sha256(), 0
-        with open(src, "rb") as stream:
-            while block := stream.read(1 << 20):
-                hasher.update(block)
-                size += len(block)
-        digest = hasher.hexdigest()
-    return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_file_chunks(src), digest=digest, size=int(size),
+        digest, size = _file_digest(src)
+    return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_chunks(src), digest=digest, size=int(size),
                             category=category, source_id=source_id, container_path=container_path)
 
 
@@ -616,14 +660,13 @@ def put_sources(
     from ouroboros.task_custody import fence_publication
 
     items = [(_normalize_rel_path(row["path"]), bytes(row["data"]), row) for row in rows]
-    db_path = _resolve_db_path(drive_root, task_id, container_path)
-    now = _utc_now_iso()
+    db_path, now = _resolve_db_path(drive_root, task_id, container_path), _utc_now_iso()
     with _container_lock(db_path, create_parent=True):
         fence_publication()
         with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
             assert conn is not None
             with _rollback_on_error(conn):
-                return [_write_row(conn, db_path, norm_rel, lambda raw=raw: _chunk_bytes(raw),
+                return [_write_row(conn, db_path, norm_rel, lambda raw=raw: _iter_chunks(raw),
                                    digest=hashlib.sha256(raw).hexdigest(), size=len(raw), category=row["category"],
                                    source_id=row["source_id"], now=now) for norm_rel, raw, row in items]
 
@@ -788,7 +831,15 @@ def iter_source_chunks(
 def verify_source_sha256(
     drive_root: Any, task_id: str, rel_path: Any, expected_sha: str, expected_size: int, *, container_path: Any = None,
 ) -> bool:
-    """Streamingly verify ``rel_path`` chunks against ``expected_sha`` and ``expected_size``."""
+    """Streamingly verify ``rel_path`` chunks against ``expected_sha`` and ``expected_size``. For a drive's public
+    container, a regular loose file at that logical address holding exactly those bytes (where a write lands when the
+    container is damaged, ``_write_loose``) verifies too."""
+    if container_path is None:
+        task_dir = container_path_for_task(drive_root, task_id).parent.parent
+        loose = task_dir.joinpath(*_normalize_rel_path(rel_path).split("/"))
+        expected = (str(expected_sha), int(expected_size))
+        if loose.is_file() and not loose.is_symlink() and _file_digest(loose) == expected:
+            return True
     with _ro_conn(drive_root, task_id, container_path, rel_path, txn=True) as (conn, _db, norm_rel):
         if conn is None or (snap := _read_snapshot_chunks(conn, norm_rel, include_retired=False)) is None:
             return False
