@@ -69,8 +69,8 @@ REASON_SOCKET_PATH_TOO_LONG, REASON_INVALID_CONFIG, REASON_SESSION_NOT_UP, REASO
     "session_not_up",
     "command_timeout",
 )
-REASON_SSH_CONFIG_FORWARDS, REASON_SSH_CONTAINMENT_FAILED, REASON_REMOTE_IS_WINDOWS, REASON_SSH_TOO_OLD = (
-    "ssh_config_forwards", "ssh_containment_failed", "remote_is_windows", "ssh_too_old")
+REASON_SSH_CONFIG_FORWARDS, REASON_SSH_CONTAINMENT_FAILED, REASON_PEER_CERT_MISMATCH, REASON_SSH_TOO_OLD = (
+    "ssh_config_forwards", "ssh_containment_failed", "peer_cert_mismatch", "ssh_too_old")
 REASON_PEER_DOOR_UNSHAREABLE = "peer_door_unshareable"  # Windows: the provider will not lend ssh.exe the door listener
 
 _SESSION12_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -243,20 +243,23 @@ def check_socket_path_lengths(
     return None
 
 
+_SSHD_DISABLED = ("disabled streamlocal forwarding", "disabled port forwarding")  # sshd's words, sent only at debug1
+
+
 def _compact_stderr_detail(stderr: str) -> str:
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-    important = [ln for ln in lines if not ln.startswith("debug1:") or "disabled streamlocal forwarding" in ln.lower()]
+    important = [ln for ln in lines if not ln.startswith("debug1:") or any(w in ln.lower() for w in _SSHD_DISABLED)]
     return " | ".join((important or lines)[-6:])[:_DETAIL_MAX_CHARS]
 
 
 def _failing_phase(stderr: str) -> Tuple[str, str]:
     """``(cause, sign-in cause)``, lowercase: ``-v`` debug lines narrate the attempt (sshd's offered sign-in methods
-    too) except sshd's streamlocal refusal, sent only so; sign-in words count after the last sign-in (a hop's first)."""
+    too) except sshd's refusal to forward, sent only so; sign-in words count after the last sign-in (a hop's first)."""
     lines = [ln.strip().lower() for ln in stderr.splitlines()]
     signed = ("authenticated to ", "debug1: authentication succeeded (")  # 7.7 reports the sign-in at debug1
     last = max((i for i, ln in enumerate(lines) if ln.startswith(signed)), default=-1)
     kept = [(i, ln) for i, ln in enumerate(lines) if not ln.startswith(("debug1:", "debug2:", "debug3:"))
-            or "streamlocal forwarding" in ln]
+            or "streamlocal forwarding" in ln or "disabled port forwarding" in ln]
     return "\n".join(ln for _, ln in kept), "\n".join(ln for i, ln in kept if i > last)
 
 
@@ -278,6 +281,7 @@ def classify_ssh_failure(
         tok in low
         for tok in (
             "server has disabled streamlocal forwarding",
+            "server has disabled port forwarding",
             "streamlocal forwarding is disabled",
             "administratively prohibited",
         )
@@ -296,7 +300,8 @@ def classify_ssh_failure(
             "bad remote forwarding specification",
         )
     ):
-        return PeerSshFailure(REASON_FORWARDING_REFUSED, "path_occupied", detail, returncode, now)
+        sub = "return_port_refused" if "failed for listen port 0" in low else "path_occupied"  # v3: sshd picks the port
+        return PeerSshFailure(REASON_FORWARDING_REFUSED, sub, detail, returncode, now)
     if any(tok in auth for tok in ("permission denied (", "authentication failed", "enter passphrase",
                                    "passphrase for key", "verification code", "keyboard-interactive",
                                    "too many authentication failures")):  # sshd's MaxAuthTries: the same keys fail
@@ -305,13 +310,9 @@ def classify_ssh_failure(
         return PeerSshFailure(REASON_AUTH_REQUIRED, sub, detail, returncode, now)
     # A successful mux/forward only establishes the path to the remote SSH server.
     if stage == "probe":
-        return PeerSshFailure(
-            REASON_REMOTE_DOOR_UNREACHABLE,
-            "open_failed" if "open failed" in low else "probe_failed",
-            detail,
-            returncode,
-            now,
-        )
+        sub = ("peer_cert_mismatch" if "peercertmismatch" in low else  # v3: the type name a failed pin leaves
+               "open_failed" if "open failed" in low else "probe_failed")
+        return PeerSshFailure(REASON_REMOTE_DOOR_UNREACHABLE, sub, detail, returncode, now)
     if was_up and ("not responding" in low or stage == "check"):
         return PeerSshFailure(REASON_SESSION_HUNG, "keepalive_timeout", detail, returncode, now)
     if any(

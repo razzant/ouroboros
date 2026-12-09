@@ -793,20 +793,6 @@ def test_remote_cli_result_keeps_distinct_owner_refusals(case, code):
         assert refused.value.raw_detail == stderr.strip()[-2000:]
 
 
-@pytest.mark.parametrize("here_windows", [False, True])
-def test_a_windows_peer_refusal_never_sends_a_windows_owner_in_a_loop(monkeypatch, here_windows):
-    """R7: from macOS/Linux, start Connect on the Windows computer; from Windows, two Windows computers
-    cannot be linked in this version (no advice that sends the owner back where they started)."""
-    monkeypatch.setattr(peer_channel, "IS_WINDOWS", here_windows)
-    door_refusal = PeerSshCommandResult(1, '{"refusal_code":"peer_door_unsupported","status":501}', "")
-    with pytest.raises(peer_link_store.PeerLinkError) as refused:
-        peer_ssh_manager._parse_remote_cli_result(door_refusal, alias="box-win")
-    text = str(refused.value)
-    assert (refused.value.code, refused.value.status) == ("remote_is_windows", 422) and "box-win" in text
-    assert ("Start Connect" not in text and "can't be linked in this version" in text) if here_windows else (
-        "Start Connect from that Windows computer" in text)
-
-
 def test_peer_pairing_machine_contract_names_the_exact_wire_shapes():
     contract = contract_document()
     rows = {(row["method"], row["path"]): row for row in contract["http"]}

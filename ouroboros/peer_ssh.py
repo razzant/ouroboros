@@ -227,11 +227,15 @@ class PeerSshHolder:
                 last_check=self._last_check,
             )
 
+    def _checked_remote_door(self) -> str:
+        """The host's letters door directory; ``""`` from a v3 holder (``peer_ssh_tls``), whose host has a port."""
+        return validate_remote_door_dir(self._raw_remote_door_dir)
+
     def _validate_configuration(self) -> Optional[PeerSshFailure]:
         try:
             self._link16 = derive_link16(self._raw_link_id)
             validate_ssh_alias(self._raw_alias)
-            self._remote_door_dir = validate_remote_door_dir(self._raw_remote_door_dir)
+            self._remote_door_dir = self._checked_remote_door()
         except ValueError as exc:
             return PeerSshFailure(REASON_INVALID_CONFIG, "invalid_parameter", str(exc), occurred_at=utc_now_iso())
         if not callable(self._next_session_fn):
@@ -641,6 +645,14 @@ class PeerSshHolder:
             )
         return failure
 
+    def _forward_endpoints(self, session: str) -> Tuple[pathlib.Path, pathlib.Path | str, str, str]:
+        """``(-L listener here, this door, -R listener there, the host's door)`` of one session."""
+        return _exec.tunnel_endpoints(self._local_dir, self._remote_door_dir, self._link16, session)
+
+    def _run_forward(self, argv: List[str]) -> PeerSshCommandResult:
+        return _exec._run_ssh_subproc(argv, self._drive_root, self._forward_timeout_sec, owner=self,
+                                      shutdown_begun=self._helper_stopping)
+
     def _attach_and_probe_forwards(
         self,
         *,
@@ -651,25 +663,13 @@ class PeerSshHolder:
         stderr_thread: threading.Thread,
     ) -> Tuple[Optional[PeerSshSession], Optional[PeerSshFailure]]:
         assert self._control_socket is not None
-        endpoints = _exec.tunnel_endpoints(
-            self._local_dir,
-            self._remote_door_dir,
-            self._link16,
-            session,
-        )
         failure = _exec.attach_and_probe_forwards(
-            endpoints,
+            endpoints := self._forward_endpoints(session),
             proc,
             ssh_bin=ssh_bin,
             control_socket=self._control_socket,
             alias=self._raw_alias,
-            run=lambda argv: _exec._run_ssh_subproc(
-                argv,
-                self._drive_root,
-                self._forward_timeout_sec,
-                owner=self,
-                shutdown_begun=self._helper_stopping,
-            ),
+            run=self._run_forward,
             probe=self._run_probe,
             stderr_snapshot=stderr_snapshot,
             stderr_thread=stderr_thread,
@@ -877,7 +877,7 @@ class PeerSshHolder:
             REASON_PLATFORM_UNSUPPORTED,
             _exec.REASON_SSH_CONFIG_FORWARDS,
             _exec.REASON_SSH_CONTAINMENT_FAILED, _exec.REASON_PEER_DOOR_UNSHAREABLE,
-            _exec.REASON_REMOTE_IS_WINDOWS,
+            _exec.REASON_PEER_CERT_MISMATCH,
             _exec.REASON_SSH_TOO_OLD,
         ) or (failure.reason == REASON_FORWARDING_REFUSED and failure.subreason == "disabled")
         state = STATE_WAITING_OWNER if failure.reason == REASON_AUTH_REQUIRED else STATE_FAILED

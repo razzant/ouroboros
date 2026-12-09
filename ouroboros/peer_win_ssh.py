@@ -2,7 +2,8 @@
 
 Win32 OpenSSH has no ControlMaster and Python on Windows has no ``AF_UNIX``, so a Windows
 Ouroboros opens its channel as one foreground ``ssh.exe -N`` whose command line carries
-``-L 127.0.0.1:<P1>:<peer door.sock>`` and ``-R <peer r-<link16>-<session>.sock>:127.0.0.1:<door>``.
+``-L 127.0.0.1:<P1>:<peer door.sock>`` and ``-R <peer r-<link16>-<session>.sock>:127.0.0.1:<door>``
+(to a v3 host two TCP forwards: ``peer_ssh_tls.WindowsTlsHolder``).
 ``ssh.exe`` is created suspended inheriting its own handle to the letters door's exclusive listener (the
 door's address stays bound until this ``ssh.exe`` is gone, even after this process ended), enters a
 kill-on-close Job (no breakaway) and only then runs; if any step fails it never runs. The Job dies with this
@@ -45,7 +46,6 @@ from ouroboros.peer_ssh_exec import (
     REASON_COMMAND_TIMEOUT,
     REASON_INVALID_CONFIG,
     REASON_PEER_DOOR_UNSHAREABLE,
-    REASON_REMOTE_IS_WINDOWS,
     REASON_SESSION_CLOSED,
     REASON_SESSION_HUNG,
     REASON_SESSION_NOT_UP,
@@ -59,7 +59,6 @@ from ouroboros.peer_ssh_exec import (
     check_socket_path_lengths,
     classify_ssh_failure,
     derive_link16,
-    validate_remote_door_dir,
     validate_session12,
 )
 from ouroboros.utils import utc_now_iso
@@ -110,8 +109,6 @@ _LOG_LINE_MAX = 1024
 _PENDING_LINE_SEC = 0.5  # how long the publication decision waits for a line's end, or for stderr to pause
 _ENDING_SEC = 2.0  # how long an audit cut short waits for ssh.exe's exit (Windows closes its pipes before it signals)
 _VIS_ESCAPES = re.compile(rb"\\(\\|[0-3][0-7]{2})")
-_REMOTE_WINDOWS_MARKERS = ("is not recognized as an internal or external command", "the term '/bin/sh' is not",
-                           "the syntax of the command is incorrect", "'/bin/sh' is not recognized")
 _PORT_ATTEMPTS = 3
 # The oldest Win32-OpenSSH source tag (v7.7.2.0) whose forward lines, log framing and options this channel was checked
 # against; the version comes from ``ssh -V``. version.h writes SSH_RELEASE as ``OpenSSH_for_Windows_X.YpZ``, then
@@ -499,25 +496,31 @@ class _AuditState(NamedTuple):
     stray: Optional[Tuple[str, bool]]  # the first forward line not ours, and whether it is well-formed
     lost: str  # why a line could not be judged
     requested: bool  # ssh's line requesting our -R
-    confirmed: bool  # sshd's exact reply after that request
-    unrequested: bool  # that reply before any request
+    confirmed: bool  # sshd's exact reply after that request, with the port it chose when that was asked for
+    unrequested: bool  # that reply, or a chosen port, before any request
     refusal: str  # sshd refused our -R
     port_taken: bool
     ended: bool  # the drain stopped reading (recorded before it closes the stream or waits for ssh.exe)
+    allocated: int = 0  # the port sshd chose for our -R (v3)
+    replied: bool = False  # sshd's exact reply, whether or not its port was read yet
 
 
 class ForwardAudit:
     """One rise attempt's verdict on ``ssh.exe``'s stderr, judged line by line as it is read (never re-read from the
     drain's 32 KiB tail, so nothing scrolls out unjudged): every forward line must be one of ours, ssh must request
-    our ``-R`` before sshd confirms it. Each fact is sticky; a fault while judging refuses the attempt.
+    our ``-R`` before sshd confirms it. ``allocated_to`` (v3, the door our ``-R`` delivers to) also awaits the one port
+    sshd chose for it; without it any allocated port is a stray. Each fact is sticky; a fault while judging refuses the
+    attempt.
 
     Until the publication decision, stderr leaves its pipe only through :meth:`pull`, under this audit's lock: the
     bytes are judged before the drain's tail or anything else sees them. So the decision (:meth:`settle`, the same
     lock) covers every byte read before it, and it first takes what the pipe already holds. Later lines are no
     longer judged."""
 
-    def __init__(self, expected: dict[str, str], local_port: int) -> None:
+    def __init__(self, expected: dict[str, str], local_port: int, allocated_to: str = "") -> None:
         self._expected, self._allowed, self._port = expected, frozenset(expected.values()), local_port
+        self._allocated = re.compile(rf"Allocated port ([1-9]\d{{0,4}}) for remote forward to {re.escape(allocated_to)}"
+                                     ) if allocated_to else None
         self._lock = threading.Lock()
         self._line, self._over, self._retired = bytearray(), False, False
         self._take: Optional[Callable[[], Optional[bytes]]] = None
@@ -596,16 +599,20 @@ class ForwardAudit:
         state, ours = self._state, self._expected
         if not over and _port_line(message, self._port):
             state = state._replace(port_taken=True)
-        if kind == "odd" or (kind and message not in self._allowed):
+        chosen = self._allocated.fullmatch(message) if kind == "forward" and self._allocated else None
+        port = int(chosen[1]) if chosen else 0
+        if 0 < port < 65536 and state.allocated in (0, port):  # one port per session; a second one is a stray
+            state = state._replace(allocated=port, unrequested=state.unrequested or not state.requested)
+        elif kind == "odd" or (kind and message not in self._allowed):
             if state.stray is None:
                 state = state._replace(stray=(message, kind == "forward" and bool(_FORWARD_FORMS.fullmatch(message))))
         elif kind and message == ours["remote"]:
             state = state._replace(requested=True)
         elif kind and message == ours["success"]:
-            state = state._replace(confirmed=True) if state.requested else state._replace(unrequested=True)
+            state = state._replace(replied=True) if state.requested else state._replace(unrequested=True)
         elif kind and message in (ours["failure"], ours["refused"]):
             state = state._replace(refusal=state.refusal or message)
-        self._state = state
+        self._state = state._replace(confirmed=state.replied and bool(state.allocated or self._allocated is None))
 
     def state(self) -> _AuditState:
         with self._lock:
@@ -632,6 +639,15 @@ class ForwardAudit:
                 return None
             self._retired = True
             return self._state
+
+
+class TunnelPlan(NamedTuple):
+    """One attempt's ``ssh.exe`` command line, the audit of what it says, and the two ends at the host."""
+
+    argv: list[str]
+    audit: ForwardAudit
+    remote_end: str  # "": a port of the host's sshd, known once it answered (v3)
+    remote_door: str
 
 
 def _read_ready(stream: Any) -> Optional[bytes]:
@@ -699,10 +715,7 @@ def classify_windows_ssh_failure(stderr: str, *, returncode: Optional[int] = Non
                                  stage: str = "master") -> PeerSshFailure:
     """Win32 OpenSSH wording first, then the shared classification; both read the attempt's failing phase only (``-v``
     narrates every step; an agent explains only a refusal after the last successful sign-in)."""
-    low, auth = _exec._failing_phase(stderr or "")
-    if any(marker in low for marker in _REMOTE_WINDOWS_MARKERS):
-        return PeerSshFailure(REASON_REMOTE_IS_WINDOWS, "", _exec._compact_stderr_detail(stderr), returncode,
-                              utc_now_iso())
+    _, auth = _exec._failing_phase(stderr or "")
     agent = "error connecting to agent" in auth or "communication with agent failed" in auth
     if agent and "permission denied (" in auth:
         return PeerSshFailure(_exec.REASON_AUTH_REQUIRED, "agent_unavailable", _exec._compact_stderr_detail(stderr),
@@ -794,7 +807,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
         try:
             self._link16 = derive_link16(self._raw_link_id)
             validate_ssh_alias(self._raw_alias)
-            self._remote_door_dir = validate_remote_door_dir(self._raw_remote_door_dir)
+            self._remote_door_dir = self._checked_remote_door()
         except ValueError as exc:
             return PeerSshFailure(REASON_INVALID_CONFIG, "invalid_parameter", str(exc), occurred_at=utc_now_iso())
         if not callable(self._next_session_fn):
@@ -852,6 +865,9 @@ class WindowsPeerSshHolder(PeerSshHolder):
         endpoint = self._endpoint
         if endpoint is None or peer_win_endpoint.live_endpoint(self._drive_root, self._raw_link_id) != endpoint:
             return False, "the channel descriptor no longer names this SSH process"
+        return self._probe_channel(endpoint)
+
+    def _probe_channel(self, endpoint: peer_win_endpoint.WindowsChannelEndpoint) -> Tuple[bool, str]:
         return probe_windows_channel(endpoint, self._probe_timeout_sec)
 
     def _fail(self, reason: str, subreason: str = "", detail: str = "") -> Tuple[None, None, None, None, PeerSshFailure]:
@@ -922,12 +938,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
                 return rise
         return None, None, None, None, failure
 
-    def _rise_once(self, ssh_bin: str, session: str, door_port: int,
-                   main_port: Optional[int]) -> Tuple[Any, Any, Any, Any, Optional[PeerSshFailure]]:
-        try:
-            local_port = _free_loopback_port((door_port, main_port))
-        except OSError as exc:
-            return self._fail(REASON_SESSION_CLOSED, "local_port_taken", str(exc))
+    def _tunnel_plan(self, ssh_bin: str, session: str, local_port: int, door_port: int) -> TunnelPlan:
         remote_end = f"{self._remote_door_dir}/r-{self._link16}-{session}.sock"
         remote_door = f"{self._remote_door_dir}/door.sock"
         argv = build_windows_tunnel_argv(ssh_bin, alias=self._raw_alias, local_port=local_port,
@@ -935,9 +946,18 @@ class WindowsPeerSshHolder(PeerSshHolder):
                                          local_door_port=door_port, **self._tunnel_options())
         ours = windows_forward_lines(local_port=local_port, remote_door_sock=remote_door,
                                      remote_return_sock=remote_end, door_port=door_port)
+        return TunnelPlan(argv, ForwardAudit(ours, local_port), remote_end, remote_door)
+
+    def _rise_once(self, ssh_bin: str, session: str, door_port: int,
+                   main_port: Optional[int]) -> Tuple[Any, Any, Any, Any, Optional[PeerSshFailure]]:
+        try:
+            local_port = _free_loopback_port((door_port, main_port))
+        except OSError as exc:
+            return self._fail(REASON_SESSION_CLOSED, "local_port_taken", str(exc))
+        plan = self._tunnel_plan(ssh_bin, session, local_port, door_port)
         self._master_retiring, self._spawn_door_port = False, door_port  # the tunnel inherits this door's listener
         try:
-            proc = self._spawn_master(argv, _exec._build_ssh_env(self._drive_root))
+            proc = self._spawn_master(plan.argv, _exec._build_ssh_env(self._drive_root))
         except FileNotFoundError:
             return self._fail(REASON_SSH_NOT_FOUND, "", "Windows OpenSSH Client (ssh.exe) was not found")
         except Exception as exc:  # noqa: BLE001 - custody wraps a typed spawn refusal in RuntimeError
@@ -947,7 +967,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
             return self._fail(refusal.peer_ssh_reason, refusal.peer_ssh_subreason, str(exc))
         self._rise_proc = proc
         self._rise_contained = "none" if getattr(proc, "_ouroboros_job", None) is None else "job"
-        audit = ForwardAudit(ours, local_port)  # this attempt's own: every stderr line, judged as it is read
+        audit = plan.audit  # this attempt's own: every stderr line, judged as it is read
         raw, reader = self._start_stderr_drain(proc, audit)
 
         def snapshot() -> str:
@@ -960,7 +980,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
             self._raw_link_id, session, session, local_port, proc.pid,
             str(_platform().process_start_time(proc.pid) or ""),
         )
-        probe_ok, probe_err = (probe_windows_channel(endpoint, self._probe_timeout_sec) if endpoint.ssh_birth
+        probe_ok, probe_err = (self._probe_channel(endpoint) if endpoint.ssh_birth
                                else (False, "the SSH process identity is unreadable"))
         if not probe_ok or proc.poll() is not None:
             reader.join(timeout=0.1)
@@ -968,7 +988,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
             return self._abandon(proc, classify_windows_ssh_failure(
                 f"{probe_err}\n{snapshot()}".strip(), returncode=rc if rc is not None else 255, was_up=False,
                 stage="master" if rc is not None else "probe"), audit)
-        # Like the POSIX order: the reverse socket only counts once the peer's letters door answered.
+        # Like the POSIX order: the return end only counts once the peer's letters door answered.
         if failure := self._await_reverse(proc, raw, audit) or self._publish_verdict(proc, raw, audit):
             return self._abandon(proc, failure, audit)
         self._endpoint = endpoint  # before publishing: a partial publish is still removed by its generation
@@ -978,8 +998,9 @@ class WindowsPeerSshHolder(PeerSshHolder):
             return self._abandon(proc, PeerSshFailure(REASON_SESSION_CLOSED if isinstance(exc, OSError)
                                                       else REASON_INVALID_CONFIG, "descriptor_unwritable", str(exc),
                                                       occurred_at=utc_now_iso()))
+        remote_end = plan.remote_end or f"127.0.0.1:{audit.state().allocated}"
         session_obj = PeerSshSession(self._raw_link_id, self._link16, session, self._raw_alias, endpoint.name,
-                                     remote_end, f"127.0.0.1:{door_port}", remote_door, "", proc.pid, utc_now_iso())
+                                     remote_end, f"127.0.0.1:{door_port}", plan.remote_door, "", proc.pid, utc_now_iso())
         return session_obj, proc, snapshot, reader, None
 
     def _start_stderr_drain(self, proc: subprocess.Popen, audit: Optional[ForwardAudit] = None
@@ -1012,7 +1033,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
                                       occurred_at=utc_now_iso())
             return self._unconfirmed(_readable(line))
         if state.unrequested:
-            return self._unconfirmed("sshd confirmed our return socket without ssh's line requesting it")
+            return self._unconfirmed("sshd answered for our return end without ssh's line requesting it")
         if not (state.lost or state.ended):
             return None
         deadline = time.monotonic() + _ENDING_SEC

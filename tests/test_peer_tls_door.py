@@ -593,12 +593,12 @@ def test_an_oversized_invitation_is_refused_before_it_is_decoded(monkeypatch, pr
     assert refused.value.code == "invite_invalid" and decoded == []
 
 
-def test_accepting_a_v3_invitation_waits_for_its_transport(tmp_path):
+def test_accepting_a_v3_invitation_needs_the_ssh_name_of_its_host(tmp_path):
     root = _root(tmp_path)
     with acting_as(root):
-        with pytest.raises(PeerLinkError) as refused:
+        with pytest.raises(PeerLinkError, match="SSH name") as refused:
             peer_links.accept_invite(root, _v3_text(), may_start=False)
-    assert refused.value.code == "protocol_unsupported"
+    assert (refused.value.code, refused.value.status) == ("invalid_request", 400)
     assert peer_link_store.read_registry(root)["accepting"] == {}
 
 

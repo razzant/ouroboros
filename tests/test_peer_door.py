@@ -314,9 +314,10 @@ def test_t1_door_defers_assignment_while_supervisor_not_ready(tmp_path, monkeypa
 
 # ── T2: Door directory permissions, lstat verification, path length, no XDG ─
 
-def _hosting_refused_and_main_port_working(root: pathlib.Path) -> None:
-    """No POSIX letters door, so no cross-machine (v2) invitation is hosted here: the door directory and a remote
-    invite are a typed 501 ``peer_door_unsupported``; the main port's owner API and v1 invites keep working."""
+def _hosting_refused_and_main_port_working(root: pathlib.Path, remote=(501, "peer_door_unsupported")) -> None:
+    """No POSIX letters door, so no v2 invitation is hosted here: the door directory is a typed 501
+    ``peer_door_unsupported`` and a remote invite is refused with ``remote``; the main port's owner API and v1 invites
+    keep working."""
     from starlette.applications import Starlette
 
     from ouroboros.gateway.router import collect_routes
@@ -339,7 +340,7 @@ def _hosting_refused_and_main_port_working(root: pathlib.Path) -> None:
         assert client.get("/api/health").status_code == 200
         assert client.get("/api/places").status_code == 200
         r_remote = client.post("/api/peer-links/invite", json={"remote": True, "may_start": False})
-        assert r_remote.status_code == 501 and r_remote.json()["refusal_code"] == "peer_door_unsupported"
+        assert (r_remote.status_code, r_remote.json()["refusal_code"]) == remote
         r_local = client.post(
             "/api/peer-links/invite",
             json={"own_url": "http://127.0.0.1:8772", "may_start": False},
@@ -353,6 +354,7 @@ def test_t2_unsupported_platform_refuses_door_and_keeps_main_port_working(tmp_pa
     remote invites refuse 501, and main-port owner API + v1 invites keep working."""
     monkeypatch.setattr(peer_channel, "is_door_supported", lambda: False)
     monkeypatch.setattr(peer_channel, "is_channel_supported", lambda: False)
+    monkeypatch.setattr(peer_links, "remote_invite_version", lambda: 2)  # v3 is the invitation of Windows alone
     root = tmp_path / "inst" / "data"
     (root / "memory").mkdir(parents=True)
     init_control_state(root, enabled=False)
@@ -382,9 +384,9 @@ def _door_answer(port: int) -> tuple[int, dict]:
 @_WINDOWS_DOOR_ONLY
 def test_t2_windows_door_listens_for_its_ssh_channels_and_hosts_no_remote_invite(tmp_path):
     """C8 on Windows: the door listens on an exclusive ``127.0.0.1`` port registered as ``win_tcp``, the end this
-    installation's own SSH channels deliver to; a loopback client that is not one of them is refused there. Without a
-    Unix-domain door Windows hosts no cross-machine invitation (a typed 501 that says to start Connect from Windows),
-    and the main port keeps working."""
+    installation's own SSH channels deliver to; a loopback client that is not one of them is refused there. It hosts no
+    invitation: a v2 link cannot be hosted on Windows (a typed 501), and a remote invite needs the TLS door, which no
+    server armed here. The main port keeps working."""
     root = tmp_path / "win_inst" / "data"
     (root / "memory").mkdir(parents=True)
     init_control_state(root, enabled=False)
@@ -399,7 +401,7 @@ def test_t2_windows_door_listens_for_its_ssh_channels_and_hosts_no_remote_invite
             st["door_dir"], st["socket_path"])
         with pytest.raises(peer_link_store.PeerLinkError, match="macOS or Linux"):
             peer_channel.require_door_running(root)
-        _hosting_refused_and_main_port_working(root)
+        _hosting_refused_and_main_port_working(root, remote=(503, "peer_door_not_running"))
         status, body = _door_answer(port)
         assert (status, body["refusal_code"]) == (403, "peer_route_forbidden"), body
         assert "not an SSH channel of this installation" in body["detail"], body

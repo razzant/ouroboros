@@ -200,19 +200,19 @@ def test_t7_cli_link_lifecycle_json_and_pending_code(tmp_path, monkeypatch, caps
         shutil.rmtree(short_dir, ignore_errors=True)
 
 
-def test_t7_cli_typed_refusals_when_door_stopped_or_on_windows(tmp_path, monkeypatch, capsys):
-    """Typed non-zero refusals when the letters door is not running or on Windows."""
+def test_t7_cli_typed_refusals_when_door_stopped_or_unsupported(tmp_path, monkeypatch, capsys):
+    """Typed non-zero refusals while no door that hosts an invitation runs, and on a system that has none."""
     root = tmp_path / "nodoor" / "data"
-    expected_without_door = "peer_door_not_running" if peer_channel.is_door_supported() else "peer_door_unsupported"
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     with _running_owner_server_with_door(root, start_door=False):
-        # Door not running on POSIX (or unsupported on Windows) -> typed refusal
+        # The door of this system's own invitation (POSIX door, TLS door on Windows) is not running -> typed refusal
         rc, out, _ = _run_cli(capsys, ["link", "invite", "--remote", "--json"])
         assert rc != 0
         payload = json.loads(out)
-        assert payload["ok"] is False and payload["refusal_code"] == expected_without_door, payload
+        assert payload["ok"] is False and payload["refusal_code"] == "peer_door_not_running", payload
 
-        # Windows (unsupported platform) -> peer_door_unsupported
+        # Neither Unix-domain sockets nor Windows -> peer_door_unsupported
+        monkeypatch.setattr(peer_links, "remote_invite_version", lambda: 2)
         monkeypatch.setattr(peer_channel, "is_door_supported", lambda: False)
         rc2, out2, _ = _run_cli(capsys, ["link", "invite", "--remote", "--json"])
         assert rc2 != 0

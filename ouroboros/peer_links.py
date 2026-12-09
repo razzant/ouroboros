@@ -445,35 +445,33 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
     reserved first (``accepting``), so a second paste of the same invitation is ``invite_used`` before it writes
     anything. A managed SSH introduction retains its Paused link before sending so an unanswered request keeps its
     exact link and key; a definite refusal removes that attempt. Other refusals release their own reservation.
-    For a v2 remote invitation, requires a 12-hex ``session`` and
-    a live, lstat-verified ``l-<link16>.sock`` inside this installation's door directory. A managed caller may
-    provide a lazy channel start after this acceptance holds the reservation. Only connect_ssh marks it _ssh_auto."""
-    from ouroboros import peer_channel, peer_ssh_manager
+    A v2 invitation needs a 12-hex ``session`` and this link's live, lstat-verified ``l-<link16>.sock``, or the caller's
+    ``_start_channel``, run under the reservation; a v3 one always the latter. Only connect_ssh marks it _ssh_auto."""
+    from ouroboros import peer_channel, peer_opener_tls, peer_ssh_manager
 
     payload = parse_invite(text)
-    if "door_port" in payload:
-        raise PeerLinkError("protocol_unsupported", "accepting a v3 invitation is not available in this version")
-    remote = "door_dir" in payload
+    remote, v3 = "url" not in payload, "door_port" in payload
+    if v3 and _start_channel is None:
+        raise PeerLinkError("invalid_request", "this invitation is accepted over SSH: give that computer's SSH name")
     may_start = _bool(may_start, "may_start")
     label, own_label = _label(label, "label"), _label(own_label, "own_label")
     note = _text(note, "note", limit=2000, required=False)
     link_id, install_id = payload["link_id"], _own_install_id(root)
     if payload["install_id"] == install_id:
         raise PeerLinkError("same_install", "this invitation comes from this same installation")
-    own_end, peer_url, validated_session, validated_alias = None, "", "", ""
+    own_end, peer_url, validated_session, validated_alias, tls = None, "", "", "", peer_opener_tls.Introduction()
     if remote:
         validated_alias = peer_ssh_manager.normalize_ssh_alias(ssh_alias)
         if _start_channel is None:
             validated_session = peer_channel.validate_session(session)
     else:
         if session or str(ssh_alias or "").strip():
-            raise PeerLinkError("unexpected_fields", "session and ssh_alias apply only to cross-machine (v2) invitations")
+            raise PeerLinkError("unexpected_fields", "session and ssh_alias apply only to cross-machine invitations")
         own_url, peer_url = _url(own_url, "own_url"), _url(payload["url"], "url")
     label = label or _label(payload["label"], "the invitation's label") or "Ouroboros"
     attempt, secret = uuid.uuid4().hex, _new_secret()
     place_id = ""  # bound before the attempt: a failure before the place is connected must not NameError
-    pending_saved = False
-    key_sha256 = _sha256(secret)
+    key_sha256, pending_saved = _sha256(secret), False
 
     def reserve(document: dict) -> bool:
         if link_id in document["links"] or link_id in document["accepting"]:
@@ -484,20 +482,23 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
     if not update_registry(root, reserve):
         raise PeerLinkError("invite_used", "this invitation was already accepted here, or is being accepted", 409)
     try:
-        if remote:
+        if v3:
+            tls = peer_opener_tls.introduction(root, link_id, payload, _start_channel())
+            own_end, validated_session = tls.end, tls.session
+        elif remote:
             if _start_channel is not None:
                 validated_session = peer_channel.validate_session(_start_channel())
             own_end = peer_channel.verify_opener_endpoint(root, link_id)
         _write_secret(root, link_id, secret, attempt)
         place_id = _connect_peer_place(root, peer_install_id=payload["install_id"], link_id=link_id,
                                        label=label, note=note, mine=True, may_start=may_start)
-        code = link_code(link_id, payload["install_id"], install_id, payload["key_sha256"], key_sha256)
+        code = link_code(link_id, payload["install_id"], install_id, payload["key_sha256"], key_sha256, **tls.certs)
         row = {"place_id": place_id, "peer_label": label, "peer_url": peer_url,
                "peer_install_id": payload["install_id"], "own_install_id": install_id,
                "inbound_key_sha256": payload["key_sha256"], "key_set_at": utc_now_iso(), "protocol": PROTOCOL,
                "created_at": utc_now_iso(), "code": code, "remote_may_start": payload["may_start"],
                **({"transport": peer_channel.TRANSPORT_CHANNEL, "channel_role": peer_channel.ROLE_OPENER,
-                   "channel_session": validated_session, "remote_door_dir": payload["door_dir"],
+                   "channel_session": validated_session, **(tls.row or {"remote_door_dir": payload["door_dir"]}),
                    **({"ssh_alias": validated_alias} if validated_alias else {}),
                    **({"ssh_auto": True} if _ssh_auto and validated_alias and _start_channel is not None else {})}
                   if remote else {})}
@@ -507,7 +508,7 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
             _settle_acceptance(root, link_id, attempt, row)
         body = {"link_id": link_id, "install_id": install_id, "label": own_label or "Ouroboros",
                 "key_sha256": key_sha256, "may_start": may_start, "protocol": PROTOCOL,
-                **({"session": validated_session} if remote else {"url": own_url})}
+                **({"session": validated_session, **tls.body} if remote else {"url": own_url})}
         try:
             answer = _post_introduce(peer_url, payload["token"], body, **({"channel_path": own_end} if remote else {}))
         except PeerLinkError as exc:
@@ -536,8 +537,7 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
                 if not current or (current.get("ssh_intro_unconfirmed") == attempt and current.get("revoked_at")):
                     from ouroboros.places import AUTHOR_OWNER, STATE_PAUSED, edit_place, place_records
 
-                    records = place_records(root, persist_import=False)
-                    place = records.places.get(place_id)
+                    place = place_records(root, persist_import=False).places.get(place_id)
                     if (place and place.connector == CONNECTOR and place.conversation_id == link_id
                             and place.account_id == payload["install_id"] and place.state == STATE_PAUSED
                             and place.revision == place.connected_revision + 1):

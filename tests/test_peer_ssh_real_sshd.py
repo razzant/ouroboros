@@ -1,7 +1,9 @@
 """Real OpenSSH (ephemeral unprivileged sshd) test for ``ouroboros.peer_ssh`` & letters over UDS."""
 from __future__ import annotations
 
+import contextlib
 import getpass
+import itertools
 import os
 import pathlib
 import shutil
@@ -10,7 +12,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable
+from types import SimpleNamespace
+from typing import Any, Callable
 
 import pytest
 
@@ -18,13 +21,18 @@ import ouroboros.peer_channel as peer_channel
 import ouroboros.peer_links as peer_links
 import ouroboros.peer_replies as peer_replies
 import ouroboros.peer_ssh as peer_ssh
-from ouroboros import install_identity
+from ouroboros import install_identity, peer_door, peer_opener_tls, peer_ssh_tls, peer_tls, peer_win_ssh
 from ouroboros.install_identity import acting_as
-from ouroboros.peer_ssh_exec import STATE_UP
+from ouroboros.peer_opener_tls import HostDoor
+from ouroboros.peer_ssh_argv import build_windows_tls_tunnel_argv
+from ouroboros.peer_ssh_exec import REASON_FORWARDING_REFUSED, STATE_UP
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import default_temp_parent
 from tests._peer_letters_shared import init_control_state
+from tests._peer_windows_host import LinkStand
+from tests.test_peer_channel_tls import _Door, _identity, _loopback_listener
 from tests.test_peer_door import _serve_door_in_thread
+from tests.test_peer_tls_door import _boot_doors
 
 
 def test_required_sshd_missing_tools_are_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -610,3 +618,139 @@ def test_real_openssh_too_many_authentication_failures_waits_for_the_owner() -> 
         owner.close()
         shutil.rmtree(base, ignore_errors=True)
         assert not error, error
+
+
+@contextlib.contextmanager
+def _v3_box(monkeypatch: pytest.MonkeyPatch, allow_tcp: str):
+    """A disposable sshd with ``AllowTcpForwarding <allow_tcp>``, the TLS letters door of a v3 host on a loopback port
+    behind it, and the data root of its opener (``stand.root``). ``ssh`` is OpenSSH with the test's own config."""
+    ssh_bin = shutil.which("ssh")
+    sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if pathlib.Path("/usr/sbin/sshd").exists() else None)
+    keygen_bin = shutil.which("ssh-keygen")
+    if not (ssh_bin and sshd_bin and keygen_bin):
+        _require_or_skip("ssh / sshd / ssh-keygen not all available")
+    base = pathlib.Path(tempfile.mkdtemp(prefix="v3-", dir=default_temp_parent()))
+    keys = base / "k"
+    keys.mkdir(mode=0o700)
+    host_key, user_key = keys / "host", keys / "user"
+    for key in (host_key, user_key):
+        subprocess.run([keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    (keys / "authorized_keys").write_text(user_key.with_suffix(".pub").read_text(encoding="utf-8"), encoding="utf-8")
+    port = _free_tcp_port()
+    host_pub = host_key.with_suffix(".pub").read_text(encoding="utf-8").split()[:2]
+    (keys / "known_hosts").write_text(f"[127.0.0.1]:{port} {host_pub[0]} {host_pub[1]}\n", encoding="utf-8")
+    (keys / "sshd_config").write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nAuthorizedKeysFile {keys / 'authorized_keys'}\n"
+        "PidFile none\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\nPasswordAuthentication no\n"
+        f"KbdInteractiveAuthentication no\nAllowTcpForwarding {allow_tcp}\n", encoding="utf-8")
+    (keys / "config").write_text(
+        f"Host peerhost\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n  IdentityFile {user_key}\n"
+        f"  IdentitiesOnly yes\n  UserKnownHostsFile {keys / 'known_hosts'}\n", encoding="utf-8")
+    wrapper = keys / "ssh"
+    wrapper.write_text(f'#!/bin/sh\nfor a in "$@"; do if [ "$a" = "-F" ]; then exec {ssh_bin} "$@"; fi; done\n'
+                       f'exec {ssh_bin} -F {keys / "config"} "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o700)
+    owner = ProcessContainer(lifeline=True)
+    try:
+        sshd = owner.spawn([sshd_bin, "-D", "-e", "-f", str(keys / "sshd_config")], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not _wait_until(lambda: sshd.poll() is None and _listens(port), 4.0):
+            _require_or_skip("the disposable sshd did not listen")
+        stand, listener = LinkStand(base, monkeypatch), _loopback_listener()
+        identity = _identity(stand.host_root)
+        with _Door(stand.host_root, identity, listener, door="win_tls") as door:
+            yield SimpleNamespace(stand=stand, root=stand.root, owner=owner, ssh=str(wrapper), door=door,
+                                  host=HostDoor(identity.cert_sha256, listener.getsockname()[1]))
+    finally:
+        error = owner.reap()
+        owner.close()
+        door_dir = peer_channel.resolve_door_dir(base / "mac")
+        if str(door_dir).startswith("/tmp/ouroboros-peer-"):
+            shutil.rmtree(door_dir, ignore_errors=True)
+        shutil.rmtree(base, ignore_errors=True)
+        assert not error, error
+
+
+def _answer(door: HostDoor) -> int:
+    """The HTTP status of a pinned TLS ``HEAD /`` to ``door``'s port on this computer."""
+    return peer_tls.probe(peer_tls.DoorEndpoint(port=door.port), door.cert_sha256, timeout_sec=5.0)
+
+
+@contextlib.contextmanager
+def _posix_v3_holder(box: Any):
+    issued = itertools.count(1)
+    holder = peer_ssh_tls.PosixTlsHolder(
+        link_id="0123456789abcdef0123456789abcdef", alias="peerhost", remote_door_dir=box.host, drive_root=box.root,
+        local_dir=peer_channel.ensure_door_dir(box.root, create=True), next_session=lambda: f"{next(issued):012x}",
+        ssh_executable=box.ssh, allow_identity_agent=False, initial_backoff_sec=0.1)
+    _boot, stop_doors = _boot_doors(box.root)
+    try:
+        with acting_as(box.root):
+            assert holder.start() is True, holder.status()
+            yield holder
+    finally:
+        holder.stop(timeout_sec=2.0)
+        stop_doors()
+
+
+@contextlib.contextmanager
+def _windows_v3_tunnel(box: Any):
+    """The Windows opener's exact ``ssh`` command line and its audit, over this system's OpenSSH; its own TLS door is on
+    a loopback port, as on Windows."""
+    listener, identity, local_port = _loopback_listener(), _identity(box.root), _free_tcp_port()
+    own = HostDoor(identity.cert_sha256, listener.getsockname()[1])
+    argv = build_windows_tls_tunnel_argv(box.ssh, alias="peerhost", local_port=local_port, local_door_port=own.port,
+                                         remote_door_port=box.host.port, allow_identity_agent=False)
+    ours = peer_ssh_tls.windows_tls_forward_lines(local_port=local_port, remote_door_port=box.host.port,
+                                                  door_port=own.port)
+    audit = peer_win_ssh.ForwardAudit(ours, local_port, allocated_to=f"127.0.0.1:{own.port}")
+    with _Door(box.root, identity, listener, door="win_tls"):
+        proc = box.owner.spawn(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        said, reader = peer_win_ssh.start_audited_stderr_drain(proc, lambda: None, audit)
+        try:
+            assert _wait_until(lambda: _listens(local_port) or proc.poll() is not None), said()
+            yield SimpleNamespace(own=own, local_port=local_port, audit=audit, said=said, ours=ours)
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader.join(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the disposable sshd is POSIX")
+def test_real_openssh_a_v3_session_joins_the_two_tls_doors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both openers' own commands on real OpenSSH: ``-L`` ends at the host's TLS door, and the port sshd chose for
+    ``-R 127.0.0.1:0`` ends at the opener's. macOS and Linux read it from the ControlMaster client's output, Windows from
+    the audited ``-v`` lines, every one of them in the exact form the audit expects."""
+    with _v3_box(monkeypatch, "yes") as box:
+        with _posix_v3_holder(box) as holder:
+            assert _wait_until(lambda: holder.status().state == STATE_UP, 15.0), holder.status()
+            session, own = holder._current_session, peer_door.ensure_tls_door_running(box.root)
+            assert session.remote_door == f"127.0.0.1:{box.host.port}" and session.local_door == own["socket_path"]
+            back = HostDoor(own["door_cert_sha256"], peer_opener_tls.return_port(session.remote_end))
+            assert _answer(back) == _answer(box.host)
+            with pytest.raises(peer_tls.PeerCertMismatch):
+                _answer(HostDoor(box.host.cert_sha256, back.port))
+            assert box.door.requests[0]["method"] == "HEAD"  # the holder's own probe, before it asked for -R
+        with _windows_v3_tunnel(box) as tunnel:
+            assert _wait_until(lambda: tunnel.audit.state().confirmed), tunnel.said()
+            state = tunnel.audit.state()
+            assert (state.stray, state.lost, state.unrequested, state.refusal) == (None, "", False, ""), tunnel.said()
+            assert (_answer(HostDoor(box.host.cert_sha256, tunnel.local_port))
+                    == _answer(HostDoor(tunnel.own.cert_sha256, state.allocated)))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the disposable sshd is POSIX")
+def test_real_openssh_a_server_that_allows_no_return_forward_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``AllowTcpForwarding local``: the host's door answers and sshd refuses ``-R``. The Windows opener's ``-v`` shows
+    sshd's reason (waits for the owner); the ControlMaster client only says that the port was refused (retried)."""
+    with _v3_box(monkeypatch, "local") as box:
+        with _posix_v3_holder(box) as holder:
+            assert _wait_until(lambda: holder.status().reason == REASON_FORWARDING_REFUSED, 15.0), holder.status()
+            assert holder.status().subreason == "return_port_refused", holder.status()
+        with _windows_v3_tunnel(box) as tunnel:
+            assert _wait_until(lambda: tunnel.audit.state().refusal), tunnel.said()
+            state = tunnel.audit.state()
+            assert state.stray is None and not state.confirmed and state.allocated == 0
+            assert _answer(HostDoor(box.host.cert_sha256, tunnel.local_port))
+            failure = peer_win_ssh.classify_windows_ssh_failure(f"{state.refusal}\n{tunnel.said()}", stage="forward")
+            assert (failure.reason, failure.subreason) == (REASON_FORWARDING_REFUSED, "disabled"), tunnel.said()

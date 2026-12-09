@@ -28,7 +28,6 @@ from ouroboros.peer_ssh_exec import (
     REASON_COMMAND_TIMEOUT,
     REASON_FORWARDING_REFUSED,
     REASON_REMOTE_DOOR_UNREACHABLE,
-    REASON_REMOTE_IS_WINDOWS,
     REASON_SESSION_CLOSED,
     REASON_SESSION_HUNG,
     REASON_SESSION_NOT_UP,
@@ -254,8 +253,9 @@ def test_the_holder_reads_ssh_stderr_byte_for_byte(tmp_path: pathlib.Path) -> No
 
 
 def test_windows_stderr_classification() -> None:
-    assert peer_win_ssh.classify_windows_ssh_failure(
-        "'/bin/sh' is not recognized as an internal or external command").reason == REASON_REMOTE_IS_WINDOWS
+    # What a remote shell says about a command says nothing about the channel (ouroboros/peer_remote_cli.py reads it).
+    shell = peer_win_ssh.classify_windows_ssh_failure("'/bin/sh' is not recognized as an internal or external command")
+    assert (shell.reason, shell.subreason) == (REASON_SESSION_CLOSED, "")
     agent = peer_win_ssh.classify_windows_ssh_failure("Error connecting to agent: No such file or directory\n"
                                                       "Permission denied (publickey).", returncode=255)
     assert (agent.reason, agent.subreason) == (REASON_AUTH_REQUIRED, "agent_unavailable")

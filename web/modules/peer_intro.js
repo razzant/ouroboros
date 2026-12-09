@@ -51,7 +51,8 @@ const WITHDRAWN = new Set(['remote_link_missing', 'remote_link_revoked']);
 const CONNECT_REFUSED = new Set(['auth_required', 'host_key_failed', 'host_unreachable', 'forwarding_refused',
     'ssh_not_found', 'socket_path_too_long', 'peer_door_not_running', 'peer_door_unsupported',
     'remote_cli_not_found', 'remote_server_unreachable', 'remote_door_not_running', 'remote_door_unreachable',
-    'ssh_config_forwards', 'remote_is_windows', 'ssh_containment_failed', 'ssh_too_old', 'peer_door_unshareable']);
+    'ssh_config_forwards', 'ssh_containment_failed', 'ssh_too_old', 'peer_door_unshareable', 'peer_cert_mismatch',
+    'peer_door_tls_invalid', 'peer_door_bind_failed']);
 function connectUnconfirmed(error) {
     const code = error?.body?.refusal_code, status = error?.status;
     if (typeof code !== 'string' || !code || !Number.isInteger(status)) return true;
@@ -83,7 +84,7 @@ function refusalWords(code, error, alias) {
         introduce_refused: fmt('The other Ouroboros refused: {detail}', { detail: error?.body?.detail || code }),
         auth_required: detail || tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key (ssh-agent), then try again.'),
         host_key_failed: detail || tr('peer.ssh.host_key', 'SSH could not verify that computer’s host key. Check your SSH known_hosts file.'),
-        forwarding_refused: detail || tr('peer.ssh.forwarding', 'That computer refused Unix-socket forwarding (AllowStreamLocalForwarding).'),
+        forwarding_refused: detail || tr('peer.ssh.forwarding', 'That computer refused SSH forwarding (AllowTcpForwarding or AllowStreamLocalForwarding).'),
         remote_door_unreachable: detail || tr('peer.ssh.door_unreachable', 'The other Ouroboros is not running or its letters door is closed.'),
         host_unreachable: detail || tr('peer.ssh.unreachable', 'Cannot reach that computer over SSH.'),
         remote_cli_not_found: detail || tr('peer.ssh.cli_missing', 'Ouroboros CLI was not found on that computer; install it on PATH or use I have an invitation.'),
@@ -106,9 +107,12 @@ function refusalWords(code, error, alias) {
         socket_path_too_long: detail || tr('peer.ssh.socket_long', 'The data folder path is too long for an SSH Unix socket.'),
         invalid_ssh_alias: detail || tr('peer.ssh.alias_invalid', 'Enter a valid SSH host name from your SSH config.'),
         peer_door_not_running: tr('peer.door.down', 'The local letters door is not running.'),
-        peer_door_unsupported: tr('peer.door.unsupported', 'Hosting a cross-machine invitation requires macOS or Linux; start Connect from Windows instead.'),
+        peer_door_bind_failed: tr('peer.door.down', 'The local letters door is not running.'),
+        peer_door_tls_invalid: detail || tr('peer.door.tls_invalid', 'The key of this computer’s letters door cannot be used, so the link was not opened.'),
+        peer_door_unsupported: detail || tr('peer.door.unsupported', 'This system cannot carry a link to another computer.'),
         ssh_config_forwards: detail || tr('peer.ssh.config_forwards', 'Your SSH config adds port forwards for this host; use a host entry without LocalForward, RemoteForward or DynamicForward.'),
-        remote_is_windows: detail || fmt('{alias} runs Windows, which cannot host the channel. Start Connect from that Windows computer instead.', { alias: there }),
+        remote_shell_unsupported: detail || fmt('SSH on {alias} opens Git Bash, which changes the arguments of Windows programs. Set the OpenSSH DefaultShell there to cmd.exe or PowerShell, or create an invitation there and paste it here.', { alias: there }),
+        peer_cert_mismatch: detail || fmt('The letters door on {alias} has another certificate than its invitation named. Introduce that Ouroboros again.', { alias: there }),
         ssh_containment_failed: detail || tr('peer.ssh.containment', 'Windows could not contain ssh.exe, so it was not started.'),
         peer_door_unshareable: detail || tr('peer.ssh.door_unshareable', 'Windows networking on this computer will not let ssh.exe keep the letters door open, so it was not started. A network add-on (an older VPN, firewall or antivirus layer) can cause this: update or remove it, then try again.'),
         ssh_too_old: detail || tr('peer.ssh.too_old', 'This computer’s OpenSSH Client is older than 7.7. Update Windows (Windows Update) or install the current Win32-OpenSSH release, then try again.'),

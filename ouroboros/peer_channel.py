@@ -353,8 +353,8 @@ def require_door_running(root: Any) -> tuple[str, str]:
     return str(verified_dir), str(sock)
 
 
-_HOSTING_UNSUPPORTED = ("hosting a cross-machine invitation requires macOS or Linux; "
-                        "start Connect from this Windows computer instead")
+_HOSTING_UNSUPPORTED = ("this link was introduced on macOS or Linux and cannot be hosted on Windows; "
+                        "introduce the other Ouroboros again")
 DOOR_UNSUPPORTED = "the letters door needs Unix-domain sockets (macOS, Linux) or Windows"
 
 

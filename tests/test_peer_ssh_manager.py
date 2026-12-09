@@ -23,6 +23,7 @@ import ouroboros.peer_channel as peer_channel
 import ouroboros.peer_door as peer_door
 import ouroboros.peer_link_store as peer_link_store
 import ouroboros.peer_links as peer_links
+import ouroboros.peer_remote_cli as peer_remote_cli
 import ouroboros.peer_replies as peer_replies
 import ouroboros.peer_ssh as peer_ssh
 import ouroboros.peer_ssh_manager as peer_ssh_manager
@@ -855,10 +856,10 @@ def test_remote_cli_error_mapping() -> None:
     assert err_c3.code == "remote_door_unreachable" and "not running" in str(err_c3)
 
     # A2: /bin/sh -c wrapper with Homebrew + .venv lookup, and multi-line JSON parsing after banner.
-    cmd = peer_ssh_manager._remote_cli_cmd(["link", "invite", "--remote", "--json"])
+    cmd = peer_remote_cli._remote_cli_cmd(["link", "invite", "--remote", "--json"])
     assert cmd.startswith("/bin/sh -c ") and "/opt/homebrew/bin" in cmd and ".venv/bin/ouroboros" in cmd
     banner_multiline = 'Welcome to server {motd}\n{\n  "invite": "ouroboros-invite:2:xyz",\n  "link_id": "lnk_1"\n}\n'
-    parsed = peer_ssh_manager._extract_json_dict(banner_multiline)
+    parsed = peer_remote_cli._extract_json_dict(banner_multiline)
     assert parsed == {"invite": "ouroboros-invite:2:xyz", "link_id": "lnk_1"}
 
 
