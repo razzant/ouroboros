@@ -162,6 +162,7 @@ test('the controller tells its card whether an admitted wait needs the owner, fr
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     const record = { root, timelineEl, phaseEl: document.createElement('span'), finished: false };
     const controller = createModelWaitController({ getRecord: () => record });
     t.after(() => controller.destroy());
@@ -200,6 +201,7 @@ test('a wait of a work on its own model says so and offers no save in Settings, 
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }) });
     t.after(() => controller.destroy());
     assert.equal(modelWaitRoleLabel('lead'), 'This work\'s model');
@@ -344,6 +346,7 @@ test('Sign in again opens the provider page that holds the sign-in card; Setting
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     const opened = [];
     const logins = [];
     const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
@@ -370,6 +373,7 @@ test('saving a new Main model from its wait card says once, before Apply, that M
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     // The card read Main at Standard; another tab may set Ultrafast before Apply: the sentence holds either way.
     const answers = { '/api/settings': { OUROBOROS_MODEL_PROCESSING_PREFERENCES: {}, _meta: { connections: [] } },
         '/api/model-catalog': { items: [], errors: [], model_sources: [] } };
@@ -398,6 +402,7 @@ test('live wait -> terminal refusal -> retry live wait transitions cleanly and d
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
     const opened = [];
     const record = { root, timelineEl, finished: false };
     const controller = createModelWaitController({
