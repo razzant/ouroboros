@@ -50,12 +50,14 @@ RENEWAL_RECORD_NAME = "ouroboros_view_renewal"
 log = logging.getLogger(__name__)
 
 
-def _is_note(row: Dict[str, Any]) -> bool:
-    """An actor capsule: a note the mind authored and kept."""
+def _is_note(row: Dict[str, Any], *, folded: bool = False) -> bool:
+    """An actor capsule: a note the mind authored and kept; ``folded``: one it wrote at its own fold (a ``view:`` id),
+    never the memory floor's account of owner commitments (a ``unit:`` id, ``memory_floor.owner_note_capsule``)."""
     from ouroboros.context_compaction import _capsule_metadata
 
     capsule, meta = _capsule_metadata(row)
-    return bool(capsule and meta and meta.get("authorship") == "actor")
+    return bool(capsule and meta and meta.get("authorship") == "actor"
+                and (not folded or str(meta.get("unit_id") or "").startswith("view:")))
 
 
 def _newest_note(messages: Sequence[Dict[str, Any]]) -> int:
@@ -662,9 +664,10 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     # The newest exchange: the span of the mind's last reply or call when it acted after the newest owner turn (else
     # the owner turn is the newest thing to act on), and every row that arrived after that act. Nobody has seen what
     # arrived before a first act.
-    # A note of mine marks where I acted as surely as a reply, though the host returns it as its own row.
+    # A note I wrote at my own fold marks where I acted as surely as a reply, though the host returns it as its own
+    # row; the memory floor's account of owner commitments is no act, as it never was.
     acts = [i for i, row in enumerate(messages)
-            if i > first and (row.get('role') in ('assistant', 'tool') or _is_note(row))]
+            if i > first and (row.get('role') in ('assistant', 'tool') or _is_note(row, folded=True))]
     if acts:
         since = next((start for start, end in spans.items() if start <= acts[-1] <= end), acts[-1])
         unanswered = messages[acts[-1]].get('role') == 'tool'  # no reply of the mind after its batch's results yet
