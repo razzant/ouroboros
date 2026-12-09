@@ -21,6 +21,7 @@ import uuid
 from typing import Any
 
 from ouroboros.store import StoreError, name_lock
+from ouroboros.usage_origin import payer_root
 from ouroboros.utils import atomic_write_json, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -226,10 +227,13 @@ def require_task_roots(task: dict) -> None:
     Call before file preparation, process launch, mailbox or accounting work.
     Raises StoreForeign with reason_code and plain detail in str(error); it
     never rewrites pointers. Own layout drives and identity-free roots remain usable.
+    The payer is read as the queue, the Resume and the worker read it (``usage_origin.payer_root``:
+    the row's ``budget_drive_root``, else its metadata's): a row naming it only in metadata is judged by it too.
     """
     for key in TASK_ROOT_FIELDS:
-        if task.get(key):
-            require_owned_root(task[key])
+        root = payer_root(task) if key == "budget_drive_root" else task.get(key)
+        if root:
+            require_owned_root(root)
 
 
 def foreign_task_refusal(task: dict) -> StoreError | None:

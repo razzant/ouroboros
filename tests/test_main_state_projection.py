@@ -284,7 +284,8 @@ def _member_owner(root, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
     monkeypatch.setattr(config, "REPO_DIR", root / "repo")
-    state.init(root, total_budget_limit=10.0)
+    state.init(root)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     state.save_state({"owner_id": 1, "current_branch": "fixture", "current_sha": "a" * 40,
                       "bg_consciousness_enabled": False, "evolution_mode_enabled": False})
     usage_store.migrate_from_journal(root)

@@ -128,14 +128,15 @@ def test_llm_usage_defers_the_projection_write_and_keeps_paid_usage(tmp_path):
     assert ctx.budget_projection_dirty is True
 
 
-def test_llm_usage_real_corrupt_ledger_keeps_the_projection_dirty_and_paid_event_survives(tmp_path):
+def test_llm_usage_real_corrupt_ledger_keeps_the_projection_dirty_and_paid_event_survives(tmp_path, monkeypatch):
     from ouroboros.display_projections import project, take
     from supervisor import events as ev_module
     from supervisor import state
     from ouroboros.usage_ledger import LEDGER_REL
 
     (tmp_path / "logs").mkdir()
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({"spent_usd": 1.25})
     ledger = tmp_path / LEDGER_REL
     ledger.parent.mkdir(parents=True, exist_ok=True)

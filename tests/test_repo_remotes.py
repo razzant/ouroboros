@@ -276,9 +276,8 @@ def test_a_rotated_token_reaches_only_the_connected_chosen_copy(case, origin, st
 
     from ouroboros.gateway import settings
     from ouroboros.repo_remotes import OriginEndpoints
-    from supervisor import git_ops, git_ops_remotes, queue, state
+    from supervisor import git_ops, git_ops_remotes, queue
 
-    monkeypatch.setattr(state, "refresh_budget_from_settings", lambda _settings: None)
     monkeypatch.setattr(queue, "refresh_timeouts_from_settings", lambda _settings: None)
     monkeypatch.setattr(git_ops, "_git_network_bounded", unexpected)
     if origin:
