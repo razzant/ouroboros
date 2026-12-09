@@ -177,7 +177,7 @@ def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     return str(binding.target_path)
 
 
-def scheduled_origin(ctx: Any) -> str:
+def scheduled_origin(ctx: Any, *, strict: bool = False) -> str:
     """The task a scheduled follow-up was registered from, for READS only (#1488, owner 2026-10-13 A).
 
     Related and independent schedules alike: the origin's materials, not its money,
@@ -187,11 +187,13 @@ def scheduled_origin(ctx: Any) -> str:
     that root's origin and nothing further back. Absent or malformed grants nothing.
     An unreadable receipt grants nothing NOW and is read again next time: only what a
     completed read showed is remembered for this actor, never a transient fault.
+    ``strict``: an unreadable receipt raises instead, for a reader that would otherwise take
+    the origin's absence for a completed answer.
     Disclosed default cost: each folderless readonly start without a nonempty ``input_files``
     selection stages every permitted lineage file (``delegate_readonly_inputs``), the origin's
     whole ``task_drive``/``artifact_store`` included: a clone where the volume shares blocks,
-    else a full stream; one unreadable origin file refuses it. A nonempty selection replaces
-    this automatic walk.
+    else a full stream; one unreadable origin file, or a receipt unreadable now (``strict``),
+    refuses it. A nonempty selection replaces this automatic walk.
     """
     meta = getattr(ctx, "task_metadata", None)
     root_id = str((meta if isinstance(meta, dict) else {}).get("root_task_id") or getattr(ctx, "task_id", "") or "")
@@ -201,8 +203,14 @@ def scheduled_origin(ctx: Any) -> str:
     try:
         from ouroboros.task_results import load_task_result, validate_task_id
 
-        row = load_task_result(_access().canonical_data_root(ctx), validate_task_id(root_id), strict=True) or {}
+        task_id = validate_task_id(root_id)
     except Exception:
+        return ""  # no root of its own: no receipt names an origin
+    try:
+        row = load_task_result(_access().canonical_data_root(ctx), task_id, strict=True) or {}
+    except Exception:
+        if strict:
+            raise
         return ""  # unknown is not absence: deny this read, ask the receipt again on the next one
     origin = ""
     try:

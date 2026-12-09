@@ -16,7 +16,7 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import execution_domain as domain
-from ouroboros import remote_engines, remote_stops, remote_workspace
+from ouroboros import remote_engines, remote_retirement, remote_stops, remote_workspace
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._remote_engine_stand import PRINCIPAL, STORE, TOKEN, alive as _alive, tunnel_pids as _tunnel_pids
 
@@ -310,6 +310,36 @@ def test_a_staged_start_sends_the_private_copy_and_its_inputs_and_the_result_com
     assert remote_workspace.mirror_result(entry, ref, cap_dir)["code"] == "remote_engine_changed"
 
 
+def test_a_staged_copys_host_scratch_is_made_mapped_and_never_posted(host, tmp_path, monkeypatch):
+    """The scratch this computer made for a full-access run (``_host_scratch``: no engine grant) has its own empty
+    folder beside the staged copy on the engine's host, made by the stage and named in the HOST PATH MAP. The private
+    key never reaches the engine, and a start without one stages the identity it did before scratch existed (its
+    folders to make are the writable roots alone)."""
+    copy = _local_copy(tmp_path)
+    scratch = tmp_path / "local" / "scratch"
+    scratch.mkdir()
+    made, identity = [], remote_workspace._identity
+    monkeypatch.setattr(remote_workspace, "_identity", lambda *parts: made.append(parts) or identity(*parts))
+    request = {"prompt": f"Check {copy}/a.txt", "access": "full", "instructions": f"Work in {copy}.",
+               "scope": {"kind": "project", "root": "/Users/owner/project", "ephemeral": True},
+               "execution": {"isolation": "live", "delegated": True, "workspaceRoot": str(copy)},
+               "harnesses": ["codex"], "primaryHarness": "codex"}
+    client = remote_engines.gateway("vps")
+    try:
+        client.start_run({**request, "_host_scratch": str(scratch)}, idempotency_key="inv-scratch-1")
+        client.start_run(request, idempotency_key="inv-scratch-2")
+    finally:
+        client.close()
+    folder, plain = host.remote_root / "inv-scratch-1", host.remote_root / "inv-scratch-2"
+    first, second = [call["body"] for call in host.state["calls"] if call["path"] == "/v2/runs"]
+    assert (folder / "scratch").is_dir() and not any((folder / "scratch").iterdir())
+    assert f"{scratch} -> {folder / 'scratch'}" in first["instructions"]
+    assert "_host_scratch" not in first and "auxiliaryWritableRoots" not in first["execution"]
+    assert (plain / "work").is_dir() and not (plain / "scratch").exists()
+    assert f"{scratch} ->" not in second["instructions"]
+    assert [json.loads(parts[4]) for parts in made if parts[0] == b"work"] == [[str(folder / "scratch")], []]
+
+
 def test_a_missing_declared_input_refuses_the_start_before_anything_is_sent(host, tmp_path):
     copy = _local_copy(tmp_path)
     request = {"prompt": "p", "instructions": "i", "scope": {"kind": "project", "root": str(copy)},
@@ -430,6 +460,28 @@ def test_an_in_place_start_on_a_remote_engine_is_refused_before_anything_is_reco
     local = SimpleNamespace(engine_ref=None)  # the owned engine keeps its deferred scratch preparation
     assert callable(in_place_scratch(SimpleNamespace(), local, SimpleNamespace(), SimpleNamespace(access="full"),
                                      "inv-ip", "/owner/project"))
+
+
+def test_a_start_in_a_declared_remote_workspace_is_promised_no_folder_beside_it(tmp_path, monkeypatch):
+    """A declared remote workspace's start works in that folder and is sent no scratch or cache beside it
+    (``remote_workspace._workspace_request``), so none is made here or named to it; a staged copy's start keeps the
+    folders its host path map carries."""
+    from ouroboros import tool_access_paths, workspace_preflight
+    from ouroboros.subagent_work_order import session_service_directories
+
+    made = workspace_preflight.ServiceDirectories(roots=("/scratch", "/cache/uv"), scratch="/scratch")
+    asked = []
+    monkeypatch.setattr(tool_access_paths, "canonical_data_root", lambda _ctx: tmp_path)
+    monkeypatch.setattr(workspace_preflight, "session_service_directories", lambda *a, **k: asked.append(a) or made)
+    ref = {"kind": "remote", "connection": "vps", "remote_root": "/srv"}
+    staged = SimpleNamespace(stages_workspace=True, engine_ref=ref)
+    declared = SimpleNamespace(stages_workspace=True, engine_ref={**ref, "workspace": "/srv/project"})
+    start = dict(snapshot=SimpleNamespace(snapshot_id="snap-1"), payload=False, execution_root=str(tmp_path))
+    ctx, route = SimpleNamespace(drive_root=tmp_path, task_id="t1"), SimpleNamespace(route_id="route")
+    authority = SimpleNamespace(access="workspace_write", mode="agent")
+    assert session_service_directories(ctx, staged, route, authority, **start) == made
+    assert session_service_directories(ctx, declared, route, authority, **start) == workspace_preflight.ServiceDirectories()
+    assert len(asked) == 1  # nothing was made for the declared workspace
 
 
 def test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects(host, tmp_path):
@@ -2234,7 +2286,7 @@ def test_a_superseded_run_whose_result_never_came_home_keeps_its_host_copy_and_o
     custody.record_patch_disposed(data, current.run(data, "run-b"), disposition="applied")
     monkeypatch.setattr(owner_keep, "is_kept", lambda *_a, **_k: False)
     monkeypatch.setattr(delegate_continuation, "still_continuable", lambda *_a, **_k: False)
-    assert remote_workspace.copy_hold(data, current.run(data, "run-a")) == "result_not_returned"
+    assert remote_retirement.copy_hold(data, current.run(data, "run-a")) == "result_not_returned"
 
     def sweep():
         calls = len(host.state["calls"])
@@ -2302,12 +2354,12 @@ def test_a_host_copy_is_retired_only_when_its_runs_retention_ends(host, tmp_path
     host.state["run_states"] = {"run-keep": "completed"}
     assert custody.emit(data, custody.SETTLED, {"run_id": "run-keep", "task_id": "t-keep"})
     sweep()
-    assert folder.is_dir() and remote_workspace.copy_hold(data, current.run(data, "run-keep")) == "result_not_disposed"
+    assert folder.is_dir() and remote_retirement.copy_hold(data, current.run(data, "run-keep")) == "result_not_disposed"
     custody.record_patch_disposed(data, current.run(data, "run-keep"), disposition="applied")
     kept[0] = True
-    assert remote_workspace.copy_hold(data, current.run(data, "run-keep")) == "owner_keep"
+    assert remote_retirement.copy_hold(data, current.run(data, "run-keep")) == "owner_keep"
     kept[0], continuable[0] = False, True
-    assert remote_workspace.copy_hold(data, current.run(data, "run-keep")) == "continuable"
+    assert remote_retirement.copy_hold(data, current.run(data, "run-keep")) == "continuable"
     sweep()
     assert folder.is_dir()
     continuable[0] = False
@@ -2319,7 +2371,7 @@ def test_a_host_copy_is_retired_only_when_its_runs_retention_ends(host, tmp_path
     # decided at the effect: a Keep saved after the sweep's own read still holds it (inside the Keep gate), and so
     # does a continuation claimed under the run's disposition lock
     with monkeypatch.context() as effect:
-        effect.setattr(remote_workspace, "copy_hold", lambda *_a, **_k: "")
+        effect.setattr(remote_retirement, "copy_hold", lambda *_a, **_k: "")
         kept[0] = True
         assert {"run_id": "run-keep", "task_id": "t-keep", "action": "remote_copy_kept",
                 "reason": "owner_keep"} in sweep()
@@ -2332,13 +2384,13 @@ def test_a_host_copy_is_retired_only_when_its_runs_retention_ends(host, tmp_path
         assert custody.emit(data, custody.START_FAILED, {"invocation_id": "inv-next", "task_id": "t-keep",
                                                          "definite": True, "reason": "test"})
         # an unconfirmed removal is not asked again on the very next pass
-        effect.setattr(remote_workspace, "retire_staged", lambda *_a: False)
+        effect.setattr(remote_retirement, "retire_staged", lambda *_a: False)
         assert {"run_id": "run-keep", "task_id": "t-keep", "action": "remote_copy_kept",
                 "reason": "removal_unconfirmed"} in sweep()
         calls = len(host.state["calls"])  # paused: no outcome, and its engine is not even opened
-        assert remote_workspace.copy_due(data, current.run(data, "run-keep")) == "retry_not_due"
+        assert remote_retirement.copy_due(data, current.run(data, "run-keep")) == "retry_not_due"
         assert sweep() == [] and len(host.state["calls"]) == calls
-    monkeypatch.setattr(remote_workspace, "_RETIRE_DUE", {})
+    monkeypatch.setattr(remote_retirement, "_RETIRE_DUE", {})
     retired = sweep()
     assert {"run_id": "run-keep", "task_id": "t-keep", "action": "remote_copy_retired"} in retired
     assert not folder.exists() and (host.remote_root).is_dir()  # exactly that folder

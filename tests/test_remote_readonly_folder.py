@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import remote_workspace
+from ouroboros import remote_retirement, remote_workspace
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
 
@@ -211,12 +211,12 @@ def test_a_starting_folders_result_comes_home_at_once_and_what_its_project_ignor
                           snapshot_task_id="", snapshot_id="snap", engine_ref={"kind": "remote", "connection": "vps"},
                           remote_copy_retired=False, settled=True, patch_captured=True, patch_disposed="",
                           superseded_by="", review_owned=False, request_event=event)
-    assert remote_workspace.room_owed(drive, row)
-    outcomes = remote_workspace.retire_settled_copies(drive, [row])
+    assert remote_retirement.room_owed(drive, row)
+    outcomes = remote_retirement.retire_settled_copies(drive, [row])
     assert outcomes[0] == {"run_id": "run-scope", "task_id": "child", "action": "remote_files_returned",
                            "state": "returned", "returned": ["run.log"], "waiting": 0}, outcomes
     assert outcomes[1]["action"] == "remote_copy_kept"  # its result is still the parent's to decide
-    assert returns.hold("inv-scope") == "" and not remote_workspace.room_owed(drive, row)
+    assert returns.hold("inv-scope") == "" and not remote_retirement.room_owed(drive, row)
     assert (cap / remote_workspace.RESULT_PATCH_NAME).read_bytes() == patch  # the capture's patch is as it was
     manifest = json.loads((cap / returns.RETURNED_MANIFEST).read_text())
     rows = [(item["path"], item["bytes"], item["sha256"]) for item in manifest["files"]]
