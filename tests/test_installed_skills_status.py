@@ -662,7 +662,7 @@ def _seed_source_snapshot(drive: pathlib.Path, row: dict, snapshot: dict | None,
 
 def test_available_sources_index_is_passive_sanitized_provenance_honest_and_bounded(tmp_path, monkeypatch):
     from ouroboros import skill_source_git
-    from ouroboros.skill_source_search import render_available_sources_index
+    from ouroboros.skill_source_catalog import render_available_sources_index
 
     _skill(tmp_path, "installed_one")
     rows = [
@@ -671,6 +671,8 @@ def test_available_sources_index_is_passive_sanitized_provenance_honest_and_boun
         {"id": "unread-repo", "name": "Team Repo", "kind": "git", "url": "https://example.test/team.git",
          "ref": "main", "trust": "review", "confirmed": True},
         {"id": "broken-repo", "name": "Broken Repo", "kind": "git", "url": "https://example.test/broken.git",
+         "ref": "main", "trust": "review", "confirmed": True},
+        {"id": "empty-err", "name": "Empty Repo", "kind": "git", "url": "https://example.test/empty.git",
          "ref": "main", "trust": "review", "confirmed": True},
         {"id": "local-dir", "name": "Local Dir", "kind": "local", "path": str(tmp_path / "local"),
          "trust": "review", "confirmed": True},
@@ -696,6 +698,7 @@ def test_available_sources_index_is_passive_sanitized_provenance_honest_and_boun
         ],
     }, meta={"fetched_at": "2026-12-09T10:00:00Z"})
     _seed_source_snapshot(tmp_path, rows[2], None, meta={"error": "DNS lookup failed"})
+    _seed_source_snapshot(tmp_path, rows[3], {"schema": 1, "entries": []}, meta={"error": "timeout"})
 
     section = _build_installed_skills_section(SimpleNamespace(drive_root=tmp_path), include_available_sources=True)
     full, op = section.full_text, section.operative_view
@@ -706,24 +709,44 @@ def test_available_sources_index_is_passive_sanitized_provenance_honest_and_boun
     assert "desk_bot (Help \\|Desk ＃1) [Zendesk]" in full  # sanitized single-line label + distinct connect
     assert "Team Repo [unread-repo, review]: not fetched yet" in full
     assert "Broken Repo [broken-repo, review]: catalog refresh failed" in full
+    assert "Empty Repo [empty-err, review]: cached snapshot (empty; last refresh failed)" in full
     assert "Local Dir [local-dir, review]: local folder (scanned on search)" in full
     assert "ClawHub [clawhub, review]: search-only registry (not listed here)" in full
     # Operative view stays compact (one line per source, no full skill enumeration).
     assert "Ouroboros Official [ouroboros, trusted]: available via skill_search" in op
     assert "desk_bot" not in op
 
-    # Physical byte caps: categorized oversized source folds to categories; category-less folds to large catalog.
+    # Physical byte caps: categorized oversized source folds to categories; category-less folds to large catalog;
+    # and the total UTF-8 byte ceiling holds strictly even across 64 large categorized sources.
     cat_entries = [{"name": f"skill_{i:02d}", "title": f"Skill {i:02d}", "official": True, "category": ["support"]}
                    for i in range(40)]
     _seed_source_snapshot(tmp_path, rows[0], {"schema": 1, "categories": [{"id": "support", "label": "Support"}],
                                               "entries": cat_entries})
-    full_cat, _ = render_available_sources_index(tmp_path, max_source_bytes=120, max_total_bytes=400)
+    full_cat, _ = render_available_sources_index(tmp_path, max_source_bytes=120, max_total_bytes=800)
     assert "categories Support — skill_search(source='ouroboros', category=...)" in full_cat
+    assert len(full_cat.encode("utf-8")) <= 800
 
     plain_entries = [{"name": f"plain_{i:02d}", "title": f"Plain {i:02d}", "official": True} for i in range(40)]
     _seed_source_snapshot(tmp_path, rows[0], {"schema": 1, "entries": plain_entries})
-    full_plain, _ = render_available_sources_index(tmp_path, max_source_bytes=120, max_total_bytes=400)
+    full_plain, _ = render_available_sources_index(tmp_path, max_source_bytes=120, max_total_bytes=800)
     assert "large catalog — skill_search(source='ouroboros', query=...)" in full_plain
+    assert len(full_plain.encode("utf-8")) <= 800
+
+    tight_full, _ = render_available_sources_index(tmp_path, max_source_bytes=120, max_total_bytes=400)
+    assert len(tight_full.encode("utf-8")) <= 400 and "omitted" in tight_full
+
+    # 64 large categorized hubs still stay strictly <= 8192 UTF-8 bytes with an explicit omission marker.
+    many_rows = [{"id": f"hub-{i:02d}", "name": f"Hub Repository Number {i:02d}", "kind": "hub",
+                  "url": f"https://example.test/h{i:02d}.git", "ref": "main", "trust": "review", "confirmed": True}
+                 for i in range(64)]
+    monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", json.dumps(many_rows))
+    cats25 = [{"id": f"c{j:02d}", "label": f"Category Label {j:02d}"} for j in range(25)]
+    ents60 = [{"name": f"sk_{k:02d}", "title": f"Skill {k:02d}", "category": [f"c{k % 25:02d}"]} for k in range(60)]
+    for row in many_rows:
+        _seed_source_snapshot(tmp_path, row, {"schema": 1, "categories": cats25, "entries": ents60})
+    bounded_64, op_64 = render_available_sources_index(tmp_path)
+    assert len(bounded_64.encode("utf-8")) <= 8_192 and "more connected sources omitted" in bounded_64
+    assert len(op_64.splitlines()) == 65  # header + 64 compact one-line source entries
 
 
 def test_context_build_gates_available_sources_on_skill_search_visibility(tmp_path, monkeypatch):

@@ -1,17 +1,17 @@
-"""Search, ranking, typed zero-hit recovery, and passive Turn-0 index for connected skill sources.
+"""Search, ranking, typed zero-hit recovery, and passive Turn-0 index formatting for skill sources.
 
-Extracted from ``ouroboros/skill_source_catalog.py`` (size-ratchet split seam) so the agent's
-``skill_search`` tool, Web ``Extensions › Browse`` search (``gateway/skill_sources.py``), and
-Block C context rendering (``context_sections.py``) share one deterministic search and projection
-owner with zero hardcoded stopwords or network side effects during passive reads.
+Pure acyclic leaf module extracted from ``ouroboros/skill_source_catalog.py`` (size-ratchet split
+seam) with zero imports from ``skill_source_catalog``: the agent's ``skill_search`` tool, Web
+``Extensions › Browse`` search (``gateway/skill_sources.py``), and Block C context rendering
+(``context_sections.py`` via ``skill_source_catalog.append_available_sources``) share one
+deterministic search and projection owner with zero hardcoded stopwords or network side effects.
 """
 
 from __future__ import annotations
 
 import math
-import pathlib
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 _NAME_BREAKS = re.compile(r"[\s_-]+")  # one break in a skill's title or name for the text search
 _DEFAULT_MAX_SOURCE_BYTES = 3_600
@@ -21,6 +21,7 @@ _MAX_CATEGORY_OUTLINE = 25
 # Field weights: identity/names > connected services & keys > when_to_use & pitch > general text.
 _BUCKET_WEIGHTS = (6.0, 4.5, 3.0, 1.0)
 _IDENTITY_WEIGHT_FLOOR = 4.5
+_IDENTITY_BUCKETS = (0, 1)
 
 
 def _name_form(text: Any) -> str:
@@ -41,10 +42,11 @@ def _names(item: Dict[str, Any]) -> List[str]:
 
 
 def _query_tokens(query: str) -> List[str]:
-    """Whitespace tokens of ``query``, dropping lone separator tokens (``-`` between words) while
-    preserving a query made of nothing else so ``-`` keeps its literal meaning."""
+    """Deduplicated whitespace tokens of ``query`` (preserving order), dropping lone separator
+    tokens (``-`` between words) while preserving a query made of nothing else."""
     words = str(query or "").lower().split()
-    return [word for word in words if _name_form(word)] or words
+    kept = [word for word in words if _name_form(word)] or words
+    return list(dict.fromkeys(kept))
 
 
 def _item_buckets(item: Dict[str, Any]) -> Tuple[List[str], List[str], List[str], List[str]]:
@@ -67,34 +69,52 @@ def _item_buckets(item: Dict[str, Any]) -> Tuple[List[str], List[str], List[str]
 
 def _prepare_item(item: Dict[str, Any]) -> Dict[str, Any]:
     buckets = _item_buckets(item)
-    prepared: List[Tuple[str, List[str], List[str]]] = []
+    prepared: List[Tuple[str, List[str], List[str], set[str]]] = []
     for fields in buckets:
         raw_joined = " ".join(fields).lower()
         forms = [f for f in map(_name_form, fields) if f]
         compacts = [c for c in map(_compact_form, fields) if c]
-        prepared.append((raw_joined, forms, compacts))
+        word_set = {w for f in forms for w in f.split()}
+        prepared.append((raw_joined, forms, compacts, word_set))
     identity_compacts = set(prepared[0][2]) | set(prepared[1][2])
     return {"buckets": prepared, "identity_compacts": identity_compacts}
 
 
 def _token_weight(prepared: Dict[str, Any], word: str) -> float:
-    """Highest bucket weight matched by ``word`` (raw, separator-normalized, or compound-collapsed)."""
+    """Highest bucket weight matched by ``word``.
+
+    - Pure punctuation tokens (e.g. lone ``-``) match literally in ``raw_joined``.
+    - 1-2 character tokens require a whole word match (prevents ``in`` matching ``plugin`` while
+      still matching ``ai``, ``go``, ``ui``, ``db``, ``ci``).
+    - 3+ character tokens match raw/normalized substrings in all buckets and compound-collapsed
+      spellings (``googleworkspace`` <-> ``google-workspace``) on identity/service buckets only,
+      avoiding cross-word-boundary false positives across prose descriptions.
+    """
     form = _name_form(word)
     compact = _compact_form(word)
-    allow_compact = len(compact) >= 3
-    for idx, (raw_joined, forms, compacts) in enumerate(prepared["buckets"]):
+    if not form:
+        for idx, (raw_joined, _forms, _compacts, _word_set) in enumerate(prepared["buckets"]):
+            if word in raw_joined:
+                return _BUCKET_WEIGHTS[idx]
+        return 0.0
+    if len(compact) < 3:
+        for idx, (_raw_joined, _forms, _compacts, word_set) in enumerate(prepared["buckets"]):
+            if form in word_set:
+                return _BUCKET_WEIGHTS[idx]
+        return 0.0
+    for idx, (raw_joined, forms, compacts, _word_set) in enumerate(prepared["buckets"]):
         if word in raw_joined:
             return _BUCKET_WEIGHTS[idx]
-        if form and any(form in candidate for candidate in forms):
+        if any(form in candidate for candidate in forms):
             return _BUCKET_WEIGHTS[idx]
-        if allow_compact and any(compact in candidate for candidate in compacts):
+        if idx in _IDENTITY_BUCKETS and any(compact in candidate for candidate in compacts):
             return _BUCKET_WEIGHTS[idx]
     return 0.0
 
 
 def _whole_compound_match(prepared: Dict[str, Any], query: str) -> bool:
-    """Whether the whole query collapses to an identity/service name (``fresh desk`` ↔ ``freshdesk``,
-    ``googleworkspace`` ↔ ``google-workspace``)."""
+    """Whether the whole query collapses to an identity/service name (``fresh desk`` <-> ``freshdesk``,
+    ``googleworkspace`` <-> ``google-workspace``)."""
     compact = _compact_form(query)
     if len(compact) < 3:
         return False
@@ -134,14 +154,71 @@ def name_rank(item: Dict[str, Any], query: str) -> int:
     return 2
 
 
+def match_tier(item: Dict[str, Any], query: str) -> int:
+    """Deterministic match quality tier for merging local and registry hits across multi-word queries.
+
+    0: exact technical id/name/slug; 1: exact shown/service/compound name;
+    2: all query tokens match with an identity/service hit; 3: all query tokens match in prose;
+    4: partial token match with an identity/service hit; 5: partial token match in prose;
+    6: non-lexical/opaque registry hit.
+    """
+    typed = str(query or "").strip()
+    if not typed:
+        return 3
+    nr = name_rank(item, typed)
+    if nr in (0, 1):
+        return nr
+    prepared = _prepare_item(item)
+    if _whole_compound_match(prepared, typed):
+        return 1
+    tokens = _query_tokens(typed)
+    if not tokens:
+        return 3
+    weights = [_token_weight(prepared, tok) for tok in tokens]
+    matched_count = sum(1 for w in weights if w > 0.0)
+    has_identity = any(w >= _IDENTITY_WEIGHT_FLOOR for w in weights)
+    if matched_count == len(tokens):
+        return 2 if has_identity else 3
+    if matched_count > 0:
+        return 4 if has_identity else 5
+    return 6
+
+
+def merge_ranked_items(local_items: Sequence[Dict[str, Any]], reg_items: Sequence[Dict[str, Any]],
+                       query: str) -> Tuple[List[Dict[str, Any]], str]:
+    """Merge local and registry hits by ``match_tier`` with local tie-break priority inside every tier.
+
+    Returns ``(merged_items, match_mode)`` where ``match_mode`` is ``"browse"``, ``"all"``,
+    ``"mixed"`` (both full-query and partial hits present), or ``"partial"`` (partial hits only).
+    """
+    typed = str(query or "").strip()
+    if not typed:
+        return [*local_items, *reg_items], "browse"
+    tagged: List[Tuple[int, int, int, Dict[str, Any]]] = []
+    for idx, it in enumerate(local_items):
+        tagged.append((match_tier(it, typed), 0, idx, it))
+    for idx, it in enumerate(reg_items):
+        tagged.append((match_tier(it, typed), 1, idx, it))
+    tagged.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    merged = [entry[3] for entry in tagged]
+    if not tagged:
+        return merged, "all"
+    has_full = any(entry[0] <= 3 for entry in tagged)
+    has_partial = any(entry[0] >= 4 for entry in tagged)
+    if has_full and has_partial:
+        return merged, "mixed"
+    if has_partial and not has_full:
+        return merged, "partial"
+    return merged, "all"
+
+
 def rank_items(items: Sequence[Dict[str, Any]], query: str, *, allow_partial: bool = True
                ) -> Tuple[List[Dict[str, Any]], str]:
     """Filter and rank catalog items against ``query`` using zero-stopword field-weighted IDF scoring.
 
     Returns ``(ranked_items, match_mode)`` where ``match_mode`` is ``"browse"`` (empty query),
-    ``"all"`` (exact/all-word hits), or ``"partial"`` (partial token coverage fallback when an
-    all-word query yields no hits or misses a strong identity match on a multi-word query).
-    Equal scores preserve source order.
+    ``"all"`` (exact/all-word hits only), ``"mixed"`` (all-word hits plus appended identity partials),
+    or ``"partial"`` (partial token coverage fallback). Equal scores preserve source order.
     """
     typed = str(query or "").strip()
     if not typed:
@@ -152,7 +229,7 @@ def rank_items(items: Sequence[Dict[str, Any]], query: str, *, allow_partial: bo
 
     prepared_list = [_prepare_item(item) for item in items]
     n_docs = len(items)
-    # Document frequency of each query token across the candidate pool (corpus rarity = natural IDF).
+    # Document frequency of each unique query token across the candidate pool (corpus rarity = natural IDF).
     doc_freq: Dict[str, int] = {tok: 0 for tok in tokens}
     token_weights_per_item: List[List[float]] = []
     for prepared in prepared_list:
@@ -195,6 +272,7 @@ def rank_items(items: Sequence[Dict[str, Any]], query: str, *, allow_partial: bo
         if allow_partial and identity_partials:
             identity_partials.sort(key=lambda pair: pair[0])
             ordered.extend(item for _, item in identity_partials)
+            return ordered, "mixed"
         return ordered, "all"
 
     if allow_partial and partial_hits:
@@ -222,7 +300,7 @@ def typed_zero_hit_recovery(query: str, sources: Sequence[Dict[str, Any]], *,
         if row.get("error"):
             entry["error"] = str(row["error"])[:200]
             errored.append(entry["name"] or entry["id"])
-        elif state in {"reading", "unread"}:
+        if state in {"reading", "unread"}:
             unread.append(entry["name"] or entry["id"])
         if entry["kind"] == "registry":
             registries.append(entry["name"] or entry["id"])
@@ -284,30 +362,35 @@ def _category_outline(items: Sequence[Dict[str, Any]], snapshot: Dict[str, Any])
     return sorted(seen)
 
 
-def render_available_sources_index(
-    drive_root: pathlib.Path,
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _omission_line(omitted: int) -> str:
+    word = "source" if omitted == 1 else "sources"
+    return f"  * ... {omitted} more connected {word} omitted (byte cap) — skill_search(query=...) searches all"
+
+
+def format_available_sources_index(
+    rows: Sequence[Dict[str, Any]],
+    snapshots: Mapping[str, Optional[Dict[str, Any]]],
+    metas: Mapping[str, Dict[str, Any]],
+    items_by_id: Mapping[str, Sequence[Dict[str, Any]]],
     *,
-    repo_dir: Optional[pathlib.Path] = None,
     installed_names: Iterable[str] = (),
     max_source_bytes: int = _DEFAULT_MAX_SOURCE_BYTES,
     max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
 ) -> Tuple[str, str]:
-    """Passive Turn-0 projection of uninstalled skills across connected sources (full, operative).
+    """Pure passive Turn-0 formatter of uninstalled skills across connected sources (full, operative).
 
-    Reads ONLY local cached snapshots (``cached_snapshots`` + ``read_meta``): never triggers
-    network fetches or background threads, carries no timestamps or volatile counts, sits inside
-    the Installed Skills section's untrusted-data framing, and bounds both per-source and total
-    UTF-8 bytes so large or multi-repo installs step down cleanly.
+    Carries no timestamps or volatile counts, sanitizes untrusted catalog text to single lines,
+    and strictly enforces both ``max_source_bytes`` and ``max_total_bytes`` (UTF-8 bytes) on the
+    returned full text by stepping down oversized sources and appending an explicit omission line
+    when remaining sources no longer fit.
     """
-    from ouroboros.skill_source_catalog import cached_snapshots, items_for
-    from ouroboros.skill_source_git import read_meta
-    from ouroboros.skill_sources import load_sources
-
-    rows = load_sources()
     if not rows:
         return "", ""
     installed = {str(name or "").strip() for name in installed_names if str(name or "").strip()}
-    snapshots = cached_snapshots(pathlib.Path(drive_root), rows, repo_dir=repo_dir)
 
     full_header = (
         "Available from connected sources (not installed; cached local snapshots only — registries and "
@@ -317,11 +400,8 @@ def render_available_sources_index(
     op_header = (
         "Connected skill sources (skill_search(query='...') searches; skill_search(id='<source>/<name>') previews):"
     )
-    full_lines = [full_header]
-    op_lines = [op_header]
-    used_bytes = 0
-    has_full_rows = False
 
+    entries: List[Tuple[str, str, str, str]] = []  # (primary_line, mid_fallback, min_fallback, op_line)
     for row in rows:
         sid = _clean_text(row.get("id"), 64)
         sname = _clean_text(row.get("name") or sid, 64)
@@ -331,63 +411,80 @@ def render_available_sources_index(
 
         if kind == "registry":
             line = f"{prefix}: search-only registry (not listed here) — skill_search(source={sid!r}, query=...)"
-            full_lines.append(line)
-            op_lines.append(f"{prefix}: search-only registry")
-            has_full_rows = True
+            entries.append((line, "", f"{prefix}: search-only registry", f"{prefix}: search-only registry"))
             continue
         if kind == "local":
             line = f"{prefix}: local folder (scanned on search) — skill_search(source={sid!r})"
-            full_lines.append(line)
-            op_lines.append(f"{prefix}: local folder")
-            has_full_rows = True
+            entries.append((line, "", f"{prefix}: local folder", f"{prefix}: local folder"))
             continue
 
-        _row, snapshot = snapshots.get(row["id"], (row, None))
-        meta = read_meta(pathlib.Path(drive_root), row) if kind in {"hub", "git"} else {}
+        snapshot = snapshots.get(row["id"])
+        meta = metas.get(row["id"]) or {}
         if snapshot is None:
             if meta.get("error"):
-                full_lines.append(f"{prefix}: catalog refresh failed — skill_search(source={sid!r}) retries")
-                op_lines.append(f"{prefix}: refresh failed")
+                entries.append((f"{prefix}: catalog refresh failed — skill_search(source={sid!r}) retries", "",
+                                f"{prefix}: refresh failed", f"{prefix}: refresh failed"))
             else:
-                full_lines.append(f"{prefix}: not fetched yet — skill_search(source={sid!r}) reads it")
-                op_lines.append(f"{prefix}: not fetched yet")
-            has_full_rows = True
+                entries.append((f"{prefix}: not fetched yet — skill_search(source={sid!r}) reads it", "",
+                                f"{prefix}: not fetched yet", f"{prefix}: not fetched yet"))
             continue
 
-        uninstalled = [item for item in items_for(row, snapshot)
+        all_items = list(items_by_id.get(row["id"]) or ())
+        uninstalled = [item for item in all_items
                        if item.get("name") and item["name"] not in installed and not item.get("withdrawn")]
         stale_note = "; last refresh failed" if meta.get("error") else ""
         if not uninstalled:
             if stale_note:
-                full_lines.append(f"{prefix}: cached snapshot (all installed{stale_note})")
-                op_lines.append(f"{prefix}: cached (refresh failed)")
-                has_full_rows = True
+                reason = "empty" if not all_items else "all installed"
+                entries.append((f"{prefix}: cached snapshot ({reason}{stale_note})", "",
+                                f"{prefix}: cached (refresh failed)", f"{prefix}: cached (refresh failed)"))
             continue
 
         labels = [lbl for lbl in (_compact_entry_label(item) for item in uninstalled) if lbl]
-        joined = ", ".join(labels)
-        candidate = f"{prefix}{(' (cached' + stale_note + ')') if stale_note else ''}: {joined}"
-        cand_bytes = len(candidate.encode("utf-8"))
-        remaining = max_total_bytes - used_bytes
+        stale_tag = f" (cached{stale_note})" if stale_note else ""
+        inline_line = f"{prefix}{stale_tag}: {', '.join(labels)}"
+        cats = _category_outline(uninstalled, snapshot)
+        cat_line = (f"{prefix}{stale_tag}: categories {', '.join(cats)} — skill_search(source={sid!r}, category=...)"
+                    if cats and len(cats) <= _MAX_CATEGORY_OUTLINE else "")
+        ptr_line = f"{prefix}{stale_tag}: large catalog — skill_search(source={sid!r}, query=...)"
+        op_line = f"{prefix}: available via skill_search{(' (refresh failed)' if stale_note else '')}"
+        entries.append((inline_line, cat_line, ptr_line, op_line))
 
-        if cand_bytes <= max_source_bytes and cand_bytes <= remaining:
-            full_lines.append(candidate)
-            used_bytes += cand_bytes
-        else:
-            cats = _category_outline(uninstalled, snapshot)
-            if cats and len(cats) <= _MAX_CATEGORY_OUTLINE:
-                line = (f"{prefix}{(' (cached' + stale_note + ')') if stale_note else ''}: "
-                        f"categories {', '.join(cats)} — skill_search(source={sid!r}, category=...)")
-            else:
-                line = (f"{prefix}{(' (cached' + stale_note + ')') if stale_note else ''}: "
-                        f"large catalog — skill_search(source={sid!r}, query=...)")
-            full_lines.append(line)
-            used_bytes += len(line.encode("utf-8"))
-        op_lines.append(f"{prefix}: available via skill_search{(' (refresh failed)' if stale_note else '')}")
-        has_full_rows = True
-
-    if not has_full_rows:
+    if not entries:
         return "", ""
+
+    full_lines = [full_header]
+    op_lines = [op_header, *(row[3] for row in entries)]
+    used_bytes = _utf8_len(full_header)
+    total = len(entries)
+
+    for idx, (primary, mid, minimal, op_line) in enumerate(entries):
+        remaining_after = total - idx - 1
+        reserve = (1 + _utf8_len(_omission_line(remaining_after))) if remaining_after > 0 else 0
+        avail = max_total_bytes - used_bytes - 1 - reserve
+        chosen = ""
+        for cand in (primary, mid, minimal, op_line):
+            if not cand:
+                continue
+            cand_bytes = _utf8_len(cand)
+            source_ok = (cand is not primary and cand is not mid) or cand_bytes <= max_source_bytes
+            if source_ok and cand_bytes <= avail:
+                chosen = cand
+                break
+        if chosen:
+            full_lines.append(chosen)
+            used_bytes += 1 + _utf8_len(chosen)
+        else:
+            omitted = total - idx
+            om_line = _omission_line(omitted)
+            if used_bytes + 1 + _utf8_len(om_line) <= max_total_bytes:
+                full_lines.append(om_line)
+            else:
+                short_om = f"  * ... {omitted} more omitted — skill_search()"
+                if used_bytes + 1 + _utf8_len(short_om) <= max_total_bytes:
+                    full_lines.append(short_om)
+            break
+
     return "\n".join(full_lines), "\n".join(op_lines)
 
 
@@ -413,61 +510,16 @@ def manifest_setup_facts(manifest: Any) -> Tuple[List[str], List[str]]:
     return secret_ids, sign_ins
 
 
-def registry_item_detail(drive_root: pathlib.Path, row: Dict[str, Any], slug: str, *,
-                         max_about_chars: int = 20_000, network_allowed: bool = True) -> Dict[str, Any]:
-    """Detail preview for a registry item (ClawHub ``<source>/<slug>``)."""
-    from ouroboros.marketplace.clawhub import ClawHubNotFoundError, _detail_summary
-    from ouroboros.skill_source_catalog import _join_installed, _registry_page_items, installed_index
-
-    if not network_allowed:
-        raise PermissionError(f"Reading {row['name']} details requires network access (allowed_resources.network=false).")
-    try:
-        summary = _detail_summary(slug, registry_url=row.get("url") or None, timeout_sec=15, merge_skill_detail=True)
-    except ClawHubNotFoundError:
-        raise LookupError(f"{slug!r} is not in {row['name']}") from None
-    built = _registry_page_items(row, {"results": [summary]})
-    if not built:
-        raise LookupError(f"{slug!r} is not a skill in {row['name']}")
-    item = built[0]
-    _join_installed([item], installed_index(drive_root), {row["id"]: row}, {row["id"]: None}, drive_root=drive_root)
-    raw = summary.raw if isinstance(summary.raw, dict) else {}
-    full_about = str(raw.get("readme") or raw.get("markdown") or summary.description or summary.summary or "")
-    about, truncated = full_about[:max_about_chars], len(full_about) > max_about_chars
-    uses = [{"kind": "key", "id": key, "label": f"Uses your {key}"} for key in item.get("needs_keys") or []]
-    versions = [{"version": v, "digest": "", "current": v == summary.latest_version}
-                for v in (summary.versions or ([summary.latest_version] if summary.latest_version else []))]
-    links = {k: v for k, v in {"homepage": summary.homepage}.items() if v}
-    return {"item": item, "about": about, "about_error": "", **({"about_truncated": True} if truncated else {}),
-            "uses": uses, "versions": versions, "links": links}
-
-
-def append_available_sources(lines: List[str], operative: List[str], drive_root: pathlib.Path,
-                             repo_dir: Optional[pathlib.Path], summary_rows: Sequence[Any]) -> None:
-    """Append the passive connected-sources index to ``lines`` and ``operative`` (fail-soft with gap note)."""
-    try:
-        installed = {str(row.get("name") or "") for row in summary_rows if isinstance(row, dict) and row.get("name")}
-        avail_full, avail_op = render_available_sources_index(
-            pathlib.Path(drive_root), repo_dir=repo_dir, installed_names=installed)
-        if avail_full:
-            lines.append(avail_full)
-        if avail_op:
-            operative.append(avail_op)
-    except Exception as exc:
-        note = f"Available skill sources could not be read ({type(exc).__name__}); skill_search() reads them."
-        lines.append(note)
-        operative.append(note)
-
-
 __all__ = [
     "_compact_form",
     "_name_form",
     "_names",
-    "append_available_sources",
+    "format_available_sources_index",
     "manifest_setup_facts",
+    "match_tier",
     "matches_words",
+    "merge_ranked_items",
     "name_rank",
     "rank_items",
-    "registry_item_detail",
-    "render_available_sources_index",
     "typed_zero_hit_recovery",
 ]

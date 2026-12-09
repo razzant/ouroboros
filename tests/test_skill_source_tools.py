@@ -515,6 +515,27 @@ def test_ranked_search_matches_when_to_use_pitch_compounds_partial_fallback_and_
     assert miss["count"] == 0 and miss["searched_sources"]
     assert "not proof" in miss["recovery_note"] and "English" in miss["recovery_note"]
 
+    # Prose descriptions do NOT collapse across word boundaries (no false positives on "sand"/"aws"/"git"),
+    # 2-char tokens match whole words only ("in" never matches "plugin", while "go" matches "go"),
+    # and duplicate query tokens never invert IDF weights.
+    from ouroboros.skill_source_search import matches_words, rank_items
+
+    prose_pool = [
+        {"id": "s/draw", "name": "draw", "title": "Draw", "description": "Create diagrams and raw strings in python."},
+        {"id": "s/flag", "name": "flag", "title": "Flag", "description": "Flag it and log items with a plugin."},
+        {"id": "s/go_kit", "name": "go_kit", "title": "Go Kit", "description": "Build Go services."},
+    ]
+    assert not any(matches_words(it, "aws") for it in prose_pool)
+    assert not any(matches_words(it, "git") for it in prose_pool)
+    assert not any(matches_words(it, "sand") for it in prose_pool)
+    assert not any(matches_words(it, "in") for it in prose_pool[1:])  # "plugin" must not match 2-char "in"
+    assert [it["id"] for it in rank_items(prose_pool, "go")[0]] == ["s/go_kit"]
+
+    dup_pool = [{"id": f"s/d{i}", "name": f"d{i}", "title": f"D{i}", "description": "sync to cloud"} for i in range(10)]
+    dup_pool.append({"id": "s/to_title", "name": "to_title", "title": "To", "description": "exact title"})
+    ranked_dup, _ = rank_items(dup_pool, "to to to to")
+    assert ranked_dup[0]["id"] == "s/to_title"
+
 
 def test_skill_search_id_preview_local_bare_ambiguous_truncated_and_clawhub(ctx, monkeypatch):
     from ouroboros.marketplace import clawhub
@@ -564,7 +585,7 @@ def test_skill_search_id_preview_local_bare_ambiguous_truncated_and_clawhub(ctx,
                           "path": str(local_dir), "trust": "review", "confirmed": True}]
     monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", json.dumps(rows))
     ambiguous = _typed_call("skill_search", context, id="notes")
-    assert ambiguous.code == "TOOL_ARG_ERROR" and "SKILL_SEARCH_AMBIGUOUS" in ambiguous.text
+    assert ambiguous.code == "TOOL_ARG_ERROR" and "ambiguous catalog id" in ambiguous.text
 
     # ClawHub id preview uses single _detail_summary call and maps ClawHubNotFoundError to typed miss.
     _with_clawhub(hub, monkeypatch, lambda *_a, **_k: {"results": []})
@@ -594,27 +615,42 @@ def test_skill_search_pagination_fast_clawhub_and_balanced_merge(ctx, monkeypatc
     assert (page1["count"], page1["offset"], page1["limit"], page1["next_offset"], page1["omitted"]) == (6, 0, 2, 2, 4)
     page3 = json.loads(_call("skill_search", context, query="Shared widget", offset=4, limit=2))
     assert page3["next_offset"] is None and page3["omitted"] == 0 and len(page3["items"]) == 2
+    # Explicit JSON null for optional offset/limit normalizes to defaults.
+    null_paged = json.loads(_call("skill_search", context, query="Shared widget", offset=None, limit=None))
+    assert (null_paged["offset"], null_paged["limit"], null_paged["count"]) == (0, 40, 6)
     assert _typed_call("skill_search", context, offset=-1).code == "TOOL_ARG_ERROR"
     assert _typed_call("skill_search", context, limit=0).code == "TOOL_ARG_ERROR"
     assert _typed_call("skill_search", context, limit=101).code == "TOOL_ARG_ERROR"
 
-    # List search calls clawhub.search with enrich=False and ranks exact ClawHub slug above weak local description hit.
+    # List search calls clawhub.search with enrich=False and ranks exact/identity ClawHub hits above weak local hits,
+    # including on multi-word queries where local only matches a generic word via partial fallback.
     from ouroboros.skill_source_catalog import refresh_source
 
     enrich_flags = []
     hub.add_hosted("misc_helper")
     hub.entries["misc_helper"]["description"] = "Can talk to zendesk in a pinch."
-    hub.commit("weak local")
+    for idx in range(42):
+        hub.add_hosted(f"setup_util_{idx:02d}")
+        hub.entries[f"setup_util_{idx:02d}"]["description"] = f"Utility {idx} with easy setup steps."
+    hub.commit("weak local and 42 setup utilities")
     refresh_source(context.drive_root, hub.rows()[2])
 
     def fake_search(query, **kwargs):
         enrich_flags.append(kwargs.get("enrich"))
+        if "freshdesk" in query:
+            return {"results": [clawhub._summary_from_record({
+                "name": "freshdesk", "displayName": "Freshdesk",
+                "summary": "Freshdesk helpdesk ticket setup and management."})]}
         return {"results": [clawhub._summary_from_record({"name": "zendesk", "summary": "Zendesk skill."})]}
 
     _with_clawhub(hub, monkeypatch, fake_search)
     merged = json.loads(_call("skill_search", context, query="zendesk"))
     assert enrich_flags == [False]
     assert [it["id"] for it in merged["items"][:2]] == ["clawhub/zendesk", "ouroboros-community/misc_helper"]
+
+    multi = json.loads(_call("skill_search", context, query="freshdesk setup"))
+    assert multi["items"][0]["id"] == "clawhub/freshdesk", "identity ClawHub hit must not be buried by 42 local partial hits"
+    assert multi.get("match_mode") == "mixed"
 
 
 def test_skill_search_respects_network_constraint_and_bounded_cold_cache_wait(ctx, monkeypatch):
@@ -638,19 +674,32 @@ def test_skill_search_respects_network_constraint_and_bounded_cold_cache_wait(ct
     blocked = _typed_call("skill_search", offline_ctx, id="clawhub/zendesk")
     assert blocked.code == "RESOURCE_CONSTRAINT_BLOCKED"
 
-    # Bounded cold-cache wait retries a stale error (boot-before-VPN), skips fresh error, and does not cancel on timeout.
+    # Offline pointer preview reports about_error without touching checkout_at_commit.
+    hub.add_pointer("ext_ptr", "https://example.test/ext.git", "a" * 40, "b" * 64)
+    hub.commit("pointer entry")
+    skill_source_catalog.refresh_source(drive, hub.rows()[2])
+    monkeypatch.setattr(skill_source_catalog, "checkout_at_commit",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("pointer checkout forbidden offline")))
+    ptr_detail = json.loads(_call("skill_search", offline_ctx, id="ouroboros-community/ext_ptr"))
+    assert ptr_detail["found"] is True and "network" in ptr_detail["about_error"].lower()
+
+    # Bounded cold-cache wait retries stale errors, skips fresh errors, deduplicates shared view_cache_dir
+    # (default 2-part hub waits ONCE, not 30s), and enforces one shared wall-clock deadline.
     started, waited = [], []
     row_stale = {"id": "stale-err", "name": "Stale", "kind": "git", "url": "https://example.test/s.git", "ref": "main"}
+    row_stale_part2 = {"id": "stale-err-2", "name": "Stale 2", "kind": "git", "url": "https://example.test/s.git",
+                       "ref": "main", "part": "community"}
     row_fresh = {"id": "fresh-err", "name": "Fresh", "kind": "git", "url": "https://example.test/f.git", "ref": "main"}
     monkeypatch.setattr(skill_source_catalog, "read_snapshot", lambda _d, _r: None)
     monkeypatch.setattr(skill_source_git, "read_meta", lambda _d, r: {"error": "offline", "id": r["id"]})
-    monkeypatch.setattr(skill_source_catalog, "_stale", lambda meta: meta.get("id") == "stale-err")
+    monkeypatch.setattr(skill_source_catalog, "_stale", lambda meta: meta.get("id", "").startswith("stale-err"))
     monkeypatch.setattr(skill_source_git, "refresh_in_background",
                         lambda _d, r, _fn: started.append(r["id"]) or True)
     monkeypatch.setattr(skill_source_git, "wait_for_refresh",
-                        lambda _d, r, timeout=15.0: waited.append((r["id"], timeout)) or False)
-    tools._warm_cold_sources(drive, [row_stale, row_fresh], "", network_ok=True)
-    assert started == ["stale-err"] and waited == [("stale-err", tools._COLD_CACHE_WAIT_SEC)]
+                        lambda _d, r, timeout=15.0: waited.append((r["id"], round(timeout, 1))) or False)
+    tools._warm_cold_sources(drive, [row_stale, row_stale_part2, row_fresh], "", network_ok=True)
+    assert started == ["stale-err"] and len(waited) == 1 and waited[0][0] == "stale-err"
+    assert 0.0 < waited[0][1] <= tools._COLD_CACHE_WAIT_SEC
 
 
 def test_skill_install_receipt_includes_manifest_address_setup_fields_and_honest_review_state(ctx):
@@ -697,7 +746,67 @@ def test_cyber_pro_act_wake_honors_light_cap_for_self_check_and_skill_sources(ct
     refused_self = _typed_call("skill_install", act_ctx, id="ouroboros-community/notes", reason="r",
                                check="self", check_notes="Read every file.")
     assert refused_self.code == "TOOL_ARG_ERROR" and "only in Cyber Pro" in refused_self.text
+    _call("skill_install", context, id="ouroboros-community/notes", reason="r")
+    refused_upd = _typed_call("skill_update", act_ctx, name="notes", mode="replace",
+                              check="self", check_notes="Read every file.")
+    assert refused_upd.code == "TOOL_ARG_ERROR" and "only in Cyber Pro" in refused_upd.text
     folder = tmp_path / "extra_src"
     folder.mkdir()
     refused_src = _call("skill_sources", act_ctx, action="add", path=str(folder), name="Extra")
     assert refused_src.startswith("⚠️ SKILL_SOURCES_REFUSED")
+
+
+def test_clawhub_id_preview_joins_namespaced_and_deduped_installs_without_false_name_taken(ctx, monkeypatch):
+    from ouroboros.marketplace import clawhub
+    from ouroboros.skill_install_record import write_install_record
+
+    context, drive, _reviews, hub = ctx
+    # Install built-in/official weather so leaf name "weather" exists in another bucket.
+    _call("skill_search", context)
+    _call("skill_install", context, id="ouroboros/weather", reason="forecast")
+
+    clawhub_row = {"id": "clawhub", "name": "ClawHub", "kind": "registry", "url": "https://clawhub.ai/api/v1",
+                   "trust": "review", "confirmed": True}
+    # Install a namespaced ClawHub skill (acme/freshdesk -> acme__freshdesk).
+    ns_dir = drive / "skills" / "clawhub" / "acme__freshdesk"
+    ns_dir.mkdir(parents=True, exist_ok=True)
+    (ns_dir / "SKILL.md").write_text("---\nname: acme__freshdesk\ntype: instruction\ndescription: d\n---\nBody\n",
+                                     encoding="utf-8")
+    write_install_record(drive, "acme__freshdesk", {
+        "source": clawhub_row, "entry": "acme/freshdesk", "release": {"digest": "2" * 64, "version": "1.2.0"},
+        "basis": "review",
+    })
+
+    s_ns = clawhub._summary_from_record({
+        "name": "acme/freshdesk", "displayName": "Freshdesk", "summary": "Desk.",
+        "latestVersion": "1.2.0", "versions": ["1.2.0"], "readme": "# Freshdesk",
+    })
+    s_w = clawhub._summary_from_record({
+        "name": "weather", "displayName": "ClawHub Weather", "summary": "Forecast.",
+        "latestVersion": "2.0.0", "versions": ["2.0.0"], "readme": "# Weather",
+    })
+    monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", json.dumps([*hub.rows(), clawhub_row]))
+    monkeypatch.setattr(clawhub, "search", lambda *_a, **_k: {"results": []})
+    monkeypatch.setattr(clawhub, "_detail_summary", lambda slug, **_k: s_ns if slug == "acme/freshdesk" else s_w)
+
+    # Installed namespaced ClawHub skill reports installed + real local name + local_digest.
+    d_ns = json.loads(_call("skill_search", context, id="clawhub/acme/freshdesk"))
+    assert d_ns["found"] is True and d_ns["item"]["name"] == "acme__freshdesk"
+    assert d_ns["item"]["installed"]["state"] == "installed" and d_ns.get("local_digest")
+
+    # Uninstalled clawhub/weather beside ouroboros/weather must NOT falsely report name_taken.
+    d_uninst = json.loads(_call("skill_search", context, id="clawhub/weather"))
+    assert d_uninst["item"].get("installed") is None
+
+    # After deduped install at weather-clawhub, clawhub/weather reports installed + local_digest.
+    dd_dir = drive / "skills" / "clawhub" / "weather-clawhub"
+    dd_dir.mkdir(parents=True, exist_ok=True)
+    (dd_dir / "SKILL.md").write_text("---\nname: weather-clawhub\ntype: instruction\ndescription: d\n---\nBody\n",
+                                     encoding="utf-8")
+    write_install_record(drive, "weather-clawhub", {
+        "source": clawhub_row, "entry": "weather", "release": {"digest": "3" * 64, "version": "2.0.0"},
+        "basis": "review",
+    })
+    d_inst = json.loads(_call("skill_search", context, id="clawhub/weather"))
+    assert d_inst["item"]["name"] == "weather-clawhub"
+    assert d_inst["item"]["installed"]["state"] == "installed" and d_inst.get("local_digest")

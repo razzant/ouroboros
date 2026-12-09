@@ -451,17 +451,19 @@ def test_live_widget_headers_name_only_their_own_folders_copy_and_the_entry_of_e
     if case != "no_tab":
         _publish_widgets(monkeypatch, "quotas", folder, revision, "Claudexor Quotas", unloading=case == "unloading")
 
+    from ouroboros.skill_source_search import matches_words
+
     snapshots = catalog.cached_snapshots(drive, rows)
     installed = catalog.install_listing(drive, find_skill(drive, "quotas"), snapshots)
     listed = {i["name"]: i for i in catalog.catalog_view(drive, rows=rows[1:])["items"]}
     own_folder, exact = case in {"this_release", "held_older_revision"}, case == "this_release"
     assert installed.get("search_names") == (["Claudexor Quotas"] if own_folder else None)
     assert listed["quotas"].get("search_names") == (["Claudexor Quotas"] if exact else None)
-    assert catalog.matches_words(listed["quotas"], "claudexor_quotas") is exact
-    assert catalog.matches_words(listed["quotas"], "Account limits") and catalog.matches_words(
+    assert matches_words(listed["quotas"], "claudexor_quotas") is exact
+    assert matches_words(listed["quotas"], "Account limits") and matches_words(
         listed["quotas"], "quota board"), "its own names find it in every case"
     assert "search_names" not in catalog.install_listing(drive, find_skill(drive, "notes"), snapshots)
-    assert "search_names" not in listed["notes"] and not catalog.matches_words(listed["notes"], "Claudexor Quotas")
+    assert "search_names" not in listed["notes"] and not matches_words(listed["notes"], "Claudexor Quotas")
     # The listing's one read gives the same answer as a row's own.
     once = catalog.live_widget_titles()
     assert catalog.install_listing(drive, find_skill(drive, "quotas"), snapshots, live=once) == installed

@@ -386,7 +386,7 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "", *
     _append_unadmitted(lines, operative, summary.get("skills") or [], env.drive_root, _field, off_state, skill_status,
                        summary.get("unreadable_sources") or [], selected_skill)
     if include_available_sources:
-        from ouroboros.skill_source_search import append_available_sources
+        from ouroboros.skill_source_catalog import append_available_sources
         append_available_sources(lines, operative, env.drive_root, getattr(env, "repo_dir", None), summary.get("skills") or [])
     for form in (lines, operative):  # the call each address completes, once per form, before the untrusted metadata
         if any(line.startswith(_ADDRESSED) or _WHOLE in line for line in form):

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import time
 from typing import Any, Dict, List
 
 from ouroboros.reviewer_slot_config import PanelCompositionError
@@ -151,64 +152,30 @@ def _compact(item: Dict[str, Any], drive: pathlib.Path) -> Dict[str, Any]:
 
 
 def _warm_cold_sources(drive: pathlib.Path, rows: List[Dict[str, Any]], source: str, *, network_ok: bool) -> None:
-    """Wait briefly for never-read git/hub sources without cancelling the background fetch on timeout."""
+    """Wait up to one shared wall-clock deadline across unique never-read git/hub view caches
+    without cancelling any background fetch on timeout."""
     if not network_ok:
         return
     from ouroboros.skill_source_catalog import _stale, read_snapshot, refresh_source
-    from ouroboros.skill_source_git import read_meta, refresh_in_background, wait_for_refresh
+    from ouroboros.skill_source_git import read_meta, refresh_in_background, view_cache_dir, wait_for_refresh
 
     waiting: List[Dict[str, Any]] = []
+    seen_views: set[str] = set()
     for row in rows:
         if row["kind"] not in {"hub", "git"} or (source and row["id"] != source):
             continue
-        if read_snapshot(drive, row) is not None:
+        view_key = str(view_cache_dir(drive, row))
+        if view_key in seen_views or read_snapshot(drive, row) is not None:
             continue
         meta = read_meta(drive, row)
         if meta.get("error") and not _stale(meta):
             continue
+        seen_views.add(view_key)
         refresh_in_background(drive, row, refresh_source)
         waiting.append(row)
+    deadline = time.monotonic() + _COLD_CACHE_WAIT_SEC
     for row in waiting:
-        wait_for_refresh(drive, row, timeout=_COLD_CACHE_WAIT_SEC)
-
-
-def _offline_catalog_view(drive: pathlib.Path, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Read-only local catalog view when ``allowed_resources.network=false`` (no refresh, no network)."""
-    from ouroboros.skill_source_catalog import (
-        _join_installed,
-        _problems,
-        cached_snapshots,
-        installed_index,
-        items_for,
-        parse_plain_tree,
-    )
-    from ouroboros.skill_source_git import read_meta
-
-    snaps_map = cached_snapshots(drive, rows)
-    items: List[Dict[str, Any]] = []
-    categories: Dict[str, Dict[str, Any]] = {}
-    statuses: List[Dict[str, Any]] = []
-    snaps: Dict[str, Any] = {}
-    for row in rows:
-        kind = row["kind"]
-        if kind == "local":
-            snap = parse_plain_tree(pathlib.Path(row["path"]))
-            status: Dict[str, Any] = {"state": "ready", **_problems(snap)}
-        elif kind == "registry":
-            snap, status = None, {"state": "search"}
-        else:
-            _r, snap = snaps_map.get(row["id"], (row, None))
-            meta = read_meta(drive, row) if kind in {"hub", "git"} else {}
-            state = "ready" if snap else ("error" if meta.get("error") else "unread")
-            status = {"state": state, **({"error": str(meta["error"])} if meta.get("error") else {}), **_problems(snap)}
-        snaps[row["id"]] = snap
-        items.extend(items_for(row, snap))
-        for cat in (snap or {}).get("categories") or []:
-            categories.setdefault(cat["id"], cat)
-        statuses.append({"id": row["id"], "name": row["name"], "kind": kind, "trust": row["trust"],
-                         "confirmed": row["confirmed"], **status})
-    _join_installed(items, installed_index(drive), {row["id"]: row for row in rows}, snaps, drive_root=drive)
-    return {"items": items, "categories": list(categories.values()), "sources": statuses}
+        wait_for_refresh(drive, row, timeout=max(0.0, deadline - time.monotonic()))
 
 
 def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict[str, Any]],
@@ -223,13 +190,13 @@ def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict
         _warm_cold_sources(drive, rows, source_id, network_ok=network_ok)
     else:
         _warm_cold_sources(drive, rows, "", network_ok=network_ok)
-        view = catalog_view(drive, rows=rows, refresh=False) if network_ok else _offline_catalog_view(drive, rows)
+        view = catalog_view(drive, rows=rows, refresh=False, network_allowed=network_ok)
         matches = [it["id"] for it in view["items"] if it.get("name") == target_id]
         if len(matches) > 1:
             return _publish_tool_result(ctx, ToolResult(
                 status="error", code="TOOL_ARG_ERROR",
-                text=f"⚠️ SKILL_SEARCH_AMBIGUOUS: {target_id!r} exists in multiple sources: {', '.join(matches)}. "
-                     "Pass the full <source>/<name> id."))
+                text=f"⚠️ TOOL_ARG_ERROR: ambiguous catalog id {target_id!r} exists in multiple sources: "
+                     f"{', '.join(matches)}. Pass the full <source>/<name> id."))
         if not matches:
             recovery = typed_zero_hit_recovery(target_id, view["sources"], network_allowed=network_ok)
             return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
@@ -243,14 +210,14 @@ def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict
         return _publish_tool_result(ctx, ToolResult(
             status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED", text=f"⚠️ RESOURCE_CONSTRAINT_BLOCKED: {exc}"))
     except LookupError as exc:
-        view = _offline_catalog_view(drive, rows)
+        view = catalog_view(drive, rows=rows, refresh=False, network_allowed=network_ok)
         recovery = typed_zero_hit_recovery(target_id, view["sources"], network_allowed=network_ok)
         return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
             "found": False, "id": target_id, "message": str(exc), **recovery,
         })))
     except Exception as exc:
         return _publish_tool_result(ctx, ToolResult(
-            status="error", code="TOOL_ERROR", text=f"⚠️ SKILL_SEARCH_ERROR: {exc}"))
+            status="error", code="TOOL_ERROR", text=f"Error reading catalog entry {target_id!r}: {exc}"))
     item = detail.get("item") or {}
     if (item.get("installed") or {}).get("state") == "installed" and item.get("name"):
         from ouroboros.config import get_skills_repo_path
@@ -267,18 +234,20 @@ def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict
 
 
 def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", category: str = "",
-                         id: str = "", offset: int = 0, limit: int = _MAX_RESULTS, **_kw: Any) -> str:
+                         id: str = "", offset: Any = 0, limit: Any = _MAX_RESULTS, **_kw: Any) -> str:
     from ouroboros.skill_source_catalog import catalog_view, registry_browse, registry_items
-    from ouroboros.skill_source_search import name_rank, rank_items, typed_zero_hit_recovery
+    from ouroboros.skill_source_search import merge_ranked_items, name_rank, rank_items, typed_zero_hit_recovery
     from ouroboros.skill_sources import load_sources
     from ouroboros.tools.registry_guards import _resource_allowed
 
+    offset = 0 if offset is None else offset
+    limit = _MAX_RESULTS if limit is None else limit
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text="⚠️ SKILL_SEARCH_ERROR: offset must be a nonnegative integer."))
+            text="⚠️ TOOL_ARG_ERROR: offset must be a nonnegative integer."))
     if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= _MAX_LIMIT):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text=f"⚠️ SKILL_SEARCH_ERROR: limit must be an integer between 1 and {_MAX_LIMIT}."))
+            text=f"⚠️ TOOL_ARG_ERROR: limit must be an integer between 1 and {_MAX_LIMIT}."))
     drive = _drive(ctx)
     rows = load_sources()
     network_ok = _resource_allowed(ctx, "network")
@@ -286,12 +255,12 @@ def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", ca
         return _inspect_catalog_item(ctx, drive, rows, item_id, network_ok=network_ok)
 
     _warm_cold_sources(drive, rows, source, network_ok=network_ok)
-    view = catalog_view(drive, rows=rows, refresh=True) if network_ok else _offline_catalog_view(drive, rows)
+    view = catalog_view(drive, rows=rows, refresh=network_ok, network_allowed=network_ok)
     words = [word for word in str(query or "").lower().split() if word]
     scoped_local = [item for item in view["items"]
                     if (not source or item["source_id"] == source)
                     and (not category or category in item.get("category", []))]
-    local_items, match_mode = rank_items(scoped_local, query, allow_partial=True)
+    local_items, local_mode = rank_items(scoped_local, query, allow_partial=True)
     notes = [f"{s['name']}: {s.get('error') or s.get('state')}" for s in view["sources"]
              if (not source or s["id"] == source) and s.get("state") not in {"ready", "search"}]
     if not network_ok:
@@ -319,23 +288,20 @@ def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", ca
             except Exception as exc:
                 notes.append(f"{registry['name']}: {exc}")
     if registry is not None:  # a registry named alone keeps its own relevance and page order
-        items = reg_items
+        items, match_mode = reg_items, "all"
     elif reg_items and local_items:
-        # Exact/whole identity matches first across both, keeping local ranked hits ahead of registry crowding.
-        tagged = [(name_rank(it, str(query or "")), 0, idx, it) for idx, it in enumerate(local_items)]
-        tagged += [(name_rank(it, str(query or "")), 1, idx, it) for idx, it in enumerate(reg_items)]
-        tagged.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-        items = [entry[3] for entry in tagged]
+        items, match_mode = merge_ranked_items(local_items, reg_items, str(query or ""))
     elif reg_items:
         items = sorted(reg_items, key=lambda item: name_rank(item, str(query or "")))
+        match_mode = "all"
     else:
-        items = local_items
+        items, match_mode = local_items, local_mode
     page = items[offset:offset + limit]
     next_offset = offset + len(page) if offset + len(page) < len(items) else None
     payload: Dict[str, Any] = {
         "count": len(items), "offset": offset, "limit": limit, "next_offset": next_offset,
         **listing,
-        **({"match_mode": match_mode} if match_mode == "partial" and local_items else {}),
+        **({"match_mode": match_mode} if match_mode in {"partial", "mixed"} and items else {}),
         "items": [_compact(item, drive) for item in page],
         "omitted": max(0, len(items) - (offset + len(page))),
         "notes": notes, "categories": view["categories"],
@@ -398,8 +364,8 @@ def _install_receipt_details(drive: pathlib.Path, name: str, *, needs_review: bo
         if missing_keys:
             out["missing_keys"] = list(missing_keys)
         return out
-    except Exception:
-        return {}
+    except Exception as exc:
+        return {"receipt_error": f"{type(exc).__name__}: {exc}"}
 
 
 def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", replace: bool = False,

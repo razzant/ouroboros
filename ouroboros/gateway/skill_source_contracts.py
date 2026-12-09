@@ -201,9 +201,10 @@ class SkillCatalogResponse(TypedDict, total=False):
 
 
 class SkillCatalogSearchResponse(TypedDict, total=False):
-    """``GET /api/skill-catalog/search``: items whose id is ``q`` or with every word of it in their title, widget
-    title, search names, name or description (space, ``_`` and ``-`` alike in the names), registry (ClawHub) hits
-    appended; a registry that could not answer sets ``registry_error`` and keeps the local matches. A registry named
+    """``GET /api/skill-catalog/search``: items whose id is ``q`` or with every word of it in their names,
+    services (``connects``/``needs_keys``), ``when_to_use``, ``pitch``, category, owner or description (space,
+    ``_`` and ``-`` alike; compound identity spellings both ways), merged with registry (ClawHub) hits by match
+    tier; a registry that could not answer sets ``registry_error`` and keeps the local matches. A registry named
     by ``source`` with no ``q`` answers one page of its own order, ``next_cursor`` naming the next page while there
     is one."""
 

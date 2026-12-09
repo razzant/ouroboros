@@ -34,6 +34,8 @@ _MUTATING_SHAPES = [
     ("edit_text", {"root": "active_workspace", "path": "x.py", "old": "a", "new": "b"}),
     ("manage_schedules", {"action": "update", "schedule_id": "s1", "reason": "change time", "cron": "0 9 * * *"}),
     ("configure_presence", {"action": "set_state", "place_id": "p1", "state": "paused"}),
+    ("skill_sources", {"action": "add", "path": "/tmp", "name": "Mine"}),
+    ("skill_sources", {"action": "remove", "source_id": "ouroboros-community"}),
     ("switch_model", {"scope": "room", "project_id": "alpha", "model": "vendor/chosen"}),
     ("switch_model", {"scope": "main", "model": "vendor/chosen"}),
 ]
@@ -49,6 +51,38 @@ def test_observe_refuses_a_mutating_shape_of_a_tool_it_still_sees(subtests, tmp_
             wake = _registry(tmp_path, _wake_task("observe")["metadata"])
             assert wake.get_schema_by_name(name) is not None
             assert "RESOURCE_CONSTRAINT_BLOCKED" in wake.execute(name, args)
+
+
+def test_every_level_below_full_lists_skill_sources_and_changes_none(tmp_path, monkeypatch):
+    """Below Full, a wake lists skill sources (action='list') and is refused add/trust/remove — even on Cyber Pro."""
+    from tests._safety_fixtures import disable_safety
+
+    disable_safety(monkeypatch)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    folder = tmp_path / "local_src"
+    folder.mkdir()
+    monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", json.dumps([
+        {"id": "builtin", "name": "Built in", "kind": "builtin", "trust": "trusted", "confirmed": True},
+        {"id": "local-src", "name": "Local", "kind": "local", "path": str(folder), "trust": "review", "confirmed": True},
+    ]))
+    assert "skill_sources" in ca.OBSERVE_ARGUMENT_NARROWED
+    assert "skill_sources" not in ca.disabled_tools_for("observe")
+    assert "skill_sources" not in ca.disabled_tools_for("act")
+
+    for level, case_dir in zip(("observe", "act"), case_folders(tmp_path)):
+        reg = _registry(case_dir, _wake_task(level)["metadata"])
+        listed = json.loads(reg.execute("skill_sources", {"action": "list"}))
+        assert [row["id"] for row in listed["sources"]] == ["builtin", "local-src"], level
+        for action, extra in (
+            ("add", {"path": str(folder), "name": "Mine"}),
+            ("trust", {"source_id": "local-src", "trust": "trusted"}),
+            ("remove", {"source_id": "local-src"}),
+        ):
+            refused = reg.execute("skill_sources", {"action": action, **extra})
+            assert "RESOURCE_CONSTRAINT_BLOCKED" in refused and "Full" in refused, (level, action, refused[:200])
+
+    assert ca.observe_argument_refusal(_wake_task("full")["metadata"], "skill_sources", {"action": "add", "path": str(folder)}) == ""
+    assert ca.observe_argument_refusal(_wake_task("observe")["metadata"], "skill_sources", {"action": "list"}) == ""
 
 
 _PLACE_EDITS = [("connect", {"connector": "bridge"}), ("disconnect", {}), ("set_state", {"state": "paused"}),
