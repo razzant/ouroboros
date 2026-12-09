@@ -310,7 +310,8 @@ def test_the_rollback_export_writes_absent_and_damaged_checkpoints_keeps_intact_
     damaged_before = damaged.read_bytes()
 
     report = {"packs": 0, "handles": 0, "bytes": 0}
-    tse.materialize_containers_for_older_body([data, child], report)
+    for drive in (data, child):
+        tse.export_for_older_body(drive, tse.BEFORE_CONTAINERS, report)
     assert [item["task_id"] for item in report["skipped_containers"]] == ["task-exp-damaged"]
     assert damaged.read_bytes() == damaged_before
     for (root, tid, rel), payload in written.items():
@@ -1217,7 +1218,7 @@ def test_fencing_loose_repair_and_confinement(tmp_path, monkeypatch):
         (task_dir / "workspace_residual").mkdir(parents=True, exist_ok=True)
         (task_dir / "workspace_residual" / "sub").symlink_to(outside)
         report = {"packs": 0, "handles": 0, "bytes": 0}
-        tse.materialize_containers_for_older_body([data], report)
+        tse.export_for_older_body(data, tse.BEFORE_CONTAINERS, report)
         assert tid_sym not in [item["task_id"] for item in report.get("skipped_containers", [])]
         assert list(outside.iterdir()) == []
 
@@ -1266,7 +1267,7 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
         (sym_root / "task_results").symlink_to(target_tr)
         assert list(tse._iter_task_containers([sym_root], strict=True)) == []
         sym_report = {"packs": 0, "handles": 0, "bytes": 0}
-        tse.materialize_containers_for_older_body([sym_root], sym_report)
+        tse.export_for_older_body(sym_root, tse.BEFORE_CONTAINERS, sym_report)
         assert sym_report == {"packs": 0, "handles": 0, "bytes": 0}
 
     # 4. _container_lock enforces bounded timeout across competing threads via ContainerLockBusy.
@@ -1701,7 +1702,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         assert loose_note.read_bytes() == b"sym-root-body\n"
         loose_note.unlink()
         report_sym = {"packs": 0, "handles": 0, "bytes": 0}
-        tse.materialize_containers_for_older_body([sym_root], report_sym)
+        tse.export_for_older_body(sym_root, tse.BEFORE_CONTAINERS, report_sym)
         assert report_sym["handles"] == 0 and not loose_note.exists()  # residual rows stay in the container
 
     # 4. A present residual loose file is left alone by the export; a damaged digest-named checkpoint is
@@ -1726,7 +1727,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     loose_ck.parent.mkdir(parents=True, exist_ok=True)
     loose_ck.write_bytes(b"corrupt-checkpoint")
     rep_loose = {"packs": 0, "handles": 0, "bytes": 0}
-    tse.materialize_containers_for_older_body([res_root], rep_loose)
+    tse.export_for_older_body(res_root, tse.BEFORE_CONTAINERS, rep_loose)
     assert rep_loose["handles"] == 1 and loose_ck.read_bytes() == ck_bytes
 
     # 7. A newer schema version and a foreign application id are refused; a WAL container another connection holds reads and writes as it is.
@@ -1810,7 +1811,7 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     )
 
     # 1. task_source_views no longer re-exports task_source_export symbols.
-    for sym in ("merge_child_container", "materialize_containers_for_older_body"):
+    for sym in ("merge_child_container", "export_for_older_body"):
         assert not hasattr(tsv, sym)
 
     # 2. TIER_NAME routes _open_sqlite through unix-none/win32-none with timeout=0.0 across write and read.

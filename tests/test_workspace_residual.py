@@ -488,7 +488,7 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
 
     # store_switch materialization across checkpoints + residuals + switch_or_reset failure safety.
     report = {"packs": 0, "handles": 0, "bytes": 0}
-    tse.materialize_containers_for_older_body([canonical], report)
+    tse.export_for_older_body(canonical, tse.BEFORE_CONTAINERS, report)
     assert report["handles"] == 0 and not report.get("skipped_containers")  # checkpoint rows only
     assert not (canonical / "task_results" / "artifacts" / tid / "workspace_residual/copy-1/manifest.json").exists()
     assert tss.get_source_bytes(canonical, tid, "workspace_residual/copy-1/manifest.json") == b'{"ok":true}'
