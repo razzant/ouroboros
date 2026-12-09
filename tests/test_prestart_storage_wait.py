@@ -1207,20 +1207,46 @@ def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_cont
     assert "S" not in lane.workers.RUNNING, "its own end released the row"
 
 
+def _save_for_after_restart(monkeypatch, form):
+    """The drain door saves the owner's message ``S`` on the durable queue (answered «Saved for execution after
+    Restart»), in the ``form`` its writer left: ``current`` keeps the carrier's first step (``_conversation_prepare``);
+    ``older_writer`` is a release before b7316f35463 (v7.9 and older), which removed it before the durable enqueue."""
+    from supervisor import queue as supervisor_queue, worker_chat_lane
+    from supervisor.conversation_lane import PREPARE_KEY
+
+    monkeypatch.setattr("ouroboros.task_results.new_task_id", lambda: "S")
+    monkeypatch.setattr(worker_chat_lane, "owner_conversation_admitted", lambda *_a: True)
+    with monkeypatch.context() as restarting:
+        restarting.setattr("ouroboros.server_restart.agent_restart_pending", lambda: True)
+        restarting.setattr("ouroboros.server_restart.agent_restart_draining", lambda: True)
+        restarting.setattr(supervisor_queue, "RETURNS_NAMED", {})
+        if form == "older_writer":
+            enqueue = supervisor_queue.enqueue_with_admission_receipt
+
+            def older_writer(row, **kwargs):
+                row.pop(PREPARE_KEY, None)  # as that writer did, just before the durable enqueue
+                return enqueue(row, **kwargs)
+
+            restarting.setattr(supervisor_queue, "enqueue_with_admission_receipt", older_writer)
+        worker_chat_lane.handle_chat_direct(7, "keep this input", task_metadata={"client_message_id": "m-1"})
+
+
+@pytest.mark.parametrize("form", ["current", "older_writer"])
 @pytest.mark.parametrize("main, budget, refused", [("vendor/paid-model", "5", True), ("vendor/free-model", "5", False),
                                                    ("vendor/paid-model", "7", False)], ids=["paid", "free", "funded"])
 def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts(lane, monkeypatch, main, budget,
-                                                                                refused):
+                                                                                refused, form):
     """A message answered «Saved for execution after Restart» waits on the durable queue as the owner's fresh input
     (the seed the queue keeps across Restart carries no continuation). Through the drain door, Restart's named return,
     the queue's restore and a real assignment pass, a spent total budget neither pauses it nor holds it back: the queue
     asks no tariff of it and dispatches it, and on a paid route its worker's start gate ends it before its body with the
     spent-budget notice, once, keyed to the turn, and the step to raise the budget, like any fresh message (owner
-    answer 1A); a $0 route and a funded budget start it."""
+    answer 1A); a $0 route and a funded budget start it. P4: a message an older release saved without its carrier's
+    first step ends the same way, by its refusal's origin and outcome, never as a crash of its worker."""
     from ouroboros import utils
     from ouroboros.host_notice import STEPS
     from ouroboros.task_results import load_task_result
-    from supervisor import queue as supervisor_queue, worker_chat_lane
+    from supervisor import queue as supervisor_queue
     from supervisor.restart_retention import prepare_restart_returns
     from supervisor.worker_process import run_worker_task
     from tests._budget_pause_exact_helpers import _idle_worker
@@ -1232,13 +1258,7 @@ def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
     monkeypatch.setenv("TOTAL_BUDGET", budget)
     tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
-    monkeypatch.setattr("ouroboros.task_results.new_task_id", lambda: "S")
-    monkeypatch.setattr(worker_chat_lane, "owner_conversation_admitted", lambda *_a: True)
-    with monkeypatch.context() as restarting:  # the drain saves the turn on the durable queue
-        restarting.setattr("ouroboros.server_restart.agent_restart_pending", lambda: True)
-        restarting.setattr("ouroboros.server_restart.agent_restart_draining", lambda: True)
-        restarting.setattr(supervisor_queue, "RETURNS_NAMED", {})
-        worker_chat_lane.handle_chat_direct(7, "keep this input", task_metadata={"client_message_id": "m-1"})
+    _save_for_after_restart(monkeypatch, form)
     assert [args[1] for args, _kwargs in lane.replies] == ["Saved for execution after Restart."]
     prepare_restart_returns(lane.root, {}, list(supervisor_queue.PENDING), transaction_id="saved-return")
     _ack(lane.root, "saved-return")
@@ -1251,6 +1271,7 @@ def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts
     carriers = [(0, row) for row in sent] + [(lane.spare.wid, row) for row in dispatched_tasks(lane.spare)]
     assert [row["id"] for _wid, row in carriers] == ["S"] and not lane.workers.PENDING, "never paused, never held back"
     [(wid, carried)] = carriers  # a project slot or the lane's carrier, whichever the queue chose
+    assert bool(carried.get("_conversation_prepare")) is (form == "current")  # the restore keeps an absent one None
     assert not isinstance(carried.get("_budget_pause"), dict), "the queue wrote no pause over the gate's input"
     assert tariffs.reads == [], "the queue asks nothing of the gate's input"
     with monkeypatch.context() as carrier:
@@ -1269,6 +1290,31 @@ def test_a_message_saved_for_after_restart_meets_the_spent_budget_when_it_starts
     assert final["task_id"] == "S" and final["system_type"] == "task_not_started"
     [done] = [event for event in lane.events if isinstance(event, dict) and event.get("type") == "task_done"]
     assert done["task_id"] == "S" and done["reason_code"] == "budget_exhausted"
+
+
+@pytest.mark.parametrize("form", ["current", "older_writer"])
+def test_an_unexpected_failure_before_the_body_still_unwinds_to_the_crash_policy(lane, monkeypatch, form):
+    """P4's other direction (#5062): only the spent budget's refusal of the owner's fresh input ends the turn by its
+    origin and outcome. An unexpected failure before the body (here the start gate itself raising) still unwinds to the
+    worker's crash policy in either form, its exception terminal recorded and no ``task_done`` returned (dead-carrier
+    recovery settles the row): the older form's through the generic recorder, with no keyed final, the current one's
+    through its carrier's exception terminal and keyed final, as before."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.conversation_lane import PREPARE_KEY
+
+    def raises(*_args, **_kwargs):
+        raise RuntimeError("an unexpected failure in the start gate")
+
+    monkeypatch.setattr("ouroboros.usage_admission.start_gate_refuses", raises)
+    lane.admit()
+    if form == "older_writer":
+        assert lane.task.pop(PREPARE_KEY), "the row an older writer left carries no first step of its carrier"
+    assert lane.carry(body_task=lane.task) is False and isinstance(lane.errors[-1], RuntimeError)
+    assert lane.body == [] and load_task_result(lane.root, "S")["reason_code"] == "task_exception"
+    assert [event for event in lane.events if event.get("type") == "task_done"] == []
+    finals = [event["system_type"] for event in lane.events
+              if event.get("type") == "send_message" and event.get("task_id") == "S"]
+    assert finals == ([] if form == "older_writer" else ["task_error"])
 
 
 @pytest.mark.parametrize("carried", ["row", "metadata", "runner"])
