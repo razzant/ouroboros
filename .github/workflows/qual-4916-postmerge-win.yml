@@ -1,0 +1,102 @@
+# Attribution of the 22 Windows-only post-merge reds of run 48217174183 (range 9df535bb..b526b7e3):
+# the same node ids at four commits around #5160 and #4916. Nothing else runs and nothing is published.
+name: qual-4916-postmerge-win
+'on':
+  push:
+    branches: [qual/4916-postmerge-win]
+permissions:
+  contents: read
+concurrency:
+  group: qual-4916-postmerge-win
+  cancel-in-progress: false
+jobs:
+  attribute:
+    if: github.ref == 'refs/heads/qual/4916-postmerge-win'
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: pre-5160, sha: 9cb38a83a7d034ca289375c52bec7dab06e93970}
+          - {label: at-5160, sha: 2519f93897242ff62da92f44c3ca8b6c23b6ab89}
+          - {label: pre-4916, sha: 71b5e39dfc400edfaa623119712cf755fd6abcff}
+          - {label: at-4916, sha: c046263821772cde0882765328d52dfcf5c19c88}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: '1'
+      OUROBOROS_PREFLIGHT_REQUIRE_NODE: '1'
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: '4'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {ref: '${{ matrix.sha }}', fetch-depth: 1, persist-credentials: false}
+      - name: Put Windows test temp on the work disk
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with: {interpreter: setup-python, install-project: 'false'}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: {node-version: '22'}
+      - name: Set up Windows POSIX test utilities
+        id: posix_tools
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with: {msystem: MSYS, release: false, update: true, install: rsync}
+      - name: Select Windows POSIX test utilities
+        shell: pwsh
+        run: '"${{ steps.posix_tools.outputs.msys2-location }}\usr\bin" >> $env:GITHUB_PATH'
+      - name: Run only the 22 Windows-only node ids
+        env:
+          LABEL: ${{ matrix.label }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          cat > "$RUNNER_TEMP/targets.txt" <<'IDS'
+          tests/test_body_candidate.py::test_gc_preserves_dirty_untracked_ignored_binary_and_committed_work_before_deleting
+          tests/test_storage_free_manual.py::test_a_bare_repository_under_an_ignored_folder_is_held_and_a_lone_head_file_is_released
+          tests/test_storage_free_safety.py::test_a_body_candidate_saves_what_only_a_name_called_disposable_before_it_goes[.cache/inputs/held.txt]
+          tests/test_storage_free_safety.py::test_a_body_candidate_saves_what_only_a_name_called_disposable_before_it_goes[.venv/owner_notes.txt]
+          tests/test_storage_free_safety.py::test_a_body_candidate_saves_what_only_a_name_called_disposable_before_it_goes[scratch.tmp]
+          tests/test_storage_free_safety.py::test_a_copy_whose_capture_never_ran_stays_whole
+          tests/test_storage_free_safety.py::test_a_failed_capture_holds_only_a_copy_with_work_of_its_own[own_work-patch_manifest]
+          tests/test_storage_free_safety.py::test_a_failed_capture_holds_only_a_copy_with_work_of_its_own[own_work-task_result]
+          tests/test_storage_free_safety.py::test_a_file_changed_after_a_good_capture_stays
+          tests/test_storage_free_safety.py::test_a_file_result_made_read_only_after_its_capture_is_captured_and_released_with_an_ignored_file
+          tests/test_storage_free_safety.py::test_a_late_write_after_the_first_look_is_captured_by_the_decision_at_the_boundary
+          tests/test_storage_free_safety.py::test_a_saved_patch_whose_bytes_changed_proves_nothing
+          tests/test_storage_free_safety.py::test_an_awkwardly_named_file_edited_after_its_capture_still_keeps_the_copy[\u044e.txt]
+          tests/test_storage_free_safety.py::test_an_awkwardly_named_file_edited_after_its_capture_still_keeps_the_copy[space d.txt]
+          tests/test_storage_free_safety.py::test_an_ignored_file_the_patch_left_out_goes_with_the_copy_and_is_listed
+          tests/test_task_source_store.py::test_partial_containers_concurrent_confined_reads_and_reserved_copy
+          tests/test_task_source_store.py::test_store_export_and_confined_regressions
+          tests/test_workspace_residual.py::test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_ignored_ones
+          tests/test_workspace_residual.py::test_filename_sanitization_discard_offer_capture_id_and_work_domain
+          tests/test_workspace_residual.py::test_finished_copy_captures_its_work_releases_every_ignored_entry_listed_and_seat_release
+          tests/test_workspace_residual.py::test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes
+          tests/test_workspace_residual.py::test_sha256_repository_copy_is_released_clean_and_captured_dirty
+          IDS
+          python - "$RUNNER_TEMP/targets.txt" <<'PY'
+          import os, pathlib, subprocess, sys, xml.etree.ElementTree as ET
+          sys.stdout.reconfigure(errors="backslashreplace")
+          t = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+          files = sorted({i.split("::")[0] for i in t if pathlib.Path(i.split("::")[0]).is_file()})
+          col = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-o", "addopts=", "-p", "no:cacheprovider", *files], capture_output=True, text=True, encoding="utf-8", errors="replace")
+          got = {l.strip() for l in col.stdout.splitlines() if "::" in l}
+          run = [i for i in t if i in got]
+          if not run:
+              print(col.stdout[-3000:], col.stderr[-2000:])
+          junit = os.path.join(os.environ["RUNNER_TEMP"], "junit.xml")
+          code = subprocess.call([sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:cacheprovider", "-p", "no:randomly", "--color=no", "-v", "-rA", "--tb=long", "--junitxml=" + junit, *run]) if run else None
+          seen = {}
+          if run and os.path.isfile(junit):
+              for tc in ET.parse(junit).iter("testcase"):
+                  bad = [c for c in tc if c.tag in ("failure", "error", "skipped")]
+                  key = next((i for i in run if i.endswith("::" + tc.get("name", ""))), tc.get("name"))
+                  seen[key] = (bad[0].tag + ": " + (bad[0].get("message") or "")[:200].replace("\n", " ")) if bad else "passed"
+          print("==== RESULT", os.environ["LABEL"], os.environ["SHA"], "pytest_exit", code, "files", len(files), "run", len(run))
+          for i in t:
+              print("RESULT", os.environ["LABEL"], seen.get(i, "absent" if i not in run else "no-report"), i)
+          PY
