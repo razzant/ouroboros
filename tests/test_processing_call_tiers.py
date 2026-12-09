@@ -269,10 +269,18 @@ def test_flex_preflight_bounds_the_chat_adapters_actual_provider_pool(
     assert wave["slot_bounds"] == [preflight_usd] and wave["unpriced_slots"] == 0
 
 
-def test_review_cannot_price_ultrafast_on_openai_chat_completions(data_root, monkeypatch):  # noqa: F811
+def test_review_prices_ultrafast_on_openai_chat_as_the_request_it_sends(data_root, monkeypatch):  # noqa: F811
+    """OpenAI Chat cannot carry Ultrafast: its sender omits the field and sends the ordinary request (receipt
+    ``processing_not_submitted``), so a review seat is priced as that request, as the update door prices it (#5202);
+    a word the send refuses is never priced as another tier."""
     from ouroboros import usage_accounting as ua
+    from ouroboros.llm_routing import apply_processing_preference, resolve_target
 
     monkeypatch.setenv("OPENAI_API_SURFACE", "chat_completions")
+    target = {**resolve_target("openai::same"), "processing_preference": "ultrafast"}
+    payload = {"model": target["resolved_model"]}
+    apply_processing_preference(target, payload)
+    assert "service_tier" not in payload  # the request the chat sender sends is the ordinary one
     priced, real = [], ua._reservation_cost
 
     def reservation(request):
@@ -281,16 +289,17 @@ def test_review_cannot_price_ultrafast_on_openai_chat_completions(data_root, mon
         return real(request)
     monkeypatch.setattr(ua, "_reservation_cost", reservation)
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **kw: 0.25)
-    result = ua.review_wave_admission(data_root, root_task_id="review", models=["openai::same"] * 5,
+    result = ua.review_wave_admission(data_root, root_task_id="review", models=["openai::same"] * 6,
                                       prompt_chars=400, remaining_usd_override=10,
-                                      processing_preferences=["standard", "ultrafast", " Ultrafast ", "", "fast"])
-    assert priced == [("standard", "default", False), ("ultrafast", "", True), (" Ultrafast ", "", True),
-                      ("", "", False), ("fast", "priority", False)]
+                                      processing_preferences=["standard", "ultrafast", " Ultrafast ", "", "fast",
+                                                              "priority"])
+    assert priced == [("standard", "default", False), ("ultrafast", "", False), (" Ultrafast ", "", False),
+                      ("", "", False), ("fast", "priority", False), ("priority", "", True)]
     bounds = result["slot_bounds"]
-    assert bounds[1] is None and bounds[2] is None
-    assert all(isinstance(bound, float) and bound > 0 for bound in (bounds[0], bounds[3], bounds[4]))
-    assert result["unpriced_slots"] == 2
-    assert result["estimated_wave_usd"] == round(bounds[0] + bounds[3] + bounds[4], 6)
+    assert bounds[5] is None
+    assert all(isinstance(bound, float) and bound > 0 for bound in bounds[:5])
+    assert result["unpriced_slots"] == 1
+    assert result["estimated_wave_usd"] == round(sum(bounds[:5]), 6)
 
 
 # --- Claudexor: submitted where advertised; the proved advisory refusal retries Standard once -----------------------

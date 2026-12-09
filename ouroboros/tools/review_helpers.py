@@ -287,9 +287,9 @@ def review_wave_budget_gate(
     below every limit (#1487): its summed seat bounds are disclosed, never an
     earlier refusal. A limit reached mid-wave refuses the remaining seats at
     their own reservation and dispatch fences, with custody of what was sent.
-    A wave declined here spent nothing. Fail-open on any error/unknown. ``fetch_tariffs``: the commit gate's binding
-    wave, which the reached global limit would refuse on an unknown seat price, reads that seat's tariff once on this
-    thread first (``usage_admission.review_wave_admission``)."""
+    A wave declined here spent nothing. Fail-open on any error/unknown. ``fetch_tariffs``: a binding wave (the commit
+    gate's, a plan ask's), which the reached global limit would refuse on an unknown seat price, reads that seat's
+    tariff once on this thread first (``usage_admission.review_wave_admission``)."""
     try:
         from ouroboros.usage_accounting import current_usage_scope
         from ouroboros.usage_admission import review_wave_admission
