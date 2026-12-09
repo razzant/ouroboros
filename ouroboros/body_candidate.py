@@ -1100,10 +1100,11 @@ def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None) ->
     disposable. A failed read is reported as unique: unknown never means empty.
     """
     from ouroboros.workspace_patch_rules import _patch_exclude_reason
+    from ouroboros.workspace_residual import safe_checkout_work
 
     path = pathlib.Path(str(row.get("path") or ""))
     try:
-        raw = raw if raw is not None else checkout_work(path)
+        raw = raw if raw is not None else safe_checkout_work(path)
         # The static rules name env/cache DIRECTORIES and runtime junk tails; a plain file that
         # merely carries such a directory's name ("env", "venv") is the author's own and unique.
         loose = [rel for rel in raw["untracked"]
@@ -1117,21 +1118,6 @@ def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None) ->
                 "unadopted_commits": int(ahead or 0), "excluded": sorted((set(raw["untracked"]) - set(loose)) | set(raw["ignored"]))}
     except Exception as exc:
         return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
-
-
-def checkout_work(path: pathlib.Path) -> Dict[str, Any]:
-    """A checkout's raw state beyond its HEAD, no path judged by its name: changed tracked paths,
-    untracked and ignored files, and its tip. A failed read raises."""
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
-    status = _wt._git_env(path, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", env=env).stdout
-    ignored = _wt._git_env(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", env=env).stdout
-    tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
-               if chunk and not chunk.startswith(b"??")]
-    untracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
-                 if chunk.startswith(b"??")]
-    return {"tracked": tracked, "untracked": untracked,
-            "ignored": [chunk.decode("utf-8", "surrogateescape") for chunk in ignored.split(b"\0") if chunk],
-            "tip": _git(path, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()}
 
 
 def has_unique_work(work: Dict[str, Any]) -> bool:

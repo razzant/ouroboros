@@ -471,7 +471,7 @@ def test_continuation_copy_follows_an_available_continuation_door(tmp_path, monk
 def test_an_expired_local_git_seat_whose_capture_failed_is_captured_and_released(tmp_path, monkeypatch):
     import subprocess
 
-    from ouroboros import owner_keep, remote_workspace, task_source_store as tss, workspace_residual_seat as wrs
+    from ouroboros import owner_keep, remote_workspace, task_source_store as tss, workspace_residual as wr
 
     repo, root = tmp_path / "author", tmp_path / "data"
     repo.mkdir()
@@ -488,8 +488,8 @@ def test_an_expired_local_git_seat_whose_capture_failed_is_captured_and_released
     monkeypatch.setattr(rc, "_git_delta", _boom)
     monkeypatch.setattr(remote_workspace, "mirror_seat_result", _boom)  # the remote seat's return failed
     monkeypatch.setattr(owner_keep, "is_kept", lambda _root, task_id: task_id == "task-kept")
-    prepared, real = [], wrs.prepare_review_seat_release
-    monkeypatch.setattr(wrs, "prepare_review_seat_release", lambda *a, **k: (prepared.append(a[2]), real(*a, **k))[1])
+    prepared, real = [], wr.prepare_review_seat_release
+    monkeypatch.setattr(wr, "prepare_review_seat_release", lambda *a, **k: (prepared.append(a[2]), real(*a, **k))[1])
 
     rp.prune_review_checkouts(root, set(), retention_days=7)  # inside the retention window every seat stays
     assert local.is_dir() and kept.is_dir() and remote.is_dir() and not prepared
@@ -503,3 +503,31 @@ def test_an_expired_local_git_seat_whose_capture_failed_is_captured_and_released
     assert kept.is_dir()  # the owner's Keep
     assert remote.is_dir() and rc._receipt(root, TASK, "op-remote")["status"] == "capture_failed"
     assert rp.seat_capture_owed(root, type("Row", (), {"execution_root": str(remote)})())
+
+
+def test_a_receipted_local_git_seat_saves_what_its_patch_rules_leave_out_before_it_goes(tmp_path, monkeypatch):
+    """A local Git seat released on its own receipt: a non-ignored file the patch-transport rules exclude (here under
+    ``.cache``) reaches the task's container first, at the run's end and in the prune pass alike."""
+    import subprocess
+
+    from ouroboros import task_source_store as tss
+
+    repo, root = tmp_path / "author", tmp_path / "data"
+    repo.mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    (repo / "f.txt").write_bytes(b"v0\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, capture_output=True)
+    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    at_end, in_pass = _seat(root, source, "op-end"), _seat(root, source, "op-pass")
+    for area, operation in ((at_end, "op-end"), (in_pass, "op-pass")):
+        (area / ".cache").mkdir()
+        (area / ".cache" / "model.bin").write_bytes(f"weights {operation}".encode("utf-8"))
+
+    assert rc.capture_seat_evidence(root, TASK, "op-end")["status"] == "retained" and not at_end.exists()
+    _custody(monkeypatch, settled=[in_pass])
+    assert rp.prune_review_checkouts(root, set())["released"] == 1 and not in_pass.exists()
+    blobs = [row["path"] for row in tss.list_sources(root, TASK, category="workspace_residual") if "/blobs/" in row["path"]]
+    saved = {tss.get_source_bytes(root, TASK, rel) for rel in blobs}
+    assert {b"weights op-end", b"weights op-pass"} <= saved, blobs

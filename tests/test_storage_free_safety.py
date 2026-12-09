@@ -303,6 +303,24 @@ def test_a_good_capture_lets_text_links_modes_and_an_edited_binary_go(copies):
     assert sw._record_at(handle.path, copies[0]) is None
 
 
+def test_an_untracked_link_pointing_outside_the_copy_is_saved_as_a_link_and_the_copy_goes(copies):
+    """The link is the copy's work, its target is not: the capture records the link itself and the copy is released."""
+    from ouroboros import task_source_store as tss
+
+    handle = _copy(copies)
+    path = Path(handle.path)
+    outside = copies[0].parent / "outside.txt"
+    outside.write_text("not the copy's\n", encoding="utf-8")
+    (path / "away").symlink_to(outside)
+    assert _capture(copies, handle)["status"] == "ready_with_changes"
+    assert _prune(copies)["removed"] == 1 and not path.exists()
+    manifests = [json.loads(tss.get_source_bytes(copies[0], "finished", s["path"]).decode("utf-8"))
+                 for s in tss.list_sources(copies[0], "finished", category="workspace_residual")
+                 if s["path"].endswith("/manifest.json")]
+    assert [m["files"]["away"] for m in manifests] == [{"type": "symlink", "target": str(outside)}]
+    assert outside.read_text(encoding="utf-8") == "not the copy's\n"
+
+
 def _big(size=5 * 1024 * 1024 + 1):
     return (b"long line of generated text\n" * (size // 28 + 1))[:size]
 
@@ -471,18 +489,6 @@ def test_ignored_files_beside_a_saved_file_result_go_with_the_copy_and_are_liste
     assert _released_ignored(copies) == {rel: len(b"only here")}
 
 
-def _counted_hashing(monkeypatch):
-    calls, real = [], sw._git_env
-
-    def counted(repo, *args, **kwargs):
-        if "hash-object" in args:
-            calls.append(args)
-        return real(repo, *args, **kwargs)
-
-    monkeypatch.setattr(sw, "_git_env", counted)
-    return calls
-
-
 POSIX_ONLY_NAMES = ['with\nnewline.txt', 'quo"te.txt', '"leading.txt', 'back\\slash.txt', 'tab\t.txt']
 PORTABLE_NAMES = ['space d.txt', 'ю.txt']  # the awkward names a Win32 checkout holds
 AWKWARD = [*POSIX_ONLY_NAMES, *PORTABLE_NAMES]
@@ -491,7 +497,9 @@ AWKWARD_CASES = [*(pytest.param(name, marks=_POSIX_NAME) for name in POSIX_ONLY_
 
 @pytest.mark.parametrize("names", [pytest.param(AWKWARD, id="every_name", marks=_POSIX_NAME),
                                    pytest.param(PORTABLE_NAMES, id="portable_names")])
-def test_one_hashing_process_proves_every_saved_file_whatever_its_name(copies, monkeypatch, names):
+def test_every_saved_file_whatever_its_name_is_captured_byte_exact_before_the_copy_goes(copies, names):
+    from ouroboros import task_source_store as tss
+
     handle = _copy(copies)
     path = Path(handle.path)
     for number in range(30):
@@ -499,9 +507,12 @@ def test_one_hashing_process_proves_every_saved_file_whatever_its_name(copies, m
     for name in names:
         (path / name).write_text(f"{name}\n", encoding="utf-8")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
-    calls = _counted_hashing(monkeypatch)
     assert _prune(copies)["removed"] == 1 and not path.exists()
-    assert len(calls) == 1, calls
+    sources = tss.list_sources(copies[0], "finished", category="workspace_residual")
+    m = next(json.loads(tss.get_source_bytes(copies[0], "finished", s["path"]).decode("utf-8"))
+             for s in sources if s["path"].endswith("/manifest.json"))
+    for name in names:
+        assert tss.get_source_bytes(copies[0], "finished", m["files"][name]["blob"]) == f"{name}\n".encode("utf-8")
 
 
 @pytest.mark.parametrize("name", AWKWARD_CASES)
@@ -716,19 +727,17 @@ def test_a_file_whose_bytes_differ_from_its_clean_form_stays(copies):
 
 
 def test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes(copies):
-    from ouroboros import workspace_residual as proof
+    """A copy whose work the task's own capture already holds is captured like any other (the container keeps the
+    same bytes once) and goes."""
+    from ouroboros import task_source_store as tss, workspace_residual as proof
 
     lf = b"one\ntwo\n"
     handle, sample = _captured_eol_sample(copies, "lf.txt", lf)
     row = sw._record_at(handle.path, copies[0])
-    held = {"remove": True, "keep_branch": False, "reason": "capture_holds"}
-    assert proof.plain_copy_verdict(row, copies[0], prepare=True) == held
-    sample.write_bytes(b"one\r\ntwo\r\n")
-    assert proof._unsaved_paths(sample.parent, row, ["lf.txt"], str(row.get("base_sha") or ""), copies[0]) == ["lf.txt"]
-    assert proof.plain_copy_verdict(row, copies[0])["reason"] == "auto_capture_ready"
-    sample.write_bytes(lf)
-    assert proof.plain_copy_verdict(row, copies[0], prepare=True) == held
-    assert _prune(copies)["removed"] == 1
+    verdict = proof.plain_copy_verdict(row, copies[0], prepare=True)
+    assert verdict["remove"] is True and verdict["reason"] == "auto_captured_residual"
+    sources = tss.list_sources(copies[0], "finished", category="workspace_residual")
+    assert any(tss.get_source_bytes(copies[0], "finished", s["path"]) == lf for s in sources if "/blobs/" in s["path"])
 
 
 @pytest.mark.parametrize(("written", "removed"), [(b"hi\r\n", 1), (b"hi\r\nthere\r\n", 1)])
