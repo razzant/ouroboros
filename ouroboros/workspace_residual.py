@@ -758,8 +758,8 @@ def prepare_review_seat_release(
     that the receipt's patch left out, skipping what it cannot open or take (a populated gitlink, a link's target, a
     special entry, either side of a file replaced by a folder) and the installation settings the receipt names. It
     refuses, and the seat stays for a later pass, when an opened file cannot be copied or the store refuses a write,
-    when an untracked repository the receipt does not name lies in it, and as for any copy when Git cannot list or
-    record its work or a repository lies among its ignored entries."""
+    when an untracked repository lies in it that the receipt neither names nor holds as evidence, and as for any copy
+    when Git cannot list or record its work or a repository lies among its ignored entries."""
     from ouroboros.delegate_named_evidence import INSTALLATION_SETTINGS_GAP
     from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
     from ouroboros.utils import atomic_write_json
@@ -783,7 +783,9 @@ def prepare_review_seat_release(
             private = {str(row.get("path") or "") for row in gaps if row.get("reason") == INSTALLATION_SETTINGS_GAP}
             work = {**work, **{key: [rel for rel in work[key] if rel not in private] for key in ("tracked", "untracked")}}
             named = {str(row.get("path") or "").rstrip("/") for row in gaps}
-            if any(rel.endswith("/") and rel.rstrip("/") not in named and is_nested_repository_entry(area, rel)
+            kept = _capture_directory(home, marker) / "files"  # what the seat's own capture holds whole (its evidence)
+            if any(rel.endswith("/") and rel.rstrip("/") not in named and not os.path.lexists(kept / rel / ".git")
+                   and is_nested_repository_entry(area, rel)
                    for rel in work["untracked"]):  # a repository neither capture represents holds, as for any copy
                 return {"ok": False, "reason": "nested_repository"}
         if not work.get("tip"):

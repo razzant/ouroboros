@@ -757,11 +757,12 @@ def test_a_receipted_seat_whose_file_cannot_be_copied_now_stays_and_the_next_pas
 
 
 @pytest.mark.parametrize("release", ["terminal", "prune"])
-@pytest.mark.parametrize("named", [False, True], ids=["unnamed", "named"])
+@pytest.mark.parametrize("named", [False, True, "evidence"], ids=["unnamed", "named", "held_as_evidence"])
 def test_an_untracked_repository_the_receipt_does_not_name_keeps_the_seat(tmp_path, monkeypatch, release, named):
     """A reviewer's own repository under ``.cache/`` (the patch rules leave it out, so the seat's receipt does not see
     it): its commits are in no capture, so the copy stays with a ``nested_repository`` hold; the same repository named
-    by the receipt's gaps goes with the copy."""
+    by the receipt's gaps goes with the copy, and so does one in the evidence folder, which the seat's own capture
+    holds whole with its Git folder."""
     import subprocess
 
     def git(cwd, *args):
@@ -769,8 +770,8 @@ def test_an_untracked_repository_the_receipt_does_not_name_keeps_the_seat(tmp_pa
 
     operation = "op-" + release
     root, area, cache = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False)
-    nested = area / ".cache" / "bisect-fixture"
-    nested.mkdir()
+    nested = area / (rc.EVIDENCE_DIRNAME if named == "evidence" else ".cache") / "bisect-fixture"
+    nested.mkdir(parents=True)
     for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
         git(nested, *args)
     for value in (b"134.26\n", b"136.20\n"):
@@ -779,7 +780,7 @@ def test_an_untracked_repository_the_receipt_does_not_name_keeps_the_seat(tmp_pa
         git(nested, "commit", "-qm", "measure")
     tip = git(nested, "rev-parse", "HEAD")
     (nested / "measurement.txt").write_bytes(b"fixture result 12.73\n")
-    if named:
+    if named is True:
         real_delta = rc._git_delta
 
         def naming_delta(area_, source, evidence, gaps, *args, **kwargs):
@@ -794,7 +795,12 @@ def test_an_untracked_repository_the_receipt_does_not_name_keeps_the_seat(tmp_pa
         rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
     else:
         holds = rp.prune_review_checkouts(root, set())["holds"]
-    assert rc._receipt(root, TASK, operation)["status"] in ("retained", "partial")
+    receipt = rc._receipt(root, TASK, operation)
+    assert receipt["status"] in ("retained", "partial")
+    if named == "evidence":
+        kept = Path(receipt["evidence_dir"]) / "files" / rc.EVIDENCE_DIRNAME / "bisect-fixture"
+        assert (kept / "measurement.txt").read_bytes() == b"fixture result 12.73\n"
+        assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=kept, capture_output=True, text=True).stdout.strip() == tip
     if named:
         assert not area.exists()
     else:
