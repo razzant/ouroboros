@@ -66,7 +66,9 @@ class RemoteShellUnsupported(PeerLinkError):
         super().__init__(
             "remote_shell_unsupported",
             f"SSH on {alias} opens Git Bash, which changes the arguments of Windows programs. Set the OpenSSH DefaultShell "
-            f"there to cmd.exe or PowerShell, or create an invitation on {alias} and paste it here.",
+            f"there to cmd.exe or PowerShell. An invitation created on {alias} and pasted here links once, but when that "
+            f"Ouroboros starts again its letters door takes a new port, which only this command over SSH can find: "
+            f"until then the link waits for that setting or a new invitation.",
             422,
             raw_detail=self.subreason,
         )
@@ -74,18 +76,20 @@ class RemoteShellUnsupported(PeerLinkError):
 
 def classify_shell(answer: PeerSshCommandResult, *, alias: str) -> str:
     """The shell that answered ``SHELL_PROBE``: ``cmd.exe`` fills in ``%COMSPEC%``; PowerShell prints one argument a line
-    and fills in ``$PSHOME`` (on Windows, a drive path); Git Bash fills in ``$COMSPEC`` and ``$OS`` and is refused. Every
-    other answer, an unreadable one included, is a host that gets the POSIX command."""
+    and fills in ``$PSHOME`` (on Windows, a drive path); either is named so whatever the exit status, since a profile or
+    AutoRun script can fail after the echo. Git Bash fills in ``$COMSPEC`` and ``$OS`` and is refused after a probe that
+    succeeded. Every other answer, an unreadable one included, is a host that gets the POSIX command."""
     lines = [line.strip() for line in (answer.stdout or "").splitlines() if line.strip()]
     at = next((n for n, line in enumerate(lines) if line.split()[0] == "OURO_SHELL"), None)  # after a login banner
-    if answer.returncode != 0 or at is None:
+    if at is None:
         return POSIX
     first, after = lines[at], lines[at + 1:at + 3]
     if _CMD_ANSWER.fullmatch(first):
         return CMD
     if first == "OURO_SHELL" and len(after) == 2 and after[0] == "%COMSPEC%" and _DRIVE_PATH.match(after[1]):
         return POWERSHELL
-    if first.startswith("OURO_SHELL %COMSPEC% ") and first.lower().endswith(("cmd.exe", "windows_nt")):
+    if (answer.returncode == 0 and first.startswith("OURO_SHELL %COMSPEC% ")
+            and first.lower().endswith(("cmd.exe", "windows_nt"))):
         raise RemoteShellUnsupported(alias)
     return POSIX
 

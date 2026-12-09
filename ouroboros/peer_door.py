@@ -20,7 +20,8 @@ beyond the server session that opened it, until a later confirmed stop or proces
 The v3 TLS door (``ensure_tls_door_running``) serves the same routes over TLS 1.3 with the installation's one
 certificate (``peer_tls``): ``door-tls.sock`` beside ``door.sock`` on POSIX, an exclusive ``127.0.0.1`` listener on
 Windows that takes a fresh port at every start while its ``door_cert_sha256`` stays. It starts lazily, when this
-installation hosts or holds a v3 link, and stops with the other embedded services. Every dialler pins the
+installation hosts or holds a v3 link, and stops with the other embedded services; after a failed start or an end
+nobody asked for it is started again, after a growing pause, for as long as it is needed. Every dialler pins the
 certificate before it sends a byte; the Windows TLS listener therefore closes as soon as its door ends. While this
 installation does not host (``tls_hosting``) the Windows TLS door admits only its own ``ssh.exe``, as the plain door;
 while it hosts, every request authenticates by its link key or invitation token, and connections arriving through
@@ -37,6 +38,7 @@ import pathlib
 import socket
 import stat
 import threading
+import time
 from typing import Any
 
 import uvicorn
@@ -383,6 +385,7 @@ DOOR_TLS_SOCKET_NAME = "door-tls.sock"
 _TLS_DOORS: dict[str, Any] = {}  # canonical root -> its server's _TlsDoor (armed at boot, removed at stop)
 _HOSTING: set[str] = set()  # roots whose owner switched hosting on, in memory while the server runs
 _TLS_DOORS_LOCK = threading.Lock()
+_RETRY_FIRST_SEC, _RETRY_MAX_SEC = 1.0, 60.0  # the pause before a needed TLS door is started again, doubling to the cap
 
 
 def set_tls_hosting(root: Any, on: bool) -> None:
@@ -392,16 +395,16 @@ def set_tls_hosting(root: Any, on: bool) -> None:
         (_HOSTING.add if on else _HOSTING.discard)(key)
 
 
-def _v3_rows(root: Any, shapes: set) -> bool:
+def _v3_rows(root: Any, shapes: set, *, unreadable: bool = False) -> bool:
     """Whether ``root`` holds an unrevoked link of one of ``shapes`` or, for a receiver shape, a live unused v3
-    invitation (which creates one). An unreadable registry holds none."""
+    invitation (which creates one). An unreadable registry holds none, or answers ``unreadable`` when asked to."""
     from ouroboros.peer_link_store import PeerLinkError, _live, read_registry
     from ouroboros.server_auth import peer_admission
 
     try:
         document = read_registry(root)
     except (PeerLinkError, OSError, ValueError):
-        return False
+        return unreadable
     if any(isinstance(row, dict) and not row.get("revoked_at") and peer_admission(row) in shapes
            for row in document["links"].values()):
         return True
@@ -421,9 +424,10 @@ def tls_hosting(root: Any) -> bool:
     return win_hosting.hosting_enabled(root) or _v3_rows(root, {(3, "channel", "receiver")})
 
 
-def tls_door_wanted(root: Any) -> bool:
-    """Whether ``root`` needs its TLS door: it hosts, or an unrevoked v3 link of either role exists."""
-    return tls_hosting(root) or _v3_rows(root, {(3, "channel", "opener")})
+def tls_door_wanted(root: Any, *, unreadable: bool = False) -> bool:
+    """Whether ``root`` needs its TLS door: it hosts, or an unrevoked v3 link of either role exists. ``unreadable`` is
+    the answer while the registry cannot be read (a door started before keeps being tried, ``_TlsDoor.retry_later``)."""
+    return tls_hosting(root) or _v3_rows(root, {(3, "channel", "opener")}, unreadable=unreadable)
 
 
 def _bind_tls_listener() -> socket.socket:
@@ -464,7 +468,8 @@ def _held_tls_listener(root: Any, *, avoid: int):
 
 class _TlsDoor:
     """One installation's TLS letters door on its server's event loop: started from any thread when first needed,
-    once at a time (``_start_lock``); the loop thread only ever takes the short ``_state_lock``."""
+    once at a time (``_start_lock``); the loop thread only ever takes the short ``_state_lock``. A start that failed and
+    an end nobody asked for are followed by another start while the door is needed (``retry_later``)."""
 
     def __init__(self, root: Any, loop: asyncio.AbstractEventLoop, *, supervisor_ready_event: Any = None,
                  repo_dir: Any = None) -> None:
@@ -476,6 +481,8 @@ class _TlsDoor:
         self._listener: Any = None
         self._status: dict | None = None
         self._generation, self._last_port, self._stopped = 0, 0, False
+        self._retry: Any = None  # the loop's handle of the next planned start
+        self._pause, self._up_at = 0.0, 0.0
 
     def ensure_running(self) -> dict:
         from ouroboros.peer_link_store import PeerLinkError
@@ -489,7 +496,58 @@ class _TlsDoor:
                     return dict(self._status)
             if future is not None:
                 self._ended(generation)  # it ended and its callback has not run yet
-            return self._start()
+            try:
+                return self._start()
+            except Exception as exc:
+                self._failed(exc)
+                raise
+
+    def _failed(self, exc: Exception) -> None:
+        """A start that failed: its code becomes the door's status, and the door is tried again later."""
+        code = getattr(exc, "code", "") or "peer_door_bind_failed"
+        with self._state_lock:
+            if self._stopped:
+                return
+            peer_channel.register_tls_door_status(self.root, listening=False, error_code=code, error=str(exc))
+        log.warning("Peer TLS letters door did not start (%s): %s", code, exc)
+        self.retry_later()
+
+    def retry_later(self) -> None:
+        """Plan the next start on the server's loop, from any thread: after ``_RETRY_FIRST_SEC``, the pause doubling up
+        to ``_RETRY_MAX_SEC`` (a door that then served that long starts over at the first pause). One plan at a time,
+        none after ``stop``; when it is due, the door starts only while this installation needs it."""
+        def plan() -> None:
+            with self._state_lock:
+                if self._stopped or self._retry is not None:
+                    return
+                self._pause = min(max(self._pause * 2, _RETRY_FIRST_SEC), _RETRY_MAX_SEC)
+                self._retry = self._loop.call_later(self._pause, self._retry_due)
+
+        with contextlib.suppress(RuntimeError):  # the loop is closed: its server is gone, and the door with it
+            self._loop.call_soon_threadsafe(plan)
+
+    def _retry_due(self) -> None:
+        with self._state_lock:
+            self._retry = None
+            if self._stopped:
+                return
+        with contextlib.suppress(RuntimeError):
+            self._loop.run_in_executor(None, self._retry_now)
+
+    def _retry_now(self) -> None:
+        started = False
+        try:
+            if not self._stopped and tls_door_wanted(self.root, unreadable=True):
+                self.ensure_running()  # a failure is published and planned again (``_failed``)
+                started = True
+        except Exception:  # noqa: BLE001 - planned again: one plan at a time, so never twice
+            log.debug("Peer TLS letters door: a planned start did not run", exc_info=True)
+            self.retry_later()
+        if started and not self._stopped and _v3_rows(self.root, {(3, "channel", "opener")}):
+            with contextlib.suppress(Exception):
+                from ouroboros import peer_ssh_manager
+
+                peer_ssh_manager.sync_all(self.root)
 
     def _start(self) -> dict:
         from ouroboros import peer_tls
@@ -540,7 +598,7 @@ class _TlsDoor:
             self._generation += 1
             generation = self._generation
             self.server, self._future, self._listener, self._status = server, future, listener, status
-            self._last_port = status["door_port"] or self._last_port
+            self._last_port, self._up_at = status["door_port"] or self._last_port, time.monotonic()
             peer_channel.register_tls_door_status(self.root, **status)  # it listens already (listen(64) at bind)
         future.add_done_callback(lambda _done, ended=generation: self._ended(ended))
         log.info("Peer TLS letters door listening on %s", where)
@@ -548,7 +606,7 @@ class _TlsDoor:
 
     def _ended(self, generation: int) -> None:
         """Its server ended: an unexpected end closes the listener here, before the status says so (a stop takes the
-        listener to settle it)."""
+        listener to settle it), and the door is started again while it is needed (``retry_later``)."""
         with self._state_lock:
             if generation != self._generation or self._future is None:
                 return
@@ -558,20 +616,29 @@ class _TlsDoor:
                 with contextlib.suppress(Exception):
                     listener.close()
             peer_channel.unregister_tls_door_status(self.root)
+            if time.monotonic() - self._up_at >= _RETRY_MAX_SEC:
+                self._pause = 0.0  # it served for a while: the next pause is the first one again
+        self.retry_later()
 
     def stop(self) -> tuple[Any, Any]:
-        """Stop for good: the serve future to wait for and the listener to settle."""
+        """Stop for good, with no start planned any more: the serve future to wait for and the listener to settle."""
         with self._state_lock:
             self._stopped = True
+            retry, self._retry = self._retry, None
             if self.server is not None:
                 self.server.should_exit = True
             listener, self._listener = self._listener, None
-            return self._future, listener
+            future = self._future
+        if retry is not None:
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(retry.cancel)
+        return future, listener
 
 
 async def arm_tls_door(root: Any, boot: Any, *, supervisor_ready_event: Any = None, repo_dir: Any = None) -> None:
     """Let ``root``'s TLS door start on this loop when first needed (``ensure_tls_door_running``), and start it now
-    if this installation hosts or holds a v3 link. A refusal is logged and published; the server boots on."""
+    if this installation hosts or holds a v3 link. A refusal is logged and published, and the door tried again while
+    it is needed; the server boots on."""
     if not peer_channel.is_channel_supported():
         return
     door = _TlsDoor(root, asyncio.get_running_loop(), supervisor_ready_event=supervisor_ready_event,
@@ -580,12 +647,13 @@ async def arm_tls_door(root: Any, boot: Any, *, supervisor_ready_event: Any = No
         _TLS_DOORS[door.key] = door
     boot.peer_tls_door = door
     try:
-        if await asyncio.to_thread(tls_door_wanted, root):
-            await asyncio.to_thread(door.ensure_running)
+        wanted = await asyncio.to_thread(tls_door_wanted, root)
     except Exception as exc:  # noqa: BLE001 - the main server and the plain door stay up
-        code = getattr(exc, "code", "") or "peer_door_bind_failed"
-        peer_channel.register_tls_door_status(root, listening=False, error_code=code, error=str(exc))
-        log.warning("Peer TLS letters door did not start (%s): %s", code, exc)
+        door._failed(exc)
+        return
+    if wanted:
+        with contextlib.suppress(Exception):  # published and planned again by the door (``_TlsDoor._failed``)
+            await asyncio.to_thread(door.ensure_running)
 
 
 def ensure_tls_door_running(root: Any) -> dict:

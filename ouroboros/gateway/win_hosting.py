@@ -149,11 +149,21 @@ async def api_windows_hosting_enable(request: Request) -> JSONResponse:
     return JSONResponse(view, headers=_NO_STORE)
 
 
+def _interfaces(body: dict) -> list[str]:
+    """Validate ``interfaces``: at most 64 network profile id strings, matching ``WindowsHostingSetupRequest``."""
+    items = body.get("interfaces", [])
+    if len(items) > 64 or not all(isinstance(entry, str) and win_hosting.NETWORK_ID.fullmatch(entry) for entry in items):
+        raise HostingError("invalid_request",
+                           '"interfaces" must be a list of at most 64 network profile id strings', 400)
+    return items
+
+
 @_owner_route
 async def api_windows_hosting_setup(request: Request) -> JSONResponse:
     body = await _body(request, {"key": str, "interfaces": list})
+    interfaces = _interfaces(body)
     answer = await run_sync_to_completion(win_hosting_setup.start_setup, request_drive_root(request),
-                                          key=body.get("key", ""), interfaces=body.get("interfaces", []))
+                                          key=body.get("key", ""), interfaces=interfaces)
     owner_audit(request, "windows_hosting_setup", {"operation_id": answer["operation_id"]})
     return JSONResponse(answer, status_code=202)
 
@@ -178,8 +188,9 @@ async def api_windows_hosting_authorize_key(request: Request) -> JSONResponse:
 @_owner_route
 async def api_windows_hosting_commands(request: Request) -> JSONResponse:
     body = await _body(request, {"key": str, "interfaces": list})
+    interfaces = _interfaces(body)
     answer = await run_sync_to_completion(win_hosting_setup.copy_text, request_drive_root(request),
-                                          key=body.get("key", ""), interfaces=body.get("interfaces", []))
+                                          key=body.get("key", ""), interfaces=interfaces)
     return JSONResponse(answer, headers=_NO_STORE)
 
 

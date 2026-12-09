@@ -22,6 +22,7 @@ const WHERE = 'in a window titled Windows PowerShell (not Ouroboros). If no wind
 const KEY_HINT = 'ssh-ed25519 AAAA… (one line, for example from ~/.ssh/id_ed25519.pub on that computer)';
 const STAYS_INSTALLED = 'The OpenSSH Server it installed stays installed, stopped and turned off; to remove it, open Windows Settings → System → Optional features.';
 const DROPPED = 'The label after the key was left out: it held characters other than plain ASCII.';
+const SET_ASIDE = 'Your earlier key file, which the SSH server ignored because other accounts could change it, is kept beside the new one as authorized_keys.set-aside-… in your .ssh folder.';
 const STEP_NAMES = { cli: 'the ouroboros command', starts_at_sign_in: 'start at sign-in', keeps_running: 'keep running', door: 'listening for linked computers' };
 
 // Each item: its title, then per code [what is so, what Set up or the switch does about it]; '' covers other codes.
@@ -47,8 +48,11 @@ const ITEMS = {
         config_unreadable: ['Only an administrator can read this SSH server’s settings, so whether your account may sign in is not known.'],
         '': ['This SSH server’s settings use rules Ouroboros does not read; an administrator can check whether your account may sign in.'] }],
     key_authorized: ['Key from your other computer', { admin_keys_absent: NO_KEY, keys_absent: NO_KEY, no_keys: NO_KEY,
-        keys_file_custody: ['Your key file can be changed by other accounts, so the SSH server ignores it.', 'Adding a key in Set up rewrites it for your account only.'],
+        keys_file_custody: ['Your key file can be changed by other accounts, so the SSH server ignores it.', 'Adding a key in Set up keeps that file aside and starts a new one for your account only.'],
         admin_keys_unreadable: ['Only an administrator can read which keys may sign in to this administrator account.', 'Keys added through Set up show here as allowed.'],
+        custom_key_file: [(item, view) => `The SSH server reads this account’s keys from ${view?.account?.key_file_value || 'another file'}, which Set up does not write.`,
+            'Copy commands names it and the line to add.'],
+        key_file_unknown: ['Only an administrator can read which file the SSH server reads this account’s keys from, so Set up writes no key.'],
         account_unreadable: ['Could not read this Windows account.'], '': ['Could not read your key file.'] }],
     password_login_off: ['Password login', { password_on: ['The SSH server still accepts passwords.', 'Set up turns that off.'],
         after_install: ['Set up turns off password login on the SSH server it installs.'], '': ['Only an administrator can read whether the SSH server accepts passwords.'] }],
@@ -65,7 +69,7 @@ const ACTIONS = {
     firewall: ['Windows Firewall', 'Let TCP port 22 in on home and work networks, never on public ones.'],
     network_private: ['Network', 'Mark the network you tick as a home or work network.'],
     add_585: ['Your account', 'Add it to the OpenSSH Users group, which the SSH server lets sign in.'],
-    admin_key: ['Key', 'Let the key you paste sign in to this administrator account.'],
+    admin_key: ['Key', 'Let the key you paste sign in to every administrator account on this computer (Windows keeps one key list for all of them).'],
     user_key: ['Key', 'Add the key you paste to your account’s own key file (no approval needed).'],
     password_off: ['Password login', 'Turn off password login on the SSH server Ouroboros installs.'],
 };
@@ -78,17 +82,23 @@ const OUTCOMES = {
     capability_install_failed: () => ({ tone: 'danger', copy: true, text: 'Windows could not install the OpenSSH Server. It comes from Windows Update; '
         + `a computer whose updates come from WSUS may not offer it. ${BY_HAND}` }),
     script_tampered: () => ({ tone: 'danger', text: 'The setup files changed before Windows ran them, so nothing ran. Try again; if it repeats, something on this computer is changing Ouroboros’s files.' }),
+    changed_since_check: () => ({ tone: 'warn', text: 'The SSH server or its settings changed after this card read them, so Windows changed nothing. Check the card and press Set up again.' }),
     incomplete: (op) => ({ tone: 'warn', copy: true, text: `Some steps did not finish${op.error ? `: ${op.error}` : '.'}` }),
     undo_incomplete: (op) => ({ tone: 'warn', text: `Undo could not put everything back${op.differences?.length ? `: ${op.differences.join(', ')}` : '.'}` }),
     unknown: () => ({ tone: 'danger', text: 'Ouroboros could not read what Windows did. The card shows what it sees now.' }),
 };
 
+const networkLabel = (entry) => {
+    const name = entry?.name || entry?.alias || 'this network';
+    return entry?.name && entry?.alias && entry.alias !== entry.name ? `“${name}” (${entry.alias})` : `“${name}”`;
+};
+
 function networkNames(item) {
-    const names = (item?.offer || []).map((entry) => `“${entry.name || entry.alias || 'this network'}”`);
+    const names = (item?.offer || []).map(networkLabel);
     return names.length ? names.join(', ') : 'this network';
 }
 
-const said = (part, item) => (typeof part === 'function' ? part(item) : part);
+const said = (part, item, view) => (typeof part === 'function' ? part(item, view) : part);
 
 /** What the card lists: each item that is missing, unreadable or needs an administrator to read, in card order, as
  *  `{id, title, text, tone}`. A server set up outside Ouroboros keeps its service and rule: those say so instead. */
@@ -99,11 +109,14 @@ export function pendingLines(view) {
             const [title, codes] = ITEMS[item.id] || [item.id, {}];
             const [fact, fix] = codes[item.code] || codes[''] || ['Not ready.'];
             const own = !editable && ['service_running_auto', 'firewall_rule'].includes(item.id) ? LEFT_AS_IS : fix;
-            const text = [said(fact, item), item.state === 'missing' && own ? said(own, item) : ''].filter(Boolean).join(' ');
+            const text = [said(fact, item, view), item.state === 'missing' && own ? said(own, item, view) : ''].filter(Boolean).join(' ');
             const tone = item.state !== 'unknown' ? 'warn' : /unreadable$/.test(item.code || '') ? 'danger' : 'muted';
             return { id: item.id, title, text, tone };
         });
 }
+
+/** Whether Set up writes a pasted key for this account: only into the file the SSH server reads for it. */
+const keyWritable = (view) => view?.account?.key_file === (view?.account?.is_admin_target ? 'administrators' : 'own');
 
 /** The elevated and key steps one Set up press would take for this readiness (the host decides again on its side). */
 export function plannedActions(view, { key = false, interfaces = [] } = {}) {
@@ -119,8 +132,8 @@ export function plannedActions(view, { key = false, interfaces = [] } = {}) {
         firewall: ownership === 'absent' || (editable && missing('firewall_rule')),
         network_private: interfaces.length > 0,
         add_585: missing('account_allowed') && items.account_allowed?.code === 'not_in_openssh_users',
-        admin_key: Boolean(key) && admin,
-        user_key: Boolean(key) && !admin,
+        admin_key: Boolean(key) && admin && keyWritable(view),
+        user_key: Boolean(key) && !admin && keyWritable(view),
         password_off: own && (ownership === 'absent' || missing('password_login_off')),
     }).filter(([, wanted]) => wanted).map(([name]) => name);
 }
@@ -151,8 +164,12 @@ export function outcomeLine(op, { ownership = '', installed = false } = {}) {
         if (op.kind === 'undo' || op.outcome === 'undone') {
             return { tone: 'ok', copy: false, text: `Undone: what the setup changed is back as it was.${installed ? ` ${STAYS_INSTALLED}` : ''}` };
         }
-        return { tone: 'ok', copy: false, text: ownership === 'foreign'
-            ? `Done. ${FOREIGN} Only the key, the group and the network you chose were handled.` : 'Done. Windows applied every step.' };
+        if (op.outcome === 'nothing_to_do') {
+            return { tone: 'muted', copy: false, text: 'Nothing to change: everything Set up handles is already in place.' };
+        }
+        const aside = (op.actions || []).some((row) => row?.result === 'applied:set_aside') ? ` ${SET_ASIDE}` : '';
+        return { tone: 'ok', copy: false, text: (ownership === 'foreign'
+            ? `Done. ${FOREIGN} Only the key, the group and the network you chose were handled.` : 'Done. Windows applied every step.') + aside };
     }
     const line = OUTCOMES[op?.outcome]?.(op || {});
     return { copy: false, ...(line || { tone: 'danger', text: op?.error ? `The step did not finish: ${op.error}` : 'The step did not finish.' }) };
@@ -183,27 +200,50 @@ export function windowsHostingCardHtml() {
         + `<div data-win-hosting-first-connect hidden></div><p class="settings-card-note" data-win-hosting-manual>${escapeHtml(MANUAL)}</p></section>`;
 }
 
-// The dialog's own controls: a tick per public network offered (none ticked first) and the key field.
+// The dialog's own controls: a tick per public network offered (none ticked first), the key field, and the list of
+// what Set up changes, recomputed from both as they change (Neon N8.4). Networks are named by their profile id.
 function setupContent(view, picked) {
     const offer = (view.items || []).find((item) => item.id === 'network_category' && item.state === 'missing')?.offer || [];
     const admin = Boolean(view.account?.is_admin_target);
+    const help = !keyWritable(view)
+        ? `Set up does not write it: the SSH server reads this account’s keys from ${view.account?.key_file_value || 'a file Ouroboros could not read'}. Copy commands then shows the line to add there.`
+        : admin ? 'A key here can sign in to every administrator account on this computer, since Windows keeps one key list for all of them. Each further key needs one more Windows approval.'
+            : 'It is written into your own key file, which needs no approval.';
     return { label: 'Set up choices', mount(container) {
         const doc = container.ownerDocument;
         const make = (tag, className, text = '') => Object.assign(doc.createElement(tag), className ? { className } : {}, text ? { textContent: text } : {});
+        const changes = make('div', 'settings-rows');
+        const unwritableNote = () => {
+            if (keyWritable(view)) return '';
+            const why = view.account?.key_file === 'custom'
+                ? `the SSH server reads this account’s keys from ${view.account?.key_file_value || 'another file'}`
+                : 'only an administrator can read which key file the SSH server uses for this account';
+            return `<p class="settings-card-note">The key you pasted is not written by Set up: ${escapeHtml(why)}. Use Copy commands for the line to add there.</p>`;
+        };
+        const render = () => {
+            const rows = setupDialogText(view, { actions: plannedActions(view, { key: Boolean(picked.key), interfaces: [...picked.interfaces] }) }).actions;
+            const note = picked.key ? unwritableNote() : '';
+            const empty = !keyWritable(view)
+                ? (offer.length ? '<p class="settings-card-note">Nothing else is missing here. A network you tick shows here.</p>'
+                    : '<p class="settings-card-note">Nothing Set up changes is missing here.</p>')
+                : '<p class="settings-card-note">Nothing else is missing here. A key you paste or a network you tick shows here.</p>';
+            changes.innerHTML = (rows.length ? '<p class="ui-row-title">What Set up changes</p>' + rows.map((row) => '<div class="ui-row settings-row" data-no-actions>'
+                + `<p class="ui-row-title">${escapeHtml(row.label)}</p><div class="ui-row-meta"><span class="ui-status">${escapeHtml(row.value)}</span></div></div>`).join('')
+                : (note ? '' : empty)) + note;
+        };
         for (const entry of offer) {
             const row = make('label', 'ui-field ui-field-inline');
             const box = Object.assign(make('input', 'ui-checkbox'), { type: 'checkbox' });
-            box.addEventListener('change', () => { if (box.checked) picked.interfaces.add(entry.index); else picked.interfaces.delete(entry.index); });
-            row.append(box, make('span', '', `Mark “${entry.name || entry.alias || 'this network'}” as a home or work network`));
+            box.addEventListener('change', () => { if (box.checked) picked.interfaces.add(entry.id); else picked.interfaces.delete(entry.id); render(); });
+            row.append(box, make('span', '', `Mark ${networkLabel(entry)} as a home or work network`));
             container.append(row);
         }
         const field = make('label', 'ui-field');
         const area = Object.assign(make('textarea', 'ui-control ui-control-code'), { rows: 3, spellcheck: false, placeholder: KEY_HINT });
-        area.addEventListener('input', () => { picked.key = area.value.trim(); });
-        field.append(make('span', '', 'Key from your other computer (optional)'), area, make('span', 'ui-field-help', admin
-            ? 'Each further computer’s key for this administrator account needs one more Windows approval.'
-            : 'It is written into your own key file, which needs no approval.'));
-        container.append(field);
+        area.addEventListener('input', () => { picked.key = area.value.trim(); render(); });
+        field.append(make('span', '', 'Key from your other computer (optional)'), area, make('span', 'ui-field-help', help));
+        container.append(field, changes);
+        render();
     } };
 }
 
@@ -313,16 +353,22 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         const picked = { key: '', interfaces: new Set() };
         const text = setupDialogText(view, { actions: plannedActions(view) });
         const confirmed = await ask({ title: 'Set up connections to this computer', confirmLabel: 'Set up', content: setupContent(view, picked),
-            body: [text.notice, text.warning, text.note, text.actions.length ? '' : 'Nothing else is missing here.'].filter(Boolean).join('\n\n'),
-            details: text.actions.length ? { summary: 'What Set up changes', open: true, rows: text.actions } : null });
+            body: [text.notice, text.warning, text.note].filter(Boolean).join('\n\n'), details: null });
         if (!confirmed || destroyed) return;
-        request = { key: picked.key, interfaces: [...picked.interfaces] };
+        request = { key: picked.key, interfaces: [...picked.interfaces] };  // Copy commands keeps the key in any case
+        const actions = plannedActions(view, { key: Boolean(picked.key), interfaces: request.interfaces });
+        if (!actions.length) {
+            show(picked.key && !keyWritable(view)
+                ? { tone: 'warn', text: 'Nothing was changed: Set up does not write a key into this SSH server’s key file. Use Copy commands for the line to add there.' }
+                : outcomeLine({ state: 'done', kind: 'setup', outcome: 'nothing_to_do', actions: [] }));
+            return;
+        }
         await start(() => apiClient.windowsHostingSetup(requestBody(request)), { ownership: view.server?.ownership });
     };
 
     const onUndo = async () => {
         if (busy || destroyed || !view?.receipt_present) return;
-        const installed = Boolean(view.server?.own_install);
+        const installed = view.server?.ownership === 'ours' && Boolean(view.server?.own_install);
         const who = view.account?.is_admin_target ? 'administrator approval' : 'an administrator’s password';
         const confirmed = await ask({ title: 'Undo the setup by Ouroboros?', confirmLabel: 'Undo setup',
             body: 'Ouroboros puts back what its setup changed: the SSH server’s start, its firewall rule, the network type, the group and the key and settings '

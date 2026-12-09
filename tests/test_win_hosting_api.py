@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import os
 import pathlib
@@ -42,13 +43,16 @@ TOKENS = [f"GET {PREFIX}/status", f"POST {PREFIX}/enable", f"POST {PREFIX}/setup
 BODIES = {"enable": {"enabled": True}, "setup": {}, "undo": {}, "authorize-key": {"key": KEYS[0]}, "commands": {}}
 
 
-def _view(*missing, admin=True, ownership="ours", own_install=True, cli="ready"):
+def _view(*missing, admin=True, ownership="ours", own_install=True, cli="ready", key_file=None):
     items = [{"id": name, "state": "missing", "code": "x"} for name in missing]
     items.append({"id": "cli_installed", "state": cli, "code": "installed" if cli == "ready" else "not_installed"})
     return {"supported": True, "items": items, "hosting": False, "receipt_present": False, "first_connect": None,
             "account": {"sid": USER_SID, "name": "anton", "is_admin_target": admin, "uac_admin": admin,
-                        "elevation_type": 3 if admin else 1},
-            "server": {"ownership": ownership, "own_install": own_install}}
+                        "elevation_type": 3 if admin else 1,
+                        "key_file": key_file or ("administrators" if admin else "own"),
+                        "key_file_value": "C:/keys/%u" if key_file == "custom" else ""},
+            "server": {"ownership": ownership, "own_install": own_install, "service_exists": ownership != "absent",
+                       "config_sha256": "" if ownership == "absent" else "ab" * 32}}
 
 
 @pytest.fixture
@@ -92,8 +96,10 @@ def _launcher(state, *, error=0, exit_code=0, result=None, gate=None):
                                "params": json.loads((stage / "params.json").read_bytes())})
         if gate is not None:
             gate.wait(10)
-        if result is not None:
-            data = result if isinstance(result, bytes) else json.dumps(result).encode("utf-8")
+        if result is not None:  # as the elevated script answers: bound to the params it ran with
+            bound = {"params_sha256": hashlib.sha256((stage / "params.json").read_bytes()).hexdigest(), **result} \
+                if isinstance(result, dict) else result
+            data = bound if isinstance(bound, bytes) else json.dumps(bound).encode("utf-8")
             (stage / "result.json").write_bytes(data)
         return {"error": error, "exit_code": exit_code}
 
@@ -101,16 +107,21 @@ def _launcher(state, *, error=0, exit_code=0, result=None, gate=None):
 
 
 def _applied_result(**changes) -> dict:
-    result = {"version": 1, "kind": "setup", "complete": True, "outcome": "applied", "error": "",
+    """A setup result in the shape SETUP_PS answers (receipt version 2): ``changes`` holds the earlier values of
+    what the run changed."""
+    result = {"version": 2, "kind": "setup", "complete": True, "outcome": "applied", "error": "", "errors": {},
               "actions": {"service": "applied", "firewall": "applied", "admin_key": "applied"},
-              "baseline": {"capability_installed_by_us": False, "service_existed": True, "start_type_before": "Manual",
-                           "status_before": "Stopped", "rule_existed": True, "rule_enabled_before": True,
-                           "rule_profile_before": ["Any"], "network_before": [], "group_added": False,
-                           "own_install": False, "admin_keys_existed": False},
+              "changes": {"installed": False, "service_before": {"start_type": "Manual", "status": "Stopped"},
+                          "rule_created": False, "rule_before": {"enabled": True, "profile": ["Any"]},
+                          "network_before": [], "group_added": False, "admin_keys_existed": False},
               "key_lines_added": [win_hosting.line_sha256(KEYS[0])], "config_lines_added": [],
               "sshd_config_sha256_before": "aa" * 32, "sshd_config_sha256_after": "aa" * 32, "sshd_T": ""}
     result.update(changes)
     return result
+
+
+_NO_CHANGES = {"installed": False, "service_before": None, "rule_created": False, "rule_before": None,
+               "network_before": [], "group_added": False, "admin_keys_existed": None}
 
 
 def _operation(client) -> dict:
@@ -313,13 +324,14 @@ def test_setup_policy_codes_map_to_policy_blocked_and_commands_still_available(h
 def test_setup_capability_failure_maps_to_capability_install_failed(host, monkeypatch):
     host.view = _view("server_installed", "service_running_auto", "firewall_rule", ownership="absent", own_install=False)
     result = _applied_result(outcome="capability_install_failed", error="0x800f0950",
-                             actions={"install_capability": "failed"})
+                             actions={"install_capability": "failed"}, changes=_NO_CHANGES, key_lines_added=[])
     monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, exit_code=1, result=result))
     client = _client(host.root)
     _start(client)
     operation = _operation(client)
     assert operation["state"] == "failed" and operation["outcome"] == "capability_install_failed"
     assert host.launches[0]["params"]["actions"][0] == "install_capability"
+    assert win_hosting.load_state(host.root)["receipt"] is None  # nothing changed, nothing recorded
 
 
 def test_setup_single_flight_returns_setup_running(host, monkeypatch):
@@ -360,15 +372,15 @@ def test_receipt_written_by_medium_process_owner_only_never_by_script(host, monk
     stage = host.launches[0]["stage"]
     assert stage.parent == host.root / "state" / "win_hosting_stage" and not stage.exists()
     assert client.get(f"{PREFIX}/status").json()["receipt_present"] is True
-    # A second setup keeps the first baseline: Undo returns to the computer as it was before Ouroboros.
-    second = _applied_result(baseline={**_applied_result()["baseline"], "start_type_before": "Automatic",
-                                       "status_before": "Running", "admin_keys_existed": True},
+    # A second setup keeps the first earlier values: Undo returns to the computer as it was before Ouroboros.
+    second = _applied_result(changes={**_applied_result()["changes"], "admin_keys_existed": True,
+                                      "service_before": {"start_type": "Automatic", "status": "Running"}},
                              key_lines_added=[win_hosting.line_sha256(KEYS[1])])
     monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=second))
     _start(client, body={"key": KEYS[1]})
     _operation(client)
     merged = win_hosting.load_state(host.root)["receipt"]
-    assert merged["start_type_before"] == "Manual" and merged["status_before"] == "Stopped"
+    assert merged["service_before"] == {"start_type": "Manual", "status": "Stopped"}
     assert merged["admin_keys_existed"] is False
     assert merged["key_lines_added"]["admin"] == [win_hosting.line_sha256(KEYS[0]), win_hosting.line_sha256(KEYS[1])]
 
@@ -390,13 +402,13 @@ def test_partial_or_unreadable_result_is_unknown_not_applied(host, monkeypatch, 
 
 
 def _with_receipt(root, **changes):
-    receipt = {"version": 1, "op": "setup", "at": "2026-12-09T10:00:00Z", "target_sid": USER_SID, "server": "adopted",
-               "own_install": False, "capability_installed_by_us": False, "service_existed": True,
-               "start_type_before": "Manual", "status_before": "Stopped", "rule_name": win_hosting_script.RULE_NAME,
-               "rule_existed": True, "rule_enabled_before": True, "rule_profile_before": ["Any"],
-               "admin_keys_existed": False, "network_before": [], "group_added": False,
+    receipt = {"version": 2, "op": "setup", "at": "2026-12-09T10:00:00Z", "target_sid": USER_SID, "server": "adopted",
+               "own_install": False, "installed": False, "service_before": {"start_type": "Manual", "status": "Stopped"},
+               "rule_name": win_hosting_script.RULE_NAME, "rule_created": False,
+               "rule_before": {"enabled": True, "profile": ["Any"]}, "network_before": [], "group_added": False,
                "key_lines_added": {"admin": [win_hosting.line_sha256(KEYS[0])], "user": []},
-               "config_lines_added": [], "sshd_config_sha256_before": "aa" * 32, "sshd_config_sha256_after": "aa" * 32}
+               "admin_keys_existed": False, "keys_set_aside": [], "config_lines_added": [],
+               "sshd_config_sha256_before": "aa" * 32, "sshd_config_sha256_after": "aa" * 32}
     receipt.update(changes)
     win_hosting.save_state(root, hosting=True, receipt=receipt)
     return receipt
@@ -455,7 +467,7 @@ def test_authorize_key_for_an_administrator_is_one_elevated_step(host, monkeypat
         actions={"admin_key": "applied"})))
     client = _client(host.root)
     response = client.post(f"{PREFIX}/authorize-key", json={"key": KEYS[2]})
-    assert response.status_code == 202 and set(response.json()) == {"operation_id"}
+    assert response.status_code == 202 and set(response.json()) == {"operation_id", "comment_dropped"}
     operation = _operation(client)
     assert operation["kind"] == "authorize_key" and host.launches[0]["params"]["actions"] == ["admin_key"]
 
@@ -509,3 +521,386 @@ def test_tls_door_does_not_serve_windows_hosting_routes(tmp_path):
             assert response.json().get("refusal_code") in ("peer_route_forbidden", "link_unknown"), token
             plain = client.request(method, path)
             assert plain.status_code == 403 and plain.json()["refusal_code"] == "peer_route_forbidden", token
+
+
+# --- fix round 1 (inbound review): custody, receipt v2, key order, key files ----------------------------------------
+
+def _v2_result(**changes) -> dict:
+    return _applied_result(**changes)
+
+
+def _line(key: str) -> str:
+    """The key line as validation keeps it (type, blob and a printable ASCII comment)."""
+    return win_hosting.validate_key(key)["line"]
+
+
+def test_a_result_bound_to_other_params_is_not_used(host, monkeypatch):
+    """Astra A2, Neon N2: the result counts only when it names the SHA-256 of the params this run staged."""
+    host.after = _view()
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=_v2_result()))
+    client = _client(host.root)
+    _start(client, body={"key": KEYS[0]})
+    assert _operation(client)["outcome"] == "applied"  # bound to this run's params: recorded
+    win_hosting.update_state(host.root, lambda state: {"receipt": None})
+    other = {**_v2_result(), "params_sha256": "00" * 32}
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=other))
+    _start(client, body={"key": KEYS[0]})
+    operation = _operation(client)
+    assert (operation["state"], operation["outcome"]) == ("failed", "unknown")
+    assert win_hosting.load_state(host.root)["receipt"] is None
+
+
+def test_exit_code_3_without_a_usable_result_is_script_tampered(host, monkeypatch):
+    """Astra A2: the bootstrap ends with 3 when a staged file changed, is a link, or the result file already
+    existed; then there is no result this account may read, and the outcome still names the refusal."""
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, exit_code=3))
+    client = _client(host.root)
+    _start(client, body={"key": KEYS[0]})
+    operation = _operation(client)
+    assert (operation["state"], operation["outcome"]) == ("failed", "script_tampered")
+    assert win_hosting.load_state(host.root)["receipt"] is None
+
+
+def test_a_computer_changed_since_the_check_is_left_alone(host, monkeypatch):
+    """Astra A7: when the elevated re-check finds another service or sshd_config than readiness read, the script
+    changes nothing and the run says so; nothing is recorded and no key is written."""
+    host.view = _view("service_running_auto", "firewall_rule", "account_allowed", "key_authorized", admin=False,
+                      ownership="adoptable", own_install=False)
+    host.view["items"][2]["code"] = "not_in_openssh_users"
+    result = _v2_result(outcome="changed_since_check", actions={}, changes=_NO_CHANGES, key_lines_added=[])
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=result))
+    client = _client(host.root)
+    _start(client, body={"key": KEYS[1]})
+    operation = _operation(client)
+    assert (operation["state"], operation["outcome"]) == ("failed", "changed_since_check")
+    params = host.launches[0]["params"]
+    assert params["expect"] == {"service_exists": True, "config_sha256": "ab" * 32}
+    assert win_hosting.load_state(host.root)["receipt"] is None
+    assert not (host.root / "profile" / ".ssh" / "authorized_keys").exists()
+
+
+@pytest.mark.parametrize("error", [1223, 1260])
+def test_a_standard_accounts_key_waits_for_the_elevated_result(host, monkeypatch, error):
+    """Astra A13, Neon N6: with elevated steps, the account's own key is written only after their result was
+    recorded; a cancelled or blocked prompt writes nothing."""
+    host.view = _view("service_running_auto", "firewall_rule", "key_authorized", admin=False, ownership="adoptable",
+                      own_install=False)
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, error=error))
+    client = _client(host.root)
+    _start(client, body={"key": KEYS[1]})
+    assert _operation(client)["state"] == "failed"
+    assert not (host.root / "profile" / ".ssh" / "authorized_keys").exists()
+    assert win_hosting.load_state(host.root)["receipt"] is None
+    result = _v2_result(actions={"service": "applied", "firewall": "applied"}, key_lines_added=[])
+    written = []
+    real = hosting_setup._write_user_key
+
+    def write(account, line):
+        written.append(win_hosting.load_state(host.root)["receipt"] is not None)
+        return real(account, line)
+
+    monkeypatch.setattr(hosting_setup, "_write_user_key", write)
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=result))
+    host.launches.clear()  # the second press plans from the same view; ``after`` is what it observes afterwards
+    host.after = _view()
+    _start(client, body={"key": KEYS[1]})
+    operation = _operation(client)
+    assert (operation["state"], operation["outcome"]) == ("done", "applied"), operation
+    assert written == [True]  # the elevated result was in the receipt before the key file changed
+    receipt = win_hosting.load_state(host.root)["receipt"]
+    assert receipt["key_lines_added"]["user"] == [win_hosting.line_sha256(_line(KEYS[1]))]
+
+
+def test_a_key_only_setup_records_a_receipt_that_adopts_no_server(host, monkeypatch):
+    """Astra A13, Neon N3: a key written without elevation is recorded too, the server stays untouched in the
+    record, and Undo removes that one line without any prompt."""
+    host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
+    client = _client(host.root)
+    _start(client, body={"key": KEYS[1]})
+    operation = _operation(client)
+    assert (operation["state"], operation["outcome"]) == ("done", "applied"), operation
+    receipt = win_hosting.load_state(host.root)["receipt"]
+    assert receipt["version"] == 2 and receipt["server"] == "untouched" and receipt["service_before"] is None
+    assert receipt["key_lines_added"]["user"] and host.launches == []
+    keys = host.root / "profile" / ".ssh" / "authorized_keys"
+    keys.write_bytes(keys.read_bytes() + (KEYS[2] + "\r\n").encode("ascii"))
+    _start(client, "undo")
+    undone = _operation(client)
+    assert (undone["state"], undone["outcome"]) == ("done", "undone"), undone
+    assert host.launches == [] and keys.read_bytes() == (KEYS[2] + "\r\n").encode("ascii")
+    assert win_hosting.load_state(host.root)["receipt"] is None
+
+
+def test_admin_key_only_on_an_adoptable_server_undoes_only_the_key(host, monkeypatch):
+    """Neon N3: an administrator key on a server Ouroboros did not set up adopts nothing. After the owner starts
+    sshd and adds the rule, Undo removes only the key line and leaves the service and the rule alone."""
+    host.view = _view("key_authorized", ownership="adoptable", own_install=False)
+    only_key = _v2_result(actions={"admin_key": "applied"},
+                          changes={"installed": False, "service_before": None, "rule_created": False,
+                                   "rule_before": None, "network_before": [], "group_added": False,
+                                   "admin_keys_existed": False})
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=only_key))
+    client = _client(host.root)
+    response = client.post(f"{PREFIX}/authorize-key", json={"key": KEYS[0]})
+    assert response.status_code == 202
+    assert _operation(client)["outcome"] == "applied"
+    receipt = win_hosting.load_state(host.root)["receipt"]
+    assert receipt["server"] == "untouched" and receipt["service_before"] is None and receipt["rule_before"] is None
+    clean = {"version": 2, "kind": "undo", "complete": True, "outcome": "undone", "error": "", "errors": {},
+             "actions": {"admin_key": "applied"}, "differences": {}}
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=clean))
+    _start(client, "undo")
+    assert _operation(client)["outcome"] == "undone"
+    params = host.launches[-1]["params"]
+    assert params["key_sha_admin"] == [win_hosting.line_sha256(KEYS[0])]
+    assert params["installed"] is False and params["service_before"] is None
+    assert params["rule_created"] is False and params["rule_before"] is None and params["networks"] == []
+    assert params["group_added"] is False and params["remove_config_block"] is False
+
+
+@pytest.mark.parametrize("undo", [
+    {"outcome": "error", "error": "Set-Service: access denied", "differences": {}},
+    {"outcome": "undone", "error": "", "errors": {"service": "access denied"}, "differences": {}},
+    {"outcome": "undone", "error": "", "differences": {"group": {"expected": "not_member", "observed": "member"}}},
+    {"outcome": "undo_incomplete", "error": "", "differences": {}},
+], ids=["script-error", "step-error", "difference", "incomplete"])
+def test_undo_keeps_the_receipt_unless_everything_was_put_back(host, monkeypatch, undo):
+    """Astra A12: the receipt goes only after an Undo that reports undone, no error and no difference."""
+    _with_receipt(host.root)
+    result = {"version": 2, "kind": "undo", "complete": True, "actions": {}, "errors": {}, **undo}
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=result))
+    client = _client(host.root)
+    _start(client, "undo")
+    operation = _operation(client)
+    assert operation["state"] == "failed" and operation["outcome"] in ("undo_incomplete", "error")
+    assert win_hosting.load_state(host.root)["receipt"] is not None
+
+
+def test_a_single_firewall_profile_merges_as_a_list(host, monkeypatch):
+    """Astra A11: Windows PowerShell 5.1 serializes a one-element list built inside $() as a string; the receipt
+    still records the rule's earlier profile as a list, and the record passes its own check."""
+    single = _v2_result(changes={**_v2_result()["changes"], "rule_before": {"enabled": False, "profile": "Any"}})
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=single))
+    host.after = _view()
+    client = _client(host.root)
+    _start(client, body={"key": KEYS[0]})
+    assert _operation(client)["outcome"] == "applied"
+    receipt = win_hosting.load_state(host.root)["receipt"]
+    assert receipt["rule_before"] == {"enabled": False, "profile": ["Any"]}
+    assert hosting_setup.undo_params(receipt, USER_SID)["rule_before"] == {"enabled": False, "profile": ["Any"]}
+
+
+def test_ouroboros_installed_survives_undo_and_the_next_setup_turns_password_off(host, monkeypatch):
+    """Carbon C4: Setup → Undo → Setup. The state remembers that this Ouroboros installed the server, Undo keeps
+    that, and the next plan turns password login off again."""
+    host.view = _view("server_installed", "service_running_auto", "firewall_rule", ownership="absent",
+                      own_install=False)
+    installed = _v2_result(actions={"install_capability": "applied", "service": "applied", "firewall": "applied",
+                                    "password_off": "applied"},
+                           changes={"installed": True, "service_before": None, "rule_created": True,
+                                    "rule_before": None, "network_before": [], "group_added": False,
+                                    "admin_keys_existed": None},
+                           key_lines_added=[], config_lines_added=list(win_hosting_script.CONFIG_BLOCK),
+                           sshd_config_sha256_before="", sshd_config_sha256_after="bb" * 32)
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=installed))
+    host.after = _view()
+    client = _client(host.root)
+    _start(client)
+    assert _operation(client)["outcome"] == "applied"
+    state = win_hosting.load_state(host.root)
+    assert state["installed_by_ouroboros"] is True
+    assert state["receipt"]["server"] == "installed" and state["receipt"]["own_install"] is True
+    clean = {"version": 2, "kind": "undo", "complete": True, "outcome": "undone", "error": "", "errors": {},
+             "actions": {"service": "applied"}, "differences": {}}
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=clean))
+    _start(client, "undo")
+    assert _operation(client)["outcome"] == "undone"
+    params = host.launches[-1]["params"]
+    assert params["installed"] is True and params["rule_created"] is True and params["remove_config_block"] is True
+    state = win_hosting.load_state(host.root)
+    assert state["receipt"] is None and state["installed_by_ouroboros"] is True
+
+
+def test_a_key_file_another_account_can_change_is_set_aside(host, monkeypatch):
+    """Astra A4: a key file whose owner or access sshd would refuse is not copied line by line into the new file:
+    its bytes go to an owner-only file beside it, the new file holds only the confirmed key, and the receipt and the
+    answer name the set-aside file."""
+    host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
+    folder = host.root / "profile" / ".ssh"
+    folder.mkdir(parents=True)
+    old = (KEYS[2] + "\r\n" + KEYS[3] + "\r\n").encode("ascii")
+    (folder / "authorized_keys").write_bytes(old)
+    real = win_hosting.read_user_keys
+    monkeypatch.setattr(win_hosting, "read_user_keys",
+                        lambda account: {**real(account), "problem": "another account may write the key file"})
+    response = _client(host.root).post(f"{PREFIX}/authorize-key", json={"key": KEYS[1]})
+    assert response.status_code == 200, response.text
+    aside = response.json()["set_aside"]
+    assert aside.startswith("authorized_keys.set-aside-") and (folder / aside).read_bytes() == old
+    assert (folder / "authorized_keys").read_bytes() == f"{_line(KEYS[1])}\r\n".encode("ascii")
+    if os.name != "nt":
+        assert stat.S_IMODE((folder / aside).stat().st_mode) == 0o600
+    receipt = win_hosting.load_state(host.root)["receipt"]
+    assert receipt["keys_set_aside"] == [str(folder / aside)]
+
+
+def test_concurrent_key_authorizations_lose_no_line(host, monkeypatch):
+    """Astra A14, Neon RR1 N1: two authorize-key calls at once never lose a line. Read, change, replace and the
+    receipt run one at a time; a call that arrives while another step holds the one slot is refused (409
+    setup_running) before it changes anything. Every key written is in the file and in the receipt."""
+    import time
+
+    host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
+    real = win_hosting.read_user_keys
+
+    def slow(account):
+        found = real(account)
+        time.sleep(0.2)
+        return found
+
+    monkeypatch.setattr(win_hosting, "read_user_keys", slow)
+    answers = []
+
+    def call(key):
+        try:
+            answers.append((key, *hosting_setup.authorize_key(host.root, key)))
+        except win_hosting.HostingError as exc:
+            answers.append((key, exc.status, {"code": exc.code}))
+
+    threads = [threading.Thread(target=call, args=(key,)) for key in (KEYS[1], KEYS[2])]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert sorted(status for _key, status, _body in answers) in ([200, 200], [200, 409])
+    assert all(body["code"] == "setup_running" for _key, status, body in answers if status == 409)
+    written = [key for key, status, _body in answers if status == 200]
+    lines = win_hosting.decode_key_lines((host.root / "profile" / ".ssh" / "authorized_keys").read_bytes())
+    assert sorted(lines) == sorted(_line(key) for key in written)
+    receipt = win_hosting.load_state(host.root)["receipt"]
+    assert len(receipt["key_lines_added"]["user"]) == len(written)
+
+
+def test_admin_authorize_key_reports_a_dropped_label(host, monkeypatch):
+    """Neon N7: the administrator branch answers comment_dropped too."""
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, error=1223))
+    bare = " ".join(KEYS[0].split()[:2])
+    response = _client(host.root).post(f"{PREFIX}/authorize-key", json={"key": f"{bare} ноутбук"})
+    assert response.status_code == 202 and response.json()["comment_dropped"] is True
+    hosting_setup.wait_operation(10)
+
+
+@pytest.mark.parametrize("key_file,code", [("custom", "custom_key_file"), ("unknown", "key_file_unknown")])
+def test_a_key_file_setup_does_not_write_is_refused_with_its_reason(host, monkeypatch, key_file, code):
+    """Astra A3: when sshd reads this account's keys from a file Ouroboros does not write (or that could not be
+    read), the buttons refuse before any prompt and Copy commands say where the key goes."""
+    host.view = _view("key_authorized", key_file=key_file)
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, error=1223))
+    client = _client(host.root)
+    for name in ("authorize-key", "setup"):
+        refused = client.post(f"{PREFIX}/{name}", json={"key": KEYS[0]})
+        assert refused.status_code == 409 and refused.json()["code"] == code, (name, refused.text)
+    assert host.launches == []
+
+
+def test_a_completed_earlier_result_is_recorded_before_it_is_cleaned(host, monkeypatch):
+    """Astra A13: a result an earlier run left behind (the app stopped before recording it) is merged into the
+    receipt when it passes the same custody and params checks; anything else in the stage folder is removed."""
+    stage_root = host.root / "state" / "win_hosting_stage"
+    earlier, junk = stage_root / "earlier", stage_root / "junk"
+    earlier.mkdir(parents=True)
+    junk.mkdir()
+    params = {"version": 2, "kind": "setup", "operation": "earlier", "actions": ["service", "firewall"],
+              "target_sid": USER_SID, "is_admin_target": True, "key_b64": "", "networks": [], "own_install": False,
+              "expect": {"service_exists": True, "config_sha256": "ab" * 32}}
+    params_bytes = json.dumps(params, sort_keys=True, separators=(",", ":")).encode("ascii")
+    (earlier / "params.json").write_bytes(params_bytes)
+    done = _v2_result(actions={"service": "applied", "firewall": "applied"}, key_lines_added=[],
+                      params_sha256=hashlib.sha256(params_bytes).hexdigest())
+    (earlier / "result.json").write_bytes(json.dumps(done).encode("utf-8"))
+    (junk / "result.json").write_bytes(json.dumps({**done, "params_sha256": "00" * 32}).encode("utf-8"))
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, error=1223))
+    client = _client(host.root)
+    _start(client, body={"key": KEYS[0]})
+    assert _operation(client)["outcome"] == "uac_cancelled"
+    receipt = win_hosting.load_state(host.root)["receipt"]
+    assert receipt is not None and receipt["server"] == "adopted"
+    assert receipt["service_before"] == {"start_type": "Manual", "status": "Stopped"}
+    assert not earlier.exists() and not junk.exists()
+
+
+def test_two_steps_started_at_once_run_one_operation_and_keep_its_files(host, monkeypatch):
+    """Neon RR1 N1: the one-step-at-a-time check and the start are one step taken before the computer is read and
+    earlier stage folders are cleaned, so a second press while the first is still reading gets 409 setup_running;
+    and no clean-up removes the folder of the step that is waiting for its prompt."""
+    import time
+
+    entered, release, gate = threading.Event(), threading.Event(), threading.Event()
+    fake = win_hosting.detect
+
+    def slow(root, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            release.wait(10)
+        return fake(root, **kwargs)
+
+    monkeypatch.setattr(win_hosting, "detect", slow)
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, error=1223, gate=gate))
+    answers: list = []
+    first = threading.Thread(target=lambda: answers.append(hosting_setup.start_setup(host.root)))
+    first.start()
+    try:
+        assert entered.wait(10)
+        for second in (lambda: hosting_setup.start_setup(host.root), lambda: hosting_setup.start_undo(host.root),
+                       lambda: hosting_setup.authorize_key(host.root, KEYS[0])):
+            with pytest.raises(win_hosting.HostingError) as busy:
+                second()
+            assert busy.value.code == "setup_running"
+        release.set()
+        first.join(10)
+        assert len(answers) == 1
+        for _ in range(200):
+            if host.launches:
+                break
+            time.sleep(0.05)
+        stage = host.launches[0]["stage"]
+        hosting_setup._reconcile(host.root, USER_SID)  # another caller's clean-up while the prompt waits
+        assert sorted(path.name for path in stage.iterdir()) == ["params.json", "script.ps1"]
+    finally:
+        release.set()
+        gate.set()
+    assert hosting_setup.wait_operation(10)
+    assert hosting_setup.operation_view()["outcome"] == "uac_cancelled" and len(host.launches) == 1
+
+
+def test_interfaces_hold_network_profile_ids(host, monkeypatch):
+    """Carbon RR1 N2, Neon RR1 N3: the card sends the profile ids of the ticked networks as strings, as the contract
+    says; anything else in ``interfaces`` is refused (400) naming the field, before any read or prompt."""
+    view = _view("network_category")
+    view["items"][0]["offer"] = [{"id": "{7}", "name": "Home", "alias": "Ethernet", "index": 7, "to": "Private"}]
+    host.view = view
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, error=1223))
+    client = _client(host.root)
+    for name in ("setup", "commands"):
+        for bad in ([7], ["{7}", 7], [None], ["x" * 65], ["{7}"] * 65):
+            refused = client.post(f"{PREFIX}/{name}", json={"interfaces": bad})
+            assert refused.status_code == 400 and refused.json()["code"] == "invalid_request", (name, bad)
+            assert "interfaces" in refused.json()["error"]
+    assert host.detects == 0 and host.launches == []
+    commands = client.post(f"{PREFIX}/commands", json={"interfaces": ["{7}"]})
+    assert commands.status_code == 200 and "InstanceID -ceq '{7}'" in commands.json()["text"]
+    assert client.post(f"{PREFIX}/setup", json={"interfaces": ["{7}"]}).status_code == 202
+    _operation(client)
+    assert host.launches[0]["params"]["networks"] == [{"id": "{7}", "name": "Home"}]
+
+
+def test_a_setup_with_nothing_to_change_says_so(host, monkeypatch):
+    """Carbon RR1 N3: a Set up press that plans no step asks Windows nothing and ends as nothing_to_do, never as
+    applied."""
+    host.view = _view()
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, error=1223))
+    client = _client(host.root)
+    assert client.post(f"{PREFIX}/setup", json={}).status_code == 202
+    operation = _operation(client)
+    assert (operation["state"], operation["outcome"], operation["actions"]) == ("done", "nothing_to_do", [])
+    assert host.launches == [] and win_hosting.load_state(host.root)["receipt"] is None

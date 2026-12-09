@@ -314,6 +314,62 @@ def test_a_return_port_open_beyond_loopback_is_not_used_and_is_tried_again(stand
 
 
 @_POSIX
+def test_an_exposed_return_port_on_first_introduction_stops_that_ssh_and_refuses_connect(stand: WindowsHost) -> None:
+    """When the host refuses the first return port as exposed beyond loopback, Connect returns gateway_ports_exposed,
+    stops that SSH session at once, leaves no holder or return port promoted, and keeps the pending introduction."""
+    stand.monkeypatch.setattr(platform_tcp_owner, "port_is_loopback_only", lambda _port: False)
+    answer = stand.connect()
+    assert answer.status_code == 409, answer.text
+    body = answer.json()
+    assert body["refusal_code"] == "gateway_ports_exposed"
+    assert ALIAS in body["detail"] and "GatewayPorts no" in body["detail"]
+
+    masters = [row["pid"] for row in stand.ssh_rows() if row["kind"] == "master"]
+    assert masters
+    wait_until(lambda: not any(pid_is_alive(pid) for pid in masters), "the exposed SSH session stayed alive")
+    assert peer_ssh_manager.get_manager(stand.root)._holders == {}
+    assert "show" not in stand.commands()
+
+    links = stand.links()
+    assert len(links) == 1
+    link_id, row = next(iter(links.items()))
+    assert not row.get("code_confirmed_at") and not row.get("channel_announce_seq")
+    assert not peer_channel.opener_socket_path(stand.root, link_id).exists()
+    host_row = stand.host_row(link_id)
+    assert not host_row.get("code_confirmed_at") and not host_row.get("channel_return_port")
+    assert not host_row.get("channel_return_verified_at")
+
+    # Once GatewayPorts is fixed, Connect resumes that pending introduction and confirming brings the channel up.
+    stand.monkeypatch.setattr(platform_tcp_owner, "port_is_loopback_only", lambda _port: True)
+    resumed = stand.connect()
+    assert (resumed.status_code, resumed.json()["refusal_code"], resumed.json()["link_id"]) == (
+        409, "link_already_pending", link_id)
+    done = stand.client.post(f"/api/peer-links/{link_id}/confirm", json={"confirm_remote": True})
+    assert done.status_code == 200, done.text
+    stand.wait_up(link_id)
+    assert stand.letter(stand.host_root, stand.host_row(link_id)["place_id"], "after-gateway-fix") == "delivered"
+
+
+@_POSIX
+def test_an_exposed_return_port_on_manual_v3_accept_stops_that_ssh_and_refuses(stand: WindowsHost) -> None:
+    """A pasted v3 invitation with an exposed return port stops its pairing SSH and refuses with the same code."""
+    with acting_as(stand.host_root):
+        stand.monkeypatch.setattr(peer_links, "remote_invite_version", lambda: 3)
+        stand.monkeypatch.setattr(peer_door, "ensure_tls_door_running", _host_door(stand))
+        invite = peer_links.create_invite(stand.host_root, may_start=True, remote=True)["invite"]
+    stand.monkeypatch.setattr(platform_tcp_owner, "port_is_loopback_only", lambda _port: False)
+    refused = stand.client.post("/api/peer-links/accept", json={"invite": invite, "ssh_alias": ALIAS, "may_start": True})
+    assert refused.status_code == 409 and refused.json()["refusal_code"] == "gateway_ports_exposed", refused.text
+    masters = [row["pid"] for row in stand.ssh_rows() if row["kind"] == "master"]
+    assert masters
+    wait_until(lambda: not any(pid_is_alive(pid) for pid in masters), "the manual pairing SSH stayed alive")
+    assert peer_ssh_manager.get_manager(stand.root)._holders == {}
+    link_id = peer_links.parse_invite(invite)["link_id"]
+    assert not stand.row(link_id).get("code_confirmed_at")
+    assert not stand.host_row(link_id).get("channel_return_port")
+
+
+@_POSIX
 def test_a_host_that_removed_the_link_ends_it_here(stand: WindowsHost) -> None:
     link_id = stand.linked()
     stand.stop_manager()
@@ -340,6 +396,41 @@ def test_the_owners_reconnect_and_a_shutdown_treat_a_v3_link_like_any_other(stan
     assert masters and pid_is_alive(masters[-1])
     stand.stop_manager()
     wait_until(lambda: not any(pid_is_alive(pid) for pid in masters), "an ssh process outlived the shutdown")
+
+
+@_POSIX
+def test_a_v3_link_lives_on_its_tls_door_while_the_plain_door_is_down(stand: WindowsHost) -> None:
+    """A v3 link never uses this side's plain letters door. With only that door down, Circles still shows its
+    channel up, Reconnect and a fresh manager restart keep it up, and letters cross; when its TLS door is down,
+    Circles reports the TLS door's error even while the plain door listens."""
+    link_id = stand.linked()
+    plain = peer_channel.door_status(stand.root)
+    tls = dict(plain["tls"])
+    peer_channel.register_door_status(stand.root, listening=False, error_code="peer_door_bind_failed",
+                                      error="the plain letters door ended")
+    try:
+        assert stand.channel(link_id)["state"] == "up", stand.channel(link_id)
+        again = stand.client.post(f"/api/peer-links/{link_id}/reconnect", json={})
+        assert again.status_code == 200 and again.json()["link"]["channel"]["state"] == "up", again.text
+        assert stand.letter(stand.host_root, stand.host_row(link_id)["place_id"], "plain-door-down") == "delivered"
+        stand.restart_manager()
+        stand.wait_up(link_id)
+        assert stand.channel(link_id)["state"] == "up", stand.channel(link_id)
+        assert stand.letter(stand.host_root, stand.host_row(link_id)["place_id"], "restart-plain-down") == "delivered"
+        peer_channel.register_door_status(stand.root, listening=True, door_dir=plain["door_dir"],
+                                          socket_path=plain["socket_path"])
+        peer_channel.register_tls_door_status(stand.root, listening=False, error_code="peer_door_tls_invalid",
+                                              error="the door key could not be read")
+        down = stand.channel(link_id)
+        assert (down["state"], down["reason"], down["error_code"]) == (
+            "stopped", "door_not_running", "peer_door_tls_invalid"), down
+    finally:
+        peer_channel.register_door_status(stand.root, listening=True, door_dir=plain["door_dir"],
+                                          socket_path=plain["socket_path"])
+        peer_channel.register_tls_door_status(
+            stand.root, listening=tls["listening"], door_port=tls["door_port"], socket_path=tls["socket_path"],
+            door_cert_sha256=tls["door_cert_sha256"], transport=tls["transport"],
+            error_code=tls["error_code"], error=tls["error"])
 
 
 # ── which rows hold a channel ─────────────────────────────────────────────────────────────────────────────────────
@@ -428,6 +519,15 @@ def test_a_v3_end_is_a_numbered_port_on_127_0_0_1_or_it_is_refused(text: str) ->
         peer_ssh_argv.loopback_end(text)
 
 
+def test_an_empty_introduction_shares_no_mapping_that_can_be_changed() -> None:
+    """The empty parts of one introduction are not the same changeable objects as those of every other."""
+    first, second = _opener().Introduction(), _opener().Introduction()
+    for name in ("certs", "row", "body"):
+        with pytest.raises(TypeError):
+            getattr(first, name)["changed"] = "here"
+        assert dict(getattr(second, name)) == {} and not getattr(second, name)
+
+
 # ── words ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -439,8 +539,10 @@ def test_nothing_says_that_a_windows_computer_cannot_take_part() -> None:
                                 "requires macOS " + "or Linux", "never hosts " + "the invitation")))
     files = [path for pattern in ("ouroboros/**/*peer*.py", "tests/*peer*.py", "web/modules/*peer*.js",
                                   "web/modules/own_ouroboroses.js", "web/tests/*peer*.js", "docs/DESIGN.md",
-                                  "docs/architecture/12-*.md") for path in sorted(repo.glob(pattern))]
-    assert {"peer_channel.py", "peer_intro.js", "own_ouroboroses.js", "DESIGN.md"} <= {path.name for path in files}
+                                  "docs/CLIENT_CONTRACT.md", "docs/architecture/12-*.md")
+             for path in sorted(repo.glob(pattern))]
+    assert {"peer_channel.py", "peer_intro.js", "own_ouroboroses.js", "DESIGN.md", "CLIENT_CONTRACT.md"} <= {
+        path.name for path in files}
     assert [f"{path.relative_to(repo)}:{number}: {line.strip()[:120]}" for path in files
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if gone.search(line)] == []
 
@@ -489,3 +591,51 @@ def test_no_refusal_of_a_proposed_port_parks_the_link(tmp_path, monkeypatch, cod
     monkeypatch.setattr(supervisor, "_should_exit", lambda: True)  # read the plan of the wait, without waiting
     supervisor._wait_after_failure(failure, immediate=False)
     assert (supervisor.status().state, supervisor.status().next_retry_at is not None) == ("failed", True)
+
+
+def test_gateway_ports_exposed_on_first_return_stops_only_that_holder_and_refuses(tmp_path, monkeypatch) -> None:
+    """Portable check: an exposed return port on first introduction terminates only that pairing holder and surfaces
+    gateway_ports_exposed, while another link's holder stays untouched and other refusals keep the pairing holder."""
+    manager = peer_ssh_manager._PeerSshManager(tmp_path)
+    monkeypatch.setattr(manager, "sync_link", lambda _link_id: None)
+    other_id = "fedcba9876543210fedcba9876543210"
+
+    class _FakeHolder:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def request_stop(self) -> None:
+            self.stopped = True
+
+        def stop(self, timeout_sec: float = 3.0) -> None:
+            self.stopped = True
+
+        def is_stopped(self) -> bool:
+            return self.stopped
+
+    door = _opener().HostDoor("c" * 64, 41000)
+    pairing_holder, other_holder = _FakeHolder(), _FakeHolder()
+    entry = peer_ssh_manager._ManagedHolder(LINK, "win-pc", door, pairing_holder, pairing=True)
+    other = peer_ssh_manager._ManagedHolder(other_id, "other-pc", door, other_holder, pairing=False)
+    manager._holders[LINK] = entry
+    manager._holders[other_id] = other
+    opened = _opener().OpenedChannel(session="00000000000a", return_port=40123, door_cert_sha256="d" * 64)
+
+    def unverified(*_a, **_k):
+        raise PeerLinkError("channel_return_unverified", "not yet", 409)
+
+    monkeypatch.setattr(_opener(), "propose_return", unverified)
+    manager._propose_first_return(LINK, entry, "win-pc", opened)
+    assert not pairing_holder.stopped and LINK in manager._holders
+
+    def exposed(*_a, **_k):
+        raise PeerLinkError("gateway_ports_exposed", "port 40123 is not proven to listen on loopback only", 409)
+
+    monkeypatch.setattr(_opener(), "propose_return", exposed)
+    with pytest.raises(PeerLinkError) as refused:
+        manager._propose_first_return(LINK, entry, "win-pc", opened)
+    assert (refused.value.code, refused.value.status) == ("gateway_ports_exposed", 409)
+    assert "win-pc" in str(refused.value) and "GatewayPorts no" in str(refused.value)
+    assert "40123" in refused.value.raw_detail
+    assert pairing_holder.stopped and LINK not in manager._holders
+    assert not other_holder.stopped and manager._holders.get(other_id) is other

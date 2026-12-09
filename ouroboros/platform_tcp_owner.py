@@ -382,7 +382,28 @@ def _owner_is_current_account(path: pathlib.Path) -> bool:
         _kernel32.LocalFree(descriptor)
 
 
-_OWNER_RIGHTS_SID = bytes.fromhex("010100000000000304000000")  # S-1-3-4, the one entry restrict_to_owner writes
+OWNER_RIGHTS_SID = bytes.fromhex("010100000000000304000000")  # S-1-3-4, the one entry restrict_to_owner writes
+
+
+def dacl_entries(acl: bytes) -> list[tuple[int, int, bytes]] | None:
+    """Every ``(type, mask, SID)`` entry of a raw DACL; ``None`` when the list is malformed. Bounded by the bytes the
+    list holds, never by the counts it announces. Only allow (0) and deny (1) entries carry a SID read here: any other
+    type comes back with ``b""``, for the caller to refuse. Pure."""
+    if len(acl) < 8:
+        return None
+    entries, offset = [], 8
+    for _ in range(struct.unpack_from("<H", acl, 4)[0]):  # ACL header: revision, pad, size, entry count, pad
+        if offset + 8 > len(acl):
+            return None
+        kind, size, mask = struct.unpack_from("<BxHI", acl, offset)  # ACE header: type, flags, size; then the mask
+        if size < 16 or offset + size > len(acl):
+            return None
+        sid = acl[offset + 8:offset + size] if kind in (0, 1) else b""
+        if sid and len(sid) < 8 + 4 * sid[1]:
+            return None
+        entries.append((kind, mask, sid[:8 + 4 * sid[1]] if sid else b""))
+        offset += size
+    return entries
 
 
 def private_dacl_problem(acl: bytes | None, account: Iterable[bytes]) -> str:
@@ -392,23 +413,14 @@ def private_dacl_problem(acl: bytes | None, account: Iterable[bytes]) -> str:
     away. A null DACL, an entry of any other type and a malformed list are refusals. Pure."""
     if acl is None:
         return "has a null DACL, which lets every account in"
-    allowed, offset = {_OWNER_RIGHTS_SID, *account}, 8
-    if len(acl) < offset:
+    if (entries := dacl_entries(acl)) is None:
         return "has a malformed DACL"
-    for _ in range(struct.unpack_from("<H", acl, 4)[0]):  # ACL header: revision, pad, size, entry count, pad
-        if offset + 8 > len(acl):
-            return "has a malformed DACL"
-        kind, size = struct.unpack_from("<BxH", acl, offset)  # ACE header: type, flags, size; then the mask
-        if size < 16 or offset + size > len(acl):
-            return "has a malformed DACL"
+    allowed = {OWNER_RIGHTS_SID, *account}
+    for kind, _mask, sid in entries:
         if kind not in (0, 1):  # ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE (which only takes access away)
             return f"has an access entry of type {kind} this check does not read"
-        sid = acl[offset + 8:offset + size]
-        if len(sid) < 8 + 4 * sid[1]:
-            return "has a malformed DACL"
-        if kind == 0 and sid[:8 + 4 * sid[1]] not in allowed:
+        if kind == 0 and sid not in allowed:
             return "lets another account in"
-        offset += size
     return ""
 
 

@@ -272,6 +272,14 @@ def test_t7_cli_has_no_accept_or_channel_subcommands():
             parser.parse_args(["link", removed])
 
 
+def test_the_help_of_a_remote_invitation_names_the_version_of_each_system(capsys):
+    """Astra #19: ``--remote`` writes a v2 invitation on macOS or Linux and a v3 one on Windows."""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["link", "invite", "--help"])
+    words = " ".join(capsys.readouterr().out.split())
+    assert "v2 on macOS or Linux, v3 on Windows" in words and "(v2)" not in words
+
+
 def test_p1_cli_link_show_excludes_unlinked_places_and_reports_unreadable_registry(monkeypatch, capsys):
     """P1: link show lists only real link records (never substituting conversation_id for an unlinked
     residual place) and preserves a typed error when peer_links.json is unreadable."""

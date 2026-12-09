@@ -2,8 +2,9 @@
 
 ``state/peer_links.json`` and ``state/server_port.bindings.json`` are written so that only this account may read or
 replace them. Files never lists, reads, serves or writes them, the folders ``state/peer_links``, ``state/peer_tls`` and
-``state/peer`` with everything in them, the siblings their writers stage beside them, or another spelling of any of
-them (a link to it, another case, a hard link). A client about to trust the recorded server port reads it through
+``state/peer`` with everything in them, the Windows hosting state (``state/win_hosting.json``, copies of it set aside
+as unreadable, ``state/win_hosting_stage``), the siblings their writers stage beside them, or another spelling of any
+of them (a link to it, another case, a hard link). A client about to trust the recorded server port reads it through
 ``server_process.read_verified_service_binding``.
 """
 from __future__ import annotations
@@ -248,6 +249,113 @@ def test_peer_state_is_recognised_by_both_predicates(tmp_path):
         assert is_secret_file(real / "state" / "peer_links" / LINK / "note.txt", relocated)
         assert is_secret_file(real / "links" / LINK / "note.txt", moved), "a protected folder that is a link"
         assert not is_secret_file(real / "notes.txt", moved)
+
+
+def _hosting_state(data: pathlib.Path) -> dict[str, pathlib.Path]:
+    """The Windows hosting state: its state file, a copy of it set aside as unreadable, and an elevated step's stage
+    folder, each file holding ``HELD``, beside ordinary state."""
+    state = data / "state"
+    made = {
+        "hosting state": state / "win_hosting.json",
+        "set aside": state / "win_hosting.json.unreadable-1796700000000000000",
+        "state landing": state / ".win_hosting.json.tmp.1.2.abcd1234",
+        "stage result": state / "win_hosting_stage" / "op-1" / "result.json",
+        "stage params": state / "win_hosting_stage" / "op-1" / "params.json",
+        "stage script": state / "win_hosting_stage" / "op-1" / "script.ps1",
+    }
+    for path in made.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"held": HELD}), encoding="utf-8")
+    (state / "other.json").write_text("{}", encoding="utf-8")
+    (data / "notes").mkdir()
+    (data / "notes" / "plain.txt").write_text("ordinary", encoding="utf-8")
+    return made
+
+
+def test_files_never_reach_windows_hosting_state(tmp_path, monkeypatch):
+    """The hosting state file, its set-aside copies and the stage folder are protected on every Files route: not
+    listed, read, written, created, uploaded, copied, moved or deleted; nothing in them changes."""
+    data = tmp_path / "data"
+    made = _hosting_state(data)
+    files = [path.relative_to(tmp_path).as_posix() for path in made.values()]
+    folders = ["data/state/win_hosting_stage", "data/state/win_hosting_stage/op-1"]
+    with _files(tmp_path, data, monkeypatch) as client:
+        def names(rel: str) -> list[str]:
+            answer = client.get("/api/files/list", params={"path": rel})
+            assert answer.status_code == 200 and HELD not in answer.text, (rel, answer.text)
+            return sorted(row["name"] for row in answer.json()["entries"])
+
+        assert names("data/state") == ["other.json"]
+        for folder in folders:
+            assert names(folder) == [], folder
+        for rel in files:
+            for route in ("/api/files/read", "/api/files/download", "/api/files/content"):
+                answer = client.get(route, params={"path": rel})
+                assert answer.status_code == 403 and HELD not in answer.text, (route, rel, answer.status_code)
+            assert client.post("/api/files/write", json={"path": rel, "content": "changed"}).status_code == 403, rel
+        for rel in files + folders:
+            assert client.post("/api/files/delete", json={"path": rel}).status_code == 403, rel
+            for mode in ("copy", "move"):
+                moved = client.post("/api/files/transfer",
+                                    json={"source_path": rel, "destination_dir": "data/notes", "mode": mode})
+                assert moved.status_code == 403, (mode, rel, moved.status_code)
+        for rel in ("data/state/win_hosting.json.unreadable-5", "data/state/win_hosting_stage/op-2/result.json"):
+            created = client.post("/api/files/write", json={"path": rel, "content": "new", "create": True})
+            assert created.status_code == 403, (rel, created.status_code)
+        for folder, name in (("data/state", "win_hosting.json"), ("data/state", "win_hosting.json.unreadable-7"),
+                             ("data/state/win_hosting_stage/op-1", "result.json")):
+            sent = client.post("/api/files/upload", data={"path": folder}, files={"file": (name, b"new")})
+            assert sent.status_code == 403, (folder, name, sent.status_code)
+        assert client.post("/api/files/mkdir", json={"path": "data/state/win_hosting_stage",
+                                                      "name": "op-3"}).status_code == 403
+        for mode in ("copy", "move"):
+            moved = client.post("/api/files/transfer", json={"source_path": "data/notes/plain.txt", "mode": mode,
+                                                             "destination_dir": "data/state/win_hosting_stage/op-1"})
+            assert moved.status_code == 403, (mode, moved.status_code)
+    for path in made.values():
+        assert json.loads(path.read_text(encoding="utf-8")) == {"held": HELD}, path
+    assert sorted(path.name for path in (data / "state" / "win_hosting_stage" / "op-1").iterdir()) == [
+        "params.json", "result.json", "script.ps1"]
+
+
+def test_hosting_state_is_recognised_by_both_predicates(tmp_path):
+    """The hosting state file (and a hard link of it), a copy set aside with a numeric suffix and anything in the
+    stage folder are protected; another suffix, the same names elsewhere and ordinary state are not."""
+    from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
+
+    data = tmp_path / "data"
+    made, state = _hosting_state(data), data / "state"
+    for path in made.values():
+        assert may_be_secret_file(path) and is_secret_file(path, data), path
+    for name in ("WIN_HOSTING.JSON", "win_hosting.json.unreadable-12", "win_hosting_stage/new/result.json",
+                 "win_hosting_stage", "win_hosting.json.lock"):
+        assert may_be_secret_file(state / name) and is_secret_file(state / name, data), name
+    for ordinary in (state / "win_hosting.json.unreadable-x", state / "win_hosting.json.bak",
+                     data / "win_hosting.json", state / "skills" / "x" / "win_hosting.json"):
+        assert not is_secret_file(ordinary, data), ordinary
+    os.link(made["hosting state"], data / "notes" / "hosting-copy")
+    assert is_secret_file(data / "notes" / "hosting-copy", data)
+
+
+def test_identity_proves_nothing_on_a_disk_without_file_ids(tmp_path, monkeypatch):
+    """A file system that reports no file id (``st_ino`` 0, as some Windows volumes do) gives every file the same
+    identity: an ordinary file is then not taken for peer state, and peer state is still known by its name."""
+    from ouroboros import peer_link_store
+
+    data = tmp_path / "data"
+    made = _peer_state(data)
+    real_stat = os.stat
+
+    def without_ids(path, *args, **kwargs):
+        found = real_stat(path, *args, **kwargs)
+        return os.stat_result((found.st_mode, 0, found.st_dev, found.st_nlink, found.st_uid, found.st_gid,
+                               found.st_size, int(found.st_atime), int(found.st_mtime), int(found.st_ctime)))
+
+    monkeypatch.setattr(peer_link_store.os, "stat", without_ids)
+    for ordinary in (data / "state" / "other.json", data / "state" / "notes.txt", data / "notes" / "plain.txt"):
+        assert not peer_link_store.is_secret_file(ordinary, data), ordinary
+    for name in ("registry", "bindings", "key", "door key", "channel descriptor"):
+        assert peer_link_store.is_secret_file(made[name], data), name
 
 
 def test_files_serves_a_file_below_state_named_like_peer_state(tmp_path, monkeypatch):

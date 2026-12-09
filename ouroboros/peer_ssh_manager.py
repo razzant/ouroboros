@@ -63,9 +63,8 @@ def _canonical_root(root: Any) -> str:
     return os.path.realpath(str(pathlib.Path(root)))
 
 
-def _door_ready_for_holder(root: Any) -> bool:
-    # A socket's inode/UID identifies neither its owning process nor a live listener here.
-    return peer_channel.is_channel_supported() and bool(peer_channel.door_status(root).get("listening"))
+def _door_ready_for_holder(root: Any, row: Mapping[str, Any] | None = None) -> bool:
+    return peer_channel_tls.door_listening(root, row)  # the door ``row`` uses (TLS for v3); without a row, either
 
 
 def _ssh_intro_text(label: str, own_label: str, note: str) -> tuple[str, str, str]:
@@ -312,25 +311,19 @@ class _PeerSshManager:
                 self._stop_entry(link_id, timeout_sec=2.0)
             raise
         assert entry is not None
+        if isinstance(opened, peer_opener_tls.OpenedChannel):
+            self._propose_first_return(link_id, entry, alias, opened)
         with self._lock:
             if self._holders.get(link_id) is entry and entry.pairing:
                 entry.pairing_expires_at = time.monotonic() + PAIRING_HOLD_TTL_SEC
                 self._arm_pairing_timer(entry)
-        if isinstance(opened, peer_opener_tls.OpenedChannel):
-            self._propose_first_return(link_id, opened)
         return link, entry
 
-    def _propose_first_return(self, link_id: str, opened: peer_opener_tls.OpenedChannel) -> None:
-        """Let a v3 host check the way back while my human compares the codes. Both sides have the link already, so a
-        refusal does not undo it: the holder proposes again once the code is confirmed, and reports what it hears."""
-        from ouroboros.install_identity import acting_as
-
-        try:
-            with acting_as(self.root):
-                peer_opener_tls.propose_return(self.root, link_id, opened.session, opened.return_port)
-        except Exception as exc:  # noqa: BLE001
-            log.info("the host of link %s did not take its first return port: %s", link_id,
-                     getattr(exc, "code", "") or type(exc).__name__)
+    def _propose_first_return(self, link_id: str, entry: _ManagedHolder, alias: str,
+                              opened: peer_opener_tls.OpenedChannel) -> None:
+        peer_opener_tls.propose_first_return(
+            self.root, link_id, alias, opened,
+            on_exposed=lambda: self._stop_entry(link_id, timeout_sec=3.0, expected_entry=entry))
 
     @staticmethod
     def _remote_door(row: Mapping[str, Any]) -> Any:
@@ -399,7 +392,7 @@ class _PeerSshManager:
                                  past_switch: bool = True) -> PeerSshHolder | None:
         """``past_switch``: the owner's retry leaves the mark ``_owner_retry_admits`` reads; a retry on Pause leaves none."""
         alias, remote_door = str(row.get("ssh_alias") or "").strip(), self._remote_door(row)
-        if not alias or not remote_door or not _door_ready_for_holder(self.root):
+        if not alias or not remote_door or not _door_ready_for_holder(self.root, row):
             return None
         with self._lock:
             if self._reconciling.get(link_id):
@@ -508,7 +501,7 @@ class _PeerSshManager:
         from ouroboros.places import place_records
 
         if reconnect:
-            peer_channel.require_local_door_running(self.root)
+            peer_channel_tls.require_door(self.root, link_id=link_id)
         with self._lock:
             entry = self._holders.get(link_id)
         registry = peer_links.read_registry(self.root)
@@ -575,7 +568,8 @@ class _PeerSshManager:
         if self._stopped:
             # A manager that stopped serving holds nothing it can supervise: refuse before the door read.
             raise PeerLinkError("peer_door_not_running", "The letters door is shutting down.", 503)
-        peer_channel.require_local_door_running(self.root)
+        if not _door_ready_for_holder(self.root):
+            peer_channel.require_local_door_running(self.root)
         label, own_label, note = _ssh_intro_text(label, own_label, note)
         if type(may_start) is not bool:
             raise PeerLinkError("invalid_request", "may_start must be a boolean", 400)
@@ -666,11 +660,11 @@ class _PeerSshManager:
         note: str = "",
     ) -> dict[str, Any]:
         """Manual acceptance with ``ssh_alias``: start pairing holder, then accept over its channel."""
-        peer_channel.require_local_door_running(self.root)
         label, own_label, note = _ssh_intro_text(label, own_label, note)
         payload = peer_links.parse_invite(invite)
         if "url" in payload:
             raise PeerLinkError("unexpected_fields", "ssh_alias applies only to cross-machine invitations", 400)
+        peer_channel_tls.require_door(self.root, tls="door_port" in payload)  # its version's door, before any write
         try:
             alias = peer_ssh.validate_ssh_alias(str(ssh_alias or "").strip())
             remote_door = _invited_door(payload)
@@ -1064,6 +1058,11 @@ def connect_ssh(root: Any, **kwargs: Any) -> dict[str, Any]:
 
 
 def accept_remote_invite(root: Any, **kwargs: Any) -> dict[str, Any]:
+    payload: Mapping[str, Any] = {}
+    with contextlib.suppress(PeerLinkError):
+        payload = peer_links.parse_invite(str(kwargs.get("invite") or ""))
+    if "door_port" in payload:
+        peer_channel_tls.require_door(root, tls=True)
     return _manager_for_pairing(root).accept_remote_invite(**kwargs)
 
 
@@ -1136,7 +1135,7 @@ def revoke_with_remote(root: Any, link_id: str, *, revoke_remote: bool = False, 
 
 
 def reconnect_link(root: Any, link_id: str, *, wait_sec: float = 5.0) -> dict[str, Any]:
-    peer_channel.require_local_door_running(root)
+    peer_channel_tls.require_door(root, link_id=link_id)
     mgr = get_manager(root)
     if mgr is None:  # the serving registration may disappear after the first check
         raise PeerLinkError("peer_door_not_running", "the letters door is not running on this installation", 503)

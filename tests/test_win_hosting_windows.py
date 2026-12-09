@@ -10,7 +10,6 @@ an interactive Windows 11. Run them serially.
 from __future__ import annotations
 
 import base64
-import contextlib
 import csv
 import hashlib
 import io
@@ -36,7 +35,7 @@ mutating = pytest.mark.skipif(os.environ.get("OURO_WIN_HOSTING_MUTATE") != "1",
                                      "OURO_WIN_HOSTING_MUTATE=1 on a disposable machine only")
 REPO = pathlib.Path(__file__).resolve().parents[1]
 WAIT = 1800  # a capability install from Windows Update can take minutes
-FULL, MODIFY = 0x1F01FF, 0x1301BF
+FULL, MODIFY, READ = 0x1F01FF, 0x1301BF, 0x120089
 SYSTEM, ADMINS, OWNER_RIGHTS = script.SID_SYSTEM, script.SID_ADMINS, "S-1-3-4"
 
 _FACTS = r"""
@@ -94,7 +93,7 @@ try:
     account = win_hosting.read_account()
     out["account"] = {"sid": account["sid"], "error": account["error"], "groups": account["groups"]}
     if args["key"]:
-        out["written"] = win_hosting_setup._write_user_key(account, args["key"])
+        out["written"] = win_hosting_setup._write_user_key(account, args["key"])["sha"]
     out["view"] = win_hosting.detect(pathlib.Path(account["profile"]) / "ouroboros-hosting-test")
 except Exception as exc:
     out["error"] = repr(exc)
@@ -224,42 +223,6 @@ def _same_key(line: str, lines: list[str]) -> bool:
     return any(found.split()[:2] == line.split()[:2] for found in lines)
 
 
-@contextlib.contextmanager
-def _privilege(name: str):
-    """Enable one privilege this administrator token holds, for the block only."""
-    import ctypes
-    import ctypes.wintypes as wt
-
-    class Luid(ctypes.Structure):
-        _fields_ = [("low", wt.DWORD), ("high", wt.LONG)]
-
-    class Privileges(ctypes.Structure):
-        _fields_ = [("count", wt.DWORD), ("luid", Luid), ("attributes", wt.DWORD)]
-
-    advapi32, kernel32 = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32")
-    kernel32.GetCurrentProcess.restype = wt.HANDLE
-    kernel32.CloseHandle.argtypes = (wt.HANDLE,)
-    advapi32.OpenProcessToken.argtypes = (wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE))
-    advapi32.LookupPrivilegeValueW.argtypes = (wt.LPCWSTR, wt.LPCWSTR, ctypes.POINTER(Luid))
-    advapi32.AdjustTokenPrivileges.argtypes = (wt.HANDLE, wt.BOOL, ctypes.POINTER(Privileges), wt.DWORD,
-                                               ctypes.c_void_p, ctypes.c_void_p)
-    token, luid = wt.HANDLE(), Luid()
-    assert advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0020 | 0x0008, ctypes.byref(token))
-    assert advapi32.LookupPrivilegeValueW(None, name, ctypes.byref(luid))
-
-    def adjust(attributes: int) -> None:
-        ctypes.set_last_error(0)
-        done = advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(Privileges(1, luid, attributes)), 0, None, None)
-        assert done and ctypes.get_last_error() == 0, f"{name}: Win32 error {ctypes.get_last_error()}"
-
-    try:
-        adjust(0x2)  # SE_PRIVILEGE_ENABLED
-        yield
-    finally:
-        adjust(0)
-        kernel32.CloseHandle(token)
-
-
 def _run_as(user: str, password: str, *args: str, timeout: int = 300) -> None:
     """Run this Python with ``args`` as ``user`` in a fresh logon with its own profile (CreateProcessWithLogonW)."""
     import ctypes
@@ -338,6 +301,7 @@ def test_detect_unelevated_reads_service_rule_profile_and_config(tmp_path):
     public = [profile["index"] for profile in before["profiles"] if profile["category"] == "Public"]
     offer = next(item for item in view["items"] if item["id"] == "network_category")["offer"]
     assert sorted(entry["index"] for entry in offer) == sorted(public)
+    assert all(win_hosting.NETWORK_ID.fullmatch(entry["id"]) for entry in offer), offer  # Astra A9
     if before["profiles"]:
         assert items["network_category"][0] == ("missing" if public else "ready")
     default = _bytes(paths["sshd_config_default"])
@@ -431,9 +395,9 @@ def hosted(tmp_path_factory):
     root, before, seen = folder / "data", _snapshot(), {}
     real = hosting_setup._read_result
 
-    def read(stage, user_sid):
+    def read(stage, user_sid, params_sha):
         seen["result"] = _security(pathlib.Path(stage) / "result.json")
-        return real(stage, user_sid)
+        return real(stage, user_sid, params_sha)
 
     try:
         ownership = win_hosting.detect(root)["server"]["ownership"]
@@ -501,15 +465,16 @@ def test_admin_keys_file_sddl_is_O_BA_PAI_SY_BA(hosted):
 
 
 @mutating
-def test_result_file_owner_is_user_sid_and_receipt_owner_only(hosted):
-    """The elevated script answered into a file this account owns, open only to it, SYSTEM and Administrators
-    (Administrators may write it); the receipt lives in a file only its owner may open."""
+def test_result_file_owner_is_administrators_and_receipt_owner_only(hosted):
+    """Astra A2: the elevated bootstrap created the result file itself: owned by Administrators (which only an
+    elevated process can name), writable by SYSTEM and Administrators only, readable by this account; the receipt
+    lives in a file only its owner may open."""
     from ouroboros.platform_tcp_owner import verify_windows_private_handle
 
     user, result = win_hosting.read_account()["sid"], hosted["result"]
     assert result is not None, "the result file was not read"
-    assert result["owner"] == user and result["protected"], result["sddl"]
-    assert _entries(result) == sorted([(user, FULL, True), (SYSTEM, FULL, True), (ADMINS, MODIFY, True)]), \
+    assert result["owner"] == ADMINS and result["protected"], result["sddl"]
+    assert _entries(result) == sorted([(user, READ, True), (SYSTEM, FULL, True), (ADMINS, FULL, True)]), \
         result["sddl"]
     state = hosted["root"] / "state" / win_hosting.STATE_NAME
     receipt = _security(state)
@@ -574,14 +539,15 @@ def test_standard_user_refused_then_admitted_after_585(hosted, tmp_path):
         assert refused.returncode == 255, refused.stderr.decode("utf-8", "replace")
         stage = tmp_path / "stage"
         stage.mkdir()
-        params = {"version": 1, "kind": "setup", "actions": ["add_585"], "target_sid": sid, "is_admin_target": False,
-                  "key_b64": "", "interfaces": []}
-        with _privilege("SeRestorePrivilege"):  # lets this process name the standard account as the file's owner
-            staged = hosting_setup.stage_files(stage, "setup", params)
+        params = {"version": 2, "kind": "setup", "operation": "standard-585", "actions": ["add_585"],
+                  "target_sid": sid, "is_admin_target": False, "key_b64": "", "networks": [], "own_install": False,
+                  "expect": {"service_exists": True, "config_sha256": None}}
+        staged = hosting_setup.stage_files(stage, "setup", params)
         assert hosting_setup._launch_elevated(stage, staged["bootstrap"]) == {"error": 0, "exit_code": 0}
-        result = hosting_setup._read_result(stage, sid)
+        result = hosting_setup._read_result(stage, sid, staged["params_sha256"])
         assert result and result["outcome"] == "applied" and result["actions"] == {"add_585": "applied"}, result
-        assert _security(stage / "result.json")["owner"] == sid
+        security = _security(stage / "result.json")
+        assert security["owner"] == ADMINS and (sid, READ, True) in _entries(security), security["sddl"]
         second = _as_user(user, password, shared)
         assert _items(second["view"])["account_allowed"] == ("ready", "allowed")
         admitted = _ssh(user, tmp_path, key=key)
@@ -606,7 +572,7 @@ def test_undo_restores_baseline_differences_empty(hosted):
     op = _undo(hosted["root"])
     assert (op["state"], op["outcome"], op.get("differences")) == ("done", "undone", []), op
     now = _snapshot()
-    installed = receipt["capability_installed_by_us"]
+    installed = receipt["installed"]
     assert now["service"] == ({"status": "Stopped", "start_type": "Disabled"} if installed else before["service"])
     assert now["rule"] == before["rule"]
     assert now["admin_keys"] == before["admin_keys"]
@@ -617,7 +583,8 @@ def test_undo_restores_baseline_differences_empty(hosted):
         assert script.MARKER.encode("ascii") not in (now["config"] or b"")
     view = win_hosting.detect(hosted["root"])
     assert view["receipt_present"] is False
-    assert view["server"]["ownership"] == ("adoptable" if installed else hosted["ownership_before"])
+    # A server this Ouroboros installed stays its own after Undo (Carbon C4), so a later Setup turns password login off.
+    assert view["server"]["ownership"] == ("ours" if installed else hosted["ownership_before"])
     with pytest.raises(win_hosting.HostingError) as again:
         hosting_setup.start_undo(hosted["root"])
     assert again.value.code == "receipt_missing"
@@ -646,7 +613,7 @@ def test_pre_existing_foreign_server_config_and_rule_byte_identical(tmp_path):
         op = _setup(root, key=line)
         assert (op["state"], op["outcome"]) == ("done", "applied"), op
         assert [row["name"] for row in op["actions"]] == ["admin_key"], op["actions"]
-        assert win_hosting.load_state(root)["receipt"]["server"] == "foreign"
+        assert win_hosting.load_state(root)["receipt"]["server"] == "untouched"  # Neon N3: a key adopts nothing
         after = _snapshot()
         assert {k: after[k] for k in ("config", "rule", "service")} == {k: configured[k] for k in ("config", "rule",
                                                                                                     "service")}
@@ -660,3 +627,140 @@ def test_pre_existing_foreign_server_config_and_rule_byte_identical(tmp_path):
         assert win_hosting.decode_key_lines(final["admin_keys"]) == win_hosting.decode_key_lines(configured["admin_keys"])
     finally:
         _restore(before)
+
+
+# --- fix round 1 (inbound review): Windows-only checks of the assumptions the portable tests cannot see -------------
+
+def test_an_open_file_pins_its_folder_chain(tmp_path):
+    """Astra A2: the bootstrap keeps script.ps1 and params.json open without delete sharing. While one is open,
+    neither the stage folder nor its parent can be renamed, so the folder it checked is the one it creates the result
+    in. Once closed, both can."""
+    parent = tmp_path / "win_hosting_stage"
+    stage = parent / "operation"
+    stage.mkdir(parents=True)
+    (stage / "script.ps1").write_bytes(b"x")
+    with open(stage / "script.ps1", "rb"):
+        for folder in (stage, parent):
+            with pytest.raises(PermissionError):
+                os.rename(folder, folder.with_name(folder.name + "-moved"))
+    os.rename(stage, stage.with_name("operation-moved"))
+
+
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"], ids=["plain", "bom"])
+def test_config_block_keeps_the_files_bytes(tmp_path, bom):
+    """Carbon C4: Add-ConfigBlock puts the block after a UTF-8 byte order mark; Remove-ConfigBlock gives back the
+    file byte for byte."""
+    path = tmp_path / "sshd_config"
+    original = bom + b"# stock\r\nAllowGroups administrators\r\n"
+    path.write_bytes(original)
+    env = {"OURO_TEST_PATH": str(path)}
+    _ps(script.CONFIG_PS + "\n$out = Add-ConfigBlock $env:OURO_TEST_PATH", env=env)
+    block = ("\r\n".join(script.CONFIG_BLOCK) + "\r\n").encode("ascii")
+    assert path.read_bytes() == bom + block + original[len(bom):]
+    _ps(script.CONFIG_PS + "\n$out = Remove-ConfigBlock $env:OURO_TEST_PATH", env=env)
+    assert path.read_bytes() == original
+
+
+def test_token_user_sid_survives_garbage_collection():
+    """Astra A15: the TOKEN_USER buffer stays alive until its SID is copied, under collection pressure too."""
+    import gc
+
+    expected = _whoami("/user")[0]["SID"]
+    for _ in range(200):
+        gc.collect()
+        assert win_hosting._token_facts()["sid"] == expected
+
+
+def test_a_single_firewall_profile_serializes_as_a_list():
+    """Astra A11: the rule's earlier profile is a list in the JSON Windows PowerShell 5.1 writes, one profile too."""
+    out = _ps(script.RULE_PS + "\n$out = Get-RuleBefore ([pscustomobject]@{ Enabled = 'False'; Profile = 'Any' })")
+    assert out == {"enabled": False, "profile": ["Any"]}
+
+
+@mutating
+def test_a_result_file_the_account_created_first_is_never_read(tmp_path, monkeypatch):
+    """Astra A2, Neon N2: a result.json this account put in the stage folder before the prompt (bound to the right
+    params, saying applied) is never read as the answer: the bootstrap cannot create its own and stops (3), and the
+    file this account owns fails custody. Nothing on the computer changes."""
+    before = _snapshot()
+    _, line = _keypair(tmp_path, "admin_ed25519")
+    real = hosting_setup._launch_elevated
+
+    def launch(stage, bootstrap):
+        stage = pathlib.Path(stage)
+        sha = hashlib.sha256((stage / "params.json").read_bytes()).hexdigest()
+        planted = {"version": 2, "kind": "setup", "complete": True, "outcome": "applied", "error": "", "errors": {},
+                   "params_sha256": sha, "actions": {"admin_key": "applied"}}
+        (stage / "result.json").write_bytes(json.dumps(planted).encode("utf-8"))
+        return real(stage, bootstrap)
+
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", launch)
+    try:
+        root = tmp_path / "data"
+        op = _setup(root, key=line)
+        assert (op["state"], op["outcome"]) == ("failed", "script_tampered"), op
+        assert win_hosting.load_state(root)["receipt"] is None
+        assert _snapshot() == before
+    finally:
+        _restore(before)
+
+
+# Stand-ins for the network and firewall cmdlets: a function shadows the cmdlet of its name, so the shared PowerShell
+# steps run against these rows and change nothing on this computer.
+_NETWORK_STUBS = r"""
+$script:Rows = @(
+    [pscustomobject]@{ InstanceID = '{7}'; Name = 'Home LAN'; InterfaceIndex = 7; NetworkCategory = 'Public' },
+    [pscustomobject]@{ InstanceID = '{7}'; Name = 'Home LAN'; InterfaceIndex = 12; NetworkCategory = 'Public' },
+    [pscustomobject]@{ InstanceID = '{9}'; Name = 'Cafe'; InterfaceIndex = 9; NetworkCategory = 'Public' })
+function Get-NetConnectionProfile { $script:Rows }
+function Set-NetConnectionProfile($InputObject, $NetworkCategory) { $InputObject.NetworkCategory = [string]$NetworkCategory }
+function Get-Categories { return ,@($script:Rows | ForEach-Object { [string]$_.NetworkCategory }) }
+"""
+
+
+def test_two_connections_of_one_network_change_and_check_together():
+    """Carbon RR1 N1: Setup changes every row of the ticked network (recording its earlier category once, before the
+    change) and reads them again; Undo puts every row back, and a row left Private is a difference."""
+    out = _ps(_NETWORK_STUBS + script.NETWORK_PS + r"""
+$record = [ordered]@{ network_before = @() }
+$set = Set-NetworkPrivate ([pscustomobject]@{ id = '{7}'; name = 'Home LAN' }) $record
+$gone = Set-NetworkPrivate ([pscustomobject]@{ id = '{42}'; name = 'Gone' }) $record
+$after = Get-Categories
+$script:Rows[1].NetworkCategory = 'Public'
+$half = Get-NetworkDifference '{7}' 'Public'
+$back = Set-NetworkPublic '{7}'
+$out = [ordered]@{ set = $set; gone = $gone; record = $record.network_before; after = $after; half = $half; back = $back;
+    clean = (Get-NetworkDifference '{7}' 'Public'); absent = (Set-NetworkPublic '{42}'); final = (Get-Categories) }
+""")
+    assert (out["set"], out["gone"]) == ("applied", "skipped:network_changed")
+    assert out["record"] == [{"id": "{7}", "name": "Home LAN", "category": "Public"}]
+    assert out["after"] == ["Private", "Private", "Public"]
+    assert out["half"] == {"expected": "Public", "observed": "Private"}
+    assert (out["back"], out["clean"], out["absent"]) == ("applied", None, "skipped:network_absent")
+    assert out["final"] == ["Public", "Public", "Public"]
+
+
+_RULE_STUBS = r"""
+$script:Changed = @()
+function Get-NetFirewallRule { $script:Rule }
+function Get-NetFirewallPortFilter { param([Parameter(ValueFromPipeline = $true)]$InputObject) process { $InputObject.Filter } }
+function Set-NetFirewallRule($Name, $Enabled, $Profile) { $script:Changed += [string]$Enabled; $script:Rule.Enabled = [string]$Enabled }
+"""
+
+
+@pytest.mark.parametrize("protocol,port,direction,closed", [
+    ("TCP", "22", "Inbound", True), ("UDP", "22", "Inbound", False), ("TCP", "2222", "Inbound", False),
+    ("TCP", "22", "Outbound", False)])
+def test_a_new_servers_first_start_closes_only_its_tcp_22_rule(protocol, port, direction, closed):
+    """Neon RR1 N2: Close-SshRule turns off the rule named OpenSSH-Server-In-TCP only when it is the inbound allow
+    rule for TCP port 22, and returns its earlier state only then; any other rule of that name stays as it was."""
+    out = _ps(_RULE_STUBS + script.RULE_PS + f"""
+$script:Rule = [pscustomobject]@{{ Enabled = 'True'; Direction = '{direction}'; Action = 'Allow'; Profile = 'Any';
+    Filter = [pscustomobject]@{{ Protocol = '{protocol}'; LocalPort = '{port}' }} }}
+$before = Close-SshRule
+$out = [ordered]@{{ before = $before; changed = $script:Changed; enabled = [string]$script:Rule.Enabled }}
+""")
+    if closed:
+        assert out == {"before": {"enabled": True, "profile": ["Any"]}, "changed": ["False"], "enabled": "False"}
+    else:
+        assert out["before"] is None and out["changed"] in (None, []) and out["enabled"] == "True"

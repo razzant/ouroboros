@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { apiClient } from '../modules/api_client.js';
 import {
-    bindWindowsHosting, outcomeLine, pendingLines, setupDialogText, windowsHostingCardHtml,
+    bindWindowsHosting, outcomeLine, pendingLines, plannedActions, setupDialogText, windowsHostingCardHtml,
 } from '../modules/settings_win_hosting.js';
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -171,4 +171,130 @@ test('page hide disposes the card: no listeners, no reads afterwards', async (t)
     win.fire('ouro:settings-page-shown', { detail: { path: 'computer' } });
     await settle();
     assert.equal(reads, 2);
+});
+
+// A document just big enough for the Set up dialog's own controls.
+function fakeDocument() {
+    const doc = {
+        createElement(tag) {
+            const listeners = new Map();
+            return {
+                tag, ownerDocument: doc, children: [], className: '', textContent: '', innerHTML: '', value: '',
+                checked: false, type: '', placeholder: '', rows: 0, spellcheck: true, hidden: false,
+                append(...nodes) { this.children.push(...nodes); },
+                addEventListener: (type, fn) => listeners.set(type, fn),
+                fire: (type) => listeners.get(type)?.({}),
+            };
+        },
+    };
+    return doc;
+}
+
+const walk = (node) => [node, ...(node.children || []).flatMap(walk)];
+
+test('the list of what Set up changes follows the key and the ticked networks (Neon N8.4)', async (t) => {
+    const items = [
+        { id: 'network_category', state: 'missing', code: 'public_network',
+            offer: [{ id: '{7}', index: 7, alias: 'Wi-Fi', name: 'Cafe Guest', to: 'Private' }] },
+        { id: 'key_authorized', state: 'missing', code: 'no_keys' },
+    ];
+    const asked = [];
+    let sent = null;
+    withApi(t, {
+        windowsHostingStatus: async () => view(items, { account: { ...ACCOUNT, key_file: 'administrators' } }),
+        windowsHostingSetup: async (body) => { sent = body; return { operation_id: '' }; },
+    });
+    const block = fakePage();
+    bindWindowsHosting(block.page, { ask: async (options) => {
+        asked.push(options);
+        const container = fakeDocument().createElement('div');
+        options.content.mount(container);
+        const nodes = walk(container);
+        const list = () => nodes.map((node) => node.innerHTML).join('');
+        assert.doesNotMatch(list(), /Let the key you paste/);
+        const area = nodes.find((node) => node.tag === 'textarea');
+        area.value = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
+        area.fire('input');
+        assert.match(list(), /What Set up changes/);
+        assert.match(list(), /every administrator account on this computer/);
+        const box = nodes.find((node) => node.tag === 'input');
+        box.checked = true;
+        box.fire('change');
+        assert.match(list(), /Mark the network you tick as a home or work network/);
+        return true;
+    }, copy: async () => {} });
+    await settle();
+    await block.nodes.setup.fire('click');
+    await settle();
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].details, null);
+    assert.deepEqual(sent?.interfaces, ['{7}']);
+});
+
+test('a key file Set up does not write is named instead of offered (Astra A3)', () => {
+    const items = [{ id: 'key_authorized', state: 'missing', code: 'custom_key_file' }];
+    const custom = view(items, { account: { ...ACCOUNT, key_file: 'custom', key_file_value: 'C:/keys/%u' } });
+    assert.deepEqual(plannedActions(custom, { key: true }), []);
+    assert.match(pendingLines(custom)[0].text, /Copy commands/);
+    const unknown = view([{ id: 'key_authorized', state: 'unknown_needs_admin', code: 'key_file_unknown' }]);
+    assert.match(pendingLines(unknown)[0].text, /administrator/);
+    assert.match(outcomeLine({ state: 'failed', outcome: 'changed_since_check' }).text, /changed/);
+});
+
+const PASTED = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
+
+test('a pasted key Set up does not write is said in the dialog and never sent stripped (Carbon RR1 N3)', async (t) => {
+    const items = [{ id: 'key_authorized', state: 'missing', code: 'custom_key_file' }];
+    const sent = [];
+    withApi(t, {
+        windowsHostingStatus: async () => view(items, { account: { ...ACCOUNT, key_file: 'custom', key_file_value: 'C:/keys/%u' } }),
+        windowsHostingSetup: async (body) => { sent.push(body); return { operation_id: 'x' }; },
+    });
+    const block = fakePage();
+    let said = '';
+    bindWindowsHosting(block.page, { ask: async (options) => {
+        const container = fakeDocument().createElement('div');
+        options.content.mount(container);
+        const nodes = walk(container);
+        const area = nodes.find((node) => node.tag === 'textarea');
+        area.value = PASTED;
+        area.fire('input');
+        said = nodes.map((node) => node.innerHTML).join('');
+        return true;
+    }, copy: async () => {} });
+    await settle();
+    await block.nodes.setup.fire('click');
+    await settle();
+    assert.doesNotMatch(said, /A key you paste or a network you tick shows here/);
+    assert.match(said, /not written/);
+    assert.match(said, /C:\/keys\/%u/);
+    assert.deepEqual(sent, [], 'nothing else to change: no request goes out with the key taken off');
+    assert.match(block.nodes.status.textContent, /Copy commands/);
+    assert.doesNotMatch(block.nodes.status.textContent, /applied every step/);
+});
+
+test('a press that changes nothing never reads as every step applied (Carbon RR1 N3)', () => {
+    const line = outcomeLine({ state: 'done', kind: 'setup', outcome: 'nothing_to_do', actions: [] });
+    assert.doesNotMatch(line.text, /applied every step/);
+    assert.match(line.text, /[Nn]othing/);
+});
+
+test('one network on two connections is one tick naming both (Carbon RR1 N1)', async (t) => {
+    const items = [{ id: 'network_category', state: 'missing', code: 'public_network',
+        offer: [{ id: '{7}', index: 7, alias: 'Ethernet, Wi-Fi', name: 'Home LAN', to: 'Private' }] }];
+    withApi(t, { windowsHostingStatus: async () => view(items) });
+    const block = fakePage();
+    let labels = [];
+    bindWindowsHosting(block.page, { ask: async (options) => {
+        const container = fakeDocument().createElement('div');
+        options.content.mount(container);
+        labels = walk(container).filter((node) => node.tag === 'span' && /Mark/.test(node.textContent)).map((node) => node.textContent);
+        return false;
+    }, copy: async () => {} });
+    await settle();
+    await block.nodes.setup.fire('click');
+    await settle();
+    assert.equal(labels.length, 1);
+    assert.match(labels[0], /Home LAN/);
+    assert.match(labels[0], /Ethernet, Wi-Fi/);
 });

@@ -1833,3 +1833,23 @@ test('C5: a lost Connect reply recovered by its attempt ID ends with no Circles 
     assert.equal(refreshes, 0, 'a closed sheet does not refresh Circles');
     assert.equal(view.sheet(), null);
 });
+
+test('gateway_ports_exposed on Connect stays on the form with the refusal and refreshes Circles for the pending row', async (t) => {
+    const view = sheetPage(t), url = '/api/peer-links/connect-ssh';
+    view.env.routes.set(url, json(409, {
+        error: 'gateway_ports_exposed',
+        refusal_code: 'gateway_ports_exposed',
+        detail: 'The return port on box-dev may be open to the network, so SSH was stopped. Set GatewayPorts no for the SSH server on box-dev, then try again.',
+        ssh_detail: 'port 40123 is not proven to listen on loopback only; nothing was dialled',
+    }));
+    let refreshes = 0;
+    const sheet = await readyToConnect(t, view, { api: { connectSsh }, refresh: () => { refreshes += 1; } });
+    await view.press('[data-intro-go]');
+    assert.equal(sheet.closed, false);
+    assert.equal(view.sheet().querySelector('[role="dialog"]').dataset.step, 'compose');
+    assert.match(view.html(), /GatewayPorts no for the SSH server on box-dev/);
+    assert.match(view.sheet().querySelector('[data-intro-error-detail]').querySelector('.ui-result-details').textContent, /40123/);
+    assert.equal(refreshes, 1);
+    assert.match(introFailure(refusal(409, 'gateway_ports_exposed'), { alias: 'win-pc' }), /GatewayPorts no.*win-pc/);
+    sheet.close();
+});

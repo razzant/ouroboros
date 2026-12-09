@@ -267,7 +267,8 @@ def add_link_parser(subparsers: argparse._SubParsersAction) -> None:
 
     invite = sub.add_parser("invite", help="create a one-time invitation for another Ouroboros")
     invite.add_argument("--remote", action="store_true",
-                        help="create a cross-machine (v2) invitation using this installation's letters door")
+                        help="create a cross-machine invitation to this installation's letters door: v2 on macOS or "
+                             "Linux, v3 on Windows (its TLS door)")
     invite.add_argument("--own-url", default="", help="explicit local loopback URL for same-computer (v1) invite")
     names = invite.add_mutually_exclusive_group()
     names.add_argument("--label", default="", help="name for the coming Ouroboros here")

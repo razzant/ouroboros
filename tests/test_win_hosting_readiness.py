@@ -261,17 +261,18 @@ def test_uac_admin_truth_table(elevation_type, member, deny_only, expected):
 
 
 def test_public_profile_offers_private_domainauthenticated_never():
-    profiles = [{"index": 7, "alias": "Wi-Fi", "name": "Cafe Guest", "category": "Public"},
-                {"index": 9, "alias": "Ethernet", "name": "corp.example", "category": "DomainAuthenticated"},
-                {"index": 11, "alias": "Ethernet 2", "name": "Home", "category": "Private"}]
+    profiles = [{"index": 7, "alias": "Wi-Fi", "name": "Cafe Guest", "category": "Public", "instance_id": "{7}"},
+                {"index": 9, "alias": "Ethernet", "name": "corp.example", "category": "DomainAuthenticated",
+                 "instance_id": "{9}"},
+                {"index": 11, "alias": "Ethernet 2", "name": "Home", "category": "Private", "instance_id": "{11}"}]
     view = win_hosting.readiness(_facts(profiles=profiles), OWN_STATE)
     item = _items(view)["network_category"]
     assert (item["state"], item["code"]) == ("missing", "public_network")
-    assert item["offer"] == [{"index": 7, "alias": "Wi-Fi", "name": "Cafe Guest", "to": "Private"}]
-    plan = hosting_setup.plan_setup(view, interfaces=[7, 9, 11, 42])
-    assert plan["params"]["interfaces"] == [7]  # only a ticked Public network, never a domain one
+    assert item["offer"] == [{"id": "{7}", "name": "Cafe Guest", "alias": "Wi-Fi", "index": 7, "to": "Private"}]
+    plan = hosting_setup.plan_setup(view, interfaces=["{7}", "{9}", "{11}", "{42}"])
+    assert plan["params"]["networks"] == [{"id": "{7}", "name": "Cafe Guest"}]  # a ticked Public one, never a domain one
     assert "network_private" in plan["actions"]
-    assert hosting_setup.plan_setup(view, interfaces=[])["params"]["interfaces"] == []
+    assert hosting_setup.plan_setup(view, interfaces=[])["params"]["networks"] == []
     assert "network_private" not in hosting_setup.plan_setup(view, interfaces=[])["actions"]
     domain_only = win_hosting.readiness(_facts(profiles=profiles[1:]), OWN_STATE)
     assert _state(domain_only, "network_category") == ("ready", "private_or_domain")
@@ -336,3 +337,207 @@ def test_host_key_fingerprints_are_omitted_when_unreadable():
     absent = win_hosting.readiness(_facts(sshd_exe=False, service={"exists": False}, config={"absent": True},
                                           config_default={"absent": True}, admin_keys=False), NO_STATE)
     assert absent["first_connect"] is None
+
+
+def test_key_item_reads_active_entries_only():
+    """Astra A17: a key line without a comment is a key; a commented-out line is not."""
+    bare = " ".join(KEY.split()[:2])
+
+    def key_item(text: str) -> tuple[str, str]:
+        facts = _facts(account=dict(STANDARD), members_585=[USER_SID],
+                       user_keys={"data": text.encode("ascii"), "problem": ""})
+        return _state(win_hosting.readiness(facts, OWN_STATE), "key_authorized")
+
+    assert key_item(f"{bare}\r\n") == ("ready", "keys_present")
+    assert key_item(f"# {KEY}\r\n") == ("missing", "no_keys")
+    assert key_item(f'no-pty,from="10.0.0.1 10.0.0.2" {KEY}\r\n') == ("ready", "keys_present")
+
+
+def test_token_user_buffer_stays_alive_until_its_sid_is_copied(monkeypatch):
+    """Astra A15: the TOKEN_USER buffer the SID points into is kept until the SID bytes are copied out."""
+    import ctypes
+
+    from ouroboros import platform_layer, platform_tcp_owner
+
+    freed, buffers = set(), {}
+
+    class Tracked(ctypes.c_char * 256):
+        def __del__(self):
+            freed.add(id(self))
+
+    def make(size):
+        assert size <= 256
+        return Tracked()
+
+    class Advapi:
+        def OpenProcessToken(self, process, access, token):
+            return 1
+
+        def GetTokenInformation(self, token, info_class, buffer, size, returned):
+            if buffer is None:
+                returned._obj.value = 64
+                return 0
+            buffers[info_class] = id(buffer)
+            if info_class == 1:
+                ctypes.c_void_p.from_buffer(buffer).value = ctypes.addressof(buffer) + 16
+            elif info_class == 18:
+                ctypes.c_uint32.from_buffer(buffer).value = 3
+            return 1
+
+    class Kernel:
+        def GetCurrentProcess(self):
+            return 0
+
+        def CloseHandle(self, handle):
+            return 1
+
+    def sid_at(address):
+        assert buffers[1] not in freed, "the TOKEN_USER buffer was freed before its SID was copied"
+        return win_hosting.sid_bytes(USER_SID)
+
+    monkeypatch.setattr(ctypes, "create_string_buffer", make)
+    monkeypatch.setattr(platform_layer, "_advapi32", Advapi(), raising=False)
+    monkeypatch.setattr(platform_layer, "_kernel32", Kernel(), raising=False)
+    monkeypatch.setattr(platform_tcp_owner, "_sid_bytes", sid_at)
+    facts = win_hosting._token_facts()
+    assert facts["sid"] == USER_SID and facts["elevation_type"] == 3 and facts["groups"] == []
+
+
+def test_password_off_needs_all_three_directives():
+    """Carbon C6 / Neon N8.2: before OpenSSH 8.7 ChallengeResponseAuthentication turns keyboard-interactive login
+    back on, so it is read on its own and all three must say no."""
+    text = "\r\n".join(win_hosting_script.PASSWORD_LINES[:2]) + "\r\nChallengeResponseAuthentication yes\r\n" + PRISTINE
+    access = win_hosting.parse_sshd_access(text)
+    assert access["kbd_interactive_authentication"] == "no"
+    assert access["challenge_response_authentication"] == "yes"
+    assert _state(win_hosting.readiness(_facts(config={"text": text}), OWN_STATE), "password_login_off") == (
+        "missing", "password_on")
+    assert _state(win_hosting.readiness(_facts(), OWN_STATE), "password_login_off") == ("ready", "password_off")
+
+
+def test_key_file_follows_the_effective_authorized_keys_file():
+    """Astra A3: the key file Setup writes is the one sshd reads for this account; anything else is not written."""
+    custom = PRISTINE.replace("__PROGRAMDATA__/ssh/administrators_authorized_keys", "C:/keys/%u")
+    access = win_hosting.parse_sshd_access(custom)
+    assert (access["admin_keys_file"], access["user_keys_file"]) == ("custom", "own")
+    assert access["admin_keys_value"] == "C:/keys/%u"
+    view = win_hosting.readiness(_facts(config={"text": custom}), OWN_STATE)
+    assert _state(view, "key_authorized") == ("missing", "custom_key_file")
+    assert view["account"]["key_file"] == "custom"
+    plan = hosting_setup.plan_setup(view, key_line=KEY)
+    assert "admin_key" not in plan["actions"] and plan["key_by_hand"] is True
+    assert win_hosting.parse_sshd_access(PRISTINE.split("Match Group")[0])["admin_keys_file"] == "custom"
+    assert win_hosting.parse_sshd_access(PRISTINE)["admin_keys_file"] == "administrators"
+    elsewhere = PRISTINE.replace("AuthorizedKeysFile\t.ssh/authorized_keys", "AuthorizedKeysFile\t.ssh/keys_%u")
+    standard = win_hosting.readiness(_facts(config={"text": elsewhere}, account=dict(STANDARD), members_585=[USER_SID],
+                                            user_keys={"data": (KEY + "\r\n").encode(), "problem": ""}), OWN_STATE)
+    assert _state(standard, "key_authorized") == ("missing", "custom_key_file")
+    assert hosting_setup.plan_setup(standard, key_line=KEY)["user_key"] is False
+    included = (FIXTURES / "sshd_config.include").read_text(encoding="ascii")
+    assert _state(win_hosting.readiness(_facts(config={"text": included}), OWN_STATE), "key_authorized") == (
+        "unknown_needs_admin", "key_file_unknown")
+    # A fresh install reads the stock configuration: the administrators' file.
+    absent = win_hosting.readiness(_facts(sshd_exe=False, service={"exists": False}, config={"absent": True},
+                                          config_default={"absent": True}, admin_keys=False), NO_STATE)
+    assert absent["account"]["key_file"] == "administrators"
+    assert "admin_key" in hosting_setup.plan_setup(absent, key_line=KEY)["actions"]
+
+
+def test_only_a_rule_for_exactly_tcp_22_counts():
+    """Astra A8: a rule that also lets other ports in is not the SSH server's rule."""
+    wider = _facts(rule={**_facts()["rule"], "local_ports": ["22", "2222"]})
+    assert _state(win_hosting.readiness(wider, OWN_STATE), "firewall_rule") == ("missing", "rule_not_tcp22")
+    assert _state(win_hosting.readiness(_facts(), OWN_STATE), "firewall_rule") == ("ready", "domain_private")
+
+
+def test_network_consent_names_the_network_not_the_interface():
+    """Astra A9: the ticked network is the profile's id and name; an interface index alone is never consent."""
+    profiles = [{"index": 7, "alias": "Wi-Fi", "name": "Cafe Guest", "category": "Public",
+                 "instance_id": "{5C1A4B4E-0D35-4E8E-9A51-3F1C0A1D2B3C}"},
+                {"index": 8, "alias": "Wi-Fi 2", "name": "No id", "category": "Public", "instance_id": "bad id!"}]
+    view = win_hosting.readiness(_facts(profiles=profiles), OWN_STATE)
+    item = _items(view)["network_category"]
+    assert item["offer"] == [{"id": "{5C1A4B4E-0D35-4E8E-9A51-3F1C0A1D2B3C}", "name": "Cafe Guest", "alias": "Wi-Fi",
+                              "index": 7, "to": "Private"}]
+    plan = hosting_setup.plan_setup(view, interfaces=["{5C1A4B4E-0D35-4E8E-9A51-3F1C0A1D2B3C}", 7, "bad id!"])
+    assert plan["params"]["networks"] == [{"id": "{5C1A4B4E-0D35-4E8E-9A51-3F1C0A1D2B3C}", "name": "Cafe Guest"}]
+    assert "network_private" in plan["actions"]
+    assert "network_private" not in hosting_setup.plan_setup(view, interfaces=[7])["actions"]
+
+
+def test_a_server_ouroboros_installed_stays_its_own_after_undo():
+    """Carbon C4: Undo keeps the record that Ouroboros installed this server, so the next Setup turns password login
+    off again instead of adopting it as somebody else's."""
+    stock = _facts(config={"text": PRISTINE}, admin_keys=False)
+    view = win_hosting.readiness(stock, {**NO_STATE, "installed_by_ouroboros": True})
+    assert (view["server"]["ownership"], view["server"]["own_install"]) == ("ours", True)
+    assert _state(view, "password_login_off") == ("missing", "password_on")
+    assert "password_off" in hosting_setup.plan_setup(view)["actions"]
+    assert win_hosting.readiness(stock, NO_STATE)["server"]["ownership"] == "adoptable"
+
+
+def test_readiness_reports_what_setup_checks_again_under_elevation():
+    """Astra A7: the elevated step compares the service and the configuration with what this check saw."""
+    import hashlib
+
+    view = win_hosting.readiness(_facts(config={"text": PRISTINE, "sha256": hashlib.sha256(b"x").hexdigest()}),
+                                 OWN_STATE)
+    assert view["server"]["service_exists"] is True
+    assert view["server"]["config_sha256"] == hashlib.sha256(b"x").hexdigest()
+    absent = win_hosting.readiness(_facts(sshd_exe=False, service={"exists": False}, config={"absent": True},
+                                          config_default={"absent": True}, admin_keys=False), NO_STATE)
+    assert (absent["server"]["service_exists"], absent["server"]["config_sha256"]) == (False, "")
+    unread = win_hosting.readiness(_facts(config={"error": "denied"}), OWN_STATE)
+    assert unread["server"]["config_sha256"] is None
+    plan = hosting_setup.plan_setup(absent)
+    assert plan["params"]["expect"] == {"service_exists": False, "config_sha256": ""}
+    assert plan["params"]["own_install"] is True
+
+
+def test_one_network_on_two_connections_is_offered_planned_and_judged_once():
+    """Carbon RR1 N1: a network the computer reaches through two interfaces is one connection profile with one row
+    per interface. It is offered once, naming both interfaces, planned once, and stays missing while any of its rows
+    is still Public."""
+    rows = [{"index": 7, "alias": "Ethernet", "name": "Home LAN", "category": "Public", "instance_id": "{7}"},
+            {"index": 12, "alias": "Wi-Fi", "name": "Home LAN", "category": "Public", "instance_id": "{7}"},
+            {"index": 9, "alias": "Wi-Fi 2", "name": "Cafe", "category": "Public", "instance_id": "{9}"}]
+    view = win_hosting.readiness(_facts(profiles=rows), OWN_STATE)
+    offer = _items(view)["network_category"]["offer"]
+    assert [(entry["id"], entry["name"], entry["alias"]) for entry in offer] == [
+        ("{7}", "Home LAN", "Ethernet, Wi-Fi"), ("{9}", "Cafe", "Wi-Fi 2")]
+    plan = hosting_setup.plan_setup(view, interfaces=["{7}", "{7}"])
+    assert plan["params"]["networks"] == [{"id": "{7}", "name": "Home LAN"}]
+    half = [{**rows[0], "category": "Private"}, rows[1]]
+    assert hosting_setup._still_missing(win_hosting.readiness(_facts(profiles=half), OWN_STATE), plan) == [
+        "network_private"]
+    both = [{**rows[0], "category": "Private"}, {**rows[1], "category": "Private"}]
+    assert hosting_setup._still_missing(win_hosting.readiness(_facts(profiles=both), OWN_STATE), plan) == []
+
+
+def test_a_server_now_set_up_by_hand_is_never_called_ouroboros_installed(tmp_path):
+    """Neon RR1 N4: Ouroboros installed this server once and Undo ran; the owner then changed sshd_config, so the
+    server is somebody else's. A key authorized now records no install, and readiness (which the Undo dialog reads)
+    never calls that server Ouroboros's install."""
+    sid, line = USER_SID, KEY
+    win_hosting.save_state(tmp_path, hosting=False, receipt=None, installed_by_ouroboros=True)
+    hosting_setup._record_user_key(tmp_path, sid, {"sha": win_hosting.line_sha256(line), "set_aside": ""})
+    recorded = win_hosting.load_state(tmp_path)["receipt"]
+    assert (recorded["server"], recorded["own_install"]) == ("untouched", False)
+    blank = hosting_setup._blank_receipt(sid)
+    keys_only = {"version": 2, "kind": "setup", "complete": True, "outcome": "applied", "error": "", "errors": {},
+                 "actions": {"admin_key": "applied"}, "key_lines_added": [win_hosting.line_sha256(line)],
+                 "changes": {"installed": False, "service_before": None, "rule_created": False, "rule_before": None,
+                             "network_before": [], "group_added": False, "admin_keys_existed": True},
+                 "config_lines_added": [], "sshd_config_sha256_before": "", "sshd_config_sha256_after": ""}
+    merged = hosting_setup._merge_result(None, keys_only, target_sid=sid, own_install=True)
+    assert (merged["server"], merged["own_install"]) == ("untouched", False)
+    started = {**keys_only, "actions": {"service": "applied"}, "key_lines_added": [],
+               "changes": {**keys_only["changes"], "service_before": {"start_type": "Disabled", "status": "Stopped"}}}
+    assert hosting_setup._merge_result(None, started, target_sid=sid, own_install=True)["own_install"] is True
+    assert hosting_setup._merge_result(None, started, target_sid=sid, own_install=False)["own_install"] is False
+    edited = _facts(config={"text": "PasswordAuthentication no\r\n" + PRISTINE}, admin_keys=False)
+    old = {**blank, "own_install": True, "key_lines_added": {"admin": [], "user": [win_hosting.line_sha256(line)]}}
+    for receipt in (None, {**blank, "key_lines_added": old["key_lines_added"]}, old):
+        state = {**NO_STATE, "installed_by_ouroboros": True, "receipt": receipt}
+        view = win_hosting.readiness(edited, state)
+        assert (view["server"]["ownership"], view["server"]["own_install"]) == ("foreign", False), receipt

@@ -30,6 +30,7 @@ from ouroboros import (
     peer_tls,
     peer_win_endpoint,
     peer_win_ssh,
+    platform_tcp_owner,
 )
 from ouroboros.install_identity import acting_as
 from ouroboros.peer_ssh_exec import (
@@ -426,3 +427,22 @@ def test_live_a_host_door_on_a_new_port_is_found_again(live: _LiveHost) -> None:
     live.wait_up(link_id, timeout=90.0)
     assert wait_until(lambda: live.row(link_id)["remote_door_port"] == new, "the new port was not recorded")
     assert live.letter(live.host_root, live.host_row(link_id)["place_id"], "live-new-port") == "delivered"
+
+
+@_WINDOWS
+def test_live_an_exposed_return_port_on_first_introduction_stops_ssh_exe_and_refuses_connect(live: _LiveHost) -> None:
+    """When the host refuses the first return port as exposed beyond loopback, Connect stops that ssh.exe at once,
+    removes its published endpoint descriptor, leaves no promoted return port, and keeps the pending introduction."""
+    live.monkeypatch.setattr(platform_tcp_owner, "port_is_loopback_only", lambda _port: False)
+    answer = live.connect()
+    assert answer.status_code == 409, answer.text
+    body = answer.json()
+    assert body["refusal_code"] == "gateway_ports_exposed" and "GatewayPorts no" in body["detail"]
+    wait_until(lambda: peer_ssh.active_peer_ssh_pids(helpers=False) == [], "ssh.exe stayed alive after refusal")
+    assert peer_ssh_manager.get_manager(live.root)._holders == {}
+    links = live.links()
+    assert len(links) == 1
+    link_id, row = next(iter(links.items()))
+    assert not row.get("code_confirmed_at")
+    assert peer_win_endpoint.live_endpoint(live.root, link_id) is None
+    assert not live.host_row(link_id).get("channel_return_port")

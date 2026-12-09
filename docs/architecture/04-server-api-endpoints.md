@@ -137,7 +137,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/peer-links/accept` | |
 | POST | `/api/peer-links/connect-ssh` | |
 | POST | `/api/peer-links/introduce` | invite token |
-| GET | `/api/peer-links/door` | owner, read only |
+| GET | `/api/peer-links/door` | owner |
 | GET | `/api/peer-links/{link_id}` | pairing read |
 | POST | `/api/peer-links/{link_id}/remote-code` | owner |
 | POST | `/api/peer-links/{link_id}/confirm` | |
@@ -161,12 +161,12 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/desktop/autostart` | host-OS state, `owner_audit`, no settings mirror |
 | GET | `/api/desktop/background` | |
 | POST | `/api/desktop/background` | persists `OUROBOROS_DESKTOP_KEEP_RUNNING`; `owner_audit` |
-| GET | `/api/windows-hosting/status` | Host computer card; off Windows `{"supported": false}`, POSTs 501 (§12) |
-| POST | `/api/windows-hosting/enable` | persisted switch, sign-in start, TLS door; `owner_audit` |
-| POST | `/api/windows-hosting/setup` | 202; one elevated step |
-| POST | `/api/windows-hosting/undo` | 202; from the checked receipt |
-| POST | `/api/windows-hosting/authorize-key` | administrator 202 (elevated), else 200 |
-| POST | `/api/windows-hosting/commands` | Copy commands; changes nothing |
+| GET | `/api/windows-hosting/status` | Windows hosting (§12; CLIENT_CONTRACT §11) |
+| POST | `/api/windows-hosting/enable` | `owner_audit` |
+| POST | `/api/windows-hosting/setup` | 202 |
+| POST | `/api/windows-hosting/undo` | 202 |
+| POST | `/api/windows-hosting/authorize-key` | 200/202 |
+| POST | `/api/windows-hosting/commands` | |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
 | POST | `/api/providers/test` | |

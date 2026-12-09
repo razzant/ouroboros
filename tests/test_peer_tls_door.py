@@ -220,6 +220,32 @@ def test_the_tls_door_is_refused_where_no_server_armed_it(tmp_path):
     assert (refused.value.code, refused.value.status) == ("peer_door_not_running", 503)
 
 
+@_POSIX_DOOR
+def test_a_needed_tls_door_that_could_not_start_starts_by_itself_once_it_can(tmp_path, monkeypatch):
+    """No new invitation, no Reconnect and no call that starts it: while a v3 link needs the door, it is tried
+    again after a pause. Its key file is away at boot, so the start fails as it would on a real computer."""
+    peer_tls = _tls()
+    monkeypatch.setattr(peer_door, "_RETRY_FIRST_SEC", 0.1, raising=False)  # the pause, not the start, is shortened
+    root = _root(tmp_path)
+    identity = peer_tls.ensure_identity(root)
+    _seed(root, links={LINK: _v3_link("opener", identity.cert_sha256)})
+    pem, aside = pathlib.Path(identity.path), pathlib.Path(identity.path).with_name("aside.pem")
+    pem.rename(aside)
+    boot, stop = _boot_doors(root)
+    try:
+        failed = peer_channel.door_status(root)["tls"]
+        assert (failed["listening"], failed["error_code"]) == (False, "peer_door_tls_invalid"), failed
+        aside.rename(pem)
+        _wait(lambda: peer_channel.door_status(root)["tls"]["listening"], "the TLS door was not started again")
+        tls = peer_channel.door_status(root)["tls"]
+        assert (tls["transport"], tls["door_cert_sha256"]) == ("uds_tls", identity.cert_sha256)
+        with peer_tls.sync_client(pathlib.Path(tls["socket_path"]), identity.cert_sha256, timeout_sec=10) as client:
+            assert client.get("/api/letters/x").status_code == 401
+    finally:
+        stop()
+    assert peer_channel.door_status(root)["tls"]["listening"] is False
+
+
 # ── Windows: the exclusive loopback door on a fresh port (fakes stand in for Win32) ──────────────────────────────
 
 
@@ -296,6 +322,40 @@ def test_a_windows_tls_door_restart_takes_a_fresh_port_and_keeps_its_certificate
         assert second["door_cert_sha256"] == first["door_cert_sha256"]
         assert windows_tls.binds[-2:] == [first["door_port"], second["door_port"]]
         assert peer_channel.door_status(root)["tls"]["door_port"] == second["door_port"]
+    finally:
+        stop()
+
+
+def test_a_needed_windows_tls_door_that_ended_comes_back_on_a_fresh_port_by_itself(windows_tls, monkeypatch):
+    """The door's server ended by itself while a v3 link needs it; nothing here calls a start, and no new
+    invitation or Reconnect is made: the door is started again on another port with its certificate."""
+    monkeypatch.setattr(peer_door, "_RETRY_FIRST_SEC", 0.1, raising=False)
+    root = windows_tls.root
+    identity = _tls().ensure_identity(root)
+    _seed(root, links={LINK: _v3_link("receiver", identity.cert_sha256)})
+    boot, stop = _boot_doors(root)
+    try:
+        first = peer_channel.door_status(root)["tls"]
+        assert first["listening"] and first["door_port"] == windows_tls.binds[-1]
+        boot.peer_tls_door.server.should_exit = True
+        _wait(lambda: peer_channel.door_status(root)["tls"]["door_port"] not in (0, first["door_port"]),
+              "the TLS door did not come back")
+        again = peer_channel.door_status(root)["tls"]
+        assert again["listening"] and again["door_cert_sha256"] == first["door_cert_sha256"] == identity.cert_sha256
+        assert windows_tls.binds == [first["door_port"], again["door_port"]]
+    finally:
+        stop()
+
+
+def test_a_tls_door_nothing_needs_is_not_started_again_after_it_ended(windows_tls, monkeypatch):
+    monkeypatch.setattr(peer_door, "_RETRY_FIRST_SEC", 0.05, raising=False)
+    root = windows_tls.root
+    boot, stop = _boot_doors(root)
+    try:
+        peer_door.ensure_tls_door_running(root)  # started on demand; no v3 link or invitation, not hosting
+        _end_tls_door(boot)
+        time.sleep(0.5)
+        assert peer_channel.door_status(root)["tls"]["listening"] is False and len(windows_tls.binds) == 1
     finally:
         stop()
 
@@ -578,6 +638,42 @@ def test_a_v3_invitation_with_another_shape_is_refused(override):
     assert refused.value.code == "invite_invalid"
 
 
+_WRONG_TYPES = [{"install_id": 7}, {"install_id": ""}, {"token": None}, {"token": ""}, {"key_sha256": ["0" * 64]},
+                {"key_sha256": ""}, {"label": 1}, {"link_id": 12345678}, {"may_start": "true"}, {"may_start": 1},
+                {"expires_at": 4102444800}, {"expires_at": "2999-01-01T00:00:00"}, {"expires_at": "soon"}]
+
+
+@pytest.mark.parametrize("override", _WRONG_TYPES, ids=lambda override: "-".join(f"{k}={v!r}"[:24]
+                                                                                 for k, v in override.items()))
+def test_a_v3_invitation_with_a_field_of_another_type_is_refused_before_ssh_or_any_write(tmp_path, override):
+    """Every field has its type, and the expiry its time zone, before anything starts."""
+    root, started = _root(tmp_path), []
+    with pytest.raises(PeerLinkError) as refused:
+        peer_links.parse_invite(_v3_text(**override))
+    assert refused.value.code == "invite_invalid"
+    with acting_as(root), pytest.raises(PeerLinkError) as again:
+        peer_links.accept_invite(root, _v3_text(**override), ssh_alias="pc", may_start=False,
+                                 _start_channel=lambda: started.append(1) or pytest.fail("SSH started"))
+    assert again.value.code == "invite_invalid" and started == []
+    assert peer_link_store.read_registry(root)["accepting"] == {} and not (root / "state" / "peer_links").exists()
+
+
+@pytest.mark.parametrize("offset_hours,shift_sec,code", [(5, -3600, "invite_expired"), (-5, 3600, "")])
+def test_an_invitation_expiry_is_compared_as_a_time_in_its_zone(offset_hours, shift_sec, code):
+    """An hour ago written at +05:00 reads later than now as text, an hour ahead at -05:00 earlier."""
+    import datetime
+
+    zone = datetime.timezone(datetime.timedelta(hours=offset_hours))
+    when = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=shift_sec)).astimezone(zone)
+    text = _v3_text(expires_at=when.isoformat())
+    if code:
+        with pytest.raises(PeerLinkError) as refused:
+            peer_links.parse_invite(text)
+        assert (refused.value.code, refused.value.status) == (code, 410)
+    else:
+        assert peer_links.parse_invite(text)["expires_at"] == when.isoformat()
+
+
 @pytest.mark.parametrize("prefix", ["ouroboros-invite:1:", "ouroboros-invite:2:", "ouroboros-invite:3:"])
 def test_an_oversized_invitation_is_refused_before_it_is_decoded(monkeypatch, prefix):
     decoded = []
@@ -654,7 +750,8 @@ def test_v1_and_v2_introductions_are_refused_at_the_tls_doors(tmp_path, monkeypa
 
 @pytest.mark.parametrize("override", [{"door_cert_sha256": "D" * 64}, {"door_cert_sha256": ""},
                                       {"return_port": 0}, {"return_port": True}, {"return_port": "52000"},
-                                      {"url": "http://127.0.0.1:8"}, {"session": "x"}])
+                                      {"url": "http://127.0.0.1:8"}, {"session": "x"}, {"protocol": True},
+                                      {"protocol": 1.0}])
 def test_a_v3_introduction_body_is_checked_before_the_invitation_is_claimed(v3_host, override):
     token, link_id = _make_v3_invitation(v3_host)
     with acting_as(v3_host.root):
@@ -687,3 +784,145 @@ def test_the_v3_link_code_binds_both_certificates_in_a_fixed_order():
     assert code != peer_links.link_code(*args, cert_a="e" * 64, cert_b="d" * 64)
     v1 = hashlib.sha256("\0".join(("ouroboros-link-code", *args)).encode()).hexdigest()
     assert peer_links.link_code(*args) == str(int(v1, 16))[:6]
+
+
+# ── A v3 link reads the TLS door, a v2 link the plain one ─────────────────────────────────────────────────────────
+
+
+def _doors(*, plain: bool, tls: bool, server: bool = True) -> dict:
+    """``peer_channel.door_status`` as this server would publish it: the plain door, and the TLS door under ``tls``."""
+    return {"registered": server, "listening": plain, "door_dir": "", "socket_path": "",
+            "error_code": "" if plain else "peer_door_bind_failed", "error": "" if plain else "the plain door ended",
+            "tls": {"listening": tls, "door_port": 0, "socket_path": "", "door_cert_sha256": "c" * 64 if tls else "",
+                    "transport": "uds_tls" if tls else "", "error_code": "" if tls else "peer_door_tls_invalid",
+                    "error": "" if tls else "the door key could not be read"}}
+
+
+@pytest.mark.parametrize("role", ["opener", "receiver"])
+def test_circles_status_of_a_v3_link_follows_the_tls_door(tmp_path, monkeypatch, role):
+    from ouroboros import place_projection
+
+    root, doors = _root(tmp_path), {}
+    monkeypatch.setattr(peer_channel, "door_status", lambda _root: doors["now"])
+    v3, v2 = _v3_link(role, code_confirmed_at="confirmed"), {"transport": "channel", "channel_role": role}
+
+    def view(row: dict, **door) -> dict:
+        doors["now"] = _doors(**door)
+        return place_projection.peer_channel_view(root, LINK, row)
+
+    down = view(v3, plain=True, tls=False)
+    assert (down["state"], down["reason"]) == ("stopped", "door_not_running"), down
+    assert (down["error_code"], down["detail"]) == ("peer_door_tls_invalid", "the door key could not be read")
+    assert view(v3, plain=False, tls=True)["reason"] != "door_not_running"
+    if role == "receiver":
+        assert view(v3, plain=False, tls=True)["state"] == "listening"
+        assert view(v2, plain=True, tls=False)["state"] == "listening"  # a v2 link never looks at the TLS door
+    assert view(v2, plain=False, tls=True)["reason"] == "door_not_running"
+    assert view(v3, plain=False, tls=False, server=False)["reason"] == "not_owner_process"
+
+
+def _v2_text() -> str:
+    payload = {"link_id": LINK, "install_id": "install-a", "door_dir": "/tmp/ouroboros-peer-x", "label": "Velm",
+               "key_sha256": "0" * 64, "token": "t", "may_start": True, "expires_at": _future()}
+    return peer_links._encode_invite(payload, prefix=peer_links.INVITE_V2_PREFIX)
+
+
+def test_holders_reconnect_and_a_pasted_invitation_need_only_the_door_of_their_version(tmp_path, monkeypatch):
+    """With the plain door down and the TLS door up, a v3 link keeps its manager and checks the TLS door; a v2 link
+    is refused on the plain door as before. Each refusal comes before anything is written."""
+    from ouroboros import peer_ssh_manager
+
+    root, checked = _root(tmp_path), []
+
+    def check(door: str):
+        def refuse(_root):
+            checked.append(door)
+            raise PeerLinkError(f"{door}_door_checked", f"the {door} door was checked", 503)
+        return refuse
+
+    monkeypatch.setattr(peer_channel, "door_status", lambda _root: _doors(plain=False, tls=True))
+    monkeypatch.setattr(peer_channel, "require_local_door_running", check("plain"))
+    monkeypatch.setattr(peer_door, "ensure_tls_door_running", check("tls"))
+    v2_link = {**_v3_link("opener", code_confirmed_at="confirmed", ssh_alias="box"), "invite_version": 2,
+               "peer_door_cert_sha256": "", "own_door_cert_sha256": "", "remote_door_dir": "/tmp/ouroboros-peer-x"}
+    _seed(root, links={LINK: _v3_link("opener", code_confirmed_at="confirmed", ssh_alias="box",
+                                      remote_door_port=41000),
+                       "f" * 32: v2_link})
+    try:
+        assert peer_ssh_manager.get_manager(root) is not None, "a running TLS door keeps the v3 holders' manager"
+        for link_id, door in ((LINK, "tls"), ("f" * 32, "plain")):
+            with pytest.raises(PeerLinkError) as refused:
+                peer_ssh_manager.reconnect_link(root, link_id)
+            assert refused.value.code == f"{door}_door_checked", (link_id, refused.value.code)
+        for text, door in ((_v3_text(), "tls"), (_v2_text(), "plain")):
+            with pytest.raises(PeerLinkError) as refused:
+                peer_ssh_manager.accept_remote_invite(root, invite=text, ssh_alias="box", may_start=False)
+            assert refused.value.code == f"{door}_door_checked", (door, refused.value.code)
+        assert peer_link_store.read_registry(root)["accepting"] == {}
+    finally:
+        with peer_ssh_manager._MANAGERS_LOCK:
+            peer_ssh_manager._MANAGERS.pop(peer_ssh_manager._canonical_root(root), None)
+
+
+def test_v3_status_lazy_accept_connect_and_ws_follow_the_tls_door(tmp_path, monkeypatch):
+    """Circles status, WS place invalidation, lazy v3 acceptance, and Connect follow the TLS door for v3 links."""
+    from ouroboros import peer_ssh_manager, place_projection
+    from ouroboros.gateway import ws as gateway_ws
+
+    root = _root(tmp_path)
+    doors = {"now": _doors(plain=True, tls=False)}
+    checked: list[str] = []
+    sent: list[dict] = []
+    connected: list[str] = []
+
+    def check(door: str):
+        def refuse(_root):
+            checked.append(door)
+            raise PeerLinkError(f"{door}_door_checked", f"the {door} door was checked", 503)
+        return refuse
+
+    monkeypatch.setattr(peer_channel, "door_status", lambda _root: doors["now"])
+    monkeypatch.setattr(peer_channel, "require_local_door_running", check("plain"))
+    monkeypatch.setattr(peer_door, "ensure_tls_door_running", check("tls"))
+    monkeypatch.setattr(gateway_ws, "broadcast_ws_sync", lambda msg: sent.append(msg))
+    monkeypatch.setattr(peer_ssh_manager._PeerSshManager, "_connect_ssh",
+                        lambda _self, alias, **_kw: connected.append(alias) or {"link": {"link_id": LINK}})
+    v3_opener = _v3_link("opener", code_confirmed_at="confirmed", ssh_alias="box", remote_door_port=41000)
+    v3_receiver = _v3_link("receiver", code_confirmed_at="confirmed")
+    _seed(root, links={LINK: v3_opener, "e" * 32: v3_receiver})
+    try:
+        # Circles status via channel_status_for_link follows the TLS door for both opener and receiver v3 rows.
+        for link_id, row in ((LINK, v3_opener), ("e" * 32, v3_receiver)):
+            status = peer_ssh_manager.channel_status_for_link(root, link_id, row=row)
+            assert (status["state"], status["reason"], status["error_code"]) == (
+                "stopped", "door_not_running", "peer_door_tls_invalid"), (link_id, status)
+        doors["now"] = _doors(plain=False, tls=True)
+        recv_up = peer_ssh_manager.channel_status_for_link(root, "e" * 32, row=v3_receiver)
+        assert recv_up["state"] == "listening", recv_up
+        assert peer_ssh_manager.channel_status_for_link(root, LINK, row=v3_opener)["reason"] != "door_not_running"
+
+        # WS invalidation still broadcasts when only the TLS door is listening.
+        place_projection.queue_peer_channel_change(root, LINK)
+        _wait(lambda: sent, "place_changed was not broadcast while only the TLS door listened")
+        assert sent == [{"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
+                         "data": {"place_id": v3_opener["place_id"]}}]
+
+        # Connect over SSH proceeds when only the TLS door is listening.
+        out = peer_ssh_manager.connect_ssh(root, ssh_alias="box", may_start=True)
+        assert out["link"]["link_id"] == LINK and connected == ["box"]
+
+        # With BOTH doors down (lazy TLS door not started yet), pasting a v3 invite checks the TLS door first,
+        # while Connect refuses on the local door before touching SSH.
+        doors["now"] = _doors(plain=False, tls=False)
+        with peer_ssh_manager._MANAGERS_LOCK:
+            peer_ssh_manager._MANAGERS.pop(peer_ssh_manager._canonical_root(root), None)
+        with pytest.raises(PeerLinkError) as refused_v3:
+            peer_ssh_manager.accept_remote_invite(root, invite=_v3_text(), ssh_alias="box", may_start=False)
+        assert refused_v3.value.code == "tls_door_checked"
+        with pytest.raises(PeerLinkError) as refused_connect:
+            peer_ssh_manager.connect_ssh(root, ssh_alias="box", may_start=True)
+        assert refused_connect.value.code == "plain_door_checked" and connected == ["box"]
+        assert peer_link_store.read_registry(root)["accepting"] == {}
+    finally:
+        with peer_ssh_manager._MANAGERS_LOCK:
+            peer_ssh_manager._MANAGERS.pop(peer_ssh_manager._canonical_root(root), None)

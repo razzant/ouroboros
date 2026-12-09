@@ -34,7 +34,7 @@ def test_pause_keeps_the_same_holder_for_stop_only(tmp_path, monkeypatch, end):
     socket_witness.touch()  # Never a listening socket: all HTTP below runs in ASGI TestClient.
     door_status = {"listening": True, "registered": True}
     monkeypatch.setattr(peer_channel, "door_status", lambda _: door_status)
-    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root: root == pair.root_a)
+    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root, _row=None: root == pair.root_a)
     monkeypatch.setattr(peer_ssh_manager, "_wake_server_for_reconcile", lambda *_: None)
     monkeypatch.setattr(peer_channel_queue, "note_verified_exchange", lambda *_: None)
     monkeypatch.setattr(peer_channel, "channel_socket_for_link", lambda _: socket_witness)
@@ -263,7 +263,7 @@ def test_a_kept_holder_replaces_a_session_lost_to_the_network(tmp_path, monkeypa
                 remote_door_dir=str(socket_witness.parent.parent / "r"),
             ))
         monkeypatch.setattr(peer_channel, "door_status", lambda _: {"listening": True, "registered": True})
-        monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root: root == pair.root_a)
+        monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root, _row=None: root == pair.root_a)
         monkeypatch.setattr(peer_ssh_manager, "_wake_server_for_reconcile", lambda *_: None)
         monkeypatch.setattr(peer_channel_queue, "note_verified_exchange", lambda *_: None)
         monkeypatch.setattr(peer_channel, "channel_socket_for_link", lambda _: socket_witness)
@@ -393,7 +393,7 @@ def test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic
     pair = introduce(tmp_path, monkeypatch)
     monkeypatch.setattr(peer_channel, "door_status", lambda _: {"listening": True, "registered": True})
     monkeypatch.setattr(peer_channel, "require_door_running", lambda _root: ("", ""))  # no door socket in this double
-    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root: root == pair.root_a)
+    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root, _row=None: root == pair.root_a)
     monkeypatch.setattr(peer_ssh_manager, "_wake_server_for_reconcile", lambda *_: None)
     for root, role in [(pair.root_a, peer_channel.ROLE_OPENER), (pair.root_b, peer_channel.ROLE_RECEIVER)]:
         peer_link_store.update_registry(root, lambda doc: doc["links"][pair.link_id].update(

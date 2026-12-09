@@ -453,7 +453,7 @@ def test_activation_committed_during_retirement_leaves_one_holder(tmp_path, monk
         def start(self):
             return True
 
-    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda _: True)
+    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda _root, _row=None: True)
     monkeypatch.setattr(peer_links, "read_registry", lambda _: {"links": {lid: row}})
     monkeypatch.setattr(places, "place_records", lambda _: SimpleNamespace(
         places={"p": SimpleNamespace(connector="ouroboros", state="active")},

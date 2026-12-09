@@ -930,7 +930,7 @@ def test_simultaneous_reconcile_reserves_one_holder(tmp_path, monkeypatch) -> No
         return Holder()
 
     mgr = peer_ssh_manager._PeerSshManager(tmp_path)
-    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda _root: True)
+    monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda _root, _row=None: True)
     monkeypatch.setattr(peer_ssh_manager, "PeerSshHolder", construct)
     monkeypatch.setattr(peer_channel, "ensure_door_dir", lambda _root, **kwargs: tmp_path)
     row = {"ssh_alias": "box-dev", "remote_door_dir": "/tmp/peer-door"}

@@ -47,6 +47,7 @@ INVITE_MAX_BYTES = 4096  # a longer text is refused before it is decoded
 _INVITE_COMMON = {"link_id", "install_id", "label", "key_sha256", "token", "may_start", "expires_at"}
 _INVITE_KEYS = {INVITE_PREFIX: _INVITE_COMMON | {"url"}, INVITE_V2_PREFIX: _INVITE_COMMON | {"door_dir"},
                 INVITE_V3_PREFIX: _INVITE_COMMON | {"door_port", "door_cert_sha256"}}
+_INVITE_TEXT = ("link_id", "install_id", "key_sha256", "token", "expires_at")  # non-empty strings; label a string
 INVITE_TTL_SEC = 15 * 60
 LINK_HEADER, INSTALL_HEADER, PROTOCOL_HEADER = "X-Ouroboros-Link", "X-Ouroboros-Install", "X-Ouroboros-Protocol"
 INVITE_HEADER = "X-Ouroboros-Invite"
@@ -70,16 +71,6 @@ def link_code(link_id: str, install_a: str, install_b: str, key_a: str, key_b: s
     if cert_a or cert_b:
         parts = ("ouroboros-link-code-v3", *parts[1:], cert_a, cert_b)
     return str(int(hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest(), 16))[:6]
-
-
-def _cert_ok(value: Any) -> bool:
-    from ouroboros.peer_tls import CERT_SHA256
-
-    return isinstance(value, str) and bool(CERT_SHA256.fullmatch(value))
-
-
-def _port_ok(value: Any) -> bool:
-    return type(value) is int and 0 < value < 65536
 
 
 def remote_invite_version() -> int:
@@ -286,6 +277,9 @@ def _encode_invite(payload: Mapping[str, Any], *, prefix: str = INVITE_PREFIX) -
 
 
 def parse_invite(text: Any) -> dict:
+    """A live invitation's payload, each field of its kind (before any SSH, reservation or write), else a refusal."""
+    from ouroboros.peer_opener_tls import named_door
+
     if not isinstance(text, str) or len(text) > INVITE_MAX_BYTES:
         raise PeerLinkError("invite_invalid", "this is not an Ouroboros invitation")
     stripped = text.strip()
@@ -300,11 +294,18 @@ def parse_invite(text: Any) -> dict:
     if not isinstance(payload, dict) or set(payload) != _INVITE_KEYS[prefix]:
         raise PeerLinkError("invite_invalid", "the invitation has an unknown shape")
     _valid_link_id(payload["link_id"])
+    if (not all(isinstance(payload[key], str) and payload[key].strip() for key in _INVITE_TEXT)
+            or not isinstance(payload["label"], str) or type(payload["may_start"]) is not bool):
+        raise PeerLinkError("invite_invalid", "the invitation has an empty field or one of another type")
     if prefix == INVITE_V2_PREFIX and (not isinstance(payload.get("door_dir"), str) or not payload["door_dir"].strip()):
         raise PeerLinkError("invite_invalid", "the invitation has an invalid door_dir")
-    if prefix == INVITE_V3_PREFIX and not (_port_ok(payload["door_port"]) and _cert_ok(payload["door_cert_sha256"])):
+    if prefix == INVITE_V3_PREFIX and named_door(payload["door_port"], payload["door_cert_sha256"]) is None:
         raise PeerLinkError("invite_invalid", "the invitation has an invalid door_port or door_cert_sha256")
-    if str(payload["expires_at"]) <= _dt.datetime.now(_dt.timezone.utc).isoformat():
+    try:  # a time without its zone is not ordered against now: TypeError
+        expired = _dt.datetime.fromisoformat(payload["expires_at"]) <= _dt.datetime.now(_dt.timezone.utc)
+    except (TypeError, ValueError) as exc:
+        raise PeerLinkError("invite_invalid", "the invitation's expires_at is not a time with its zone") from exc
+    if expired:
         raise PeerLinkError("invite_expired", "the invitation has expired; ask for a new one", 410)
     return payload
 
@@ -322,11 +323,11 @@ def create_invite(root: Any, *, own_url: str = "", label: str = "", own_label: s
     door_dir, door_socket, where = "", "", {}
     version = remote_invite_version() if remote else 1
     if version == 3:
-        from ouroboros import peer_door
+        from ouroboros import peer_door, peer_opener_tls
 
         door = peer_door.ensure_tls_door_running(root)
         where = {"door_port": int(door.get("door_port") or 0), "door_cert_sha256": str(door.get("door_cert_sha256"))}
-        if not (_port_ok(where["door_port"]) and _cert_ok(where["door_cert_sha256"])):
+        if peer_opener_tls.named_door(where["door_port"], where["door_cert_sha256"]) is None:
             raise PeerLinkError("peer_door_not_running", "the TLS letters door has no port on 127.0.0.1", 503)
     elif remote:
         door_dir, door_socket = peer_channel.require_door_running(root)
@@ -592,7 +593,7 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
     One introduction holds the invitation at a time (``claimed_by``), and the link lands in the same write that
     marks the invitation used, so no used invitation is left without its link nor a link without its key. A v3
     receiver link records both doors' certificates; its session and return port land only after their check."""
-    from ouroboros import peer_channel
+    from ouroboros import peer_channel, peer_opener_tls
 
     if not isinstance(token, str) or not token:
         raise PeerLinkError("invite_unknown", "an invitation token is required", 401)
@@ -608,9 +609,9 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
                 *(("door_cert_sha256", "return_port") if v3 else ())}
     if set(body) - allowed or required - set(body):
         raise PeerLinkError("unexpected_fields", "introduce accepts exactly: " + ", ".join(sorted(allowed)))
-    if body.get("protocol", PROTOCOL) != PROTOCOL:
+    if type(protocol := body.get("protocol", PROTOCOL)) is not int or protocol != PROTOCOL:  # true is no protocol
         raise PeerLinkError("protocol_unsupported", "protocol 1 is the only one this Ouroboros speaks")
-    if v3 and not (_cert_ok(body["door_cert_sha256"]) and _port_ok(body["return_port"])):
+    if v3 and peer_opener_tls.named_door(body["return_port"], body["door_cert_sha256"]) is None:
         raise PeerLinkError("invalid_request", "door_cert_sha256 must be 64 lowercase hex digits, return_port a port")
     link_id, peer_install = _valid_link_id(body["link_id"]), _text(body["install_id"], "install_id", limit=64)
     version = 3 if v3 else 2 if is_channel else 1
@@ -626,9 +627,8 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
     if _wrong_door(found[1], version, door, expected_remote):
         raise PeerLinkError("invite_transport_mismatch", "this invitation is introduced through another door", 400)
     if is_channel and not v3:
-        peer_channel.verify_channel_socket(
-            root, peer_channel.receiver_socket_path(root, link_id, channel_session), require_exists=True,
-        )
+        peer_channel.verify_channel_socket(root, peer_channel.receiver_socket_path(root, link_id, channel_session),
+                                           require_exists=True)
 
     def claim(document: dict) -> Any:
         found = _invite_by_token(document, digest)

@@ -180,3 +180,112 @@ def test_host_key_fingerprints_read_from_pub_files(tmp_path):
     found = win_hosting.host_fingerprints(str(tmp_path))
     assert sorted(found) == sorted(expected.values())
     assert win_hosting.host_fingerprints(str(tmp_path / "absent")) is None
+
+
+_USER, _OTHER = win_hosting.sid_bytes("S-1-5-21-11-22-33-1104"), win_hosting.sid_bytes("S-1-5-21-11-22-33-1105")
+_OWNER_RIGHTS, _ADMINS = win_hosting.sid_bytes("S-1-3-4"), win_hosting.sid_bytes("S-1-5-32-544")
+_FULL, _WRITE, _READ = 0x1F01FF, 0x120116, 0x1200A9
+
+
+def _acl(*entries):  # (ACE type, access mask, SID) as Windows lays them out
+    body = b"".join(struct.pack("<BBHI", kind, 0, 8 + len(sid), mask) + sid for kind, mask, sid in entries)
+    return struct.pack("<BBHHH", 2, 0, 8 + len(body), len(entries), 0) + body
+
+
+@pytest.mark.parametrize("owner,acl,problem", [
+    (_USER, _acl((0, _FULL, _OWNER_RIGHTS)), ""),  # what restrict_to_owner writes: Owner Rights is the owner
+    (_ADMINS, _acl((0, _FULL, _OWNER_RIGHTS), (0, _READ, _USER)), ""),
+    (_USER, _acl((0, _READ, _OTHER), (0, _FULL, _USER)), ""),  # a read grant is fine
+    (_USER, _acl((1, _WRITE, _OTHER), (0, _FULL, _USER)), ""),  # a deny entry only takes access away
+    (_USER, _acl((0, _WRITE, _OTHER)), "another account may write"),
+    (_OTHER, _acl((0, _FULL, _OWNER_RIGHTS)), "owned by another account"),
+    (_USER, _acl((5, _FULL, _USER)), "does not read"),
+    (_USER, _acl((0, _READ, _OTHER))[:17], "could not be read"),  # one byte of the SID present
+    (_USER, _acl((0, _READ, _OTHER))[:30], "could not be read"),  # an entry running past the list
+    (_USER, _acl((0, _READ, _OTHER))[:8] + struct.pack("<BBHI", 0, 0, 4, _READ), "could not be read"),
+    (_USER, b"\x02\x00\x08\x00\x01\x00\x00\x00", "could not be read"),  # one entry announced, none present
+], ids=["owner-rights", "admins-owner", "other-read", "foreign-deny", "other-write", "foreign-owner", "object-entry",
+        "one-sid-byte", "entry-past-list", "short-entry", "missing-entry"])
+def test_key_file_custody_reads_bounded_entries_and_owner_rights(owner, acl, problem):
+    """Carbon C5: the key file's access list is read by the one bounded reader the private files use; a cut list is
+    a stated problem (never an exception or a cut SID compared), and Owner Rights speaks for the trusted owner."""
+    found = win_hosting.keys_file_problem(owner, acl, _USER)
+    assert (problem in found) if problem else found == ""
+
+
+def test_one_parser_reads_an_active_entry_for_readiness_and_dedupe():
+    """Astra A17: an active entry is options, type, base64 and comment, read by one parser; a line without a
+    comment is a key and a commented-out line is not, for readiness and for the writer's duplicate check."""
+    kind, blob = ED25519.split()[:2]
+    bare = f"{kind} {blob}"
+    assert win_hosting.parse_key_entry(bare) == {"options": "", "type": kind, "blob": blob, "comment": ""}
+    assert win_hosting.parse_key_entry(f"# {ED25519}") is None and win_hosting.parse_key_entry(" \t") is None
+    options = 'from="10.0.0.1, 10.0.0.2",command="echo \\"a b\\""'
+    assert win_hosting.parse_key_entry(f"{options} {bare} laptop") == {
+        "options": options, "type": kind, "blob": blob, "comment": "laptop"}
+    assert win_hosting.parse_key_entry(f'command="unterminated {bare}') is None
+    assert win_hosting.parse_key_entry(f"{kind}") is None and win_hosting.parse_key_entry(f"{kind} !!!") is None
+    for present in (bare, f"{options} {bare} laptop", f"no-pty {bare}"):
+        assert win_hosting.normalise_keys(_crlf(present), add=ED25519)["changed"] is False, present
+    commented = win_hosting.normalise_keys(_crlf(f"# {ED25519}"), add=ED25519)
+    assert commented["changed"] is True and commented["data"] == _crlf(f"# {ED25519}", ED25519)
+
+
+_KEY_ID_LINES = [ED25519, " ".join(ED25519.split()[:2]), f"# {ED25519}", "", f'no-pty,from="a b" {ED25519}',
+                 f'command="x {ED25519}', f"SSH-ED25519 {ED25519.split()[1]}"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Astra A17: the PowerShell key parser runs on Windows only")
+def test_ps_key_id_agrees_with_the_python_parser():
+    exe = win_hosting.windows_paths()["powershell"]
+    lines = ", ".join(win_hosting_script.ps_quote(line) for line in _KEY_ID_LINES)
+    script = (win_hosting_script.KEYS_PS + "\n" + f"$ids = @(@({lines}) | ForEach-Object {{ Get-KeyId $_ }})\n"
+              + "[Console]::Out.Write((ConvertTo-Json -InputObject $ids -Compress))\n")
+    done = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+                           win_hosting_script.ps_encoded(script)], check=True, capture_output=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+    expected = [f"{entry['type']} {entry['blob']}" if (entry := win_hosting.parse_key_entry(line)) else ""
+                for line in _KEY_ID_LINES]
+    assert json.loads(done.stdout) == expected
+
+
+def test_a_key_file_over_the_read_limit_is_refused_not_rewritten(tmp_path):
+    """Astra A14: a key file larger than the 1 MiB that is read is never replaced by its first MiB."""
+    from ouroboros import win_hosting_setup as hosting_setup
+
+    folder = tmp_path / ".ssh"
+    folder.mkdir()
+    big = _crlf(CLIENT_KEYS[1]) * ((1 << 20) // len(CLIENT_KEYS[1]) + 2)
+    (folder / "authorized_keys").write_bytes(big)
+    account = {"sid": "S-1-5-21-11-22-33-1104", "profile": str(tmp_path)}
+    assert "error" in win_hosting.read_user_keys(account)
+    with pytest.raises(win_hosting.HostingError) as refused:
+        hosting_setup._write_user_key(account, ED25519)
+    assert refused.value.code == "keys_unreadable" and "1 MiB" in refused.value.message
+    assert hosting_setup._remove_user_keys(account, [win_hosting.line_sha256(CLIENT_KEYS[1])]) is False
+    assert (folder / "authorized_keys").read_bytes() == big
+
+
+_SYSTEM_SID = win_hosting.sid_bytes("S-1-5-18")
+
+
+@pytest.mark.parametrize("owner,acl,accepted", [
+    (_ADMINS, _acl((0, _FULL, _SYSTEM_SID), (0, _FULL, _ADMINS), (0, _READ, _USER)), True),  # what the bootstrap creates
+    (_USER, _acl((0, _FULL, _SYSTEM_SID), (0, _FULL, _ADMINS), (0, _READ, _USER)), False),  # pre-created by the account
+    (_OTHER, _acl((0, _FULL, _SYSTEM_SID), (0, _FULL, _ADMINS)), False),
+    (_ADMINS, _acl((0, _FULL, _ADMINS), (0, 0x2, _USER)), False),  # the account may write it
+    (_ADMINS, _acl((0, _FULL, _ADMINS), (0, 0x4, _USER)), False),  # or append to it
+    (_ADMINS, _acl((0, _FULL, _ADMINS), (0, _WRITE, _OTHER)), False),
+    (_ADMINS, None, False),  # a null DACL lets every account in
+    (_ADMINS, _acl((0, _READ, _USER))[:17], False),
+    (_ADMINS, _acl((5, _FULL, _ADMINS)), False),  # an entry type this check does not read
+    (_ADMINS, _acl((0, _FULL, _OWNER_RIGHTS), (1, _FULL, _OTHER)), True),
+], ids=["bootstrap", "user-owned", "other-owned", "user-write", "user-append", "other-write", "null-dacl", "cut",
+        "object-entry", "owner-rights-and-deny"])
+def test_result_custody_accepts_only_a_file_an_elevated_process_created(owner, acl, accepted):
+    """Astra A2, Neon N2: the elevated result is trusted only when Administrators own it (only an elevated process
+    can name them owner) and no one but SYSTEM, Administrators or the owner may change it."""
+    from ouroboros import win_hosting_setup as hosting_setup
+
+    found = hosting_setup.result_custody_problem(owner, acl)
+    assert (found == "") is accepted, found

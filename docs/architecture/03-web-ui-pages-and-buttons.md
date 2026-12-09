@@ -212,6 +212,6 @@ Mutative subagents use Off, Auto and On (explicit values apply to every acting s
 
 `restart_state` compares saved intent with component-owned applied facts (boot-pinned Access, listener host/port, skills folder, served interface—never mutable env; `server_process.py`). `/restart` clears nothing until a confirmed new process or revert; local-model keys use Stop/Start (manager records applied inputs only after its owned process is healthy). Changing skills path or Access reloads the extension loader with bounded worker adoption (`extension_reconcile_queue.py`, `extension_generation_adopted`/`extension_generation_adoption_failed`, no convergence guarantee). Cyber Pro may author Context, review and Supervisor during work, but Access stays restart-bound and no save rewrites an actor snapshot or physical request; missing status reads never prove health.
 
-#### Host computer: connections from other computers
+#### Host computer
 
-Windows only (`settings_win_hosting.js`): what `/api/windows-hosting/status` finds missing or unreadable, then the account, computer name and host key fingerprints another computer checks at first connect. **Set up** names its changes, Public networks to mark Private and a key field, then the one elevated step (titled Windows PowerShell); **Copy commands** gives the same steps; **Undo** reverts the recorded setup (§12). The switch states that Ouroboros then starts at sign-in and keeps running.
+Windows (`settings_win_hosting.js`): `/api/windows-hosting/status` readiness/fingerprints; **Set up** (one UAC PowerShell step, Public→Private, key), **Copy commands**, **Undo**, sign-in switch (§12).

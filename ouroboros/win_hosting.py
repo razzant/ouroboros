@@ -36,10 +36,12 @@ log = logging.getLogger(__name__)
 STATE_NAME = "win_hosting.json"
 PROBE_TIMEOUT_SEC = 30
 KEY_MAX_BYTES = 16 * 1024
+_READ_LIMIT = 1 << 20  # a key or configuration file is read whole up to this size, and never rewritten above it
 ITEM_ORDER = ("server_installed", "server_ownership", "service_running_auto", "firewall_rule", "network_category",
               "account_allowed", "key_authorized", "password_login_off", "cli_installed", "starts_at_sign_in",
               "keeps_running", "hosting_on")
 PENDING = ("missing", "unknown", "unknown_needs_admin")
+NETWORK_ID = re.compile(r"[A-Za-z0-9{}-]{1,64}")  # a connection profile's InstanceID, as the probe reports it
 _IS_WINDOWS = sys.platform == "win32"  # what the operating system is; ``supported`` is what the feature offers
 _STOCK_GROUPS = ("administrators", "openssh users")
 
@@ -148,24 +150,50 @@ def decode_key_lines(data: bytes | None) -> list[str]:
     return [kept for kept in (line.strip(" \t\r") for line in re.split(r"\r?\n", text)) if kept]
 
 
+_KEY_TYPE = re.compile(r"(?:ssh-|ecdsa-|sk-)[A-Za-z0-9@._+-]+")
+
+
+def parse_key_entry(line: str) -> dict | None:
+    """One active authorized_keys entry as sshd reads it: ``{"options", "type", "blob", "comment"}``, or ``None`` for
+    a blank line, a ``#`` line or a line without a key type and base64 blob. Options come first and run to the first
+    blank outside double quotes (``\\"`` inside quotes is a quote). The PowerShell ``Get-KeyId`` follows this rule."""
+    text = line.strip(" \t\r")
+    if not text or text.startswith("#"):
+        return None
+    options = ""
+    if not _KEY_TYPE.fullmatch(text.split(None, 1)[0]):
+        quoted, index = False, 0
+        while index < len(text) and (quoted or text[index] not in " \t"):
+            if quoted and text[index] == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            quoted = quoted != (text[index] == '"')
+            index += 1
+        if quoted:
+            return None
+        options, text = text[:index], text[index:].lstrip(" \t")
+    parts = text.split(None, 2)
+    if len(parts) < 2 or not _KEY_TYPE.fullmatch(parts[0]) or not re.fullmatch(r"[A-Za-z0-9+/]+={0,3}", parts[1]):
+        return None
+    return {"options": options, "type": parts[0], "blob": parts[1], "comment": parts[2] if len(parts) > 2 else ""}
+
+
 def _key_id(line: str) -> str:
-    tokens = line.split()
-    for index, token in enumerate(tokens[:-1]):
-        if token.startswith(("ssh-", "ecdsa-", "sk-")):
-            return f"{token} {tokens[index + 1]}"
-    return line
+    entry = parse_key_entry(line)
+    return f"{entry['type']} {entry['blob']}" if entry else ""
 
 
 def normalise_keys(data: bytes | None, *, add: str = "", remove_sha: Any = ()) -> dict:
-    """The rewritten file: lines whose SHA-256 is in ``remove_sha`` dropped, ``add`` appended unless the same type and
-    blob is present, ASCII with CRLF and a final newline. ``data`` is ``None`` when nothing changes."""
+    """The rewritten file: lines whose SHA-256 is in ``remove_sha`` dropped, ``add`` appended unless an active entry
+    with the same type and blob is present, ASCII with CRLF and a final newline. ``data`` is ``None`` when nothing
+    changes."""
     keep, removed, added = [], 0, ""
     for line in decode_key_lines(data):
         if remove_sha and line_sha256(line) in remove_sha:
             removed += 1
         else:
             keep.append(line)
-    if add and not any(_key_id(line) == _key_id(add) for line in keep):
+    if add and not any(_key_id(line) == _key_id(add) != "" for line in keep):
         keep.append(add)
         added = line_sha256(add)
     changed = bool(added or removed)
@@ -209,15 +237,29 @@ def _arguments(rest: str) -> list[str]:
     return [a or b or c for a, b, c in re.findall(r'"([^"]*)"|\'([^\']*)\'|(\S+)', rest)]
 
 
-def parse_sshd_access(text: str) -> dict:
-    """Who sshd admits by this configuration text, without running sshd.
+_ADMIN_KEYS_VALUE = "__programdata__/ssh/administrators_authorized_keys"
 
-    Top-level AllowUsers/AllowGroups accumulate and the first PasswordAuthentication/KbdInteractiveAuthentication
-    wins, as in sshd. ``Include``, any Deny*, access directives inside a Match block other than the stock
-    ``Match Group administrators`` and groups beyond the stock pair make the result ``unknown_needs_admin``."""
+
+def _keys_value(args: list[str]) -> str:
+    """An AuthorizedKeysFile value as Copy commands may quote it in a comment: printable ASCII, at most 200 bytes."""
+    return re.sub(r"[^A-Za-z0-9 _./\\:%@{}-]", "?", " ".join(args))[:200]
+
+
+def parse_sshd_access(text: str) -> dict:
+    """Who sshd admits by this configuration text and which key file it reads, without running sshd.
+
+    Top-level AllowUsers/AllowGroups accumulate and the first PasswordAuthentication, KbdInteractiveAuthentication
+    and ChallengeResponseAuthentication win, each on its own (before OpenSSH 8.7 the last is a separate switch), as
+    in sshd. ``Include``, any Deny*, access directives inside a Match block other than the stock
+    ``Match Group administrators`` and groups beyond the stock pair make the result ``unknown_needs_admin``.
+    ``admin_keys_file`` is ``administrators`` when the stock Match block names the stock file and no other Match
+    block names one; ``user_keys_file`` is ``own`` when the top-level AuthorizedKeysFile includes
+    ``.ssh/authorized_keys`` (the default does); otherwise ``custom``, and ``unknown`` with an ``Include``."""
     result = {"state": "known", "code": "parsed", "allow_groups": [], "allow_users": [],
-              "password_authentication": None, "kbd_interactive_authentication": None, "password_code": ""}
+              "password_authentication": None, "kbd_interactive_authentication": None,
+              "challenge_response_authentication": None, "password_code": ""}
     issue, block, included = "", "", False
+    keys: dict[str, list[str] | None] = {"top": None, "stock": None, "other": None}
     for raw in text.lstrip("\ufeff").replace("\u00ef\u00bb\u00bf", "", 1).splitlines():
         line = raw.strip()
         found = _DIRECTIVE.match(line) if line and not line.startswith("#") else None
@@ -228,6 +270,8 @@ def parse_sshd_access(text: str) -> dict:
             issue, included = issue or "include", True
         elif word == "match":
             block = "stock" if [a.lower() for a in args] == ["group", "administrators"] else "other"
+        elif word == "authorizedkeysfile":
+            keys[block or "top"] = keys[block or "top"] or args or [""]
         elif word in ("denyusers", "denygroups"):
             issue = issue or "deny"
         elif word in ("allowusers", "allowgroups"):
@@ -236,7 +280,9 @@ def parse_sshd_access(text: str) -> dict:
             else:
                 result["allow_users" if word == "allowusers" else "allow_groups"].extend(a.lower() for a in args)
         elif word in ("passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication"):
-            name = "password_authentication" if word == "passwordauthentication" else "kbd_interactive_authentication"
+            name = {"passwordauthentication": "password_authentication",
+                    "kbdinteractiveauthentication": "kbd_interactive_authentication"}.get(
+                word, "challenge_response_authentication")
             if block:
                 result["password_code"] = result["password_code"] or "match_password"
             elif result[name] is None:
@@ -248,6 +294,13 @@ def parse_sshd_access(text: str) -> dict:
         issue = "custom_access"
     if issue:
         result.update(state="unknown_needs_admin", code=issue)
+    top = keys["top"] or [".ssh/authorized_keys"]
+    own = any(value.replace("\\", "/").lower() in (".ssh/authorized_keys", "%h/.ssh/authorized_keys") for value in top)
+    stock = [value.replace("\\", "/").lower() for value in keys["stock"] or []] == [_ADMIN_KEYS_VALUE]
+    result.update(admin_keys_file="unknown" if included else "administrators" if stock and not keys["other"] else "custom",
+                  user_keys_file="unknown" if included else "own" if own and not keys["other"] else "custom",
+                  admin_keys_value=_keys_value(keys["other"] or keys["stock"] or top),
+                  user_keys_value=_keys_value(keys["other"] or top))
     return result
 
 
@@ -293,7 +346,8 @@ def _token_facts() -> dict:
         class _Group(ctypes.Structure):
             _fields_ = [("sid", ctypes.c_void_p), ("attributes", wt.DWORD)]
 
-        user = _sid_text(sid_at(ctypes.c_void_p.from_buffer(read(1)).value))
+        token_user = read(1)  # its SID points into this buffer: kept referenced until the SID bytes are copied
+        user = _sid_text(sid_at(ctypes.c_void_p.from_buffer(token_user).value))
         elevation = ctypes.c_uint32.from_buffer(read(18)).value
         buffer = read(2)
         count = ctypes.c_uint32.from_buffer(buffer).value
@@ -347,13 +401,17 @@ def probe_system(paths: dict, prober: Callable[[list, int], str]) -> dict:
 
 
 def _text_fact(path: str) -> dict:
+    """The file's text and the SHA-256 of its bytes (the elevated step compares it); a file over 1 MiB is unread."""
     try:
         with open(path, "rb") as handle:
-            return {"text": handle.read(1 << 20).decode("latin-1")}
+            data = handle.read(_READ_LIMIT + 1)
     except FileNotFoundError:
         return {"absent": True}
     except OSError as exc:
         return {"error": str(exc) or "unreadable"}
+    if len(data) > _READ_LIMIT:
+        return {"error": "it is larger than 1 MiB"}
+    return {"text": data.decode("latin-1"), "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def _exists_fact(path: str) -> bool | None:
@@ -373,22 +431,21 @@ _SYSTEM, _ADMINS = sid_bytes(script.SID_SYSTEM), sid_bytes(script.SID_ADMINS)
 def keys_file_problem(owner: bytes, acl: bytes | None, user: bytes) -> str:
     """Why sshd's StrictModes would refuse a user's key file: an owner other than the user, SYSTEM or Administrators,
     or a write grant to anyone else (a read grant is fine). ``""`` when it would accept it. Pure."""
+    from ouroboros.platform_tcp_owner import OWNER_RIGHTS_SID, dacl_entries
+
     trusted = {user, _SYSTEM, _ADMINS}
     if owner not in trusted:
         return "the key file is owned by another account"
     if acl is None:
         return "the key file lets every account write it"
-    offset = 8
-    for _ in range(struct.unpack_from("<H", acl, 4)[0] if len(acl) >= 8 else 0):
-        if offset + 8 > len(acl):
-            return "the key file's access list could not be read"
-        kind, size, mask = struct.unpack_from("<BxHI", acl, offset)
-        sid = acl[offset + 8:offset + size]
-        if size < 16 or kind not in (0, 1):
+    if (entries := dacl_entries(acl)) is None:
+        return "the key file's access list could not be read"
+    trusted.add(OWNER_RIGHTS_SID)  # Owner Rights stands for the owner, already one of the three
+    for kind, mask, sid in entries:
+        if kind not in (0, 1):
             return "the key file has an access entry this check does not read"
-        if kind == 0 and mask & _WRITE_BITS and sid[:8 + 4 * sid[1]] not in trusted:
+        if kind == 0 and mask & _WRITE_BITS and sid not in trusted:
             return "another account may write the key file"
-        offset += size
     return ""
 
 
@@ -411,7 +468,10 @@ def read_user_keys(account: dict) -> dict:
 
             owner, acl = _handle_security(handle.fileno())
             problem = keys_file_problem(owner, acl, sid_bytes(account["sid"]))
-        return {"data": handle.read(1 << 20), "problem": problem}
+        data = handle.read(_READ_LIMIT + 1)
+    if len(data) > _READ_LIMIT:
+        return {"error": "it is larger than 1 MiB"}
+    return {"data": data, "problem": problem}
 
 
 def read_files(paths: dict, account: dict) -> dict:
@@ -473,7 +533,8 @@ def detect(root: Any, *, prober: Callable | None = None, paths: dict | None = No
 
 # --- readiness --------------------------------------------------------------------------------------------------------
 
-def _ownership(facts: dict, receipt: dict | None) -> str:
+def _ownership(facts: dict, receipt: dict | None, installed: bool = False) -> str:
+    """``installed``: Ouroboros installed this server once (kept through Undo), so a stock one is still its own."""
     service = facts.get("service") or {}
     if "error" in service:
         return "unknown_needs_admin"
@@ -488,16 +549,21 @@ def _ownership(facts: dict, receipt: dict | None) -> str:
         return "unknown_needs_admin"
     if facts.get("admin_keys"):
         return "foreign"
-    if config.get("absent"):
-        return "adoptable"
-    if "error" in default:
-        return "unknown_needs_admin"
-    return "adoptable" if "text" in default and config.get("text") == default["text"] else "foreign"
+    stock = "adoptable"
+    if not config.get("absent"):
+        if "error" in default:
+            return "unknown_needs_admin"
+        stock = "adoptable" if "text" in default and config.get("text") == default["text"] else "foreign"
+    return "ours" if stock == "adoptable" and installed else stock
+
+
+_STOCK_CONFIG = ('AllowGroups administrators "openssh users"\nMatch Group administrators\n'
+                 "  AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys\n")
 
 
 def _effective_access(facts: dict, ownership: str) -> dict | None:
     if ownership == "absent":
-        return parse_sshd_access('AllowGroups administrators "openssh users"')
+        return parse_sshd_access(_STOCK_CONFIG)  # what the install's own sshd_config_default says
     config = facts.get("config") or {}
     if config.get("absent"):
         config = facts.get("config_default") or {}
@@ -523,7 +589,7 @@ def _rule_item(rule: dict) -> tuple:
     if not rule.get("enabled"):
         return "missing", "rule_disabled"
     if (rule.get("direction"), rule.get("action"), str(rule.get("protocol")).upper()) != ("Inbound", "Allow", "TCP") \
-            or "22" not in [str(port) for port in rule.get("local_ports") or []]:
+            or [str(port) for port in rule.get("local_ports") or []] != ["22"]:  # Set-SshRule's own test
         return "missing", "rule_not_tcp22"
     profiles = set(rule.get("profiles") or [])
     if profiles & {"Any", "Public"}:
@@ -536,9 +602,28 @@ def _network_item(profiles: Any) -> tuple:
         return "unknown", "profiles_unreadable", []
     if not profiles:
         return "unknown", "no_network", []
-    offer = [{"index": int(p.get("index", -1)), "alias": str(p.get("alias", "")), "name": str(p.get("name", "")),
-              "to": "Private"} for p in profiles if isinstance(p, dict) and p.get("category") == "Public"]
-    return ("missing", "public_network", offer) if offer else ("ready", "private_or_domain", [])
+    public = [p for p in profiles if isinstance(p, dict) and p.get("category") == "Public"]
+    # Consent names the network itself (its profile id and name), with every interface attached to it.
+    grouped: dict[str, dict] = {}
+    aliases: dict[str, list[str]] = {}
+    for p in public:
+        ident = p.get("instance_id")
+        if not (isinstance(ident, str) and NETWORK_ID.fullmatch(ident)):
+            continue
+        alias = str(p.get("alias", "")).strip()
+        if ident not in grouped:
+            grouped[ident] = {"id": ident, "name": str(p.get("name", "")), "alias": alias,
+                              "index": int(p.get("index", -1)), "to": "Private"}
+            aliases[ident] = [alias] if alias else []
+        else:
+            if not grouped[ident]["name"] and p.get("name"):
+                grouped[ident]["name"] = str(p.get("name", ""))
+            if alias and alias not in aliases[ident]:
+                aliases[ident].append(alias)
+    for ident, entry in grouped.items():
+        entry["alias"] = ", ".join(aliases[ident])
+    offer = list(grouped.values())
+    return ("missing", "public_network", offer) if public else ("ready", "private_or_domain", [])
 
 
 def _account_item(facts: dict, account: dict, access: dict | None, ownership: str, admin: bool) -> tuple:
@@ -558,9 +643,21 @@ def _account_item(facts: dict, account: dict, access: dict | None, ownership: st
     return ("unknown", "membership_unreadable") if members is None else ("missing", "not_in_openssh_users")
 
 
-def _key_item(facts: dict, account: dict, receipt: dict | None, admin: bool) -> tuple:
+def _key_file(access: dict | None, admin: bool) -> str:
+    """The key file sshd reads for this account: ``administrators`` or ``own`` (the files Setup writes),
+    ``custom``, or ``unknown`` when the configuration is unread or includes other files."""
+    if access is None:
+        return "unknown"
+    return access["admin_keys_file" if admin else "user_keys_file"]
+
+
+def _key_item(facts: dict, account: dict, receipt: dict | None, admin: bool, key_file: str) -> tuple:
     if account.get("error") or not account.get("sid"):
         return "unknown", "account_unreadable"
+    if key_file == "unknown":
+        return "unknown_needs_admin", "key_file_unknown"
+    if key_file == "custom":
+        return "missing", "custom_key_file"
     if admin:
         present = facts.get("admin_keys")
         if present is None:
@@ -577,7 +674,7 @@ def _key_item(facts: dict, account: dict, receipt: dict | None, admin: bool) -> 
         return "missing", "keys_absent"
     if keys.get("problem"):
         return "missing", "keys_file_custody"
-    present = any(_key_id(line) != line for line in decode_key_lines(keys["data"]))
+    present = any(parse_key_entry(line) for line in decode_key_lines(keys["data"]))
     return ("ready", "keys_present") if present else ("missing", "no_keys")
 
 
@@ -592,7 +689,8 @@ def _password_item(facts: dict, ownership: str, own_install: bool, access: dict 
         return "unknown_needs_admin", "config_unreadable"
     if access["password_code"]:
         return "unknown_needs_admin", access["password_code"]
-    off = access["password_authentication"] == "no" and access["kbd_interactive_authentication"] == "no"
+    off = all(access[name] == "no" for name in ("password_authentication", "kbd_interactive_authentication",
+                                                  "challenge_response_authentication"))
     return ("ready", "password_off") if off else ("missing", "password_on")
 
 
@@ -612,12 +710,15 @@ def readiness(facts: dict, state: dict) -> dict:
     """The card's items from the gathered facts and the stored state. Pure."""
     receipt = state.get("receipt") if state.get("readable", True) else None
     account = facts.get("account") or {}
-    ownership = _ownership(facts, receipt)
-    own_install = bool(receipt and receipt.get("own_install"))
+    installed_once = bool(state.get("installed_by_ouroboros")) and state.get("readable", True)
+    ownership = _ownership(facts, receipt, installed_once)
+    own_install = ownership == "ours" and (bool(receipt and receipt.get("own_install")) or installed_once)
     filtered = uac_admin(int(account.get("elevation_type") or 0), bool(account.get("member_admins")),
                          bool(account.get("admins_deny_only")))
     admin = filtered or bool(account.get("member_admins"))
     access = _effective_access(facts, ownership)
+    key_file = _key_file(access, admin)
+    config = facts.get("config") or {}
     network = _network_item(facts.get("profiles"))
     service = facts.get("service") or {}
     if "error" in service:
@@ -638,7 +739,7 @@ def readiness(facts: dict, state: dict) -> dict:
         "firewall_rule": _rule_item(facts.get("rule") or {}),
         "network_category": network[:2],
         "account_allowed": _account_item(facts, account, access, ownership, admin),
-        "key_authorized": _key_item(facts, account, receipt, admin),
+        "key_authorized": _key_item(facts, account, receipt, admin, key_file),
         "password_login_off": _password_item(facts, ownership, own_install, access),
         "cli_installed": (cli.get("state") if cli.get("state") in ("ready", "missing", "not_applicable") else "unknown",
                           str(cli.get("code") or "unreadable")),
@@ -657,8 +758,12 @@ def readiness(facts: dict, state: dict) -> dict:
             "receipt_present": receipt is not None, "first_connect": first,
             "account": {"sid": account.get("sid", ""), "name": _login_name(account, computer),
                         "is_admin_target": admin, "uac_admin": filtered,
-                        "elevation_type": int(account.get("elevation_type") or 0)},
-            "server": {"ownership": ownership, "own_install": own_install}}
+                        "elevation_type": int(account.get("elevation_type") or 0), "key_file": key_file,
+                        "key_file_value": (access or {}).get("admin_keys_value" if admin else "user_keys_value", "")},
+            # What the elevated step checks again before it changes anything (``None``: the file was not read).
+            "server": {"ownership": ownership, "own_install": own_install,
+                       "service_exists": bool(service.get("exists")) if "error" not in service else None,
+                       "config_sha256": "" if config.get("absent") else config.get("sha256")}}
 
 
 def pending_items(view: dict) -> list[dict]:
@@ -692,8 +797,9 @@ def _read_private(path: pathlib.Path) -> bytes:
 
 
 def load_state(root: Any) -> dict:
-    """``{"version", "hosting", "receipt", "readable"}``; an absent file is hosting off with no receipt."""
-    empty = {"version": 1, "hosting": False, "receipt": None, "readable": True}
+    """``{"version", "hosting", "receipt", "installed_by_ouroboros", "readable"}``; an absent file is hosting off
+    with no receipt. ``installed_by_ouroboros`` says this Ouroboros installed the OpenSSH Server once; Undo keeps it."""
+    empty = {"version": 1, "hosting": False, "receipt": None, "installed_by_ouroboros": False, "readable": True}
     try:
         document = json.loads(_read_private(_state_path(root)))
     except OSError as exc:
@@ -703,13 +809,17 @@ def load_state(root: Any) -> dict:
     except ValueError as exc:
         return {**empty, "readable": False, "error": f"not JSON: {exc}"}
     if not (isinstance(document, dict) and document.get("version") == 1 and isinstance(document.get("hosting"), bool)
-            and (document.get("receipt") is None or isinstance(document.get("receipt"), dict))):
+            and (document.get("receipt") is None or isinstance(document.get("receipt"), dict))
+            and isinstance(document.get("installed_by_ouroboros", False), bool)):
         return {**empty, "readable": False, "error": "not a hosting state document"}
-    return {"version": 1, "hosting": document["hosting"], "receipt": document.get("receipt"), "readable": True}
+    return {"version": 1, "hosting": document["hosting"], "receipt": document.get("receipt"),
+            "installed_by_ouroboros": document.get("installed_by_ouroboros", False), "readable": True}
 
 
-def save_state(root: Any, *, hosting: bool, receipt: dict | None) -> None:
+def save_state(root: Any, *, hosting: bool, receipt: dict | None, installed_by_ouroboros: bool = False) -> None:
     document = {"version": 1, "hosting": bool(hosting), "receipt": receipt}
+    if installed_by_ouroboros:  # absent means False, so a file written before this field reads the same
+        document["installed_by_ouroboros"] = True
     write_owner_only_bytes(_state_path(root), (json.dumps(document, sort_keys=True) + "\n").encode("utf-8"))
 
 
@@ -739,21 +849,24 @@ def hosting_enabled(root: Any) -> bool:
     return bool(state["hosting"]) and state["readable"]
 
 
-def update_state(root: Any, change: Callable[[dict], tuple | None]) -> None:
+def update_state(root: Any, change: Callable[[dict], dict | None]) -> None:
     """Read, change and write the state file under one lock; an unreadable file is kept aside first.
-    ``change`` returns ``(hosting, receipt)``, or ``None`` to write nothing."""
+    ``change`` returns the fields it changes (``hosting``, ``receipt``, ``installed_by_ouroboros``), or ``None`` to
+    write nothing; the others keep their stored values."""
     with _STATE_LOCK:
         state = load_state(root)
         if not state["readable"]:
             _note_unreadable(root, state.get("error", ""))
             path = _state_path(root)
             os.replace(path, path.with_name(f"{STATE_NAME}.unreadable-{time.time_ns()}"))
-            state = {"version": 1, "hosting": False, "receipt": None, "readable": True}
+            state = {"version": 1, "hosting": False, "receipt": None, "installed_by_ouroboros": False,
+                     "readable": True}
         changed = change(state)
         if changed is not None:
-            save_state(root, hosting=changed[0], receipt=changed[1])
+            fields = {name: state[name] for name in ("hosting", "receipt", "installed_by_ouroboros")}
+            save_state(root, **{**fields, **changed})
 
 
 def set_hosting(root: Any, on: bool) -> None:
     """Persist the owner's switch; the receipt stays as it is."""
-    update_state(root, lambda state: (bool(on), state["receipt"]))
+    update_state(root, lambda state: {"hosting": bool(on)})

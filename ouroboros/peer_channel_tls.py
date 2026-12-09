@@ -56,6 +56,32 @@ def wants_tls(row: Mapping[str, Any]) -> bool:
             or bool(row.get("own_door_cert_sha256")))
 
 
+def door_listening(root: Any, row: Mapping[str, Any] | None = None) -> bool:
+    """Whether this server's letters door that ``row`` uses is listening: the TLS door for a v3 link, the plain door
+    otherwise; without ``row``, either. Only the server's own status counts, never a socket file found on disk."""
+    from ouroboros import peer_channel
+
+    if not peer_channel.is_channel_supported():
+        return False
+    door = peer_channel.door_status(root)
+    doors = (door, door["tls"]) if row is None else (door["tls"] if wants_tls(row) else door,)
+    return any(bool(one.get("listening")) for one in doors)
+
+
+def require_door(root: Any, *, link_id: str = "", tls: bool = False) -> None:
+    """Refuse unless the letters door a channel uses runs here: the TLS door (started now when it is not) for v3,
+    named by ``tls`` or by ``link_id``'s row; otherwise, and while the registry cannot be read, the plain door."""
+    from ouroboros import peer_channel
+
+    row = _registry_row(root, link_id) if link_id else None
+    if tls or (isinstance(row, Mapping) and wants_tls(row)):
+        from ouroboros.peer_door import ensure_tls_door_running
+
+        ensure_tls_door_running(root)
+    else:
+        peer_channel.require_local_door_running(root)
+
+
 def _registry_row(root: Any, link_id: str) -> Any:
     """The link's registry row, ``None`` when it has none, :data:`_UNREADABLE` when the registry cannot be read."""
     from ouroboros import peer_link_store
@@ -124,10 +150,13 @@ def link_target(link: Any) -> Any:
 
 def target_valid(link: Any) -> tuple[bool, str, str] | None:
     """``peer_channel.link_target_valid`` for a v3 link, ``None`` for any other: its shape and pin, and a POSIX
-    opener's ``-L`` socket as far as it exists. An end not present now is ``channel_unavailable`` at send time."""
+    opener's ``-L`` socket as far as it exists. An end not present now is ``channel_unavailable`` at send time; a
+    registry that cannot be read now is ``peer_links_unreadable``, retried like :func:`link_target`'s ``None``."""
     from ouroboros import peer_channel
 
     row = _registry_row(link.drive_root, link.link_id)
+    if row is _UNREADABLE:
+        return False, "peer_links_unreadable", "the link registry cannot be read now; nothing was sent"
     if not isinstance(row, Mapping) or not wants_tls(row):
         return None
     shape = _shape_of(row)

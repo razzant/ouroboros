@@ -584,6 +584,23 @@ def test_an_unpromoted_or_vanished_return_port_leaves_the_hosts_sends_unsent(v3,
     assert dials == [("tcp", "127.0.0.1", vanished)]
 
 
+def test_a_registry_that_cannot_be_read_keeps_a_windows_hosts_sends_owed(v3, monkeypatch):
+    """N4: a v3 host on Windows whose registry cannot be read now tries again later; its link is not refused."""
+    from ouroboros import peer_replies
+
+    def unreadable(_root):
+        raise peer_link_store.PeerLinkError("peer_links_unreadable", "state/peer_links.json needs repair", 503)
+
+    monkeypatch.setattr(peer_channel, "IS_WINDOWS", True)
+    with acting_as(v3.root_b):
+        link = peer_links.outgoing_link(v3.pair.place_b, drive_root=v3.root_b)
+        assert link.channel_role == "receiver" and peer_channel.link_target_valid(link) == (True, "", "")
+        monkeypatch.setattr(peer_link_store, "read_registry", unreadable)
+        ok, code, message = peer_channel.link_target_valid(link)
+    assert (ok, code) == (False, "peer_links_unreadable"), message
+    assert code in peer_replies.STILL_OWED and "nothing was sent" in message
+
+
 @_UNIX
 def test_the_openers_letters_reach_its_host_only_over_pinned_tls_on_its_local_end(v3, dials, monkeypatch):
     from ouroboros.gateways.peer import PeerGateway

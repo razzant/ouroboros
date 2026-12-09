@@ -116,6 +116,7 @@ function refusalWords(code, error, alias) {
         ssh_containment_failed: detail || tr('peer.ssh.containment', 'Windows could not contain ssh.exe, so it was not started.'),
         peer_door_unshareable: detail || tr('peer.ssh.door_unshareable', 'Windows networking on this computer will not let ssh.exe keep the letters door open, so it was not started. A network add-on (an older VPN, firewall or antivirus layer) can cause this: update or remove it, then try again.'),
         ssh_too_old: detail || tr('peer.ssh.too_old', 'This computer’s OpenSSH Client is older than 7.7. Update Windows (Windows Update) or install the current Win32-OpenSSH release, then try again.'),
+        gateway_ports_exposed: detail || fmt('The return port on {alias} may be open to the network, so SSH was stopped. Set GatewayPorts no for the SSH server on {alias}, then try again.', { alias: there }),
     }[code] || '';
 }
 
@@ -566,6 +567,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
             state.connectAttempt = '';  // that Connect did not run; the earlier row is the only available address
         } else if (!connectUnconfirmed(error)) {
             state.error = introFailure(error, { alias: sshAlias }); state.errorDetail = introFailureDetail(error);
+            if (refusalCode(error) === 'gateway_ports_exposed') void refresh();
             return;
         }
         state.step = 'connect-unconfirmed';
@@ -610,6 +612,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
             }
             state.error = introFailure(error, { alias: sshAlias });
             state.errorDetail = introFailureDetail(error);
+            if (code === 'gateway_ports_exposed') void refresh();
         } finally {
             end(state.step === 'invited' ? '[data-intro-copy]' : state.step === 'compose' && !inviting && !form.preview ? '[data-intro-paste]'
                 : state.step === 'code' && matchHeld(codeStanding(state)) ? '[data-intro-retry]' : '');

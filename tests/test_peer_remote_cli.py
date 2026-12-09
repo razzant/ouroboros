@@ -74,7 +74,12 @@ _ANSWERS = [
     ("csh without the variables", "", 1, "posix"),
     ("nothing", "", 0, "posix"),
     ("something else", "this host runs a restricted shell\n", 0, "posix"),
-    ("a cmd answer with a non-zero exit", _CMD, 1, "posix"),
+    ("a POSIX answer with a non-zero exit", _POSIX, 1, "posix"),
+    ("a Git Bash answer with a non-zero exit", _GIT_BASH, 1, "posix"),
+    # Astra #16: an answer that names cmd.exe or PowerShell by their own expansion is that shell, whatever the exit
+    # status (an AutoRun or profile script can end with an error after the echo); this case expected "posix" before.
+    ("a cmd answer with a non-zero exit", _CMD, 1, "cmd"),
+    ("a PowerShell answer with a non-zero exit", _PS_51, 1, "powershell"),
     ("cmd.exe", _CMD, 0, "cmd"),
     ("cmd.exe on another drive, upper case", "OURO_SHELL D:\\WINNT\\SYSTEM32\\CMD.EXE $PSHOME $COMSPEC $OS\r\n", 0,
      "cmd"),
@@ -106,6 +111,14 @@ def test_git_bash_as_the_remote_shell_is_refused_by_name(stdout: str) -> None:
     assert "git_bash_default_shell" in error.raw_detail
     for words in ("pc", "DefaultShell", "cmd.exe", "invitation"):
         assert words in str(error)
+
+
+def test_the_git_bash_refusal_says_a_pasted_invitation_cannot_find_a_moved_door() -> None:
+    """Astra #16: a pasted invitation links once; the door's next port is found only by the command over SSH."""
+    with pytest.raises(PeerLinkError) as refused:
+        _cli().classify_shell(_answer(_GIT_BASH), alias="pc")
+    words = str(refused.value)
+    assert "paste" in words and "new port" in words and "new invitation" in words, words
 
 
 # ── the command in each shell's syntax ────────────────────────────────────────────────────────────────────────────

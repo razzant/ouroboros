@@ -719,3 +719,17 @@ def test_live_a_wildcard_listener_beside_the_loopback_listener_is_not_proven(loo
         assert tcp.port_is_loopback_only(port) is True
     finally:
         held.close()
+
+
+def test_dacl_entries_stay_within_the_bytes_the_list_holds() -> None:
+    """Carbon C5: one bounded reader of raw DACL entries, shared by every custody check; counts the list announces
+    never carry it past the bytes it holds, and each SID is cut to its own length."""
+    padded = _acl((0, FULL, USER))[:8] + struct.pack("<BBHI", 0, 0, 8 + len(USER) + 4, FULL) + USER + b"\0" * 4
+    padded = padded[:2] + struct.pack("<H", len(padded)) + padded[4:]
+    assert tcp.dacl_entries(_acl((0, FULL, OWNER_RIGHTS), (1, WRITE, EVERYONE))) == [
+        (0, FULL, OWNER_RIGHTS), (1, WRITE, EVERYONE)]
+    assert tcp.dacl_entries(padded) == [(0, FULL, USER)]
+    assert tcp.dacl_entries(_acl((9, FULL, USER))) == [(9, FULL, b"")]  # read by type only: callers refuse it
+    for cut in (_acl((0, FULL, USER))[:17], _acl((0, FULL, USER))[:-1], b"\x02\x00", b"\x02\x00\x08\x00\x01\x00\x00\x00",
+                _acl((0, FULL, USER))[:8] + struct.pack("<BBHI", 0, 0, 4, FULL)):
+        assert tcp.dacl_entries(cut) is None

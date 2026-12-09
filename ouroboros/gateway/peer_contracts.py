@@ -263,9 +263,9 @@ class WindowsHostingEnableRequest(TypedDict, total=False):
 
 
 class WindowsHostingSetupRequest(TypedDict, total=False):
-    """Setup and Copy commands: the other computer's key line and the ticked Public interfaces."""
+    """Setup and Copy commands: the other computer's key line and the ticked Public network profile ids."""
     key: str  # one OpenSSH public key line; a non-ASCII comment is dropped
-    interfaces: List[int]  # interface indexes whose Public network the owner ticked to make Private
+    interfaces: List[str]  # connection profile ids (InstanceID) of the Public networks the owner ticked
 
 
 class WindowsHostingUndoRequest(TypedDict):
