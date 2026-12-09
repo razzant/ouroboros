@@ -192,8 +192,9 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for #3769: show_card's description distinguishes submitted values from independently entered text.
     # Rolled for #4538 (lanes are shared folders only): escalate's wait_for_answer description says a waiting work
     # keeps its folder's lane, no longer its project's; nothing else changed (bc2d3c0e... before).
+    # Rolled for #5201 (static-prefix prose trim across built-in core schemas; d5662d98... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "d5662d98bbf27e60244ab2ef3eef47d8e3a65dab9a26ebb91968b065b6d962a7"
+        "6193b54b891229fe36a7d4da2f3ad6bd432d3c4913003b68ab376a3d207ad5e3"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
