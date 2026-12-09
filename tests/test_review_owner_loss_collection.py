@@ -97,26 +97,26 @@ def test_a_reference_collection_after_a_restart_reads_the_saved_answers_and_offe
     assert "continuable_seats" not in collected and _git(a.repo, "rev-parse", "HEAD") == head, collected
 
 
-def _dead_owners_paid_wave(tmp_path):
-    """A paid commit wave whose owner died with one seat answered (FAIL) and one still running without a start
-    token: the death closes the attempt with the answer kept on its row."""
+def _dead_owners_paid_wave(tmp_path, *, tool="commit_reviewed", answer="raw_text"):
+    """A paid commit wave (``tool``) whose owner died with one seat answered (FAIL, kept as ``answer``: ``raw_text``,
+    ``text``, or ``""`` for none) and one still running without a start token: the death closes the attempt."""
     from ouroboros.review_state import CommitAttemptRecord
     from tests.test_review_ledger import _facts, _raw
 
     for sub in ("logs", "locks", "state"):
         (tmp_path / sub).mkdir(parents=True, exist_ok=True)
     raws = [_raw("s1", "m1"), _raw("s2", "m2", "pending", operation_state="in_flight", late_result_pending=True)]
-    record = review_ledger.build_wave_record(_facts(raws, task_id="dead-author", pending=True), surface="commit_gate",
-                                             drive_root=tmp_path)
+    record = review_ledger.build_wave_record(_facts(raws, task_id="dead-author", pending=True), drive_root=tmp_path,
+                                             surface="commit_gate" if tool == "commit_reviewed" else "change")
     review_ledger.write_record(tmp_path, record)
     fail = '[{"item": "bug", "verdict": "FAIL", "severity": "critical", "reason": "the amount is wrong"}]'
-    rows = [{"slot_id": "s1", "model_id": "m1", "status": "ok", "operation_id": "op-s1", "operation_state": "settled",
-             "late_result_pending": False, "raw_text": fail},
+    rows = [{"slot_id": "s1", "model_id": "m1", "status": "ok" if answer else "error", "operation_id": "op-s1",
+             "operation_state": "settled", "late_result_pending": False, **({answer: fail} if answer else {"error": "x"})},
             {"slot_id": "s2", "model_id": "m2", "status": "error", "operation_id": "op-s2", "operation_state": "in_flight",
              "late_result_pending": True}]
     update_state(tmp_path, lambda state: state.record_attempt(CommitAttemptRecord(
         ts="2026-12-01T10:00:00+00:00", commit_message="candidate", status="reviewing", phase="late_wait",
-        task_id="dead-author", repo_key="/repo", tool_name="commit_reviewed", attempt=1, paid=True,
+        task_id="dead-author", repo_key="/repo", tool_name=tool, attempt=1, paid=True,
         late_result_pending=True, review_retry_key="round-1", review_record_id=record.record_id,
         review_owner_pid=DEAD_OWNER, review_owner_session_id="gone", triad_raw_results=rows)))
     return record.record_id
@@ -183,10 +183,63 @@ def test_a_death_closed_wave_whose_task_wrote_no_row_does_not_wait_for_one(tmp_p
             [row] = txn.set_rows(OWED_SET).values()
         assert "the process that bought it ended and no task holds it" in row["record"]["lines"][0]
 
+
 def _late_marks(root):
     from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
 
     return [mark for mark in ChronicleStore(root).active_marks(None) if is_late_review_mark(mark)]
+
+
+def test_a_wave_its_author_left_and_its_owner_death_closed_owes_one_duty_and_one_mark(tmp_path):
+    """A change wave its author left unwaited (its duty keyed attempt 0, as every change, result and skill author
+    writer keys it), then its owner dies with an answer kept: the death's duty is the same duty, so the task's end
+    brings ONE mark."""
+    from ouroboros import late_review_marks, review_pause
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.task_results import write_task_result
+
+    record_id = _dead_owners_paid_wave(tmp_path, tool="review_change")
+    assert review_pause._owe_left_review({"surface": "change", "task_id": "dead-author", "attempt": 0,
+                                          "record_id": record_id, "retry_key": "round-1", "unknown_seats": 0,
+                                          "left": "unwaited", "drive_root": str(tmp_path), "canonical_root": str(tmp_path),
+                                          "msg_id": "change-review-settled:t"})
+    assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
+    assert len(_owed(tmp_path)) == 1
+    write_task_result(tmp_path, "dead-author", "completed", chat_id=1)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    assert len(_late_marks(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("answer", ["raw_text", "text", ""])
+def test_owner_death_owes_a_duty_for_an_answer_kept_as_the_projection_reads_it(tmp_path, answer):
+    """A seat answer kept only in ``text`` is an answer, as the seat projection reads it: the death owes its duty; a
+    wave that kept nothing owes none."""
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+
+    _dead_owners_paid_wave(tmp_path, answer=answer)
+    assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
+    assert len(_owed(tmp_path)) == (1 if answer else 0)
+
+
+def test_an_owner_death_duty_waits_while_a_recorded_continue_runs(tmp_path):
+    """The duty an owner's death writes follows the derived rule alone: its task ended but a recorded Continue of it
+    still runs, so nothing is placed; once the chain ended, its one mark is."""
+    from ouroboros import late_review_marks
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.task_results import write_task_result
+
+    _dead_owners_paid_wave(tmp_path)
+    assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
+    binding = {"predecessor_task_id": "dead-author", "successor_task_id": "continuing-author"}
+    write_task_result(tmp_path, "dead-author", "completed", chat_id=1, continued_by={
+        "successor_task_id": "continuing-author", "binding": binding, "binding_sha256": binding_sha(binding),
+        "state": "admitted"})
+    write_task_result(tmp_path, "continuing-author", "running", chat_id=1)
+    assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0 and _late_marks(tmp_path) == []
+    write_task_result(tmp_path, "continuing-author", "completed", chat_id=1)
+    assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 1 and len(_late_marks(tmp_path)) == 1
 
 
 def test_a_publication_with_no_proven_room_is_placed_once_its_room_is_proven(tmp_path):

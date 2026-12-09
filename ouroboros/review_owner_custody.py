@@ -282,17 +282,17 @@ def _owe_closed_wave(root: pathlib.Path, attempt: Any) -> bool:
     nothing here."""
     from ouroboros import review_pause, review_state
     from ouroboros.late_review_marks import owe_after_end  # D06->D15 is lazy-only
-    from ouroboros.review_operation import UNREAD_OUTCOME, attempt_owner_controller
+    from ouroboros.review_operation import attempt_owner_controller
 
     surface = next((name for name, tools in review_pause._LEFT_TOOLS.items() if attempt.tool_name in tools), "")
     if (not attempt.paid or not surface or not attempt.review_retry_key or review_state._attempt_has_active_review_custody(attempt)
-            or not any(str(row.get("raw_text") or "").strip() or row.get("response_ref") or row.get("failure_code") == UNREAD_OUTCOME
-                       for row in review_state._attempt_review_roster_rows(attempt))):
+            or not any(map(review_pause._kept_answer, review_state._attempt_review_roster_rows(attempt)))):
         return True
     from ouroboros.review_checking_prune import _PSEUDO_SEAT_OWNERS
 
-    try:
-        record = _uncollected_duty(root, attempt, surface, "buyer_ended" if attempt.task_id in _PSEUDO_SEAT_OWNERS else "task_ended")
+    try:  # a change, result or skill wave is keyed attempt 0 as every author writer keys it, so one wave owes one duty
+        record = {**_uncollected_duty(root, attempt, surface, "buyer_ended" if attempt.task_id in _PSEUDO_SEAT_OWNERS else "task_ended"),
+                  **({} if surface == "commit" else {"attempt": 0})}
         return owe_after_end(root, review_pause._left_mark_id(record), {"left_review": record,
                              "controller": attempt_owner_controller(attempt)}, replace=False)
     except Exception:

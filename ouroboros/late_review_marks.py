@@ -717,15 +717,13 @@ def _owed(drive_root: Any, mark_id: str, row: Optional[Dict[str, Any]], *, repla
 
 
 def _author_gone(drive_root: Any, duty: Dict[str, Any], row: Dict[str, Any]) -> bool:
-    """Whether the author an after-end duty waits for can no longer collect: its task's terminal row is recorded; or,
-    for a wave nobody collected (``left="uncollected"``: a pseudo-owner, and a task that wrote no row, never get one),
-    the derived pass's own rule under the duty's controller (``review_owner_custody._uncollected_reason``), whose
-    reason the mark then states instead of the one guessed when the duty was written."""
+    """Whether the author an after-end duty waits for can no longer collect: its task's terminal row is recorded; for
+    a wave nobody collected (``left="uncollected"``, an owner's death wrote it), the derived pass's own rule and nothing
+    else, under the duty's controller (``review_owner_custody._uncollected_reason``: a terminal task row, the end of its
+    recorded Continue chain, a task with no row), whose reason the mark then states."""
     task_id = str(duty.get("task_id") or "")
-    if ended_task_row(drive_root, task_id) is not None:
-        return True
     if duty.get("left") != "uncollected":
-        return False
+        return ended_task_row(drive_root, task_id) is not None
     from types import SimpleNamespace
 
     from ouroboros.review_owner_custody import _uncollected_reason  # D15->D06 is lazy-only
