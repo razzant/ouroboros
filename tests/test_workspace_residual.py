@@ -1127,7 +1127,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     # 4. A write into the copy during the container writes: the capture holds what it read, and the copy goes.
     wt_post = tmp_path / "wt_post_edit"
     _git(parent_repo, "worktree", "add", "-b", "post-edit-br", str(wt_post), base_sha)
-    (wt_post / "tracked.txt").write_text("before publish\n", encoding="utf-8")
+    (wt_post / "tracked.txt").write_bytes(b"before publish\n")
     seed_result(data, "t-post-edit", {"id": "t-post-edit", "task_id": "t-post-edit", "status": "completed"})
     real_put_bytes = wr._put_verified_bytes
     flipped = []
@@ -1575,7 +1575,7 @@ def test_the_inventory_diffs_and_commits_of_every_repository_layout_are_captured
     _git(copy, "add", "committed.txt")
     _git(copy, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "own commit")
     (copy / "tracked.txt").write_text("edited\n", encoding="utf-8")
-    (copy / "new.txt").write_text("untracked work\n", encoding="utf-8")
+    (copy / "new.txt").write_bytes(b"untracked work\n")
 
     work = wr.safe_checkout_work(copy)
     assert work["tracked"] == ["tracked.txt"] and work["untracked"] == ["new.txt"]
@@ -1603,6 +1603,38 @@ def test_an_execute_bit_change_is_in_the_inventory_though_the_repository_ignores
     assert "tool.sh" in wr.safe_checkout_work(copy)["tracked"]
 
 
+def test_a_result_a_clean_filter_of_the_copy_hides_is_captured_with_its_exact_bytes_before_the_copy_goes(tmp_path):
+    """A clean filter the repository configures (an output stripper) makes Git see a tracked file with a real result
+    as unchanged: the capture runs no filter of the copy, so the file's own bytes are saved and the copy is released.
+    A copy without a filter and without work is released with nothing captured, as before."""
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    data.mkdir()
+    (repo / ".gitattributes").write_bytes(b"report.txt filter=strip-output\n")
+    (repo / "report.txt").write_bytes(b"input: sample A\noutput: --------\n")
+    _git(repo, "add", ".gitattributes", "report.txt")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "experiment")
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "worktree", "add", "-q", "-b", "plain", str(tmp_path / "plain"), base_sha)
+    seed_result(data, "t-plain", {"id": "t-plain", "task_id": "t-plain", "status": "completed"})
+    plain = wr.plain_copy_verdict({"path": str(tmp_path / "plain"), "branch": "plain", "base_sha": base_sha,
+                                   "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-plain"}, data, prepare=True)
+    assert plain["remove"] is True and plain["reason"] == "no_unique_work", plain
+
+    _git(repo, "config", "filter.strip-output.clean", "sed 's/^output: .*/output: --------/'")
+    filtered = tmp_path / "filtered"
+    _git(repo, "worktree", "add", "-q", "-b", "filtered", str(filtered), base_sha)
+    result = b"input: sample A\noutput: 17.89109\n"  # the same length as the committed placeholder
+    (filtered / "report.txt").write_bytes(result)
+    seed_result(data, "t-filtered", {"id": "t-filtered", "task_id": "t-filtered", "status": "completed"})
+    verdict = wr.plain_copy_verdict({"path": str(filtered), "branch": "filtered", "base_sha": base_sha,
+                                     "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-filtered"},
+                                    data, prepare=True)
+    assert verdict["remove"] is True and verdict["reason"] == "auto_captured_residual", verdict
+    manifest = json.loads(tss.get_source_bytes(data, "t-filtered", verdict["capture"]["manifest"]).decode("utf-8"))
+    assert tss.get_source_bytes(data, "t-filtered", manifest["files"]["report.txt"]["blob"]) == result
+
+
 def test_a_copy_owned_by_another_user_is_captured_and_a_copy_without_git_never_reads_an_enclosing_one(tmp_path, monkeypatch):
     """A Docker volume or a managed copy can belong to another uid: Git's ownership check must not refuse the
     capture. A copy whose ``.git`` is gone is not read as the repository around it."""
@@ -1613,7 +1645,7 @@ def test_a_copy_owned_by_another_user_is_captured_and_a_copy_without_git_never_r
 
     owned = tmp_path / "owned"
     _git(repo, "worktree", "add", "-q", "-b", "owned", str(owned), base_sha)
-    (owned / "work.txt").write_text("work of another owner\n", encoding="utf-8")
+    (owned / "work.txt").write_bytes(b"work of another owner\n")
     seed_result(data, "t-owned", {"id": "t-owned", "task_id": "t-owned", "status": "completed"})
     row = {"path": str(owned), "branch": "owned", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
            "task_id": "t-owned"}

@@ -312,12 +312,13 @@ def test_an_untracked_link_pointing_outside_the_copy_is_saved_as_a_link_and_the_
     outside = copies[0].parent / "outside.txt"
     outside.write_text("not the copy's\n", encoding="utf-8")
     (path / "away").symlink_to(outside)
+    link_text = os.readlink(path / "away")  # the link's own text as the system reads it (Win32: a \\?\ path)
     assert _capture(copies, handle)["status"] == "ready_with_changes"
     assert _prune(copies)["removed"] == 1 and not path.exists()
     manifests = [json.loads(tss.get_source_bytes(copies[0], "finished", s["path"]).decode("utf-8"))
                  for s in tss.list_sources(copies[0], "finished", category="workspace_residual")
                  if s["path"].endswith("/manifest.json")]
-    assert [m["files"]["away"] for m in manifests] == [{"type": "symlink", "target": str(outside)}]
+    assert [m["files"]["away"] for m in manifests] == [{"type": "symlink", "target": link_text}]
     assert outside.read_text(encoding="utf-8") == "not the copy's\n"
 
 
@@ -505,7 +506,7 @@ def test_every_saved_file_whatever_its_name_is_captured_byte_exact_before_the_co
     for number in range(30):
         (path / f"note{number}.txt").write_text(f"{number}\n", encoding="utf-8")
     for name in names:
-        (path / name).write_text(f"{name}\n", encoding="utf-8")
+        (path / name).write_bytes(f"{name}\n".encode("utf-8"))
     assert _capture(copies, handle)["status"] == "ready_with_changes"
     assert _prune(copies)["removed"] == 1 and not path.exists()
     sources = tss.list_sources(copies[0], "finished", category="workspace_residual")

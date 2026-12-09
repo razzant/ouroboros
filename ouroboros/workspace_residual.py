@@ -52,7 +52,9 @@ def _capture_env(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) ->
     the network (a partial clone's missing object holds the copy), no replace object. The repository is named
     explicitly (``GIT_DIR`` = the copy's ``.git``, a folder or a linked worktree's gitfile), so Git discovers nothing:
     another owner's copy is not refused and a copy whose ``.git`` is gone never reads an enclosing repository. A
-    review seat whose marker records its Git directory reads that one (its reviewer may have replaced ``.git``)."""
+    review seat whose marker records its Git directory reads that one (its reviewer may have replaced ``.git``). No
+    filter program runs: every filter driver the copy's configuration defines is emptied, so a clean filter (an
+    output stripper) cannot make a tracked file with real differing bytes look unchanged."""
     from ouroboros import subagent_worktrees as sw, work_domain
 
     env = {**sw.isolated_git_env(), "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
@@ -61,6 +63,13 @@ def _capture_env(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) ->
         env["GIT_CEILING_DIRECTORIES"] = str(area.parent)
     git_dir = str(git["git_dir"]) if git and git.get("git_dir") else str(area / ".git")
     env.update(GIT_DIR=git_dir, GIT_WORK_TREE=str(area))
+    listed = _git(area, "config", "-z", "--name-only", "--get-regexp", r"^filter\.", env=env, check=False).stdout
+    count = int(env.get("GIT_CONFIG_COUNT") or "0")
+    for name in sorted({key.rsplit(".", 1)[0] for key in os.fsdecode(listed).split("\0") if key}):
+        for setting, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
+            env.update({f"GIT_CONFIG_KEY_{count}": f"{name}.{setting}", f"GIT_CONFIG_VALUE_{count}": value})
+            count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
     return env
 
 
