@@ -728,62 +728,99 @@ def _run_script(
 
 
 def get_tools() -> List[ToolEntry]:
-    _outputs_param = {
-        "type": "array", "items": {"type": "string"}, "default": [],
-        "description": "Capture outputs=['report.txt'] to task artifact_store (success: even unchanged; failure: only created/changed; system_repo outside Cyber Pro needs uncommitted changes; relative '../' allowed; do not move files to an assumed store path).",
-    }
-    _scratch_param = {
-        "type": "array", "items": {"type": "string"}, "default": [],
-        "description": "Throwaway untracked verification files in cwd (tracked/dirs refuse; never artifacts; patch-excluded; use outputs for deliverables).",
-    }
     return [
         ToolEntry("run_command", {
             "name": "run_command",
             "description": (
                 "Run a bounded foreground command in an allowed cwd; returns stdout+stderr and resolved cwd. "
-                "A builtin as cmd[0] (cd, export, ...) is refused: use cwd= or [\"sh\", \"-c\", \"cd x && a | b\"]. "
-                "A background child (&, nohup) stalls the call until timeout_sec while holding stdio; it ends with this task "
-                "(local POSIX runs only; start_service keep_alive=true outlives the task). "
-                "A stop by pid reaches exactly that process; a pattern (pkill -f, killall) also reaches other tasks', the owner's and this installation's processes. Prefer read_file/search_code/query_code/edit_text."
+                "A builtin as cmd[0] (cd, export, ...) is refused: use cwd= or [\"sh\", \"-c\", \"cd x && a | b\"] (also pipes/chaining). "
+                "A background child (&, nohup) is no service: holding stdout/stderr it stalls the call until "
+                "timeout_sec; it ends with this task (local POSIX runs only; start_service keep_alive=true "
+                "outlives the task; so does one of a completed service_teardown=keep task). A stop by pid reaches exactly that process (your own $!, start_service's pid); "
+                "a name or command-line pattern (pkill -f, killall) also reaches other tasks', the owner's and this installation's processes. "
+                "Prefer read_file, search_code/query_code, write_file/edit_text to cat/head/sed, grep/find, redirects."
             ),
             "parameters": {"type": "object", "properties": {
                 "cmd": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Argv JSON array of strings, e.g. [\"git\", \"log\", \"--oneline\", \"-10\"] (never a single string).",
+                    "description": (
+                        "Argv as a JSON array of strings. Example: "
+                        "[\"git\", \"log\", \"--oneline\", \"-10\"]. NEVER "
+                        "pass a single string like \"git log\" or a "
+                        "stringified array like '[\"git\", \"log\"]'."
+                    ),
                 },
-                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; or system_repo[/sub], skill_payload[/sub] (with bucket+skill_name), task_drive, artifact_store, user_files, or allowed absolute/Docker alias path."},
-                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Env var -> Settings key (masked)."},
-                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
-                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Skill bucket for cwd=skill_payload[/sub]."},
-                "skill_name": {"type": "string", "description": "Skill name for cwd=skill_payload[/sub]."},
-                "outputs": dict(_outputs_param),
-                "scratch": dict(_scratch_param),
-                "timeout_sec": {"type": "integer", "description": "Optional per-call timeout seconds (alias: timeout; narrowed by deadline/budget)."},
-                **RESULT_VIEW_PARAMS,
-            }, "required": ["cmd"]},
+	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Requires Settings access. Env var → key; diagnostics mask secrets."},
+	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
+	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
+	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
+	                "outputs": {
+	                    "type": "array",
+	                    "items": {"type": "string"},
+	                    "default": [],
+	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. The store is created lazily. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
+	                },
+	                "scratch": {
+	                    "type": "array",
+	                    "items": {"type": "string"},
+	                    "default": [],
+	                    "description": (
+	                        (
+    'Throwaway verification files only, confined to cwd: new untracked files or untracked files this '
+    'task created earlier (adopted by sha, safe to redeclare). Tracked files and directories refuse. '
+    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch. Use '
+    'outputs for deliverables.'
+)
+	                    ),
+	                },
+	                "timeout_sec": {
+	                    "type": "integer",
+	                    "description": (
+	                        "Optional per-call timeout in seconds for long builds/tests (alias: timeout). Narrowed only by "
+	                        "the task's deadline or budget; one this platform cannot wait on is refused. Omit for the default."
+	                    ),
+	                },
+	                **RESULT_VIEW_PARAMS,
+	            }, "required": ["cmd"]},
         }, _run_shell, is_code_tool=True, timeout_sec=_RUN_SHELL_DEFAULT_TIMEOUT_SEC, mutates_worktree=True),
         ToolEntry("run_script", {
             "name": "run_script",
             "description": (
-                "Run an interpreter on a temporary inline script in a private workspace/task-drive dir (Python does not add cwd to sys.path; "
-                "Node .js follows nearest package.json unless module_format='esm'|'commonjs' forces .mjs/.cjs). "
-                "Put reusable scripts in a skill payload and call via run_command."
+                "Run a declared interpreter on a temporary inline script in a private directory of the mapped "
+                "workspace or task drive. Python does not add cwd to imports. Node's staged .js follows its package "
+                "for format/imports, regardless of an outside cwd (use module_format to override format when needed). "
+                "Keep reusable scripts in a skill payload and invoke those files with run_command. "
+                "The underlying command result echoes the resolved cwd."
             ),
             "parameters": {"type": "object", "properties": {
                 "script": {"type": "string"},
-                "interpreter": {"type": "string", "default": "python3", "description": "Executable accepting a script filename (python3, node, perl, zsh, lua; receives script path + args)."},
-                "args": {"type": "array", "items": {"type": "string"}, "default": []},
-                "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: force .mjs ('esm') or .cjs ('commonjs'); omit for package.json rules."},
-                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; or system_repo[/sub], skill_payload[/sub] (with bucket+skill_name), or Docker alias inside active_workspace."},
-                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Env var -> Settings key (masked)."},
-                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
-                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Skill bucket for cwd=skill_payload[/sub]."},
-                "skill_name": {"type": "string", "description": "Skill name for cwd=skill_payload[/sub]."},
-                "outputs": dict(_outputs_param),
-                "scratch": dict(_scratch_param),
-                "timeout_sec": {"type": "integer", "description": "Optional per-call timeout seconds (alias: timeout; narrowed by deadline/budget)."},
-                **RESULT_VIEW_PARAMS,
-            }, "required": ["script"]},
+	                "interpreter": {"type": "string", "default": "python3", "description": "Installed executable name or path that accepts a script filename, such as python3, node, perl, zsh or lua. Receives the temporary script path followed by args. Use run_command for compiler or launcher subcommands."},
+	                "args": {"type": "array", "items": {"type": "string"}, "default": []},
+                "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: 'esm' stages the script as an ES module (.mjs), 'commonjs' as CommonJS (.cjs). Omit to keep the project's own rules — a staged .js follows the nearest package.json, and the package scope with its '#imports' is unchanged either way."},
+	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. Docker backend aliases inside active_workspace are accepted."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Same semantics as run_command.env_from_settings."},
+	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
+	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Same as run_command.bucket."},
+	                "skill_name": {"type": "string", "description": "Same as run_command.skill_name."},
+	                "outputs": {
+	                    "type": "array",
+	                    "items": {"type": "string"},
+	                    "default": [],
+	                    "description": "Same semantics as run_command.outputs.",
+	                },
+	                "scratch": {
+	                    "type": "array",
+	                    "items": {"type": "string"},
+	                    "default": [],
+	                    "description": "Same semantics as run_command.scratch.",
+	                },
+	                "timeout_sec": {
+	                    "type": "integer",
+	                    "description": "Same semantics as run_command.timeout_sec.",
+	                },
+	                **RESULT_VIEW_PARAMS,
+	            }, "required": ["script"]},
         }, _run_script, is_code_tool=True, timeout_sec=_RUN_SHELL_DEFAULT_TIMEOUT_SEC, mutates_worktree=True),
     ]

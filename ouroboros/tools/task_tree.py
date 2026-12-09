@@ -91,29 +91,49 @@ def get_tools() -> List[ToolEntry]:
         _MAX_TEXT_CHARS,
     )
 
-    # The schema is where the model learns WHEN to choose each value, stated concisely
-    # once here (shared by single and batch) instead of repeating full prose in payload.
+    # The schema is where the model learns WHEN to choose each value, so the
+    # per-value consequence belongs here rather than in prose elsewhere. Read
+    # from the validator's own frozenset, sorted so the enum order is stable
+    # across worker processes (a frozenset's iteration order is not).
+    # Keep the full per-value explanation once on payload.disposition and point
+    # children[].disposition to it with the same validator-derived enum (Bug 4).
+    disposition_enum = sorted(CHILD_RESULT_DISPOSITIONS)
     disposition_schema = {
         "type": "string",
-        "enum": sorted(CHILD_RESULT_DISPOSITIONS),
+        "enum": disposition_enum,
         "description": (
-            "integrated (consumed, closes), irrelevant (not needed, kept as evidence, closes), or "
-            "deferred (STILL OWED; terminal reads degraded/best_effort until re-dispositioned); "
-            "integrated/irrelevant release child disposable scratch (stay deferred or save files still read by path)."
+            "integrated = consumed by this answer (item closes); irrelevant = not needed "
+            "here (the child result stays as evidence; item closes); deferred = STILL OWED: "
+            "your terminal answer reads degraded/best_effort until you re-disposition this "
+            "exact child_result_sha256. Integrated/irrelevant also let the host release the "
+            "child's disposable scratch; until then it waits for your end, Continues included: "
+            "while a step or sibling reads it by a path you passed (the host cannot see such "
+            "paths), stay deferred or save what must outlive it."
         ),
+    }
+    batch_disposition_schema = {
+        "type": "string",
+        "enum": disposition_enum,
+        "description": "Same enum and consequences as payload.disposition.",
     }
 
     return [
         ToolEntry("tree_note", {
             "name": "tree_note",
             "description": (
-                "Post a coordination entry, child->parent beacon, or child-result disposition to the SHARED task-tree ledger "
-                "(scoped to root_task_id; visible to parent and siblings). Publish the shared frame BEFORE fanning out "
-                "interdependent children. kind: contract|decision|fact|note (coordination; domain-agnostic 'contract' = "
-                "this task's seam) or milestone|partial_finding|blocker|question|interface_contract|review_requested|"
-                "delegation_constraint (beacons; blocker/question/interface_contract/review_requested/delegation_constraint "
-                "or needs_parent_attention=true return the parent's wait early; milestone/partial_finding do not). "
-                "Keep entries short; put bulk detail in artifacts."
+                "Post a coordination entry, a beacon to your parent, or a child-result decision to the "
+                "SHARED task-tree ledger (the swarm "
+                "blackboard, scoped to root_task_id — visible to the parent and all "
+                "siblings/descendants of THIS task tree). Use it to publish the shared "
+                "frame BEFORE fanning out interdependent children and to coordinate while "
+                "they run. kind: contract|decision|fact|note (coordination) or "
+                "milestone|partial_finding|blocker|question|interface_contract|review_requested|"
+                "delegation_constraint (child->parent beacon). blocker/question/interface_contract/"
+                "review_requested/delegation_constraint (or "
+                "needs_parent_attention=true) surface an early return "
+                "in the parent's wait. Domain-agnostic: 'contract' = code APIs OR "
+                "presentation section-ownership OR a research claim schema — the seam for "
+                "THIS task. Keep entries short; bulk detail belongs in artifacts."
             ),
             "parameters": {"type": "object", "required": ["kind", "text"], "properties": {
                 "kind": {"type": "string", "enum": list(LEDGER_KINDS)},
@@ -121,14 +141,18 @@ def get_tools() -> List[ToolEntry]:
                 # constant keeps the schema from becoming a false promise on drift.
                 "text": {"type": "string", "maxLength": _MAX_TEXT_CHARS,
                          "description": f"Short coordination text (<={_MAX_TEXT_CHARS} chars)."},
-                "needs_parent_attention": {"type": "boolean", "default": False, "description": "Force early parent wait return (implied by blocker/question/interface_contract/review_requested/delegation_constraint)."},
+                "needs_parent_attention": {"type": "boolean", "default": False, "description": "Force a parent early-wait return (implied by the five attention beacons listed above)."},
                 "payload": {
                     "type": "object",
                     "description": (
-                        "review_requested: exact {evidence_ref, evidence_sha256} (non-blocking; only a parent-launched check enters accounting/dedup). "
-                        "delegation_constraint: required payload. "
-                        "Child disposition (type=child_result_disposition, tree_note text is the rationale.): single "
-                        "{child_task_id, disposition, child_result_sha256} or batch children=[...] with the same validation per child."
+                        (
+                            'review_requested takes exactly evidence_ref and evidence_sha256. It records a non-blocking evidence '
+                            'request. Only a parent-launched check enters accounting/dedup with that hash. delegation_constraint '
+                            "requires payload. A direct child's result: type=child_result_disposition, child_task_id, "
+                            'disposition and its exact evidence SHA-256, tree_note text is the rationale. For many, use the same '
+                            'type and a children array of {child_task_id, disposition, child_result_sha256}, one rationale and '
+                            'the same validation per child.'
+                        )
                     ),
                     "properties": {
                         "type": {"type": "string", "enum": ["child_result_disposition"]},
@@ -137,12 +161,12 @@ def get_tools() -> List[ToolEntry]:
                         "child_result_sha256": {"type": "string"},
                         "children": {
                             "type": "array",
-                            "description": "Batch child dispositions: [{child_task_id, disposition, child_result_sha256}].",
+                            "description": "Batch child dispositions (see payload description).",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "child_task_id": {"type": "string"},
-                                    "disposition": disposition_schema,
+                                    "disposition": batch_disposition_schema,
                                     "child_result_sha256": {"type": "string"},
                                 },
                                 "required": [
@@ -156,7 +180,7 @@ def get_tools() -> List[ToolEntry]:
                         "directive": {"type": "string", "enum": list(DELEGATION_CONSTRAINT_DIRECTIVES)},
                         "scope": {},
                         "rationale": {"type": "string"},
-                        "created_by": {"type": "string", "description": "Display label; host records emitting task."},
+                        "created_by": {"type": "string", "description": "Display label. The host records the emitting task."},
                     },
                 },
             }},

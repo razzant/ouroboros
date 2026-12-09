@@ -211,10 +211,15 @@ def skill_contract_references(serving_root: Any) -> str:
 LIST_SKILLS_SCHEMA = {
     "name": "list_skills",
     "description": (
-        "Read-only catalog of installed skills (including disabled/unreviewed/broken). "
-        "Without name: paged summaries (available_for_execution=script only, desired_live/live_loaded=extension; "
-        "broken=load_error; SKILLS_SNAPSHOT_CHANGED->restart at offset 0). "
-        "With name: full diagnostics and manifest.read recipe for SKILL.md/skill.json."
+        "Find installed skills, including disabled, unreviewed and broken ones. Without name: "
+        "compact pages of whole records with state and purpose, trigger, model-experience and "
+        "tool-name previews; omitted counts what a preview left out. available_for_execution is "
+        "SCRIPT-only; extension liveness is desired_live/live_loaded. broken counts the rows showing "
+        "any load_error: manifest, payload, dependency or runtime, the last as this process observes it; "
+        "being unavailable or not loaded is not broken. Call again with the "
+        "returned next; SKILLS_SNAPSHOT_CHANGED means restart at offset 0. With name: that "
+        "skill's full diagnostics and manifest.read, the read_file call for its SKILL.md or "
+        "skill.json instructions. Read-only; each call reads current state."
     ),
     "parameters": {
         "type": "object",

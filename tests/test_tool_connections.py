@@ -755,18 +755,18 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # extract_pdf_text names a page without a text layer, extract_video_frames a review episode's scratch and its JPEGs.
 # Cold built-in description prose trims (3A static-prefix pass) shrink Main's three Low/Max maps only;
 # helper maps (names only), all six Nano maps, and all external MCP server instructions stay byte-identical.
-# Rolled for session-trio residency (delegate_wait/delegate_message join delegate_start in cold on no-session installs)
-# and lossless built-in schema prose deduplication; all six Nano maps and all external MCP instructions remain byte-identical.
+# Rolled for session-trio residency (delegate_wait/delegate_message join delegate_start in cold on no-session installs;
+# cold built-in descriptions themselves are unchanged); helper maps, all six Nano maps, and all external MCP instructions remain byte-identical.
 BASE_MAPS = {
-    "main": ("26caeb5f9e399bdc32da0ff6c0e1cfd2993055c88e06d5a758ae18402b63e629",
+    "main": ("388cacce9b9b70423bf0b53aa14431035f1d8e0a363b445da2d0172ac17eeb21",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("8d06ed5352c713f79185667d8ed886dddc05316c4c2788907d38bf43e7e6fca7",
+    "main without list_available_tools": ("c04ac340467881a60275be7ac2aa560fbf682f9cd1358f7d902555a13914d82c",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("7db9c346c9011244d75f87c0d6a63c7f4b9c86b5f409306707145244b38d2a7a",
+    "main without enable_tools": ("fca729ff774817bb4ea15c749e45a0e1c75c867935f333340e893c63b823228f",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),

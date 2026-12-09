@@ -373,9 +373,15 @@ def ui_translation_tool_entries() -> list:
         ToolEntry("pin_ui_translation", {
             "name": "pin_ui_translation",
             "description": (
-                "Pin or unpin the owner's wording for one UI string (exact key/scope from search_ui_translations; survives Regenerate). "
-                "Preserves English placeholders/markup; ask if multiple entries match ambiguously, else act directly. "
-                "Unpin restores imported wording or English; window_refresh reports refresh handoff."
+                "Pin the owner's wording for one interface string, or unpin it. The pin is saved in the "
+                "install's translation memory, outranks imported and generated wording and survives Regenerate. "
+                "The receipt's window_refresh names how a refresh signal was handed on (queued_for_host or "
+                "handed_to_server_loop: a handoff, not proof a window re-read) or not_sent (windows show the "
+                "pin at their next dictionary read). Use the exact key (and scope) search_ui_translations showed; if "
+                "the owner's words fit several entries and nothing settles which they mean, ask, otherwise act "
+                "without a further confirmation. The memory's writer refuses placeholders or markup the English "
+                "lacks. Unpin restores a hidden imported wording, otherwise English shows until the string is "
+                "translated again."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["pin", "unpin"]},

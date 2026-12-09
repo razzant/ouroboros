@@ -681,7 +681,7 @@ def test_legacy_mcp_history_continuation_migration_and_128_failover_keep_custom_
     projected_msgs = project_messages_for_openai_custom(messages, projected.catalog)
     assert projected_msgs is not None
 
-    # Failover to 128-cap with 51 standing + 90 called pinned extensions retains ALL 90 historical names:
+    # Failover to 128-cap with 49 standing (+3 when sessions configured) + 90 called pinned extensions retains ALL 90 historical names:
     standing = initial_tool_schemas(reg, context_mode="max")
     exts = [
         {"type": "function", "function": {"name": f"ext_10_skill_op_{i}", "description": f"Op {i}.", "parameters": {"type": "object"}}}

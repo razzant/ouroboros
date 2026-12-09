@@ -193,9 +193,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for #4538 (lanes are shared folders only): escalate's wait_for_answer description says a waiting work
     # keeps its folder's lane, no longer its project's; nothing else changed (bc2d3c0e... before).
     # Rolled for #5201 (static-prefix prose trim across built-in core schemas; d5662d98... before).
-    # Rolled again for lossless prose deduplication across built-in core schemas (0 structure drift; 6193b54b... before).
+    # Rolled for repeat-only deduplication in core file tools (read_file.root stays SSOT for sibling root descriptions;
+    # top-level repeats of root/max_lines/start_line/skill_payload removed; 0 structure drift; 6193b54b... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "76cc9e3c740c221c0f4504ea9695d5ec8dfbd04474962ab5ac349fb62c327dce"
+        "b85d47223f50351ec7f73da7ad6a81c41918e0dab0e3d98bbc3ddc40a929ac64"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

@@ -512,21 +512,31 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("query_code", {
             "name": "query_code",
             "description": (
-                "Read-only syntactic code navigation (not resolved symbol bindings; pages rescan live files; use search_code for literal/regex). "
-                "Ops: relevant_files (rank by task text), digest (paged file outlines), symbols/definition/references/callers/callees (syntactic), "
-                "impact (occurrence + candidate import hops), structural (AST/grammar node type), "
-                "architecture (query='<fact> <arg>': owner_of, domain_dependencies, facade_consumers, persistence_entities_written_by, protected_contracts_affected, module_map)."
+                "Read-only code navigation with source evidence and explicit scope/limits. "
+                "symbols gives local outlines, including qualified declarators; definition also gives labelled "
+                "syntax name-field candidates. references finds exact-token occurrences (including strings/comments); "
+                "callers filters syntactic callee positions, callees finds calls in selected definition ranges. "
+                "These are not resolved symbol bindings: aliases and dynamic names need separate queries. "
+                "impact accepts a file or symbol and shows occurrence evidence and filesystem import candidates; "
+                "every depth hop remains a candidate. digest pages scoped file outlines with directory rollups; "
+                "relevant_files ranks scoped files by task words. structural queries grammar node types in a "
+                "separate bounded filesystem walk (Python also supports AST class names). Missing grammar or "
+                "partial coverage is disclosed. architecture reads pinned repository carriers with query='<fact> "
+                "<argument>': owner_of, domain_dependencies, facade_consumers, persistence_entities_written_by, "
+                "protected_contracts_affected, module_map (domains, a domain id or a path prefix: addresses with "
+                "docstring/header leads). Pages rescan current files, not an immutable snapshot. "
+                "Use search_code for arbitrary literal/regex search; inspect source anchors to assess meaning."
             ),
             "parameters": {"type": "object", "properties": {
-                "op": {"type": "string", "enum": list(_OPS), "description": "Navigation operation."},
-                "query": {"type": "string", "default": "", "description": "Token/symbol, file/symbol (impact), AST node (structural), task text (relevant_files), or '<fact> <arg>' (architecture); empty for digest."},
-                "path": {"type": "string", "default": "", "description": "Scope dir/file (ordering selector for references/callers; REQUIRED explicit target for root=user_files, never whole home)."},
+                "op": {"type": "string", "enum": list(_OPS), "description": "Operation (see tool description)."},
+                "query": {"type": "string", "default": "", "description": "Exact name/token (definition/references/callers), file or symbol (impact), AST node type (structural), task text (relevant_files), or '<fact> <argument>' (architecture). Empty for digest."},
+                "path": {"type": "string", "default": "", "description": "Directory scopes search. File scopes symbols/definition/callees/digest/relevant_files; references/callers use it as an ordering selector while searching root. Impact target is query; file path may select a symbol definition or repeat the file target. REQUIRED for root=user_files (the explicit target dir/file, e.g. '/app' or '/app/src'); it is never the whole home."},
                 "lang": {"type": "string", "enum": ["python", "javascript", "typescript", "go", "rust", "java", "ruby", "c", "cpp", "csharp", "php", "kotlin", "swift", "scala", "lua", "bash", "any"], "default": "any"},
                 "kind": {"type": "string", "enum": ["function", "async_function", "class", "constant", "variable", "method", "constructor", "struct", "union", "interface", "enum", "trait", "impl", "protocol", "type", "module", "namespace", "object", "macro", "any"], "default": "any"},
-                "depth": {"type": "integer", "default": 1, "description": "1..5 candidate import hops for impact."},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "skill_payload", "user_files"], "default": "active_workspace", "description": "Code root (skill_payload needs bucket+skill_name; user_files needs path)."},
-                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "native", "user_repo"], "description": "Required with root=skill_payload."},
-                "skill_name": {"type": "string", "description": "Required with root=skill_payload."},
+                "depth": {"type": "integer", "default": 1, "description": "1..5 candidate import hops for impact; only unique filesystem candidates expand, never proven binding."},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "skill_payload", "user_files"], "default": "active_workspace", "description": "active_workspace/system_repo are code roots; skill_payload selects one exact skill with bucket + skill_name; user_files runs read-only intelligence over external path= (see path)."},
+                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "native", "user_repo"], "description": "Required with root=skill_payload; selects the physical skill source."},
+                "skill_name": {"type": "string", "description": "Required with root=skill_payload; exact skill directory identity."},
                 "limit": {"type": "integer", "default": 40},
                 "offset": {"type": "integer", "default": 0},
             }, "required": ["op"]},

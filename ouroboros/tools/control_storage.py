@@ -126,32 +126,50 @@ def storage_tool_entries() -> list[ToolEntry]:
         ToolEntry("free_storage", {
             "name": "free_storage",
             "description": (
-                "Run Dashboard Storage -> Free immediately (retention wait 0) through the app's retirers: releases proven-safe finished task drives, "
-                "working copies and temp envs while respecting owner Keep and proofs. Read Runtime storage facts first and explain early freeing in Main. "
-                "dry_run previews without deleting; every run is audited and reported to Main."
+                "Run the same Storage -> Free the owner has on the Dashboard: the app's own retirers release the work "
+                "folders of finished tasks, finished working copies and declared temporary environments whose proofs "
+                "hold (results saved into the task record, task over and not live, not kept by the owner), with the "
+                "retention wait at zero. Nothing a proof refuses goes; every kept item carries its typed reason, and the "
+                "owner's Keep is always respected. Read the Runtime storage fact first (free space, what each retirer "
+                "holds and why, what the last passes released): use this when, in your judgment, the disk needs room now "
+                "and the finished folders are worth less than their space; the owner's retention days are their "
+                "inspection window, so say in Main why you freed early. dry_run previews the ordinary pool and the "
+                "saved-work groups the owner can review and free from the Dashboard, without removing anything. Every run "
+                "is recorded with you as the actor and reported to the owner in Main; the tool waits wait_sec for the "
+                "receipt, else the run goes on and the receipt is on the storage_free job row."
             ),
             "parameters": {"type": "object", "properties": {
-                "dry_run": {"type": "boolean", "default": False, "description": "Preview what would go/stay without deleting."},
-                "wait_sec": {"type": "integer", "default": 90, "minimum": 0, "maximum": WAIT_SEC_MAX, "description": "Seconds to wait for receipt before returning queued."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview only: what would go and what stays, with reasons."},
+                "wait_sec": {"type": "integer", "default": 90, "minimum": 0, "maximum": WAIT_SEC_MAX,
+                             "description": "How long to wait for the receipt before returning 'requested' or 'queued' (the run goes on)."},
             }, "additionalProperties": False},
         }, _free_storage, safety_policy="skip"),  # a trusted built-in: it acts only through the retirers' own proofs
         ToolEntry("propose_payload_release", {
             "name": "propose_payload_release",
             "description": (
-                "Propose (never delete) releasing specific heavy files (DB snapshots, VM disks, run data) from ONE finished task's artifact_store "
-                "after reading them; the owner decides in Storage -> Free. Name each file, role/loss, consequence, and retained refs (report, method, result; 'task_result'=task answer). "
-                "Never propose protected classes (history, model I/O, reviews, memory, manifests, patches, chat media, attachments, session/journal copies) or files needed by live work. "
-                "Use replace_offer or withdraw_offer to update/close an open proposal."
+                "Propose that the owner release exact heavy files ONE finished task you may read keeps (database snapshots, "
+                "VM disks, run data), only after you read what they are. You never release anything: the owner sees the proposal "
+                "unchecked in Storage -> Free and alone decides. Name each file by its exact path in that task's artifact "
+                "store with its role and loss, and the retained refs that keep what matters: the report, the method "
+                "(scripts, recipe) and the result ('task_result' names the task's own answer). The host refuses links, "
+                "files with another name, missing retained refs, overlap, and the always-protected classes: history, "
+                "model requests and answers, reviews, memory, manifests, summaries, patches, chat media, attachments "
+                "and source handles but raw test streams and a result-material copy its digest proves. An evidence "
+                "folder may hold copies of model sessions or journals (a nanny's copies of its executor's transcripts): "
+                "those are model inputs and outputs, never propose them; the host cannot tell them by name. A snapshot "
+                "still needed by unfinished work is not proposed. replace_offer replaces one open proposal with a fresh "
+                "owner choice; withdraw_offer closes one without releasing files. Otherwise files, retained and consequence are required. Old records stay. Proposal hashing "
+                "reads every selected file once outside admission locks; large files can take time."
             ),
             "parameters": {"type": "object", "properties": {
-                "task_id": {"type": "string", "description": "Finished task owning the files."},
+                "task_id": {"type": "string", "description": "The finished task whose store holds the files."},
                 "files": {"type": "array", "items": _FILE, "minItems": 1, "maxItems": 200},
                 "retained": {"type": "object", "properties": {"report": _REFS, "method": _REFS, "result": _REFS},
                              "required": ["report", "method", "result"], "additionalProperties": False,
-                             "description": "Existing store-relative paths that remain."},
-                "consequence": {"type": "string", "description": "What is lost / cannot be redone."},
-                "replace_offer": {"type": "string", "description": "Open offer id to supersede."},
-                "withdraw_offer": {"type": "string", "description": "Open offer id to withdraw (omit proposal fields)."},
+                             "description": "Store-relative paths that stay; each must exist and is checked again before the release."},
+                "consequence": {"type": "string", "description": "What goes and what can no longer be redone; preserved whole."},
+                "replace_offer": {"type": "string", "description": "Open offer id to supersede, with new files, retained refs and consequence."},
+                "withdraw_offer": {"type": "string", "description": "Open offer id to withdraw; omit proposal fields and replace_offer."},
             }, "required": ["task_id"], "additionalProperties": False},
         }, _propose_payload_release, safety_policy="skip"),  # a proposal: the owner's choice in Storage is the effect
     ]

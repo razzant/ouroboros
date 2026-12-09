@@ -259,15 +259,28 @@ def _preflight_review_params() -> Dict[str, Any]:
 
 
 _PREFLIGHT_DESCRIPTION = (
-    "Optional paid early look at system_repo worktree by ONE enabled catalog row (informational only, never a gate or commit panel; "
-    "shares paid code-review allowance; unchanged worktree replays free; no tests). "
-    "Set deterministic_only=True with source=worktree|index for free release diagnostics and worktree book balance."
+    "Optional paid early look at the system worktree by ONE named enabled catalog row, in the review pool or "
+    "not; deterministic_only is the free diagnostic form. Reads the system "
+    "worktree via review_change(subject=worktree, surface=preflight, reviewers=[reviewer]), also used by "
+    "commit_reviewed(preflight_reviewer=...). Informational, never a gate or an answer for the commit panel; "
+    "unchanged worktree reuses its settled record free; a new look spends the paid code-review allowance "
+    "review_change and the commit panel share. No tests here; commit_reviewed runs them. "
+    "deterministic_only=True requires source=worktree|index and returns free release diagnostics plus a separately "
+    "labelled worktree book balance instead. Returns a review record or the free diagnostic JSON."
 )
 
 _REVIEW_STATUS_DESCRIPTION = (
-    "Read-only checkout review status: wave_record, $0 wave_reader, Continue predecessors, latest block reason/guidance, "
-    "newest preflight (with stale_from_edit), retired archives, paid code_review_allowance, and next_step. "
-    "Pass include_raw=true for full per-actor evidence."
+    "Read-only checkout review status; a change, result or skill attempt adds its own record (`wave_record`) "
+    "and its $0 read (`wave_reader`). Includes recorded Continue predecessors "
+    "(`predecessor_attempts_gap` names any not read), the last matching attempt's block reason and guidance; "
+    "the newest preflight look (`preflight`) and whether the worktree "
+    "moved since it (`stale_from_edit`, its editor when a tool recorded the edit); where this drive keeps the "
+    "retired advisory lane's and obligation layer's rows (`advisory_run_archive`, `obligation_archive`, history "
+    "only); beside the current task's code-review status in this checkout (no task_id, or its own), this work's paid "
+    "code-review allowance (`code_review_allowance`: one count for its task tree and the Continue episodes it "
+    "continues, across every checkout, copy and repository); "
+    "and a next_step. Pass include_raw=true for the targeted attempt's full per-actor evidence (triad_raw_results, "
+    "scope_raw_result)."
 )
 
 

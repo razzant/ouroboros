@@ -127,10 +127,7 @@ def test_fresh_default_max_connects_with_real_gemini_envelope_and_allowance(tmp_
     messages, _ = context.build_llm_messages(env, memory, task, ctx=ctx,
         tool_schemas=tools.schemas(), route_resolver=turn.resolve_route)
     assert ctx.context_fit_plan.preferred_mode == 'low'
-    # After lossless built-in schema deduplication, fresh Low fits Gemini Live's 118k - 65,536 envelope
-    # at message build (~50.9k <= 52.5k); ConversationHost still projects task_local_nano once the live
-    # call's 10k working reserve, CALL_INSTRUCTIONS and call_tools are added below.
-    assert ctx.context_fit_plan.initial_mode == 'low'
+    assert ctx.context_fit_plan.initial_mode == 'nano'  # ordinary physical fallback before sending
     hub = LiveCallHub(turn.spec)
     with task_model_wait_scope(task=task, drive_root=root, event_queue=None, worker_slot_held=False) as owner:
         ctx.model_wait_context, owner.tool_context = owner, ctx

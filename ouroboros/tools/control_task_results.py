@@ -245,30 +245,31 @@ def get_task_result_entry() -> ToolEntry:
     """The result/source reader schema lives beside its scoped handler."""
     return ToolEntry("get_task_result", {
         "name": "get_task_result",
-        "description": "Read a task's answer, outcome and evidence (view=answer/summary/evidence/full), or exact authority/source ranges. Omitted/full returns the complete response; short views do not read authority or sources.",
+        "description": "Read a task's selected answer, current outcome and evidence (view=answer/summary/evidence/full), or its exact authority/source ranges. Omitted/full returns the complete response; short views do not count as reading authority or sources.",
         "parameters": {"type": "object", "required": ["task_id"], "properties": {
-            "task_id": {"type": "string", "description": "Task ID."},
-            "call_id": {"type": "string", "description": "With manifest_sha256: read one retained redacted tool/script call (uses source range & presence_scope)."},
+            "task_id": {"type": "string", "description": "Task ID returned by scheduling or exposed by the host routing manifest."},
+            "call_id": {"type": "string", "description": "With manifest_sha256: read one retained redacted tool call or script dispatch of this task. Uses the source range and presence scope parameters."},
             "manifest_sha256": {"type": "string", "description": "Exact retained manifest digest for call_id."},
-            "known_result_sha256": {"type": "string", "description": "Prior child_result_sha256; skips unchanged body while refreshing dynamic facts."},
-            "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "omitted/full=complete response; answer=answer text + identity/outcome/notices/capability facts; summary=+cost/custody/retry; evidence=+authorized current-projection recipes."},
-            "include_authority": {"type": "boolean", "default": False, "description": "Include task_contract, origin fields, artifact refs and plan_review_state (authority_fields=[] lists keys)."},
-            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select top-level authority keys ([]=field index; whole values; omitted keys share omitted_fields_source reread; where present: governing_owner_words [human's words for this tree], held_owner_messages [later arrivals], work_order_room_words [session work-order room rows])."},
-            "source_only": {"type": "boolean", "default": False, "description": "Omit authority body from source read; with authority_fields/include_authority return metadata for source_start_char/source_end_char slicing."},
-            "authority_projection_sha256": {"type": "string", "default": "", "description": "Expected digest from authority_fields/source_only response (not authority_sha256/child_result_sha256; mismatch refuses)."},
-            "include_work_order_source": {"type": "boolean", "default": False, "description": "Read canonical work-order source."},
-            "include_completion_source": {"type": "boolean", "default": False, "description": "Read full stored completion observations."},
-            "include_focus_source": {"type": "boolean", "default": False, "description": "Read exact bytes answered when this task's focus was authored ([INDEPENDENT_ROOTS] retained_source)."},
-            "focus_source_sha256": {"type": "string", "default": "", "description": "Pin include_focus_source to the roster row's sha256."},
-            "review_source_sha256": {"type": "string", "default": "", "description": "Root turns: read acceptance-review source by digest (pinned to physical task_id; no authority)."},
-            "delegated_output_sha256": {"type": "string", "default": "", "description": "Read retained delegated output/observation published by this physical task_id's receipts (use source_read from delegated_custody.terminal_runs/predecessor_terminal_runs; never marks run read; no authority)."},
-            "presence_reentry_sha256": {"type": "string", "default": "", "description": "Read Presence reentry observation checkpoint by digest."},
-            "presence_reentry_offset": {"type": "integer", "description": "Page frozen Presence reentry interval (follow history_start->next_offset until interval_exhausted; slice oversized pages with source_start_char/end_char)."},
-            "source_start_char": {"type": "integer", "description": "Inclusive char offset for canonical source range (omit both bounds for complete_chars/hash only)."},
-            "source_end_char": {"type": "integer", "description": "Exclusive char offset (past end clamps; invalid range errors)."},
-            "presence_scope": {"type": "string", "enum": ["own_binding"], "description": "Presence only: scope read to this binding's work, owner work from its questions, or own tree."},
-            "view_head_chars": {"type": "integer", "minimum": 0, "description": "First-view head chars if full answer exceeds inline limit (independent of source_start_char/end_char)."},
-            "view_tail_chars": {"type": "integer", "minimum": 0, "description": "First-view tail chars (pair with view_head_chars)."},
+            "known_result_sha256": {"type": "string", "description": "Conditional child_result_sha256 identity in every view; summary/evidence still refresh dynamic facts."},
+            "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Omitted/full preserves the legacy response exactly. Short views retain answer identity, terminal origin, outcome, host notice, and capability facts; summary adds current cost/custody/retry; evidence adds only authorized current-projection recipes."},
+            "include_authority": {"type": "boolean", "default": False, "description": "Return the exact selected result with its task_contract, origin fields, artifact references and current plan_review_state; authority_fields=[] lists this record's exact field names."},
+            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select exact current-authority top-level keys. [] gives the full field index; absent_fields names missing keys. Selected values are whole. Omitted names, sizes and sha256 share one omitted_fields_source reread for the same task, digest and presence scope. Where present: governing_owner_words (human's words for this tree), held_owner_messages (later arrivals), work_order_room_words (session work-order room rows). Even with include_authority this is a selection. Omit for legacy behavior."},
+            "source_only": {"type": "boolean", "default": False, "description": "Explicitly omit the authority body from a source read. With authority_fields (or include_authority), return selection metadata, then use source_start_char/source_end_char over that selection's exact JSON. Existing source calls without this flag keep their legacy combined response."},
+            "authority_projection_sha256": {"type": "string", "default": "", "description": "Expected current authority-projection digest from this reader's explicit fields/source-only response, NOT the continuation envelope's authority_sha256 or child_result_sha256. Drift returns authority_identity_mismatch without values/text; rereads are immutable=false."},
+            "include_work_order_source": {"type": "boolean", "default": False, "description": "Return the canonical work-order source projection."},
+            "include_completion_source": {"type": "boolean", "default": False,
+                                          "description": "Read the full stored completion observations for this task, including returns omitted from the summary."},
+            "include_focus_source": {"type": "boolean", "default": False, "description": "Read the exact bytes this task's focus source_ref answered when the focus was authored (the retained_source of an [INDEPENDENT_ROOTS] row)."},
+            "focus_source_sha256": {"type": "string", "default": "", "description": "With include_focus_source: select the retained source by the sha256 the roster row quoted, so a later focus of the same author cannot substitute its evidence."},
+            "review_source_sha256": {"type": "string", "default": "", "description": "Root turns: read only the exact acceptance-review source named by a late-evidence digest, pinned to the physical task_id even after a retry. Works across forked/empty drives. Does not include authority."},
+            "delegated_output_sha256": {"type": "string", "default": "", "description": "Read a retained full delegated output that this PHYSICAL task_id's own receipts publish, pinned even after a retry: call exactly the source_read of a staged_output/other_staged_outputs or terminal_observation/other_terminal_observations ref (unordered; each says complete; an observation is the exact engine read-back, not proof of full output) named in public summary delegated_custody.terminal_runs or predecessor_terminal_runs (it names the publishing task; the ref's task_id is only the staging store). Works across forked/empty drives and after drive cleanup. Never marks the run's result as read; does not include authority."},
+            "presence_reentry_sha256": {"type": "string", "default": "", "description": "Read the exact Presence reentry observation checkpoint named in a resumed-conversation note. Includes full observed messages and transport facts plus coverage gaps. Uses the existing task scope."},
+            "presence_reentry_offset": {"type": "integer", "description": "With presence_reentry_sha256, page that conversation's frozen canonical interval beyond its initial scan. Follow history_start then next_offset until interval_exhausted. Small pages keep whole rows and explicit gaps. Oversized pages return complete_chars/hash. Reconstruct their exact JSON at the same offset with source_start_char/source_end_char before advancing."},
+            "source_start_char": {"type": "integer", "description": "Inclusive character offset for the requested canonical source range. With neither bound, a retained call, work-order, completion, focus, review, delegated-output or Presence reentry checkpoint source returns only complete_chars/hash; with both, that exact text."},
+            "source_end_char": {"type": "integer", "description": 'Exclusive character offset (receipt sizes are bytes). Past end reads to end. Report requested and delivered ranges. Start at/past end or end <= start returns an argument error with no text, complete_chars and requested range.'},
+            "presence_scope": {"type": "string", "enum": ["own_binding"], "description": "Presence tasks only: read just independent work started from this Presence binding (any of its conversations), the owner's work begun by answering one of its questions, or this task's own tree."},
+            "view_head_chars": {"type": "integer", "minimum": 0, "description": 'First-view head chars if the complete answer will not fit. Pair with view_tail_chars. Exact answer remains readable and source_start_char/source_end_char selection is independent.'},
+            "view_tail_chars": {"type": "integer", "minimum": 0, "description": "Chars of this answer's tail to show in this turn (see view_head_chars)."},
         }},
     }, _get_task_result)
 
@@ -1032,24 +1033,45 @@ def await_messages_entry() -> ToolEntry:
     return ToolEntry("await_messages", {
         "name": "await_messages",
         "description": (
-            "Wait without model rounds for mail or selected events (tasks, owned delegated runs, warm services, timer). "
-            "No mode sleeps (releases process if nothing live holds it; warm keeps process/browser/services; cold saves continuation after external-run custody — "
-            "its wake re-reads everything past the leading system items; local services need warm). "
-            "No selectors: wakes on any addressed mail or timer. Selectors narrow wakes to listed tasks' mail/terminal/silence, runs' terminal, or services' exit (replaced/lost=unknown). "
-            "Owner messages/controls, descendant escalations, wake place events, and owned run questions always wake (reviewer runs refuse; context place events stay unread). "
-            "Already-ready sources or unseen held tasks (dependency_held) return immediately; read settled task results on wake. "
-            "Sleep excludes execution time (deadlines still apply). "
-            "mode=in_slot (or timeout_sec=0 peek) keeps your process but yields acting capacity until mail or window end (delivers nothing itself; mail arrives at next round top). "
-            f"The ordinary in-flight tool lease spares silence attention until that bound, or for at most {IDLE_LEASE_MAX_SEC // 3600} hours without one (a longer wait keeps running)."
+            "Wait without model rounds for this task's mail or for what you select. With no mode named it SLEEPS: no "
+            "slot is held and your process is released once nothing live in it keeps it (what does is named and it "
+            "stays). Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
+            "wake time. Selectors narrow it: the letters and end of readable `tasks` (one already ended is listed under "
+            "ended, not awaited) or the host's silence notice about one of them or its subtree, the terminal of delegated "
+            "`runs` you own, the exit of "
+            "your own `services` (warm only: the start each has now; a replaced, stopped or lost one wakes you as "
+            "unknown, never as success). A place event the host marks as a wake wakes any wait past its selectors; one "
+            "marked as context ends none and stays unread for your next round. The owner's messages, controls and "
+            "typed descendant escalations always wake you; other mail waits unread. A new question from any "
+            "ordinary run you own also wakes you. Selecting a reviewer run refuses the whole wait "
+            "and points to its review surface. Question "
+            "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
+            "continuation and releases the process only after the body accepts custody of your bound external runs "
+            "(its wake re-reads everything past the leading system items; local services need warm). Retained "
+            "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
+            "so does a named task, unseen by you, held by a stop or a lasting Project "
+            "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
+            "still applies. A settled task is not a successful one: read its result when you wake. mode=in_slot (and "
+            "a zero timeout_sec, a peek) keeps your process but yields acting capacity until this task has unread mail or the window "
+            "elapses, narrowed only by your deadline or execution budget (the result names the bound), and delivers "
+            "nothing itself: the message reaches you at the next round top, exactly as after a wait_task early return. "
+            "The ordinary in-flight tool lease keeps the supervisor's silence attention (a notice, never a stop) off "
+            f"you until that bound, or for at most {IDLE_LEASE_MAX_SEC // 3600} hours without one (a longer wait keeps "
+            "running and may draw that notice). The result reports time in the wait; round facts report the previous "
+            "response's age and recorded request cache TTL separately."
         ),
         "parameters": {"type": "object", "properties": {
-            "timeout_sec": {"type": "integer", "description": "Sleep wake time or in_slot window (seconds)."},
-            "mode": {"type": "string", "enum": ["in_slot", "warm", "cold"], "description": "Omitted=auto sleep; warm keeps process; cold releases it; in_slot waits in-process yielding capacity."},
-            "tasks": {"type": "array", "items": {"type": "string"}, "description": "Sleep: task ids whose letter, terminal or silence notice wakes you."},
-            "runs": {"type": "array", "items": {"type": "string"}, "description": "Sleep: owned non-reviewer delegated run ids."},
-            "services": {"type": "array", "items": {"type": "string"}, "description": "Warm sleep: own running service names."},
-            "wake_at": {"type": "string", "description": "Sleep: absolute ISO-8601 wake time with timezone."},
-            "wake_after_sec": {"type": "integer", "description": "Sleep: wake after N seconds."},
+            "timeout_sec": {"type": "integer", "description": "Seconds: a sleep's wake time, or the in_slot window."},
+            "mode": {"type": "string", "enum": ["in_slot", "warm", "cold"], "description":
+                     "Omitted: sleep, releasing the process when saved. in_slot keeps it while yielding acting capacity."},
+            "tasks": {"type": "array", "items": {"type": "string"}, "description": "Sleep: task ids whose letter, "
+                      "terminal (any settled status) or host silence notice about them or a descendant wakes you."},
+            "runs": {"type": "array", "items": {"type": "string"},
+                     "description": "Sleep: ordinary delegated run ids you own; reviewer runs do not belong here."},
+            "services": {"type": "array", "items": {"type": "string"},
+                         "description": "Warm sleep: names of your own running services whose exit wakes you."},
+            "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 wake time (with timezone). A time your human names for this work's return belongs here."},
+            "wake_after_sec": {"type": "integer", "description": "Sleep: wake after this many seconds."},
         }},
     }, _await_messages, timeout_sec=None)
 

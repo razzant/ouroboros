@@ -414,7 +414,7 @@ RESULT_VIEW_TAIL_ARG = "view_tail_chars"
 # The one schema fragment the process tools splice into their parameters.
 RESULT_VIEW_PARAMS: dict[str, dict[str, Any]] = {
     RESULT_VIEW_HEAD_ARG: {"type": "integer", "minimum": 0, "description": (
-        "First-view head chars if output exceeds inline limit (full output stays readable; pair with view_tail_chars).")},
+        "First-view head chars when complete output cannot be delivered whole (full output stays kept as an exact readable source; pair with view_tail_chars).")},
     RESULT_VIEW_TAIL_ARG: {"type": "integer", "minimum": 0,
                            "description": "First-view tail chars (see view_head_chars)."},
 }

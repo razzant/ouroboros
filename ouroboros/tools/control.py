@@ -114,19 +114,22 @@ GIST_RULE = (
 # this work is the citing mind's reading, shown on the card. Cited work is my human's (their allowance, not stopped
 # by the consciousness switch); uncited work from a wake is my own.
 _OWNER_WORDS_PARAM = (
-    "Optional: verbatim human words from a message that reached this run, or the complete label of a button they press. "
-    "Host verifies provenance (direct confirmed account in a place). Verified cite marks work as your human's; "
-    "omitted in a place/wake leaves it yours. Main work is already your human's.")
+    "Optional. Copy your human's words verbatim from one message that reached this run, or the complete label they "
+    "pressed without adding words. The host verifies the words or press and records which one you cited. A place "
+    "message must come directly from their confirmed account. A verified choice starts their work. A missing cite "
+    "leaves work from a place turn or wake your own. In Main the work is already your human's.")
 _START_TASK_DESCRIPTION = (
-    "Start separate independent work with its own task id, card, short title and objective (use move_to_project to place this work). "
-    "For an existing artifact, ground-truth its existence with one cheap probe (list_skills/list_files); memory of past work is not evidence it still exists. "
-    "project_name creates a named room; project_id selects an existing room; workspace_root selects its folder; workspace='none' opts out. "
-    "A named model is this work's. With model_scope omitted or '' a room this start creates begins on it too, but not as your human's choice, even when you cite them; "
-    "'work' keeps it to this work; 'new_room' says the words you cite are about that room, which keeps it as their choice. "
-    "An existing room keeps its own: switch_model(scope='room') changes it. "
-    "From a Presence conversation or work acting for a place, name where each new work belongs with destination; without one nothing starts. Elsewhere omit it. "
-    "Set context_requires_development=true only when the task itself needs the whole development handbook in every mode, never for its subject; a route too small for it refuses the task. "
-    "A durable pending intent is recorded but not yet confirmed; inspect its recorded outcome before explicitly retrying."
+    "Start separate independent work with its own task id, card, short title and objective. "
+    "This request's work already exists; move_to_project places it with the same id. "
+    "For an existing artifact, ground-truth its existence with one cheap probe (list_skills/list_files); "
+    "memory of past work is not evidence it still exists. "
+    "A named model is this work's. With model_scope omitted or '' a room this start creates "
+    "begins on it too, but not as your human's choice, even when you cite them; 'work' keeps it to this "
+    "work; 'new_room' says the words you cite are about that room, which keeps it as their choice. An "
+    "existing room keeps its own: switch_model(scope='room') changes it. From a Presence conversation or "
+    "work acting for a place, name where each new work belongs with destination; without one nothing "
+    "starts. Elsewhere omit it. A durable pending intent is recorded but not yet confirmed; inspect its "
+    "recorded outcome before explicitly retrying."
 )
 
 
@@ -148,13 +151,17 @@ _MESSAGE_DESTINATION_DESCRIPTION = (
 
 
 _ROOT_EFFORT_PARAM = {"type": "string", "enum": list(EFFORT_SCALE), "description": (
-    "Optional starting reasoning effort (Cyber Pro only; elsewhere uses owner's recommended level).")}
+    "Optional: the reasoning effort the NEW task starts on; applied in Cyber Pro only — otherwise the "
+    "task starts at my human's recommended level and the result says so. Omit for that level.")}
 _START_CHOICE_PARAMS = {
     "reasoning_effort": _ROOT_EFFORT_PARAM,
     "destination": {"type": "string", "enum": ["place", "owner"], "description": (
-        "Presence only: 'place' may answer the place conversation; 'owner' runs private owner work (asked via private-question answer) in Main/Project with no auto place reply (place may read/stop it; that root schedules its own follow-ups).")},
+        "Presence callers only. 'place': this place's work, which may answer its conversation. 'owner': the owner's own "
+        "private work, asked for by their answer to a private question; it runs as ordinary owner work in Main or a "
+        "Project chosen here without an automatic place reply; the place can still read and stop it. That root schedules "
+        "its own follow-ups.")},
     "owner_quote": {"type": "string", "default": "", "description": (
-        "With destination='owner': held owner_quote_handle of the requesting answer.")},
+        "With destination='owner': the held owner_quote_handle of the answer that asks for this work.")},
 }
 
 
@@ -216,17 +223,25 @@ def _project_tool_entries() -> List[ToolEntry]:
         ToolEntry("manage_project_folder", {
             "name": "manage_project_folder",
             "description": (
-                "Inspect or repair a Project's working folder (same as Project menu Working folder…). "
-                "action='view' (default, read-only) returns status (usable/missing/unusable/unset/none), allowed actions and expected token. "
-                "Changes require expected and reason, apply only when no usable default exists, create/copy/delete nothing, and take effect on new work (or un-restarted moved work): "
-                "'clear' records No folder; 'choose' attaches an existing path. Tell the owner what you changed and why."
+                "Read or repair a Project's working folder, where its new work starts; the owner's Project menu has "
+                "the same door (Working folder…). action='view' (default) is read-only: the registered folder, what "
+                "one look found (usable; missing; unusable; unset: no choice made, the first started task would "
+                "provision one; none: the recorded No folder), the changes that state offers with what each means "
+                "for the room's queued work, and expected. A change needs that expected and a reason. 'clear' records "
+                "No folder: new work uses its own temporary area and nothing provisions a folder until one is chosen. "
+                "'choose' attaches path, an existing folder that outlasts its tasks. Offered only where the room has "
+                "no usable default (missing, unusable, unset; choose also over No folder): a folder in place is not "
+                "moved here. Nothing is created, copied, restored or deleted. Admitted work keeps the folder it was "
+                "admitted with, through Resume and Continue; only work moved into the room that has not restarted "
+                "since takes the new default at its next start. The host tells nobody of a change: say what you "
+                "changed and why."
             ),
             "parameters": {"type": "object", "properties": {
                 "project_id": {"type": "string"},
                 "action": {"type": "string", "enum": ["view", "clear", "choose"], "default": "view"},
-                "path": {"type": "string", "default": "", "description": "choose: existing absolute folder (not host working copy, repo or data)."},
-                "expected": {"type": "string", "default": "", "description": "Required for changes: view.expected token (stale refuses)."},
-                "reason": {"type": "string", "default": "", "description": "Required for changes: recorded on receipt."},
+                "path": {"type": "string", "default": "", "description": "choose: absolute path of an existing folder; never a host working copy, Ouroboros's own repository or data."},
+                "expected": {"type": "string", "default": "", "description": "A change: view.expected as last read; a choice that moved since refuses as stale."},
+                "reason": {"type": "string", "default": "", "description": "A change: why, kept on its receipt."},
             }, "required": ["project_id"], "additionalProperties": False},
         }, _manage_project_folder, safety_policy="skip"),  # view reads; changes: safety.CHECKED_ACTIONS
     ]
@@ -246,48 +261,67 @@ def _sibling_tool_entries() -> List[ToolEntry]:
 
 
 _UPDATE_IDENTITY_DESCRIPTION = (
-    "Revise shared memory/identity.md (never via file tools). "
-    "mode='edit': edits=[{old_str, new_str}, ...] (or old_str+content), each found once in the revision I read, all applied or none; "
-    "mode='overwrite' (default) replaces all with content; mode='revert' restores version. "
-    "expected_revision required (stale refuses with diff); never empty; reason logged in history. "
-    "Receipt links memory_read(source='identity', version=...) and revert."
+    "Revise my identity manifest, who I am and who I want to become, after substantive reflection: one "
+    "file in every room; never write memory/identity.md through file tools. Change parts with "
+    "mode='edit': edits=[{old_str, new_str}, ...] (or one old_str with content), each old_str exact text "
+    "found once in the revision I read, all applied or none, an empty new_str deleting; mode='overwrite' "
+    "(default) replaces the whole text with content; mode='revert' puts back version=<revision> exactly. "
+    "expected_revision (the revision under my resident identity) is required; a stale one writes nothing "
+    "and returns what changed since. The result is never empty; reason is kept in history, not in the "
+    "text. The receipt names the version replaced, who wrote it and what left, with the calls that read "
+    "it (memory_read(source='identity', version=...)) and put it back."
 )
 _UPDATE_WORLD_DESCRIPTION = (
-    "Update shared memory/WORLD.md (agents, services, hosts, devices; compact, details in knowledge; never via file tools). "
-    "mode='edit': edits=[{old_str, new_str}, ...] (or old_str+content), all or none; mode='overwrite' (default) replaces user part; "
-    "mode='revert' restores version's user part with current block. "
-    "Host measured block stays untouched (edit keeps it byte for byte with no marker line; overwrite keeps/restores it). "
-    "expected_revision required (stale refuses with diff); never empty; receipt links memory_read(source='world', version=...) and revert."
+    "Update my map of my world (memory/WORLD.md): what lives in my environment (agents, services, "
+    "hosts, devices), how I reach each, what worked, what is held or refused; compact, detail in "
+    "knowledge; one file in every room and drive, never written through write_file/edit_text. Change "
+    "parts with mode='edit': edits=[{old_str, new_str}, ...] (or one old_str with content), each old_str "
+    "exact text found once in the revision I read, all or none; mode='overwrite' (default) replaces the "
+    "whole map with content; mode='revert' puts back version=<revision>. The measured block (system, "
+    "roots, tools found at startup) is the host's: an overwrite keeps or restores it, an edit must leave "
+    "it byte for byte and add no marker line, a revert takes that version's own part with the current "
+    "block (a new revision when the block changed since). expected_revision (the revision under my "
+    "resident map) is required; a stale one writes nothing and returns what changed since. The result "
+    "is never empty; reason is kept in history. The receipt names what it replaced and the calls that "
+    "read it (memory_read(source='world', version=...)) and put it back."
 )
 
 
 def _finish_task_entry() -> ToolEntry:
     return ToolEntry("finish_task", {"name": "finish_task",
         "description": GIST_RULE + "\n\n" + (
-            "Ordinary replies finish as plain text without calling this tool. Use finish when nothing of this work is left for you "
-            "(for silent completion, summary/fold_read/about_work, or selecting a host-offered answer_sha256). "
-            "A root's stop records unfinished work for explicit Continue under the same limits (for a deadline, a budget or a round limit). "
-            "A full window is not such a limit: after a real size refusal the host can renew this same task's view from its exact record "
-            "(an irreducible or non-shrinking view, or an excess a directly required handbook alone causes, can still refuse). "
-            "Continue does not reopen an ordinary finish or a final reply without this tool, even when its text calls it partial. "
-            "Ending closes task browser, connections and unkept services; ask via escalate(wait_for_answer=true) first if human input is needed. "
-            "Provide answer OR answer_sha256 (not both). Page/note/mark/addressed-message writes may ride with finish; read other results first. "
-            "silent=true sends no message (any answer stays your internal note) where allowed (wakes, non-place schedules, place/letter roots, already-answered roots)."
+            "Ordinary replies finish as plain text without calling this tool. "
+            "Use finish when nothing of this work is left for you; use stop when a step is still yours (a deadline, "
+            "a budget or a round limit) and explain what remains and why. A full window is not such a limit: after a "
+            "real size refusal the host can renew this same task's view from its exact record, keeping its custody "
+            "and budget; an irreducible or non-shrinking view, or an excess a directly required handbook alone "
+            "causes, can still refuse. A root's stop records unfinished work for explicit Continue under the same "
+            "limits (a reached deadline or money limit refuses it): your human's Continue or a later focus's "
+            "continue_task starts a new root that reads this one, with a root's work room, also when this is a "
+            "chat turn; continue_in_background keeps this same turn and its work room. Continue does not reopen "
+            "an ordinary finish or a final reply without this tool, even when its text calls it partial. Ending "
+            "closes this task's browser, task-session connections and services not kept alive, and any link they "
+            "serve; when your work can go on only after your human's act or choice, a live root asks with "
+            "escalate(wait_for_answer=true) before ending. Select exactly one of answer or a host-offered "
+            "answer_sha256. Successful page, note, mark and addressed-message writes may ride with the finish; "
+            "read other results first. Where this finish owes no one words (a wake, a schedule-born root without "
+            "a place, a turn answering its place or a program's note, a letter's own root, a root whose live "
+            "message already answered its human), silent=true sends no message (any answer stays your internal "
+            "note; no answer is needed; a host notice may still be owed). Silence is refused while your human "
+            "awaits a reply and changes no result, review or control."
         ),
         "parameters": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["finish", "stop"]},
-            "answer": {"type": "string", "description": "Complete reply: a child reports to its parent; a root replies in its owner chat or Presence conversation, as context names. Supports [words](row:...) links from memory_read."},
+            "action": {"type": "string", "enum": ["finish", "stop"]}, "answer": {"type": "string", "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words."},
             "answer_sha256": {"type": "string", "description": "Exact offered retained or whole held response hash."},
-            "rationale": {"type": "string", "description": "For stop, what remains and why; for pending_review=finish (required) or overriding review findings, why accepted now. The owner reads it on the task row."},
-            "acceptance_subject": {"type": "object", "properties": {"owner_source_sha256": {"type": "string"},
+            "rationale": {"type": "string", "description": "For stop, what remains unfinished, whose step it is and why you end now; for a finish with pending_review=finish (required there) or over reviewers' findings, why you accept it now. The owner reads it on the task row."}, "acceptance_subject": {"type": "object", "properties": {"owner_source_sha256": {"type": "string"},
                 "effective_criteria": {"type": "string"}, "material_tool_indices": {"type": "array", "items": {"type": "integer"}},
             }, "required": ["owner_source_sha256"]},
-            "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": "On finish while review runs: wait (the default) or finish now with rationale (shows Done with warnings; late verdict kept). A stop waits for nothing: collect it with its review_reference ($0, still running in this process, or after a restart returning what is recorded, possibly still pending)."},
-            "swarm_comparison": {"type": "string", "description": "Optional solo-vs-swarm comparison in your words."},
-            "silent": {"type": "boolean", "default": False, "description": "Omit outbound message where allowed (answer stays internal as wake_silent)."},
-            "summary": {"type": "string", "default": "", "description": "The gist, as this tool's description says; a held cause takes precedence. May title unnamed self-started runs; visible on schedule/Consciousness rows and sibling foci until sealed. Ignored on children."},
-            "about_work": {"type": "string", "description": "Exact task id started/told in this owner turn so a Reply addresses it; omit otherwise."},
-            "fold_read": {"type": "boolean", "default": False, "description": "With summary when no reply is owed: fold whole read rows into this gist+address for other conversations until sealed (owner words stay whole)."},
+            "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": "For a finish while your result's review still runs: wait (the default) for its verdict, or, where offered, finish now with a rationale saying why; the result then shows Done with warnings and the reviewers' late verdict is kept for you. A stop waits for nothing and this has no effect on it: to wait for a review of yours that still runs, do not end; collect it with its review_reference, a $0 call that waits for seats still running in this process; after a restart it returns what is recorded, possibly still pending."},
+            "swarm_comparison": {"type": "string", "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts."},
+            "silent": {"type": "boolean", "default": False, "description": "Send no message where allowed above (wake_silent); see tool description."},
+            "summary": {"type": "string", "default": "", "description": "The gist, as this tool's description says; a held cause takes precedence. Its lead may title unnamed self-started runs, including schedule-born roots without Presence. Authored titles and ordinary task names stay. The gist appears on the schedule last-run or Consciousness row, reaches the next run/wake and other foci beside this room until a page seals its rows. Full answer stays as written. A child's sentence is dropped and disclosed (ignored: summary)."},
+            "about_work": {"type": "string", "description": "For a final confirming handoff to a task this owner turn successfully started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff."},
+            "fold_read": {"type": "boolean", "default": False, "description": "With summary, when this run read words here and owes nothing: my other conversations read the words this run was shown whole here as this gist with their address, until a page seals them. My human's words stay whole; nothing is sealed."},
         }, "required": ["action"]}}, _finish_task)
 
 
@@ -301,21 +335,23 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("inspect_route", {
             "name": "inspect_route",
             "description": (
-                "Inspect a model route (default: current acting route, or named route/role/subagent_id): "
-                "serving controls/floors, OpenRouter endpoint prices/cache/quant/latency/limits, empirical usage.sqlite stats "
-                "(cost, cache hit %, provenance, latency, call counts), cold/warm cost estimate, and passive Claudexor quota/computer facts. "
-                "Zero OpenRouter HTTP on other lanes."
+                "Inspect any model route (current acting route by default, or named route, role, or configured subagent_id): "
+                "active serving controls & floors, dated OpenRouter endpoint catalog (prices, cache discount, quantization, "
+                "uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
+                "effective $/M, cache hit %, cache-base provenance (previous answer's upstream), p50/p90 latency/TTFT, "
+                "accepted/failed/unresolved calls), cold/warm counterfactual cost, "
+                "and passive subscription quota/computer facts for Claudexor subagents. Zero OpenRouter HTTP calls on non-OpenRouter lanes."
             ),
             "parameters": {"type": "object", "properties": {
-                "route": {"type": "string", "description": "Exact route (e.g. openrouter::z-ai/glm-5.3); omit for current."},
-                "subagent_id": {"type": "string", "description": "Configured actor id/handle."},
-                "role": {"type": "string", "enum": ["main", "light", "consciousness"], "description": "Role slot."},
-                "period": {"type": "string", "enum": ["24h", "7d", "30d"], "default": "24h", "description": "History window."},
+                "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3). Omit to inspect current acting route."},
+                "subagent_id": {"type": "string", "description": "Configured actor id or handle from Available subagents."},
+                "role": {"type": "string", "enum": ["main", "light", "consciousness"], "description": "Configured role slot to inspect."},
+                "period": {"type": "string", "enum": ["24h", "7d", "30d"], "default": "24h", "description": "Empirical history window."},
                 "request_kind": {"type": "string", "enum": ["text", "image"], "default": "text"},
-                "refresh_catalog": {"type": "boolean", "default": False, "description": "Force OpenRouter /endpoints refresh."},
-                "sample_prompt_tokens": {"type": "integer", "default": 200000, "description": "Prompt tokens for cost estimate."},
-                "sample_output_tokens": {"type": "integer", "default": 4000, "description": "Output tokens for cost estimate."},
-                "sample_cache_hit_rate": {"type": "number", "default": 0.9, "description": "Cache hit rate (0..1) for warm cost estimate."},
+                "refresh_catalog": {"type": "boolean", "default": False, "description": "Force live OpenRouter /endpoints refresh (no-op on other lanes)."},
+                "sample_prompt_tokens": {"type": "integer", "default": 200000, "description": "Prompt size for conditional cold/warm cost math."},
+                "sample_output_tokens": {"type": "integer", "default": 4000, "description": "Output size for conditional cold/warm cost math."},
+                "sample_cache_hit_rate": {"type": "number", "default": 0.9, "description": "Cache hit rate (0..1) for conditional warm cost math."},
             }, "required": [], "additionalProperties": False},
         }, inspect_route_tool, safety_policy="skip"),
         ToolEntry("inspect_subagent", {
@@ -353,24 +389,30 @@ def get_tools() -> List[ToolEntry]:
                 "type": "object",
                 "properties": {
                     "objective": {"type": "string", "description": "What the task must accomplish."},
-                    "title": {"type": "string", "description": "Short name the owner sees on its card (<=80 chars)."},
-                    "project_name": {"type": "string", "description": "Display name for a NEW Project (id derived).", "default": ""},
+                    "title": {"type": "string", "description": "Short task name the owner sees on its card and on the Main receipt, <=80 chars; also the Project name if the owner converts the task. The objective is not shown in its place."},
+                    "project_name": {"type": "string", "description": "Display name of a NEW Project for the NEW task; its filesystem id is derived. Use move_to_project to move THIS task instead.", "default": ""},
                     "expected_output": {"type": "string", "description": "What done looks like.", "default": ""},
-                    "project_id": {"type": "string", "description": "Existing project id.", "default": ""},
-                    "workspace_root": {"type": "string", "description": "Absolute existing folder/Git worktree root outside repo/data (Git ops need worktree; omit for room default or Main repo).", "default": ""},
-                    "workspace": {"type": "string", "description": "'none' opts out of Project's default folder.", "default": ""},
-                    "context_requires_self_body_docs": {"type": "boolean", "description": "True for Ouroboros code/UI/widget work (including copies elsewhere): brings in the design bible of docs/DESIGN.md from any folder while it fits. It preloads no manual.", "default": False},
-                    "context_requires_development": {"type": "boolean", "description": "True only when the task itself needs docs/DEVELOPMENT.md in every mode (refused if route too small); else read via body map."},
-                    "review_answer": {"type": "boolean", "default": False, "description": "True when owner asks the answer itself be reviewed under Required review even without file outputs."},
-                    "source": {"type": "string", "description": "Attach existing folder or clone git URL server-side as trusted workspace (private auth failure: auth_required).", "default": ""},
+                    "project_id": {"type": "string", "description": "Optional EXISTING project scope (filesystem-clean id).", "default": ""},
+                    "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission. File/process work supports ordinary folders; Git operations need a worktree. Omit for the Project's registered working_dir or, in Main, Ouroboros's own repo.", "default": ""},
+                    "workspace": {"type": "string", "description": "'none' opts out of the Project's default folder; empty otherwise.", "default": ""},
+                    "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
+                    "context_requires_development": {"type": "boolean", "description": "true only when the task itself needs all of docs/DEVELOPMENT.md in every mode, never for its subject (a route too small for it refuses the task); false: read on demand from the body map's addresses."},
+                    "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
+                    "source": {"type": "string", "description": 'Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at.', "default": ""},
                     **_START_CHOICE_PARAMS,
-                    "model": {"type": "string", "description": "Model for new work (cite owner_words for owner-chosen; uncited own choice Cyber Pro only; empty=room/Main default).", "default": ""},
+                    "model": {"type": "string", "description": "Model for this new work. Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
-                    "model_scope": {"type": "string", "default": "", "description": "With model: '' (default), 'work', or 'new_room'."},
-                    "model_as_typed": {"type": "boolean", "default": False, "description": "Accept exact typed id despite catalog suggestions (unverified)."},
+                    "model_scope": {"type": "string", "default": "", "description": (
+                        "With model: '' (default), 'work' or 'new_room', as this tool's description says. Where you may not set a "
+                        "room's model, each keeps it to this work.")},
+                    "model_as_typed": {"type": "boolean", "default": False, "description": "Use the exact typed id despite similar catalog suggestions. The route is unverified; this confirms your choice, not availability."},
                     "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM, "default": ""},
-                    "owner_source": {"type": "string", "default": "", "description": "Owner root only: held owner_quote_handle of the human message this work answers (empty=current message + files)."},
-                    "mine": {"type": "boolean", "description": "True: your own work (consciousness switch/allowance/cap apply)."},
+                    "owner_source": {"type": "string", "default": "", "description": (
+                        "A held owner_quote_handle: which of your human's messages the new work answers (its Reply, files and source); "
+                        "empty keeps the message this run answers, with its files. A held message's files never refuse the start; "
+                        "a turn's own fresh files stage what they can and refuse it only if none can; others' stay named, not given. "
+                        "Only a root your human started.")},
+                    "mine": {"type": "boolean", "description": "true: your own work, not your human's: consciousness switch, allowance and task cap apply."},
                 },
                 "required": ["objective", "title"],
             },
@@ -430,10 +472,10 @@ def get_tools() -> List[ToolEntry]:
         # cancel_task + peek_task + discard_child_result are registered by ouroboros/tools/join_ledger.py.
         ToolEntry("request_deep_self_review", {
             "name": "request_deep_self_review",
-            "description": "Deep self-review of Ouroboros against BIBLE.md via review_change(subject=system, surface=system) with one seat (`reviewer` id/handle, else Main model). API seat runs read-only; writable session runs in a private checking copy (evidence only). Core memory whitelist passed inline. Posts report to chat and memory/deep_review.md.",
+            "description": "Request a deep self-review of the entire Ouroboros project against the Constitution: review_change(subject=system, surface=system) with one seat — the enabled catalog row you name in `reviewer` (review pool member or not), else the Main model. An API row runs a bounded read-only inspection episode, an agent-session row uses its configured access (writable sessions run in a private checking copy and retain evidence without applying changes); both receive the core memory whitelist inline byte-exact (memory is never receipt-checked). The report goes to chat and memory/deep_review.md, with the surface=system review record linked.",
             "parameters": {"type": "object", "properties": {
-                "reason": {"type": "string", "description": "Context/why for the reviewer"},
-                "reviewer": {"type": "string", "description": "Enabled catalog row id/handle (empty=Main)"},
+                "reason": {"type": "string", "description": "Why you want a review (context for the reviewer)"},
+                "reviewer": {"type": "string", "description": "One enabled catalog row by id or handle; empty = the Main model"},
             }, "required": ["reason"]},
         }, _request_deep_self_review),
         ToolEntry("chat_history", CHAT_HISTORY_SCHEMA, _chat_history),
@@ -447,20 +489,27 @@ def get_tools() -> List[ToolEntry]:
                            "their context is built, delegated children do not; a write does not reach a work already running. Project "
                            "rooms included: one working memory in every room.",
             "parameters": {"type": "object", "properties": {
-                "content": {"type": "string", "description": "New block or accepted fold text"},
-                "replaces": {"type": "array", "items": {"type": "string"}, "description": "Block sha256s to fold (omit to append)"},
-                "draft_source": {"type": "string", "description": "Helper draft task id"},
+                "content": {"type": "string", "description": "The new block, or the accepted text of a fold"},
+                "replaces": {"type": "array", "items": {"type": "string"}, "description": "Fold: sha256 of each "
+                             "active block this text replaces (a byte-identical block once per copy); omit to append"},
+                "draft_source": {"type": "string", "description": "Source of a helper draft you accept (its task id)"},
             }, "required": ["content"]},
         }, _update_scratchpad),
         ToolEntry("send_user_message", {
             "name": "send_user_message",
-            "description": "Reach the owner mid-work (expected opening, idea, non-blocking question, urgent news). Use update_focus for progress, escalate for decisions. Default: current room (direct Project dialogue stays there; silent=true finish avoids duplicating a live answer). For Presence, local room only (connectors reach place).",
+            "description": "Reach the owner for an expected opening, a welcome idea, a non-blocking question or invitation to collaborate, "
+                           "or news they need before your next contact. Progress goes on update_focus. For decisions use escalate: "
+                           "its card lists options, stays pending and brings the answer here. Default: this work's room. Use one final "
+                           "if it reaches the requested audience. Direct dialogue begun in a Project stays there. Main's completion card "
+                           "can carry eligible pooled or transferred roots' answers; its status text cannot. After a live message answers "
+                           "your human, the finish may be silent. For Presence the room is local. A connector reaches the place conversation; "
+                           "a final goes there only when context says so.",
             "parameters": {"type": "object", "properties": {
                 "text": {"type": "string", "description": "Message text"},
-                "reason": {"type": "string", "description": "Why reaching out (logged only)"},
-                "request_id": {"type": "string", "description": "Presence Main retry key (<=128 chars; reuse to deduplicate uncertain delivery)."},
-                "about_work": {"type": "string", "description": "Exact task id started/told in this turn so a Reply addresses it."},
-                "reply_to_relay": {"type": "string", "description": "Reply to a drained relay in its source room (empty=sole open relay; omit for ordinary message)."},
+                "reason": {"type": "string", "description": "Why you're reaching out (logged, not sent)"},
+                "request_id": {"type": "string", "description": "Presence Main contact retry key (at most 128 characters). Reuse the same key and words after uncertain delivery; a new key permits a distinct identical report. Omitted: identical words from this work rejoin."},
+                "about_work": {"type": "string", "description": "For a handoff acknowledgment in an owner conversation: exact task this turn confirmed starting or telling. Reply to this message addresses that work, not the speaker. Omit for unrelated prose."},
+                "reply_to_relay": {"type": "string", "description": "Reply to a drained relay in its source room; this work's Project shows the same answer. Empty selects the single open relay; omit for an ordinary room message."},
                 "destination": {"type": "string", "enum": ["current", "main"], "default": "current",
                                 "description": _MESSAGE_DESTINATION_DESCRIPTION},
             }, "required": ["text"]},
@@ -517,60 +566,60 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("switch_model", {
             "name": "switch_model",
             "description": (
-                "Switch model, reasoning effort, or OpenRouter route_options for the next round (no args lists models). "
-                "primary='return'|'wait' returns after fallback. Models beyond Main/Light require owner_words + scope."
+                'Switch model or reasoning effort on the next round. No arguments lists available models. After a host '
+                "fallback, primary='return' or 'wait' returns to this turn's primary route. "
+                "A model beyond Main and Light needs your human's cited words or pressed choice (owner_words, scope)."
             ),
             "parameters": {"type": "object", "properties": {
-                "model": {"type": "string", "description": "Exact model route (cited room/new allows empty/'main' to follow Main; uncited empty keeps acting route)."},
-                "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, accept exact typed id despite suggestions (unverified)."},
+                "model": {"type": "string", "description": "Exact model route. Cited work/Main choices require it; cited scope room or new accepts empty or main to follow Main. An uncited empty work switch keeps its acting route."},
+                "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use the exact typed id despite similar catalog suggestions. It remains unverified; this grants no additional model authority."},
                 "owner_words": {"type": "string", "description": "Copy your human's words verbatim or the complete label they pressed. The host verifies the cited source."},
                 "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
-                          "description": "With owner_words: work=this primary, room=room default, new=Main/new-room default, main=Main role. Without cite: work switches Main/Light."},
-                "project_id": {"type": "string", "description": "For scope='room': project id (omitted=current room)."},
+                          "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves the model new work starts on in Main, which new rooms start on; main changes Main itself, the role. Without a cite, work keeps the existing Main/Light acting switch; in Cyber Pro use the settings writer for your own room or Main changes."},
+                "project_id": {"type": "string", "description": "For scope room: existing room id; omitted uses this work's room."},
                 "effort": {"type": "string", "enum": list(EFFORT_SCALE),
-                           "description": "Next-round reasoning effort within owner range (Main stays fixed outside Cyber Pro; pinned/model-named foci keep theirs)."},
+                           "description": "Reasoning effort for the next round, inside my human's effort range. Main keeps its level outside Cyber Pro (delegate deeper thinking: schedule_subagent(effort=…)); a child, an evolution task or a wake moves inside the range; a pinned or model-named focus keeps its level. Leave empty to keep current."},
                 "primary": {"type": "string", "enum": ["return", "wait"],
-                            "description": "Return to primary route (not with model; keeps effort): 'return' retries fallbacks on refusal; 'wait' waits for primary instead of paid fallbacks (ends interrupted on content-filter stop)."},
-                "route_options": {"type": "object", "description": "OpenRouter routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection; {} clears caller layer)."},
+                            "description": ("Omit to keep the current route. Return to this turn's primary route: its model, role and account policy "
+                                            "(Auto stays Auto) plus the owner's wait-card choice; effort stays. 'return': "
+                                            "if the primary refuses, configured routes are tried again. 'wait': if it "
+                                            "refuses or is unreachable, wait for it where this turn may wait instead of "
+                                            "paid alternatives; after its content filter's stop nothing is there to wait for, "
+                                            "so this run ends as interrupted, without them. The next real request tests it; no timer or probe does. "
+                                            "Not with model.")},
+                "route_options": {"type": "object", "description": "OpenRouter provider routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect options via inspect_route."},
                 "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",
-                                "description": "work=this task; standing=save per-route preference (integrating foci/Full Consciousness)."},
-                "route": {"type": "string", "description": "With route_scope='standing': exact route to configure without switching acting model."},
-                "why": {"type": "string", "description": "Rationale saved with standing route_options."},
+                                "description": "With route_options: work applies to this task only; standing saves per-route preference for all calls on that route (integrating foci / Full Consciousness)."},
+                "route": {"type": "string", "description": "With route_options and route_scope='standing': target exact route (e.g. openrouter::z-ai/glm-5.3) without switching this work's acting model."},
+                "why": {"type": "string", "description": "Brief rationale recorded alongside a standing route_options preference."},
             }, "required": []},
         }, _switch_model),
         get_task_result_entry(),
         ToolEntry("wait_task", {
             "name": "wait_task",
-            "description": (
-                "Wait for ONE subtask to settle and return its full handoff (or compact projection + delegated_runs if early; "
-                "delegated_runs is dated by when that began, never per read, so no date proves a recent read; no liveness verdict). "
-                "May return early on child tree_note beacons ([CHILD_BEACONS]), unread mail (context-only place arrivals stay unread), "
-                "or once for an unseen held dependency ([HELD_DEPENDENCY]; waiting again continues). "
-                "With several children in flight, prefer wait_tasks(mode='any_terminal')."
-            ),
+            "description": "Wait for ONE subtask to reach a terminal status and return its effective result: the full single-child handoff once it settled (or when your known_result_sha256 no longer matches); a return BEFORE it settled carries the compact wait_tasks projection plus delegated_runs (its open delegated runs: the observation the host records when a run's state or the engine's answer changes, dated by when that began, never per read, so no date proves a recent read; no liveness verdict). May return EARLY (before terminal) if the child raises a tree_note blocker/question/interface_contract/review_requested/delegation_constraint beacon — the result then carries a [CHILD_BEACONS] block so you can steer, review, or override it. Unread mailbox messages return early for the ordinary loop to deliver and acknowledge; host-marked context-only place arrivals stay unread until a genuine wake. The child keeps running. Held by a stop or a lasting Project hold, a child unseen by you returns once with [HELD_DEPENDENCY] (its current_stop or project_admission_hold, door if yours); waiting again keeps waiting. See sleep_mode for sleep/in_slot semantics. With SEVERAL children in flight, prefer wait_tasks(any_terminal) to absorb whichever finishes first rather than blocking on one id at a time.",
             "parameters": {"type": "object", "required": ["task_id"], "properties": {
-                "task_id": {"type": "string", "description": "Task ID"},
-                "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Settled view (omitted/full=full handoff; early returns stay compact)."},
-                "known_result_sha256": {"type": "string", "description": "Prior child_result_sha256 to skip unchanged body."},
-                "timeout_sec": {"type": "integer", "description": f"Sleep wake time (no sleep_mode) or in_slot max wait for the child's expected life (default 180, clamp {_WAIT_TASK_CLAMP_SEC}, narrowed by deadline)."},
+                "task_id": {"type": "string", "description": "Task ID to check"},
+                "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Settled result view; omitted/full preserves the existing handoff. Early returns remain compact wait observations, not a result or full read."},
+                "known_result_sha256": {"type": "string", "description": "Prior child_result_sha256 in every view; current facts still refresh. This does not change when the wait ends."},
+                "timeout_sec": {"type": "integer", "description":
+                                "With no sleep_mode: the sleep's wake time, in seconds. With sleep_mode=in_slot: maximum seconds to wait (default 180); a larger value is clamped to "
+                                f"{_WAIT_TASK_CLAMP_SEC}, and a deadline narrows it (named in the result). Size the window to the child's expected life."},
                 **SLEEP_PARAMS,
             }},
         }, _wait_for_task, timeout_sec=7200),
         ToolEntry("wait_tasks", {
             "name": "wait_tasks",
-            "description": (
-                "Wait for MULTIPLE subtasks at once. With mode=any_terminal it returns as soon as the FIRST child finishes "
-                "(handle it, then call again for the rest). Returns compact per-child projection with accounted_upper_bound_usd, "
-                "cost_final, and child_result_sha256 (use get_task_result for full body/trace). "
-                "May early_return on child tree_note beacons, unread mail (owner_mailbox_pending; context-only place arrivals stay unread), "
-                "or once on an unseen held child (dependency_held). Unminted ids return unknown_task_id + children_roster (or refuse on sleep)."
-            ),
+            "description": "Wait for MULTIPLE subtasks at once: the right tool to ABSORB a batch of independent children you scheduled in one burst. With mode=any_terminal it returns as soon as the FIRST child finishes (handle it, then call again for the rest) instead of blocking serially. Each child gets a compact structural projection, its cost as accounted_upper_bound_usd with cost_final; the full per-child envelope stays in the task store (child_result_sha256 pins the exact result you saw; get_task_result returns the full result text plus trace/outcome summaries). The wait may early_return (before all terminal) on a child tree_note blocker/question/interface_contract/review_requested/delegation_constraint beacon so you can steer, review, or override mid-flight, or on unread mailbox messages (reason=owner_mailbox_pending); host-marked context-only place arrivals stay unread until a genuine wake. The ordinary loop handles delivery and acknowledgement. Held by a stop or a lasting Project hold, a child unseen by you returns once (reason=dependency_held); waiting again keeps waiting. An id no surface of this tree ever minted (no task result, queue row or tree-ledger row) is flagged unknown_task_id ('not yet registered or never scheduled'), with unknown_task_ids and a compact children_roster of your ACTUAL direct children so you can repair the wait set instead of re-polling phantoms. Sleep refuses unminted ids; see sleep_mode for sleep/in_slot semantics.",
             "parameters": {"type": "object", "required": ["task_ids"], "properties": {
-                "task_ids": {"type": "array", "items": {"type": "string"}, "description": "Task IDs from schedule_subagent."},
-                "known_result_sha256_by_task": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Map task_id->child_result_sha256 to replace unchanged body/trace with result_unchanged while refreshing status/cost/outcome."},
-                "timeout_sec": {"type": "integer", "description": f"Sleep wake time (no sleep_mode) or in_slot max wait for the children's expected life (default 600, clamp {_WAIT_TASKS_CLAMP_SEC}, narrowed by deadline)."},
+                "task_ids": {"type": "array", "items": {"type": "string"}, "description": "Task IDs returned by schedule_subagent."},
+                "known_result_sha256_by_task": {"type": "object", "additionalProperties": {"type": "string"}, "description": 'Map task_id to a previously seen child_result_sha256. A match replaces only result/trace with result_unchanged and a full-read ref. Missing/different hashes return normal body/trace. Status, cost, outcome, capabilities and wait timing remain current.'},
+                "timeout_sec": {"type": "integer", "description":
+                                "With no sleep_mode: the sleep's wake time, in seconds. With sleep_mode=in_slot: maximum seconds to wait (default 600); a larger value is clamped to "
+                                f"{_WAIT_TASKS_CLAMP_SEC}. Size the window to the children's expected life; "
+                                "an expired wait returns the still-live ids and this ceiling; a deadline narrows it (window_bound)."},
                 "mode": {"type": "string", "enum": ["all_terminal", "any_terminal"], "default": "all_terminal"},
-                "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Optional get_task_result view for settled children (unsettled stay compact)."},
+                "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": 'Optional get_task_result view for settled children. Unsettled children always keep the compact projection. Omit for a compact batch.'},
                 **SLEEP_PARAMS,
             }},
         }, _wait_for_tasks, timeout_sec=_WAIT_TASKS_CLAMP_SEC + NESTED_SETTLEMENT_MARGIN_SEC),
