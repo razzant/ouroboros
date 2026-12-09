@@ -1,0 +1,57 @@
+name: Check the two regressions reported after 4916
+'on':
+  push:
+    branches: [qual/5218-return-followup]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, py: '3.10.11'}
+          - {os: ubuntu-24.04, py: '3.12.15'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 01471b49137d09d92ad8ce4a89c5ce157f54d3ac
+          persist-credentials: false
+      - name: Check the exact product tree
+        run: |
+          test "$(git rev-parse HEAD)" = 01471b49137d09d92ad8ce4a89c5ce157f54d3ac
+          test "$(git rev-parse 'HEAD^{tree}')" = 262bd3e4d441c571549de7092b4c6d4231a4894e
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '${{ matrix.py }}'}
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with: {version: '0.12.1', enable-cache: false}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: {node-version: '22'}
+      - name: Prepare locked test dependencies
+        run: uv sync --locked --extra browser --group dev --no-install-project --python "$(python -c 'import sys; print(sys.executable)')"
+      - name: Check glossary and both output capture paths
+        run: |
+          set -euo pipefail
+          py=./.venv/bin/python
+          if [[ "$RUNNER_OS" == Windows ]]; then py=./.venv/Scripts/python.exe; export PYTHONUTF8=0; fi
+          "$py" -I -S scripts/safe_test.py --timeout 180 -- "$py" -m pytest -o addopts= -q -p no:randomly --junitxml="$RUNNER_TEMP/selected.xml" tests/test_words_glossary_static.py tests/test_tool_api_v2_public_surface.py::test_unchanged_output_whose_source_changes_during_its_capture_fails_explicitly tests/test_tool_api_v2_public_surface.py::test_unchanged_output_repairs_a_missing_corrupt_or_stale_capture_beside_an_immutable_delivery
+          python - "$RUNNER_TEMP/selected.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall('.//testcase')
+          assert len(cases) == 4 and all(not any(x.tag in {'failure','error','skipped'} for x in c) for c in cases)
+          for c in cases: print('PASS', c.get('name'))
+          PY
+      - name: Check the remote-session text and behavior
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --test --test-reporter=tap tests/computers.test.js > "$RUNNER_TEMP/remote-session.tap"
+          grep -E '^# (tests|pass|fail|cancelled|skipped|todo) ' "$RUNNER_TEMP/remote-session.tap"
+          grep -Fx '# pass 38' "$RUNNER_TEMP/remote-session.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/remote-session.tap"
