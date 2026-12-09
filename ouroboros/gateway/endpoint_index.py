@@ -645,7 +645,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/command": Shape(
         "200:CommandResponse|AgentNoteResponse 400,409:CommandRefusal 503:ErrorResponse|CommandRefusal",
         "CommandRequest|AgentNoteRequest",
-        note="queued, not done, except /panic: accepted immediately, never queued; /panic and /restart may end the connection before or after the answer; an agent note is saved, then queued, and never a command"),
+        note="queued, not done, except /panic: never queued, 200 persisted: true once latched and saved for the next start (a bare 200 from an older core confirms no save), 503 panic_unconfirmed while it stops with its save unconfirmed: durability unknown, it may still be saved (never resend); /panic and /restart may end the connection before or after the answer; an agent note is saved, then queued, and never a command"),
     "GET /api/reset": Shape("200:ResetResponse"),
     "POST /api/reset": Shape("400,409:ErrorResponse", "ResetRequest",
                              note="legacy path: refused; the versioned request is POST /api/reset/v1"),
@@ -854,7 +854,7 @@ WS_SHAPES: dict[str, tuple[str, str]] = {
     "command": ("CommandInbound", ""),
     "conversation_finished": ("", "ConversationFinishedOutbound"),
     "connection_profile": ("", "ConnectionProfileOutbound"),
-    "panic_accepted": ("", "PanicAcceptedOutbound"),
+    "panic_accepted": ("", "PanicAcceptedOutbound"),  # always persisted: true; a bare frame (older core) confirms no save
     "photo": ("", "PhotoOutbound"),
     "video": ("", "VideoOutbound"),
     "document": ("", "DocumentOutbound"),
