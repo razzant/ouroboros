@@ -290,18 +290,19 @@ def test_process_consumers_use_full_isolated_body_environment(body, monkeypatch,
 
 def test_a_bound_shell_names_the_owner_tasks_test_evidence_the_only_data_root_path_this_change_adds(body, tmp_path):
     """A process in the bound candidate records its test runs where the commit gate reads them: the copy owner's
-    task evidence, marked as the host's default (so a parent that cannot be created falls back). That is the only
-    path of the serving data root this change adds to its environment (a prepared pinned Node, absent from this
-    fixture, carries its own); a cwd outside is not touched."""
+    task evidence, named again as the host's default (so, while unchanged, a parent that cannot be created falls
+    back). That is the only path of the serving data root this change adds to its environment (a prepared pinned
+    Node, absent from this fixture, carries its own); a cwd outside is not touched."""
     from ouroboros.test_evidence import EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, task_evidence_parent
     serving, data = body
     ctx = make_ctx(serving, data, "evidence-owner")
     body_candidate.prepare(ctx)
     env = body_candidate.process_environment(ctx, ctx.repo_dir)
     assert pathlib.Path(env[EVIDENCE_ENV]) == task_evidence_parent(data, "evidence-owner")
-    assert env[EVIDENCE_DEFAULT_ENV] == "1"
+    assert env[EVIDENCE_DEFAULT_ENV] == env[EVIDENCE_ENV]
     spellings = {str(data), str(data.resolve())}
-    assert [key for key, value in env.items() if any(spelling in value for spelling in spellings)] == [EVIDENCE_ENV]
+    assert [key for key, value in env.items() if any(spelling in value for spelling in spellings)] == [
+        EVIDENCE_ENV, EVIDENCE_DEFAULT_ENV]
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     assert body_candidate.process_environment(ctx, outside) is None

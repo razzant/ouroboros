@@ -941,10 +941,11 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
             carry_pinned_node(env, str(DATA_DIR))
             # Where this work's test runs record: the copy owner's task evidence in the data root that holds the
             # copy's record, which the commit gate's exhibit reads (``preflight_receipts._host_runs``). Only that
-            # folder is named, as the host's default (a parent that cannot be created falls back to retained
-            # scratch, unlike an author's explicit choice); an unregistered copy keeps its checkout-parent default.
+            # folder is named, and named again as the host's default (while the parent still equals it, one that
+            # cannot be created falls back to retained scratch, unlike an author's explicit choice); an
+            # unregistered copy keeps its checkout-parent default.
             if evidence := private_copy_evidence_parent(candidate, str(_wt._data_dir())):
-                env[EVIDENCE_ENV], env[EVIDENCE_DEFAULT_ENV] = str(evidence), "1"
+                env[EVIDENCE_ENV] = env[EVIDENCE_DEFAULT_ENV] = str(evidence)
         return env
     except Exception as exc:
         log.warning("candidate process environment unavailable", exc_info=True)

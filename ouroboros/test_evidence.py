@@ -22,8 +22,8 @@ from ouroboros.test_environment import EVIDENCE_POINTER
 from ouroboros.utils import write_bytes_atomic
 
 EVIDENCE_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT"
-# Beside EVIDENCE_ENV when the host chose that parent as a default (a bound candidate's shell), not the author:
-# a parent that cannot be created then falls back like the implicit default (``safe_test_supervisor``).
+# Beside EVIDENCE_ENV, holding the same parent, when the host chose it as a default (a bound candidate's shell):
+# while the two agree, a parent that cannot be created falls back like the implicit default (``safe_test_supervisor``).
 EVIDENCE_DEFAULT_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT_IS_DEFAULT"
 # The owner's persisted durations table (tests/ci_verdicts.py spells the same key, stdlib-only): every session
 # an owner starts reads it for its weights and folds its files' seconds into it at its end.
@@ -364,8 +364,9 @@ def _run_facts(run: Path, command: list, result) -> dict:
 def recorded_runs(parent) -> list[dict]:
     """The command runs ``scripts/safe_test.py`` recorded directly beneath ``parent`` (one task's evidence), in
     the order they started: each run's folder, command and terminal facts (``_run_facts``) and
-    ``source/source.json`` (``None`` when not written). A run of ``safe_test`` (it wrote ``owner.json``) with a
-    record that exists but cannot be read, or whose records name no command, is ``{"run", "unreadable"}``, never
+    ``source/source.json`` (``None`` when not written or unreadable: the terminal facts stand). A run of
+    ``safe_test`` (it wrote ``owner.json``) with a record that exists but cannot be read, or whose records name no
+    command, and a run folder whose ``owner.json`` cannot be examined, are ``{"run", "unreadable"}``, never
     dropped. Runs of other owners (the hermetic gate's record a verdict, not a command) and runs nested inside a
     run are not read. A parent that cannot be listed raises ``OSError``."""
     try:
@@ -376,15 +377,22 @@ def recorded_runs(parent) -> list[dict]:
     for run in folders:
         try:
             started = (run / "owner.json").stat().st_mtime
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             started = None
+        except OSError as exc:  # present or not, it cannot be examined: an unreadable run, never attributed
+            runs.append((0.0, run.name, {"run": run, "unreadable": f"owner.json unexamined ({type(exc).__name__})"}))
+            continue
         try:
             owner, result = _record_or_none(run / "owner.json"), _record_or_none(run / "result.json")
             command = next((record["command"] for record in (result, owner)
                             if record and isinstance(record.get("command"), list)), None)
             if command is None:
                 raise ValueError("its records name no command")
-            found = {**_run_facts(run, command, result), "source": _record_or_none(run / "source" / "source.json")}
+            found = _run_facts(run, command, result)
+            try:
+                found["source"] = _record_or_none(run / "source" / "source.json")
+            except ValueError:
+                found["source"] = None  # its relation is not established; its terminal facts stand
         except ValueError as exc:
             if started is None:
                 continue  # not a safe_test run

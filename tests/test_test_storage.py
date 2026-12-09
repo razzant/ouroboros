@@ -627,8 +627,9 @@ def test_a_lost_final_record_leaves_every_observed_fact_in_the_pending_one(tmp_p
 
 def test_unwritable_default_evidence_falls_back_but_an_explicit_destination_never_moves(tmp_path, monkeypatch, capsys):
     """The implicit default and the parent a bound candidate's shell is handed as the host's default (the pair
-    ``body_candidate.process_environment`` sets) fall back into retained scratch; a destination the author chose,
-    by argument or by ``OUROBOROS_TEST_EVIDENCE_ROOT`` alone, is never redirected."""
+    ``body_candidate.process_environment`` sets, both naming that parent) fall back into retained scratch; a
+    destination the author chose, by argument or by overriding ``OUROBOROS_TEST_EVIDENCE_ROOT`` in that shell, is
+    never redirected."""
     from ouroboros import safe_test_supervisor as owner
     from ouroboros.test_evidence import EVIDENCE_DEFAULT_ENV
     from ouroboros.test_environment import RETENTION_MARKER
@@ -671,14 +672,15 @@ def test_unwritable_default_evidence_falls_back_but_an_explicit_destination_neve
         assert 'SAFE_TEST_ERROR' in err and not (explicit_root / 'evidence').exists()
         # The bound shell's host-chosen parent that cannot be created: the command runs, evidence in scratch.
         monkeypatch.setenv('OUROBOROS_TEST_EVIDENCE_ROOT', str(unwritable))
-        monkeypatch.setenv(EVIDENCE_DEFAULT_ENV, '1')
+        monkeypatch.setenv(EVIDENCE_DEFAULT_ENV, str(unwritable))
         monkeypatch.setenv('OUROBOROS_TEST_TEMP_ROOT', str(host_root))
         assert owner.main(host_root, checkout, [sys.executable, '-c', 'raise SystemExit(6)']) == 6
         err = capsys.readouterr().err
         assert 'SAFE_TEST_EVIDENCE_FALLBACK default evidence parent unwritable' in err
-        assert json.loads(next((host_root / 'evidence').glob('run-*/result.json')).read_text())['returncode'] == 6
-        # The same variable without the host's flag is the author's choice: refused before the command.
-        monkeypatch.delenv(EVIDENCE_DEFAULT_ENV)
+        assert json.loads(next((host_root / 'evidence').glob('run-*/result.json')).read_text(
+            encoding='utf-8'))['returncode'] == 6
+        # The same shell with only the path overridden is the author's choice: refused before the command.
+        monkeypatch.setenv('OUROBOROS_TEST_EVIDENCE_ROOT', str(tmp_path / '.test-evidence' / 'chosen-store'))
         monkeypatch.setenv('OUROBOROS_TEST_TEMP_ROOT', str(chosen_root))
         chosen = tmp_path / 'chosen-ran'
         assert owner.main(chosen_root, checkout, [sys.executable, '-c', f'open({str(chosen)!r}, "w")']) == 2

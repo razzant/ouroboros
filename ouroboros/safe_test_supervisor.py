@@ -98,12 +98,12 @@ class _LiveDisplay(threading.Thread):
 
 
 def _evidence_directory(repo: Path, root: Path, explicit, owner_data_root=None) -> tuple[Path, str]:
-    """The run's evidence; only an unwritable DEFAULT parent (the implicit one, or one the host named as its
-    default: ``EVIDENCE_DEFAULT_ENV``) falls back into retained scratch."""
+    """The run's evidence; only an unwritable DEFAULT parent (the implicit one, or the one the host named as its
+    default: ``EVIDENCE_ENV`` still equal to ``EVIDENCE_DEFAULT_ENV``) falls back into retained scratch."""
     try:
         return evidence_directory(repo, parent=explicit, owner_data_root=owner_data_root), ""
     except OSError as exc:
-        if explicit or (os.environ.get(EVIDENCE_ENV) and not os.environ.get(EVIDENCE_DEFAULT_ENV)):
+        if explicit or os.environ.get(EVIDENCE_ENV, "") not in ("", os.environ.get(EVIDENCE_DEFAULT_ENV)):
             raise  # A selected destination is never silently redirected.
         fallback = f"default evidence parent unwritable ({exc}); evidence kept inside retained scratch"
         if not retain_tree(root, fallback):
