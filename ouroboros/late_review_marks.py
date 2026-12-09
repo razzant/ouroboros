@@ -43,8 +43,8 @@ not activated) and every duty only the end of its author's task can discharge st
 rows of the existing obligations table (``OWED_SET``, immutable facts): a record a running author may
 still read itself (``owe_late_review``), and a producer's own duty (``owe_after_end``: a change or
 commit wave its author left, or a paid wave its owner's death closed with an answer kept), which the producer turns
-into marks once the task's canonical terminal
-status is recorded. A paid wave review custody still holds that no row names and whose author can no
+into marks once the task's canonical terminal status is recorded (an owner-death duty: once its author can no
+longer collect it, ``_author_gone``). A paid wave review custody still holds that no row names and whose author can no
 longer collect it is that same producer duty, derived by the pass rather than written
 (``review_owner_custody.settle_uncollected_reviews``). The off-loop maintenance pass replays those
 rows (``replay_owed_late_reviews``); a placed, unchanged or released mark discharges the row, so a
