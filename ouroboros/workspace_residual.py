@@ -777,7 +777,7 @@ def prepare_review_seat_release(
                 pathlib.Path(data_root), task_id, area, work, ignored, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
             )
         if receipt is not None:  # the seat's own receipt stands; the container's manifest names what joined it
-            return {"ok": True, "receipt": {**receipt, **({"residual_capture": capture} if capture else {})}}
+            return {"ok": True, "receipt": receipt}
         evidence_dir = _capture_directory(home, marker)
         receipt = {
             "status": "retained", "auto_captured": True, "evidence_dir": str(evidence_dir),
