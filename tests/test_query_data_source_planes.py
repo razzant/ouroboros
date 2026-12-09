@@ -295,6 +295,40 @@ def test_a_digest_held_only_in_a_call_container_is_found_in_its_own_plane_first(
     assert "canonical call body" not in json.dumps(waiting), "an unknown local answer never crosses planes"
 
 
+def test_a_damaged_or_busy_call_container_is_passed_over_and_never_breaks_a_digest_lookup(planes, monkeypatch):
+    import contextlib
+    import sqlite3
+
+    from ouroboros import observability, task_source_store as tss
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    helper = _registry(_contexts(planes)["helper"])
+    held = observability.write_blob(planes["helper"], {"held": "helper call body"}, task_id="z-healthy")
+    owner = observability.write_blob(planes["canonical"], {"owner": "canonical call body"}, task_id="owner-call")
+    damaged = tss.call_container_path(planes["helper"], "a-damaged")
+    damaged.write_bytes(b"not a database " * 64)
+    status, result = _query(helper, op="blob", sha256=held["sha256"])
+    assert status == "ok" and result["data"] == {"held": "helper call body"}, "a later healthy container answers"
+    assert result["source"]["plane"] == "caller"
+    status, waiting = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+    assert waiting["reason"] == "damaged" and waiting["plane"] == "caller", waiting
+    assert "canonical call body" not in json.dumps(waiting), "an unknown local answer never crosses planes"
+    damaged.unlink()
+    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.05)  # only the wait is shortened
+    with contextlib.closing(sqlite3.connect(tss.call_container_path(planes["helper"], "z-healthy"),
+                                            isolation_level=None)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        status, waiting = _query(helper, op="blob", sha256=owner["sha256"])
+        holder.execute("ROLLBACK")
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+    assert waiting["reason"] == "busy", waiting
+    assert "canonical call body" not in json.dumps(waiting)
+    status, served = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "ok" and served["data"] == {"owner": "canonical call body"}, served
+    assert served["source"]["plane"] == "canonical", "once the container answers again, a proven miss reaches the owner"
+
+
 @pytest.mark.parametrize("copy", ["absent", "corrupt"])
 @pytest.mark.parametrize("unread", [True, False], ids=["unread", "whole"])
 def test_a_failed_pack_copy_beside_an_unread_sidecar_waits_at_each_consumer(planes, monkeypatch, unread, copy):

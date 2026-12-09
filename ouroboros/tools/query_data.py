@@ -236,7 +236,9 @@ def _call_container_blob(plane_root, ref, admit):
     """The bytes of a digest-only ``ref`` from the first of this plane's private call containers that holds them;
     ``None`` when none does. A digest names no task, so each task's container is asked in turn, each through
     ``admit`` (its refusal propagates). One that cannot answer is passed over; when no other answers, its error is
-    raised, so a container that could not be read is never taken for a proven absence."""
+    raised as ``EvidenceUnavailable`` (``busy`` or ``damaged``), so a container that could not be read is never
+    taken for a proven absence."""
+    from ouroboros.evidence_packs import EvidenceUnavailable
     from ouroboros.observability import container_blob_bytes
 
     try:
@@ -251,13 +253,16 @@ def _call_container_blob(plane_root, ref, admit):
                                        admit=admit, task_id=task_id)
         except PermissionError:
             raise
+        except FileNotFoundError:  # a part of its skeleton that nothing holds: this container does not answer
+            continue
         except (OSError, ValueError, sqlite3.Error) as exc:
             error = error or exc
             continue
         if raw is not None:
             return raw
     if error is not None:
-        raise error
+        raise EvidenceUnavailable(f"evidence_unavailable: a call container cannot answer now ({type(error).__name__})",
+                                  reason="busy" if store.busy(error) else "damaged") from error
     return None
 
 
@@ -705,10 +710,8 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
                 except PermissionError as exc:
                     raise PermissionError("".join(f"blob not found in the {p} plane; " for p in missed)
                                           + str(exc)) from None
-                except (OSError, ValueError, sqlite3.Error):
-                    if unavailable is None:
-                        raise
-                    raw = None
+                except EvidenceUnavailable as exc:  # a container of this plane cannot answer now
+                    unavailable, raw = unavailable or exc, None
                 if raw is not None:
                     break
                 if unavailable is not None:  # never another plane after an unknown local answer
