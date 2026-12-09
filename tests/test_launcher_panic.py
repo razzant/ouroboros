@@ -25,9 +25,15 @@ def no_native_process_effects(monkeypatch):
         calls.append((args, kwargs))
         raise AssertionError("native process operation in a fake-PID test")
 
-    for name in ("kill", "killpg", "_exit"):
+    def kill(pid, sig, *rest):
+        # A signal-0 liveness probe of this very process (a lock's stale check) sends nothing.
+        if pid == os.getpid() and sig == 0 and not rest:
+            return None
+        return refused(pid, sig, *rest)
+
+    for name, stub in (("kill", kill), ("killpg", refused), ("_exit", refused)):
         if hasattr(os, name):
-            monkeypatch.setattr(os, name, refused)
+            monkeypatch.setattr(os, name, stub)
     if hasattr(signal, "pidfd_send_signal"):
         monkeypatch.setattr(signal, "pidfd_send_signal", refused)
     monkeypatch.setattr(subprocess.Popen, "__init__", refused)
@@ -86,7 +92,11 @@ def test_panic_latches_before_starting_any_post_thread(stopped_world, monkeypatc
     monkeypatch.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: threads.append(kw)))
     bg.request_panic()
     assert bg.shutdown.is_set() and bg.quit.is_set(), "click must stop admission before the persistence thread runs"
-    assert len(threads) == 1 and threads[0]["daemon"] is False
+    # The stop's owner starts at the latch, ahead of every log or disk step, and stays non-daemon; the saved input
+    # starts right after it, the source evidence and the press's bounded log lines last (#5015).
+    assert [kw["name"] for kw in threads] == ["ouroboros-indicator-panic", "panic-input", "panic-source",
+                                             "panic-bounded-write"]
+    assert threads[0]["daemon"] is False
 
 
 def test_early_panic_never_posts_to_the_stale_or_default_port(stopped_world, monkeypatch):
@@ -137,17 +147,16 @@ def test_early_panic_stops_retained_daemon_custody_and_its_work(stopped_world, m
         return [444]
 
     monkeypatch.setattr(custody, "stop_ledgered_processes", stop)
-    # Persistence is fast: a stop cannot rely on disk writes incidentally giving
-    # the asynchronously started daemon settlement time to reach its kill.
+    # The stop's last persistence (its controls; the Panic input is saved at acceptance, #5015) is fast:
+    # a stop cannot rely on disk writes incidentally giving the asynchronously started daemon settlement
+    # time to reach its kill.
     from ouroboros import server_control
-    write_flag = server_control._write_panic_flag
 
     def persist(root):
         written.append(dict(retained))
         settlement.set()
-        write_flag(root)
 
-    monkeypatch.setattr(server_control, "_write_panic_flag", persist)
+    monkeypatch.setattr(server_control, "_persist_panic_controls", persist)
     bg.request_panic()
     assert exited.wait(5)
     assert retained == {"daemon": False, "work": False}, "ordinary launcher teardown deliberately retains these"
@@ -170,16 +179,144 @@ def test_local_early_panic_requests_the_captured_child_stop_before_persistence(
     monkeypatch.setattr(platform_layer, "request_process_tree_kill",
                         lambda value, **kw: events.append(("native request", value, kw["job_handle"])))
     expected = ("native request" if windows else "captured tree", proc, job)
-    write_flag = server_control._write_panic_flag
+    published = server_control.publish_panic_input
 
-    def persist(root):
-        assert events[0] == expected
-        write_flag(root)
+    def publish(root, **kw):
+        events.append("input")
+        return published(root, **kw)
 
-    monkeypatch.setattr(server_control, "_write_panic_flag", persist)
+    def persist(root):  # the coordinator's persistence follows the captured stop request
+        assert events[:2] == ["input", expected]
+
+    monkeypatch.setattr(server_control, "publish_panic_input", publish)
+    monkeypatch.setattr(server_control, "_persist_panic_controls", persist)
     bg.request_panic()
     assert exited.wait(5)
-    assert events[0] == expected
+    # The saved input starts at the latch, before the captured walk (#5015); the coordinator, started at the latch,
+    # waits for the walk: its census could otherwise end the server before its descendants are captured.
+    assert events[:2] == ["input", expected]
+
+
+@pytest.mark.parametrize("coordinator", ["thread", "inline"])
+def test_a_stalled_log_holds_neither_the_accepted_stop_nor_the_press(stopped_world, monkeypatch, coordinator):
+    """#5015 R5-2: nothing logs between the latch and the coordinator (or its inline run); the press's own lines come
+    last and wait at most their bound, so a stalled ``launcher.log`` parks neither the exit 99 nor the press."""
+    import logging
+
+    bg, _events, exited = stopped_world
+    stalled, release = threading.Event(), threading.Event()
+
+    class Stalled(logging.Handler):
+        def emit(self, record):
+            stalled.set()
+            release.wait(10)
+
+    def refused(**_kw):
+        raise RuntimeError("fixture: no thread for the stop's owner")
+
+    if coordinator == "inline":
+        thread = background.threading.Thread
+        monkeypatch.setattr(background.threading, "Thread",
+                            lambda **kw: refused() if kw.get("name") == "ouroboros-indicator-panic" else thread(**kw))
+    handler, logger = Stalled(), logging.getLogger("launcher.background")
+    logger.addHandler(handler)
+    press = threading.Thread(target=bg.request_panic, name="fixture-press", daemon=True)
+    try:
+        press.start()
+        assert exited.wait(5), "a stalled launcher.log parked the accepted Panic before its coordinator"
+        press.join(3)
+        assert not press.is_alive() and stalled.is_set(), "the press's lines were written last, bounded"
+    finally:
+        release.set()
+        logger.removeHandler(handler)
+        press.join(5)
+
+
+def test_a_hung_captured_walk_holds_the_coordinator_only_for_its_bound(stopped_world, monkeypatch):
+    """#5015 R5-2: the coordinator starts at the latch and waits for the captured walk at most its bound."""
+    from ouroboros import platform_layer
+
+    bg, events, exited = stopped_world
+    walking, release = threading.Event(), threading.Event()
+
+    def walk(proc, **_kw):
+        walking.set()
+        release.wait(10)
+
+    bg.panic_child = lambda: (SimpleNamespace(pid=41, poll=lambda: None), None)
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(platform_layer, "kill_process_tree", walk)
+    monkeypatch.setattr(background, "CAPTURED_STOP_WAIT_SEC", 0.2, raising=False)
+    press = threading.Thread(target=bg.request_panic, name="fixture-press", daemon=True)
+    try:
+        press.start()
+        assert walking.wait(5)
+        assert exited.wait(5), "a hung process walk parked the accepted Panic before its coordinator"
+        assert not release.is_set() and "census" in events
+    finally:
+        release.set()
+        press.join(5)
+    assert not press.is_alive()
+
+
+@pytest.mark.parametrize("run", ["thread", "inline"])
+def test_the_coordinator_is_released_only_after_the_bootstrap_stop_requests(stopped_world, monkeypatch, run):
+    """#5015 r6 A: the coordinator's census and exit 99 follow the bootstrap stop requests as they follow the captured
+    walk: a frozen POSIX launcher's bootstrap child has no guardian once the launcher is gone. With no thread for the
+    coordinator, its inline run follows both (guard)."""
+    from ouroboros import server_control
+
+    bg, events, exited = stopped_world
+    released, coordinator = threading.Event(), server_control.execute_panic_stop
+
+    def execute_panic_stop(*args, **kwargs):
+        released.set()
+        return coordinator(*args, **kwargs)
+
+    def bootstrap_requests(**_kw):  # a coordinator released before them starts while this waits
+        events.append(("bootstrap requests", "after the coordinator" if released.wait(2) else "first"))
+        return []
+
+    def refused(**_kw):
+        raise RuntimeError("fixture: no thread for the stop's owner")
+
+    if run == "inline":
+        thread = background.threading.Thread
+        monkeypatch.setattr(background.threading, "Thread",
+                            lambda **kw: refused() if kw.get("name") == "ouroboros-indicator-panic" else thread(**kw))
+    monkeypatch.setattr(server_control, "execute_panic_stop", execute_panic_stop)
+    monkeypatch.setattr("ouroboros.launcher_bootstrap.stop_bootstrap_commands", bootstrap_requests)
+    monkeypatch.setattr(background, "CAPTURED_STOP_WAIT_SEC", 30, raising=False)  # its bound decides nothing here
+    # The press's source sidecar would race the released coordinator for a lock whose stale check probes this PID.
+    monkeypatch.setattr("ouroboros.panic_source.record_source", lambda *a, **kw: None)
+    bg.request_panic()
+    assert exited.wait(10) and "census" in events
+    assert ("bootstrap requests", "first") in events, "the coordinator was released before the bootstrap stop requests"
+
+
+def test_a_hung_bootstrap_stop_request_holds_the_coordinator_only_for_its_bound(stopped_world, monkeypatch):
+    """#5015 r6 A: a bootstrap stop request issues a native stop and never waits; were one to hang, the coordinator
+    still starts once its bound has passed, as after a hung walk (guard)."""
+    bg, events, exited = stopped_world
+    hanging, release = threading.Event(), threading.Event()
+
+    def bootstrap_requests(**_kw):
+        hanging.set()
+        release.wait(10)
+        return []
+
+    monkeypatch.setattr("ouroboros.launcher_bootstrap.stop_bootstrap_commands", bootstrap_requests)
+    monkeypatch.setattr(background, "CAPTURED_STOP_WAIT_SEC", 0.2, raising=False)
+    press = threading.Thread(target=bg.request_panic, name="fixture-press", daemon=True)
+    try:
+        press.start()
+        assert hanging.wait(5)
+        assert exited.wait(5), "a hung bootstrap stop request parked the accepted Panic before its coordinator"
+        assert not release.is_set() and "census" in events
+    finally:
+        release.set()
+        press.join(5)
+    assert not press.is_alive()
 
 
 def test_windows_job_error_still_requests_the_captured_process(stopped_world, monkeypatch):
@@ -252,10 +389,10 @@ def test_window_close_after_panic_keeps_the_local_owner_until_flag(settings, mon
     monkeypatch.setattr(background.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("no HTTP Panic"))
     api = background.DesktopApi()
     api._background = bg
-    assert api.panic_stop() == {"status": "stopping"}
+    assert api.panic_stop() == {"status": "stopping", "persisted": True}
     try:
         assert waiting.wait(2)
-        assert not flag.exists()
+        assert flag.read_text() == "panic", "saved when the bridge accepted Panic, before its owner finishes (#5015)"
         assert bg.closing() is False  # the window stays; the quit's closer yields to the accepted Panic
         closer = next((t for t in threading.enumerate() if t.name == "ouroboros-quit"), None)
         if closer is not None:
@@ -284,14 +421,16 @@ def test_delayed_owner_never_reads_a_successor_binding_or_stops_its_child(stoppe
     monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda proc, **kw: stops.append(proc))
     monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: stops.append(proc))
     monkeypatch.setattr(background.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("no successor HTTP"))
-    with monkeypatch.context() as held:
-        held.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: pending.append(kw)))
+    thread = background.threading.Thread
+    with monkeypatch.context() as held:  # only the stop's owner is delayed; its saved input runs (#5015)
+        held.setattr(background.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: pending.append(kw))
+                     if kw.get("name") == "ouroboros-indicator-panic" else thread(**kw))
         if surface == "tray":
             bg.request_panic()
         else:
             api = background.DesktopApi()
             api._background = bg
-            assert api.panic_stop() == {"status": "stopping"}
+            assert api.panic_stop() == {"status": "stopping", "persisted": True}
     assert bg.shutdown.is_set() and bg.panic.is_set() and bg.quit.is_set()
     assert stops == [first] and len(pending) == 1  # native stop precedes worker admission
     bg.panic_child = lambda: (successor, None)
@@ -301,6 +440,34 @@ def test_delayed_owner_never_reads_a_successor_binding_or_stops_its_child(stoppe
     pending[0]["target"]()  # arbitrary scheduling delay, with the caller's mutable child replaced
     assert exited.wait(2) and stops == [first]
     assert "ordinary exit" not in events
+
+
+def test_a_second_press_waits_for_the_first_presses_saved_stop(stopped_world, monkeypatch, tmp_path):
+    """#5015 R3: the saved input starts at the latch, ahead of the captured stop's process walk. A second press of the
+    bridge while the first is still walking waits for that same publication and reports it saved."""
+    from ouroboros import platform_layer
+    bg, _events, exited = stopped_world
+    walking, release, answers = threading.Event(), threading.Event(), []
+
+    def walk(proc, **_kw):
+        walking.set()
+        assert release.wait(5)  # a slow process walk (``ps`` takes up to 3 s on a loaded machine)
+
+    bg.panic_child = lambda: (SimpleNamespace(pid=41, poll=lambda: None), None)
+    monkeypatch.setattr(platform_layer, "kill_process_tree", walk)
+    monkeypatch.setattr(platform_layer, "request_process_tree_kill", walk)
+    first, second = background.DesktopApi(), background.DesktopApi()
+    first._background = second._background = bg
+    presser = threading.Thread(target=lambda: answers.append(first.panic_stop()), name="fixture-first-press")
+    presser.start()
+    try:
+        assert walking.wait(5)
+        assert second.panic_stop() == {"status": "stopping", "persisted": True}
+        assert (tmp_path / "state/panic_stop.flag").read_bytes() == b"panic"
+    finally:
+        release.set()
+        presser.join(5)
+    assert answers == [{"status": "stopping", "persisted": True}] and exited.wait(3)
 
 
 @pytest.mark.parametrize("fault", ["thread", "source", "child", "bootstrap"])

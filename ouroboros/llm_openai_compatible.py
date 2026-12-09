@@ -792,6 +792,9 @@ class _OpenAICompatibleLaneMixin:
             usage["cache_write_tokens"] = written
 
         usage["provider"] = str(target.get("provider") or "openrouter")
+        from ouroboros.provider_connections import PROVIDER_KINDS
+        if target.get("connection") or usage["provider"] in PROVIDER_KINDS:
+            usage["connection"] = str(target.get("connection") or "default")
         usage["resolved_model"] = str(target.get("usage_model") or target.get("resolved_model") or "")
         terminal = current_wire_candidate()  # the TTL the terminal candidate carried, after any hint repair
         prompt_cache_ttl = _applied_payload_cache_ttl(terminal.physical_payload()) if terminal is not None else prompt_cache_ttl

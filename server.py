@@ -601,7 +601,7 @@ def _dialogue_cutover(root: pathlib.Path) -> None:
     BOOT.step_ended("dialogue_cutover")
 
 
-def _open_dialogue(settings: dict, *, stop_requested=None):
+def _open_dialogue(settings: dict, *, stop_requested=None, drive_root=None):
     """Publish the chat bridge and bus once per process: from then on an owner message is
     accepted durably (its canonical chat row is written and the turn waits for its executor),
     which is ``dialogue_ready``. The boot runs this at the store's publication, before any
@@ -618,7 +618,8 @@ def _open_dialogue(settings: dict, *, stop_requested=None):
 
         bridge = LocalChatBridge(settings)
         bridge.startup_owner_command = _startup_owner_command
-        bridge.panic = PanicIngress(_startup_owner_command("/panic"))
+        root = DATA_DIR if drive_root is None else drive_root  # its door and its stop: one folder (#5015)
+        bridge.panic = PanicIngress(_startup_owner_command("/panic", data_dir=root), root)
         bridge.panic.observe_owner(load_state())
         bridge._broadcast_fn = broadcast_ws_sync
 
@@ -989,16 +990,11 @@ def _boot_managed_update_tasks() -> None:
         log.debug("boot managed-update tasks failed", exc_info=True)
 
 
-def _execute_panic_stop(consciousness, kill_workers_fn) -> None:
-    _execute_panic_stop_impl(
-        consciousness,
-        kill_workers_fn,
-        data_dir=DATA_DIR,
-        panic_exit_code=PANIC_EXIT_CODE,
-        log=log,
-    )
+def _execute_panic_stop(consciousness, kill_workers_fn, data_dir=None) -> None:
+    _execute_panic_stop_impl(consciousness, kill_workers_fn, data_dir=DATA_DIR if data_dir is None else data_dir,
+                             panic_exit_code=PANIC_EXIT_CODE, log=log)  # the accepting door's folder, end to end (#5015)
 
-def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None):
+def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None, data_dir=None):
     """Bind the emergency owner directly; startup Restart retains normal routing."""
     verb = str(command).strip().lower()
     if verb not in {"/panic", "/restart"}:
@@ -1009,11 +1005,11 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
             and _supervisor_ready.is_set() and try_get_bridge() is not None):
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
-    def execute():
+    def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
         from supervisor import workers
 
         if verb == "/panic":
-            _execute_panic_stop(_consciousness, workers.kill_workers)
+            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir if accepted is None else accepted)
             return True
         if source != "web":
             from ouroboros.server_control import external_owner_binding
@@ -1162,7 +1158,7 @@ async def lifespan(app):
         if (startup_provider_ready or has_dialogue) and not body_stop.is_set() and live:
             _dialogue_cutover(lifespan_drive_root)
         if startup_provider_ready and not body_stop.is_set() and live:
-            _open_dialogue(settings, stop_requested=lambda: any(
+            _open_dialogue(settings, drive_root=lifespan_drive_root, stop_requested=lambda: any(
                 e.is_set() for e in (body_stop, _supervisor_stop, _restart_requested, _exit_signalled)))
 
     def _after_extensions() -> None:

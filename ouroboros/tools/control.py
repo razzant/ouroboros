@@ -330,33 +330,32 @@ def _finish_task_entry() -> ToolEntry:
         }, "required": ["action"]}}, _finish_task)
 
 
-def get_tools() -> List[ToolEntry]:
-    from ouroboros.native_task_wait import SLEEP_PARAMS
+def _route_inspection_tool_entries() -> List[ToolEntry]:
+    """Route inspection tools (acting route, named route, configured role, or subagent)."""
     from ouroboros.route_inspection import inspect_route_tool
     from ouroboros.subagent_inspection import inspect_subagent_tool
 
     return [
-        *_sibling_tool_entries(),
         ToolEntry("inspect_route", {
             "name": "inspect_route",
             "description": (
-                "Inspect any model route (current acting route by default, or named route, role, or configured subagent_id): "
-                "active serving controls & floors, dated OpenRouter endpoint catalog (prices, cache discount, quantization, "
-                "uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
-                "effective $/M, cache hit %, cache-base provenance (previous answer's upstream), p50/p90 latency/TTFT, "
-                "accepted/failed/unresolved calls), cold/warm counterfactual cost, "
-                "and passive subscription quota/computer facts for Claudexor subagents. Zero OpenRouter HTTP calls on non-OpenRouter lanes."
+                "Inspect a model route (acting route by default, or named route, role, or subagent_id): "
+                "serving controls/floors, connection & refusal episodes, dated OpenRouter catalog (price, cache discount, "
+                "quantization, uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
+                "effective $/M, cache %, cache-base provenance, p50/p90 latency/TTFT, accepted/failed/unresolved, "
+                "failure causes), cold/warm counterfactual cost, and passive Claudexor quota/computer facts. "
+                "No OpenRouter HTTP on non-OpenRouter lanes."
             ),
             "parameters": {"type": "object", "properties": {
-                "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3). Omit to inspect current acting route."},
-                "subagent_id": {"type": "string", "description": "Configured actor id or handle from Available subagents."},
-                "role": {"type": "string", "enum": ["main", "light", "consciousness"], "description": "Configured role slot to inspect."},
+                "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3); omit for acting route."},
+                "subagent_id": {"type": "string", "description": "Actor id or handle from Available subagents."},
+                "role": {"type": "string", "description": "Role slot (main, light, safety, vision, consciousness, deep_review, websearch, fallback:N)."},
                 "period": {"type": "string", "enum": ["24h", "7d", "30d"], "default": "24h", "description": "Empirical history window."},
                 "request_kind": {"type": "string", "enum": ["text", "image"], "default": "text"},
                 "refresh_catalog": {"type": "boolean", "default": False, "description": "Force live OpenRouter /endpoints refresh (no-op on other lanes)."},
-                "sample_prompt_tokens": {"type": "integer", "default": 200000, "description": "Prompt size for conditional cold/warm cost math."},
-                "sample_output_tokens": {"type": "integer", "default": 4000, "description": "Output size for conditional cold/warm cost math."},
-                "sample_cache_hit_rate": {"type": "number", "default": 0.9, "description": "Cache hit rate (0..1) for conditional warm cost math."},
+                "sample_prompt_tokens": {"type": "integer", "default": 200000, "description": "Prompt tokens for counterfactual cost."},
+                "sample_output_tokens": {"type": "integer", "default": 4000, "description": "Output tokens for counterfactual cost."},
+                "sample_cache_hit_rate": {"type": "number", "default": 0.9, "description": "Cache hit rate (0..1) for warm cost."},
             }, "required": [], "additionalProperties": False},
         }, inspect_route_tool, safety_policy="skip"),
         ToolEntry("inspect_subagent", {
@@ -367,6 +366,52 @@ def get_tools() -> List[ToolEntry]:
                 "request_kind": {"type": "string", "enum": ["text", "image"], "default": "text"},
             }, "required": ["subagent_id"], "additionalProperties": False},
         }, inspect_subagent_tool, alias_for="inspect_route"),
+    ]
+
+
+def _switch_model_entry() -> ToolEntry:
+    """Model, effort, primary-route return/wait, and OpenRouter route_options switcher."""
+    return ToolEntry("switch_model", {
+        "name": "switch_model",
+        "description": (
+            "Switch model or effort next round. No args lists models. After host fallback, "
+            "primary='return'|'wait' returns to this turn's primary route. "
+            "Models beyond Main/Light need cited human words or pressed choice (owner_words, scope)."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "Exact model route. Cited work/Main choices need it; cited room/new accepts '' or 'main' to follow Main. Uncited empty work switch keeps acting route."},
+            "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use exact typed id despite catalog suggestions; stays unverified and grants no extra model authority."},
+            "owner_words": {"type": "string", "description": "Human's verbatim words or complete pressed label; host verifies the cited source."},
+            "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
+                      "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching; in Cyber Pro use the settings writer for your own room/Main changes."},
+            "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                           "description": "Scope room: room id, list of ids, or '*' (all active rooms); omit for this work's room."},
+            "match_model": {"type": "string",
+                            "description": "Batch scope room filter (with project_id='*' or list): match concrete pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay untouched."},
+            "effort": {"type": "string", "enum": list(EFFORT_SCALE),
+                       "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; pinned/model-named focus keeps its level. Empty keeps current."},
+            "primary": {"type": "string", "enum": ["return", "wait"],
+                        "description": (
+                            "Return to this turn's primary route (model, role, account policy; Auto stays Auto; owner wait choice); "
+                            "effort stays; omit to keep current. 'return': retry configured routes if primary refuses. "
+                            "'wait': wait where allowed instead of paid fallbacks (after content-filter stop, ends interrupted, without them). "
+                            "Next real send tests it; no timer/probe. Not with model."
+                        )},
+            "route_options": {"type": "object", "description": "OpenRouter routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect via inspect_route."},
+            "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",
+                            "description": "With route_options: 'work' for this task; 'standing' saves per-route preference for all calls on that route (integrating foci / Full Consciousness)."},
+            "route": {"type": "string", "description": "With route_options + standing: target exact route (e.g. openrouter::z-ai/glm-5.3) without switching acting model."},
+            "why": {"type": "string", "description": "Brief rationale saved with a standing route_options preference."},
+        }, "required": []},
+    }, _switch_model)
+
+
+def get_tools() -> List[ToolEntry]:
+    from ouroboros.native_task_wait import SLEEP_PARAMS
+
+    return [
+        *_sibling_tool_entries(),
+        *_route_inspection_tool_entries(),
         _finish_task_entry(),
         ToolEntry("set_tool_timeout", {
             "name": "set_tool_timeout",
@@ -568,37 +613,7 @@ def get_tools() -> List[ToolEntry]:
                     "outlives adds none; seconds leaves it standing, a later at replaces it.")},
             }, "required": []},
         }, _set_next_wakeup),
-        ToolEntry("switch_model", {
-            "name": "switch_model",
-            "description": (
-                'Switch model or reasoning effort on the next round. No arguments lists available models. After a host '
-                "fallback, primary='return' or 'wait' returns to this turn's primary route. "
-                "A model beyond Main and Light needs your human's cited words or pressed choice (owner_words, scope)."
-            ),
-            "parameters": {"type": "object", "properties": {
-                "model": {"type": "string", "description": "Exact model route. Cited work/Main choices require it; cited scope room or new accepts empty or main to follow Main. An uncited empty work switch keeps its acting route."},
-                "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use the exact typed id despite similar catalog suggestions. It remains unverified; this grants no additional model authority."},
-                "owner_words": {"type": "string", "description": "Copy your human's words verbatim or the complete label they pressed. The host verifies the cited source."},
-                "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
-                          "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves the model new work starts on in Main, which new rooms start on; main changes Main itself, the role. Without a cite, work keeps the existing Main/Light acting switch; in Cyber Pro use the settings writer for your own room or Main changes."},
-                "project_id": {"type": "string", "description": "For scope room: existing room id; omitted uses this work's room."},
-                "effort": {"type": "string", "enum": list(EFFORT_SCALE),
-                           "description": "Reasoning effort for the next round, inside my human's effort range. Main keeps its level outside Cyber Pro (delegate deeper thinking: schedule_subagent(effort=…)); a child, an evolution task or a wake moves inside the range; a pinned or model-named focus keeps its level. Leave empty to keep current."},
-                "primary": {"type": "string", "enum": ["return", "wait"],
-                            "description": ("Omit to keep the current route. Return to this turn's primary route: its model, role and account policy "
-                                            "(Auto stays Auto) plus the owner's wait-card choice; effort stays. 'return': "
-                                            "if the primary refuses, configured routes are tried again. 'wait': if it "
-                                            "refuses or is unreachable, wait for it where this turn may wait instead of "
-                                            "paid alternatives; after its content filter's stop nothing is there to wait for, "
-                                            "so this run ends as interrupted, without them. The next real request tests it; no timer or probe does. "
-                                            "Not with model.")},
-                "route_options": {"type": "object", "description": "OpenRouter provider routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect options via inspect_route."},
-                "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",
-                                "description": "With route_options: work applies to this task only; standing saves per-route preference for all calls on that route (integrating foci / Full Consciousness)."},
-                "route": {"type": "string", "description": "With route_options and route_scope='standing': target exact route (e.g. openrouter::z-ai/glm-5.3) without switching this work's acting model."},
-                "why": {"type": "string", "description": "Brief rationale recorded alongside a standing route_options preference."},
-            }, "required": []},
-        }, _switch_model),
+        _switch_model_entry(),
         get_task_result_entry(),
         ToolEntry("wait_task", {
             "name": "wait_task",
