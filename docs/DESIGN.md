@@ -3134,10 +3134,9 @@ role and loss, and what stays. **Kept** names concrete causes, each item accessi
 An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
 plan offers Check again. Results put problems first and keep every item reachable.
 **Folders** lists every measured place in two columns (one on phones), each opening
-to its reason, removers and parts. Evidence packing says running only of a process
-seen alive, with when it was seen; while it says so the open page reads again without
-measuring. Not learned is said as such, never as done; unfinished work says how much is
-left and whether it still waits for disk space or the archive index. Free disk space is
+to its reason, removers and parts; a place nothing removes, such as model calls, names
+no remover. Not learned is said as such, never as done; unfinished work says it is in
+progress. Free disk space is
 secondary, with its own reading date: counted size never promises free space. An
 environment goes whole.
 `Folders of deleted projects` is one read-only fold under the groups: no key, share, headline or action. A folder lists
