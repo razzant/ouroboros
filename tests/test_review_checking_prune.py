@@ -610,3 +610,31 @@ def test_a_receipted_seat_saves_its_ordinary_files_beside_a_named_gap_before_it_
     assert receipt["status"] == "partial"
     assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
     assert _saved_residual(root, wanted) and not area.exists()
+
+@pytest.mark.parametrize("release", ["terminal", "prune"])
+def test_a_receipted_seat_whose_residual_the_container_refuses_now_stays_for_the_next_pass(tmp_path, monkeypatch,
+                                                                                          release):
+    """While another reader holds the task's container past its wait, the residual of a receipted seat cannot be
+    saved: the copy stays with the file, and the next prune pass saves the file and releases the copy."""
+    import contextlib
+
+    from ouroboros import task_source_store as tss
+
+    operation = "op-" + release
+    root, area, wanted = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False)
+    _custody(monkeypatch, settled=[area])
+    seed = "source_handles/context_checkpoints/other.bin"
+    tss.put_source(root, TASK, seed, b"another readable source", category="context_checkpoints", source_id="seed")
+    with monkeypatch.context() as short_wait, contextlib.closing(tss.iter_source_chunks(root, TASK, seed)) as reader:
+        short_wait.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)
+        assert next(reader) == b"another readable source"
+        if release == "terminal":
+            rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
+        else:
+            assert rp.prune_review_checkouts(root, set())["kept"] == 1
+    assert rc._receipt(root, TASK, operation)["status"] == "retained"
+    assert area.is_dir() and (area / ".cache" / "calibration.bin").read_bytes() == wanted
+    assert not _saved_residual(root, wanted)
+
+    assert rp.prune_review_checkouts(root, set())["released"] == 1
+    assert _saved_residual(root, wanted) and not area.exists()

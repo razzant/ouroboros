@@ -610,11 +610,11 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
 
                         auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker,
                                                            receipt=receipt if receipted else None)
-                        if not auto.get("ok") and not receipted:  # a receipt names what it could not capture
+                        if not auto.get("ok"):  # what it could not save stays; a gap the receipt names does not
                             report["kept"] += 1
                             holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
                             return True
-                        receipt = auto.get("receipt", receipt)
+                        receipt = auto["receipt"]
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
                         from ouroboros.review_checking import _clear_kept_summary
