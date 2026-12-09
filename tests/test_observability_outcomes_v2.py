@@ -5,7 +5,11 @@ import pathlib
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import pytest
+
+from ouroboros import observability
 from ouroboros.observability import (
+    container_blob_bytes,
     persist_call,
     posix_private_modes_supported,
     read_blob_ref,
@@ -229,29 +233,28 @@ def test_persist_call_writes_private_full_and_redacted_refs(tmp_path, monkeypatc
     )
 
     manifest_path = tmp_path / "observability" / "calls" / "task-1" / "call-1.json"
+    container = tmp_path / "observability" / "call_containers" / "task-1.sqlite"
     assert manifest_path.exists()
     if posix_private_modes_supported():
         assert os.stat(tmp_path / "observability").st_mode & 0o777 == 0o700
-        assert os.stat(tmp_path / "observability" / "blobs").st_mode & 0o777 == 0o700
+        assert os.stat(container.parent).st_mode & 0o777 == 0o700
+        assert os.stat(container).st_mode & 0o777 == 0o600
         assert os.stat(manifest_path.parent).st_mode & 0o777 == 0o700
         assert os.stat(manifest_path).st_mode & 0o777 == 0o600
 
-    redacted_path = refs["redacted_projection_ref"]["path"]
-    if posix_private_modes_supported():
-        assert os.stat(redacted_path).st_mode & 0o777 == 0o600
     assert "full_payload_ref" not in refs
     assert "redacted_projection" not in refs
-    assert _read_gzip_json(redacted_path)["args"]["token"].startswith("***REDACTED[")
+    projection = json.loads(container_blob_bytes(tmp_path, refs["redacted_projection_ref"]))
+    assert projection["args"]["token"].startswith("***REDACTED[")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     # Default: the authoritative blob is REDACTED so no raw secret lands on disk;
     # structure is preserved and the redaction is declared honestly.
     assert manifest["full_payload_redacted"] is True
     assert refs["full_payload_redacted"] is True
-    full_path = manifest["full_payload_ref"]["path"]
-    if posix_private_modes_supported():
-        assert os.stat(full_path).st_mode & 0o777 == 0o600
-    assert _read_gzip_json(full_path)["args"]["token"].startswith("***REDACTED[")
+    assert json.loads(container_blob_bytes(tmp_path, manifest["full_payload_ref"]))["args"]["token"].startswith(
+        "***REDACTED[")
+    assert b"ghp_" not in container.read_bytes()
     assert manifest["call_type"] == "tool_call"
     assert manifest["redaction"]["redacted"] is True
     assert manifest["full_payload_ref"]["sha256"]
@@ -304,8 +307,9 @@ def test_persist_call_keep_raw_env_persists_unredacted(tmp_path, monkeypatch):
     # KEEP_RAW: authoritative blob holds the raw payload; the redacted projection is separate.
     assert manifest["full_payload_redacted"] is False
     assert refs["full_payload_redacted"] is False
-    assert _read_gzip_json(manifest["full_payload_ref"]["path"])["args"]["token"].startswith("ghp_")
-    assert _read_gzip_json(refs["redacted_projection_ref"]["path"])["args"]["token"].startswith("***REDACTED[")
+    assert json.loads(container_blob_bytes(tmp_path, manifest["full_payload_ref"]))["args"]["token"].startswith("ghp_")
+    projection = json.loads(container_blob_bytes(tmp_path, refs["redacted_projection_ref"]))
+    assert projection["args"]["token"].startswith("***REDACTED[")
     assert manifest["full_payload_ref"]["path"] != refs["redacted_projection_ref"]["path"]
 
 
@@ -317,6 +321,127 @@ def test_write_blob_accepts_concurrent_same_payload_publish(tmp_path):
 
     assert len({ref["sha256"] for ref in refs}) == 1
     assert all(os.path.exists(ref["path"]) for ref in refs)
+
+
+def _request_view(index: int) -> dict:
+    return {"messages": [{"role": "system", "content": "SYSTEM Ω " * 200},
+                         {"role": "user", "content": f"turn {index}: inspect the project"}],
+            "tools": [{"type": "function", "function": {"name": f"tool_{n}", "parameters": {"type": "object"}}}
+                      for n in range(4)]}
+
+
+def _call_container_opens(monkeypatch, container):
+    from ouroboros import store
+
+    opens, real_connect = [], store.counted_connect
+
+    def counted(*args, **kwargs):
+        if pathlib.Path(args[1]) == container:
+            opens.append(args[1])
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(store, "counted_connect", counted)
+    return opens
+
+
+def test_a_task_call_keeps_every_body_in_its_private_call_container(tmp_path, monkeypatch):
+    from ouroboros import task_source_views as tsv
+
+    monkeypatch.delenv("OUROBOROS_OBSERVABILITY_KEEP_RAW", raising=False)
+    container = tmp_path / "observability" / "call_containers" / "task-1.sqlite"
+    calls_dir = tmp_path / "observability" / "calls" / "task-1"
+    opens = _call_container_opens(monkeypatch, container)
+    refs = [persist_call(tmp_path, task_id="task-1", call_id=f"llm_{index}_request", call_type="llm_request",
+                         payload=_request_view(index)) for index in range(2)]
+    refs.append(persist_call(tmp_path, task_id="task-1", call_id="tool_1", call_type="tool_call",
+                             payload={"tool": "read_file", "result": "private needle"}))
+    assert len(opens) == 3, "one container open (and so one transaction) per call"
+    assert not (tmp_path / "observability" / "blobs").exists() or not any(
+        (tmp_path / "observability" / "blobs").iterdir())
+    assert sorted(path.name for path in calls_dir.iterdir()) == ["llm_0_request.json", "llm_1_request.json",
+                                                                  "tool_1.json"]
+    for index, ref in enumerate(refs):
+        manifest = json.loads((calls_dir / pathlib.Path(ref["manifest_ref"]["path"]).name).read_text(encoding="utf-8"))
+        body = manifest["full_payload_ref"]
+        assert body["task_id"] == "task-1"
+        raw = container_blob_bytes(tmp_path, body)
+        expected = _request_view(index) if index < 2 else {"tool": "read_file", "result": "private needle"}
+        assert raw == observability._json_bytes(expected)
+        assert container_blob_bytes(tmp_path, {key: value for key, value in body.items() if key != "task_id"},
+                                    task_id="task-1") == raw
+        if index < 2:
+            assert all(part.get("task_id") == "task-1" for part in manifest.get("shared_parts") or [])
+    assert not container.is_relative_to(tmp_path / "task_results")
+    for root in (tmp_path, tmp_path / "task_results" / "artifacts" / "task-1"):
+        matches, *_rest = tsv.search_container_sources(root, "private needle", regex=False)
+        assert matches == [], matches
+
+
+def test_the_call_container_reader_answers_like_the_loose_reader(tmp_path):
+    from ouroboros.evidence_packs import EvidenceCorrupt
+
+    ref = observability.write_blob(tmp_path, {"answer": "x" * 64}, task_id="task-r")
+    assert ref["task_id"] == "task-r" and not pathlib.Path(ref["path"]).exists()
+    raw = container_blob_bytes(tmp_path, ref)
+    assert json.loads(raw) == {"answer": "x" * 64}
+    assert container_blob_bytes(tmp_path, {**ref, "sha256": "0" * 64}) is None, "no such row"
+    assert container_blob_bytes(tmp_path, ref, task_id="task-none") is None, "no such container"
+    assert container_blob_bytes(tmp_path, {key: value for key, value in ref.items() if key != "task_id"}) is None
+    with pytest.raises(ValueError, match="byte limit"):
+        container_blob_bytes(tmp_path, ref, max_bytes=8)
+    with pytest.raises(ValueError, match="unexpected kind"):
+        container_blob_bytes(tmp_path, ref, expected_kind="txt")
+    with pytest.raises(EvidenceCorrupt):
+        container_blob_bytes(tmp_path, {**ref, "size": ref["size"] + 1})
+    seen = []
+
+    def refuse(path):
+        seen.append(path)
+        raise PermissionError("not admitted")
+
+    with pytest.raises(PermissionError, match="not admitted"):
+        container_blob_bytes(tmp_path, ref, admit=refuse)
+    assert seen == [tmp_path / "observability" / "call_containers" / "task-r.sqlite"]
+
+
+@pytest.mark.parametrize("scope", ["llm", "review", "system:ui_translation"])
+def test_a_scope_that_is_no_task_keeps_loose_gzip_bodies(tmp_path, scope):
+    refs = persist_call(tmp_path, task_id=scope, call_id="c1", call_type="llm_request", payload=_request_view(0))
+    assert "task_id" not in refs["redacted_projection_ref"]
+    assert (tmp_path / "observability" / "blobs").is_dir() and any((tmp_path / "observability" / "blobs").iterdir())
+    assert not (tmp_path / "observability" / "call_containers").exists()
+    assert read_blob_ref(tmp_path, refs["redacted_projection_ref"]) == _request_view(0)
+
+
+def test_a_call_container_that_refuses_the_write_leaves_the_call_recorded(tmp_path, monkeypatch, caplog):
+    import contextlib
+    import logging
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
+    from ouroboros.llm_observability import persist_observed_call
+
+    persist_call(tmp_path, task_id="task-busy", call_id="c0", call_type="llm_response",
+                 payload={"message": {"content": "first"}})
+    container = tss.call_container_path(tmp_path, "task-busy")
+    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.2)  # the busy timeout, shortened
+    with contextlib.closing(sqlite3.connect(str(container), isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM source").fetchone()  # a reader holds the file past the timeout
+        with caplog.at_level(logging.WARNING, logger="ouroboros.observability"):
+            receipts = [persist_observed_call(tmp_path, payload={"message": {"content": f"held {index}"}},
+                                              task_id="task-busy", call_id=f"c{index}", call_type="llm_response")
+                        for index in (1, 2)]
+        reader.execute("ROLLBACK")
+    assert len([record for record in caplog.records if str(container) in record.getMessage()]) == 1
+    for index, receipt in zip((1, 2), receipts):
+        assert receipt["manifest_ref"]["sha256"], receipt
+        manifest = json.loads(pathlib.Path(receipt["manifest_ref"]["path"]).read_text(encoding="utf-8"))
+        body = manifest["full_payload_ref"]
+        assert pathlib.Path(body["path"]).is_file()
+        if posix_private_modes_supported():
+            assert os.stat(body["path"]).st_mode & 0o777 == 0o600
+        assert read_blob_ref(tmp_path, body) == {"message": {"content": f"held {index}"}}
 
 
 def test_loop_outcome_distinguishes_success_empty_and_provider_failure():

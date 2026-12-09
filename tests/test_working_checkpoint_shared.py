@@ -108,6 +108,19 @@ def test_a_checkpoint_is_a_skeleton_over_cas_parts_listed_by_one_manifest_per_at
     assert sorted(p.name for p in _file(tmp_path).parent.glob("working_checkpoint-a*")) == ["working_checkpoint-a1.json"]
 
 
+def test_a_tasks_checkpoint_parts_live_in_its_private_call_container(tmp_path):
+    _ctx, limit_ctx = _state_fixture(tmp_path)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    blobs = tmp_path / "observability" / "blobs"
+    assert not blobs.exists() or not any(blobs.iterdir()), "no loose part file"
+    manifest = _manifest(tmp_path)
+    assert manifest["shared_parts"]
+    for part in manifest["shared_parts"]:
+        assert part["task_id"] == "pause-task"
+        raw = obs.container_blob_bytes(tmp_path, part)
+        assert hashlib.sha256(raw).hexdigest() == part["sha256"] and raw == _json_bytes(json.loads(raw))
+
+
 @pytest.mark.parametrize("boundary", chosen_rows([*wc.BOUNDARIES, wc.RESUMED], 0, 2, 4))
 def test_restore_at_every_boundary_yields_the_same_continuation_state(tmp_path, boundary):
     from ouroboros.owner_wait import continuation_state

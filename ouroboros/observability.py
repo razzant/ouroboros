@@ -1,8 +1,9 @@
 """Private forensic execution ledger.
 
 The JSONL logs stay UI/API-friendly and compact. Full decision-affecting
-payloads live here as local private gzip blobs plus small call manifests that
-point to those blobs.
+payloads live here as content-addressed bodies plus small call manifests that
+point to them: a task's bodies in its private call container, a taskless
+scope's as local private gzip blobs.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import json
 import os
 import pathlib
 import re
+import sqlite3
 import stat
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -39,6 +41,10 @@ SCHEMA_VERSION = 1
 _PRIVATE_FILE_MODE = 0o600
 _PRIVATE_DIR_MODE = 0o700
 _PROMOTION_MEMO = contextvars.ContextVar("child_ref_promotion_memo", default=None)
+#: Call scopes that are no task (``openrouter_cost``, ``llm_stream``, ``review_substrate``): their bodies stay loose.
+_TASKLESS_SCOPES = frozenset({"llm", "review"})
+_REFUSED_CONTAINERS: set = set()  # the call containers whose refused write this process already logged
+log = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -106,10 +112,10 @@ def _json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
 
 
-def _publish_blob_file(path: pathlib.Path, raw: bytes) -> bool:
-    """Publish into a prepared directory (gzip-1, atomic replace, 0600); keep a present file.
-    True when this call stored the bytes."""
-    if path.exists():
+def _publish_blob_file(path: pathlib.Path, raw: bytes, *, keep: bool = True) -> bool:
+    """Publish into a prepared directory (gzip-1, atomic replace, 0600); keep a present file unless ``keep`` is
+    false. True when this call stored the bytes."""
+    if keep and path.exists():
         _chmod_private(path)
         return False
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
@@ -133,83 +139,154 @@ def _publish_blob_file(path: pathlib.Path, raw: bytes) -> bool:
         return False
 
 
-def _blob_ref(path: pathlib.Path, digest: str, kind: str, size: int) -> Dict[str, Any]:
-    return {"sha256": digest, "path": str(path), "kind": kind, "encoding": "gzip", "size": size,
-            "compressed_size": path.stat().st_size if path.exists() else 0}
+def call_body_address(sha256: str, kind: str, *, shared: bool = False) -> str:
+    """Where a call body lives, relative to its drive's ``observability/``: ``blobs/<sha256>.<kind>``, a request
+    view's skeleton ``blobs/<sha256>.json.shared``. Its loose file is this address plus ``.gz``; its row in the
+    task's private call container is the address itself (raw bytes: the container compresses)."""
+    return f"blobs/{sha256}.{kind}{'.shared' if shared else ''}"
 
 
-def write_blob_bytes(drive_root: pathlib.Path, raw: bytes, *, kind: str = "json") -> Dict[str, Any]:
-    """Persist exact bytes as a content-addressed gzip blob: the one CAS write."""
-    digest = hashlib.sha256(raw).hexdigest()
-    path = _blob_directory(drive_root) / f"{digest}.{kind}.gz"
-    _publish_blob_file(path, raw)
-    return _blob_ref(path, digest, kind, len(raw))
+def _call_task(task_id: Any) -> str:
+    """The task whose private call container keeps a call's bodies, or ``""`` for a scope that is no task
+    (``"llm"``, ``"review"``, ``system:ui_translation``): such bodies stay loose files."""
+    from ouroboros.task_results import validate_task_id
+
+    if str(task_id or "") in _TASKLESS_SCOPES:
+        return ""
+    try:
+        return validate_task_id(task_id)
+    except ValueError:
+        return ""
 
 
-def write_blob(drive_root: pathlib.Path, payload: Any, *, kind: str = "json") -> Dict[str, Any]:
-    """Persist a full private payload as a content-addressed gzip blob."""
-    raw = _json_bytes(payload) if kind == "json" else str(payload).encode("utf-8", errors="replace")
-    return write_blob_bytes(drive_root, raw, kind=kind)
+def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, bytes], *, source_id: str = "") -> set:
+    """Store one call's bodies (``call_body_address`` -> raw bytes); return the addresses stored for the first time.
 
+    A real task's bodies go to its private call container (``task_source_store.call_container_path``) in one
+    transaction. A taskless scope's are published as loose gzip files under ``observability/blobs/``, and so are a
+    task's whose container refuses the write (busy past its timeout, damaged, foreign, a volume or permission
+    refusal; logged once per container per process): a call that can be recorded is recorded."""
+    root = _observability_root(pathlib.Path(drive_root))
+    task = _call_task(task_id)
+    if bodies and task:
+        from ouroboros import task_source_store as tss
 
-def write_part(drive_root: pathlib.Path, digest: str, raw: bytes) -> Dict[str, Any]:
-    """Store one shared element (``shared_values``) as the blob of its bytes, ``digest`` their sha256 as the tokenizer
-    computed it; bytes stored for the first time count as the window's ``new_parts`` (``context_timing.counted``).
-    Returns the part's ref as a manifest lists it."""
-    return write_parts(drive_root, {digest: raw})[digest]
-
-
-def write_parts(drive_root: pathlib.Path, parts: Dict[str, bytes]) -> Dict[str, Dict[str, Any]]:
-    """Publish one batch with one directory preparation; no existence proof survives this operation."""
-    if not parts:
-        return {}
-    return _write_parts(_blob_directory(drive_root), parts)
-
-
-def _blob_directory(drive_root: pathlib.Path) -> pathlib.Path:
-    directory = _observability_root(pathlib.Path(drive_root)) / "blobs"
-    directory.mkdir(parents=True, exist_ok=True)
+        container = tss.call_container_path(drive_root, task)
+        try:
+            container.parent.mkdir(exist_ok=True)
+            _chmod_private_dir(container.parent)
+            stored = tss.put_sources(drive_root, task, [
+                {"path": address, "data": raw, "category": tss.OBSERVABILITY_BLOB_CATEGORY, "source_id": source_id}
+                for address, raw in bodies.items()], container_path=container)
+            _chmod_private(container)
+            return {row["path"] for row in stored if row["stored_delta"]}
+        except (sqlite3.Error, OSError, tss.SourceContainerError) as exc:
+            if str(container) not in _REFUSED_CONTAINERS:
+                _REFUSED_CONTAINERS.add(str(container))
+                log.warning("Call container %s refused a write (%s: %s); the bodies of its calls are written as "
+                            "loose files until it takes them again", container, type(exc).__name__, exc)
+    directory = root / "blobs"
+    directory.mkdir(exist_ok=True)
     _chmod_private_dir(directory)
-    return directory
+    return {address for address, raw in bodies.items() if _publish_blob_file(root / f"{address}.gz", raw)}
 
 
-def _write_parts(directory: pathlib.Path, parts: Dict[str, bytes]) -> Dict[str, Dict[str, Any]]:
-    from ouroboros.context_timing import counted
+def _blob_ref(drive_root: pathlib.Path, digest: str, kind: str, size: int, task_id: Any = "", *,
+              shared: bool = False) -> Dict[str, Any]:
+    """A body's ref: its identity, its canonical loose address and, for a task's body, the task (whose call
+    container a reader asks); ``compressed_size`` is the size of the loose file that holds it, 0 when none does."""
+    root = _observability_dir(pathlib.Path(drive_root))
+    path = root / f"{call_body_address(digest, kind)}.gz"
+    held = root / f"{call_body_address(digest, kind, shared=shared)}.gz"
+    task = _call_task(task_id)
+    return {"sha256": digest, "path": str(path), "kind": kind, "encoding": "gzip", "size": size,
+            "compressed_size": held.stat().st_size if held.exists() else 0, **({"task_id": task} if task else {})}
 
-    refs = {}
-    for digest, raw in parts.items():
-        if _publish_blob_file(directory / f"{digest}.json.gz", raw):
-            counted("new_parts", len(raw), key=digest)
-        refs[digest] = {"sha256": digest, "kind": "json", "encoding": "gzip", "size": len(raw)}
-    return refs
+
+def _whole_body(payload: Any, kind: str, bodies: Dict[str, bytes]) -> Tuple[str, str, int, bool]:
+    """Add ``payload``'s exact bytes to ``bodies``; ``(digest, kind, size, shared)`` for its ref."""
+    raw = _json_bytes(payload) if kind == "json" else str(payload).encode("utf-8", errors="replace")
+    digest = hashlib.sha256(raw).hexdigest()
+    bodies[call_body_address(digest, kind)] = raw
+    return digest, kind, len(raw), False
 
 
-def write_shared_blob(drive_root: pathlib.Path, payload: Any, parts: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-    """``write_blob`` for a request view: its repeated elements are stored once.
+def _view_body(drive_root: pathlib.Path, payload: Any, parts: Dict[str, Dict[str, Any]], bodies: Dict[str, bytes],
+               task_id: Any) -> Tuple[str, str, int, bool]:
+    """``_whole_body`` for a request view: its repeated elements are stored once.
 
     Every dict element of a list reached through dicts (``shared_values``: the messages, the
-    tool schemas) becomes an ordinary blob of its own bytes, and the view lives as a skeleton
-    placement, ``<whole sha256>.json.shared.gz``, that ``evidence_packs.blob_bytes`` splices
-    back into the exact whole. The ref keeps the whole's identity and its canonical loose
+    tool schemas) becomes an ordinary body of its own bytes, and the view lives as a skeleton,
+    ``call_body_address(<whole sha256>, "json", shared=True)``, that ``evidence_packs.blob_bytes``
+    splices back into the exact whole. The ref keeps the whole's identity and its canonical loose
     address (promotion and the retained-root reader resolve that name); ``parts`` collects the
     refs of the parts the view names, for the manifest that keeps them reachable. A view with
     nothing to share, or whose whole already lies loose here, is written as before.
     """
-    from ouroboros.evidence_packs import SHARED_PLACEMENT_SUFFIX
     from ouroboros.shared_values import tokenize
 
     tokenized = tokenize(payload, _json_bytes)
     if tokenized is None:
-        return write_blob(drive_root, payload)
+        return _whole_body(payload, "json", bodies)
     digest, size = tokenized.whole_digest()
-    directory = _blob_directory(drive_root)
-    loose = directory / f"{digest}.json.gz"
-    if loose.exists():
-        return _blob_ref(loose, digest, "json", size)
-    parts.update(_write_parts(directory, {key: raw for key, raw in tokenized.parts.items() if key not in parts}))
-    placement = loose.with_name(f"{digest}.json{SHARED_PLACEMENT_SUFFIX}")
-    _publish_blob_file(placement, tokenized.skeleton)
-    return {**_blob_ref(loose, digest, "json", size), "compressed_size": placement.stat().st_size}
+    if (_observability_dir(pathlib.Path(drive_root)) / f"{call_body_address(digest, 'json')}.gz").exists():
+        return digest, "json", size, False
+    task = _call_task(task_id)
+    for key, raw in tokenized.parts.items():
+        if key not in parts:
+            bodies[call_body_address(key, "json")] = raw
+            parts[key] = {"sha256": key, "kind": "json", "encoding": "gzip", "size": len(raw),
+                          **({"task_id": task} if task else {})}
+    bodies[call_body_address(digest, "json", shared=True)] = tokenized.skeleton
+    return digest, "json", size, True
+
+
+def _count_new_parts(stored: set, parts: Dict[str, Dict[str, Any]]) -> None:
+    """Parts stored for the first time count as the measured window's ``new_parts`` (``context_timing.counted``)."""
+    from ouroboros.context_timing import counted
+
+    for digest, ref in parts.items():
+        if call_body_address(digest, "json") in stored:
+            counted("new_parts", int(ref["size"]), key=digest)
+
+
+def write_blob_bytes(drive_root: pathlib.Path, raw: bytes, *, kind: str = "json", task_id: Any = "") -> Dict[str, Any]:
+    """Persist exact bytes as a content-addressed body: the one CAS write (``_store_bodies``)."""
+    digest = hashlib.sha256(raw).hexdigest()
+    _store_bodies(drive_root, task_id, {call_body_address(digest, kind): raw})
+    return _blob_ref(drive_root, digest, kind, len(raw), task_id)
+
+
+def write_blob(drive_root: pathlib.Path, payload: Any, *, kind: str = "json", task_id: Any = "") -> Dict[str, Any]:
+    """Persist a full private payload as a content-addressed body (a real task's in its call container)."""
+    raw = _json_bytes(payload) if kind == "json" else str(payload).encode("utf-8", errors="replace")
+    return write_blob_bytes(drive_root, raw, kind=kind, task_id=task_id)
+
+
+def write_parts(drive_root: pathlib.Path, parts: Dict[str, bytes], *, task_id: Any = "") -> Dict[str, Dict[str, Any]]:
+    """Store shared elements (``shared_values``) as the bodies of their bytes, each keyed by its sha256 as the
+    tokenizer computed it, in one write (a real task's in one container transaction); bytes stored for the first time
+    count as the window's ``new_parts`` (``context_timing.counted``). Returns each part's ref as a manifest lists it;
+    no existence proof survives this operation."""
+    if not parts:
+        return {}
+    task = _call_task(task_id)
+    refs = {digest: {"sha256": digest, "kind": "json", "encoding": "gzip", "size": len(raw),
+                     **({"task_id": task} if task else {})} for digest, raw in parts.items()}
+    _count_new_parts(_store_bodies(drive_root, task_id, {call_body_address(digest, "json"): raw
+                                                         for digest, raw in parts.items()}), refs)
+    return refs
+
+
+def write_shared_blob(drive_root: pathlib.Path, payload: Any, parts: Dict[str, Dict[str, Any]], *,
+                      task_id: Any = "") -> Dict[str, Any]:
+    """``write_blob`` for a request view (``_view_body``): its skeleton and the parts it introduces in one write."""
+    bodies: Dict[str, bytes] = {}
+    added = dict(parts)
+    digest, kind, size, shared = _view_body(drive_root, payload, parts, bodies, task_id)
+    _count_new_parts(_store_bodies(drive_root, task_id, bodies),
+                     {key: ref for key, ref in parts.items() if key not in added})
+    return _blob_ref(drive_root, digest, kind, size, task_id, shared=shared)
 
 
 #: Record families whose documents are request views: a task's transcript and tool schemas, repeated
@@ -259,6 +336,66 @@ def read_blob_ref(
     if raw_bytes:
         return raw
     return json.loads(raw.decode("utf-8")) if kind == "json" else raw.decode("utf-8", errors="replace")
+
+
+def container_blob_bytes(
+    root: pathlib.Path,
+    ref: Dict[str, Any],
+    *,
+    expected_kind: str | None = None,
+    max_bytes: int | None = None,
+    admit: Callable[[pathlib.Path], None] | None = None,
+    task_id: str | None = None,
+) -> Optional[bytes]:
+    """The verified bytes of a body held in its task's private call container at ``root``, or ``None`` when there is
+    no such container or row. The task is ``task_id``, else the ref's own ``task_id``. ``admit`` sees the container
+    before it is opened; what it raises propagates. ``expected_kind`` and ``max_bytes`` are honoured, and the bytes
+    verified against the ref's sha256 and size, as ``evidence_packs.blob_bytes`` honours and verifies them for a loose
+    file. A request view's skeleton is spliced with its parts read from the same container, in one read."""
+    from ouroboros import task_source_store as tss
+    from ouroboros.evidence_packs import EvidenceCorrupt, blob_ref_fields
+    from ouroboros.shared_values import splice_chunks
+
+    sha256, kind, size = blob_ref_fields(ref)
+    if expected_kind is not None and kind != expected_kind:
+        raise ValueError("observability blob ref has an unexpected kind or encoding")
+    if max_bytes is not None and size > max_bytes:
+        raise ValueError("blob exceeds byte limit")
+    task = _call_task(task_id or ref.get("task_id"))
+    if not task:
+        return None
+    container = tss.call_container_path(root, task)
+    if admit is not None:
+        admit(container)
+    with tss._ro_conn(root, task, container, txn=True) as (conn, _path, _rel):
+        if conn is None:
+            return None
+
+        def row(address: str, limit: int | None) -> Optional[bytes]:
+            snapshot = tss._read_snapshot_chunks(conn, address, include_retired=False)
+            try:
+                return None if snapshot is None else tss._snapshot_bytes(snapshot, address, max_bytes=limit)
+            except tss.SourceSizeExceeded as exc:
+                raise ValueError("blob exceeds byte limit") from exc
+            except ValueError as exc:
+                raise EvidenceCorrupt(f"evidence_corrupt: call body {address} failed verification") from exc
+
+        def part(digest: str) -> bytes:
+            raw = row(call_body_address(digest, "json"), max_bytes)
+            if raw is None:
+                raise FileNotFoundError(f"call body part {digest[:12]} is not in {container}")
+            return raw
+
+        raw = row(call_body_address(sha256, kind), max_bytes)
+        if raw is None and kind == "json":
+            skeleton = row(call_body_address(sha256, kind, shared=True), None)
+            if skeleton is not None:
+                raw = splice_chunks((skeleton,), part, limit=max_bytes, context=f"view {sha256[:12]}")
+    if raw is None:
+        return None
+    if size not in (-1, len(raw)) or hashlib.sha256(raw).hexdigest() != sha256:
+        raise EvidenceCorrupt("evidence_corrupt: observability blob ref failed size or sha256 verification")
+    return raw
 
 
 def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path) -> pathlib.Path:
@@ -1093,8 +1230,10 @@ def persist_call(
     reasoning custody whose projection retains only type/order/size/digest metadata.
     ``full_payload_redacted=True`` declares this honestly; the ``redaction`` manifest
     lists every rule that fired. A request view (``SHARED_ELEMENT_CALL_TYPES``) stores
-    its repeated elements once (``write_shared_blob``); its manifest lists the parts
-    it introduced (``shared_parts``) and its refs keep the whole's identity. Set
+    its repeated elements once (``_view_body``); its manifest lists the parts
+    it introduced (``shared_parts``) and its refs keep the whole's identity. Every body of
+    the call is stored in one write before the manifest (``_store_bodies``: a real task's
+    in one transaction of its private call container). Set
     ``OUROBOROS_OBSERVABILITY_KEEP_RAW=1`` for a trusted local debug session to persist
     the raw payload instead (``full_payload_redacted=False``). ``keep_raw=True``
     forces that existing private raw-plus-projection path for an authoritative
@@ -1118,22 +1257,28 @@ def persist_call(
     # A request view stores each element once; a public view names only public parts, because its
     # parts are the bytes of the redacted value (an element redaction changes is a different part).
     parts: Dict[str, Dict[str, Any]] = {}
+    bodies: Dict[str, bytes] = {}
 
-    def store(value: Any) -> Dict[str, Any]:
+    def body(value: Any) -> Tuple[str, str, int, bool]:
         if shared:
-            return timed(f"{call_type}.blobs", write_shared_blob, drive_root, value, parts)
-        return timed(f"{call_type}.blobs", write_blob, drive_root, value, kind="json")
+            return _view_body(drive_root, value, parts, bodies, task_id)
+        return _whole_body(value, "json", bodies)
 
-    if effective_keep_raw:
-        full_ref = store(payload)
-        projection_ref = store(redacted.value)
-        full_redacted = False
-    else:
-        # One redacted blob is BOTH the authoritative payload and the projection —
-        # no raw secret on disk, no duplicate write.
-        full_ref = store(redacted.value)
+    def store() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if effective_keep_raw:
+            full, projection = body(payload), body(redacted.value)
+        else:
+            # One redacted blob is BOTH the authoritative payload and the projection —
+            # no raw secret on disk, no duplicate write.
+            full = projection = body(redacted.value)
+        _count_new_parts(_store_bodies(drive_root, task_id, bodies, source_id=str(call_id or "")), parts)
+        return (_blob_ref(drive_root, *full[:3], task_id, shared=full[3]),
+                _blob_ref(drive_root, *projection[:3], task_id, shared=projection[3]))
+
+    full_ref, projection_ref = timed(f"{call_type}.blobs", store)
+    if not effective_keep_raw:
         projection_ref = full_ref
-        full_redacted = True
+    full_redacted = not effective_keep_raw
     new_parts = [ref for digest, ref in parts.items() if digest not in listed]
     manifest_ref = write_call_manifest(
         drive_root,

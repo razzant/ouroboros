@@ -180,7 +180,8 @@ def maybe_append_skill_snapshots(ctx, messages, drive_root) -> bool:
             raw_text = current.pop("_raw")
             try:
                 # The durable owner keeps exact source; settlement deletes an isolated execution drive.
-                current["source"]["retained"] = write_blob(canonical, raw_text, kind="txt")
+                current["source"]["retained"] = write_blob(canonical, raw_text, kind="txt",
+                                                           task_id=getattr(ctx, "task_id", ""))
             except OSError:
                 current["source"]["retention"] = "unavailable; complete selected data remains in this note"
         messages.append(snapshot_note(current))
