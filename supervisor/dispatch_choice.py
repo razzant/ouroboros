@@ -6,8 +6,8 @@ and refused about once a tick for days, three SQLite reads a look and forty look
 
 1. memory (``worker_assignment._candidate_ineligible``, under Q): claims and holds, depth, the root's latch and
    cancellation fence, the direct actor and the Presence carrier, the per-root child limit and the one-writer lane;
-   its stat reads (a moved room's binding before the lane, a copied root's verdict, Off/Panic, the writer gate, the
-   paid route at the limit) only for a row every memory gate before them passed;
+   its stat reads (a moved room's binding before the lane, a copied root's verdict, Off/Panic, the writer gate) and the
+   paid route at the limit (the tick's answer, read off Q before it) only for a row every memory gate before them passed;
 2. store (``_screen``, outside Q): the agent restart's holds, an evolution's campaign authority, a saved-work
    successor's answer the outbox holds or cannot read (``working_checkpoint.final_answer_registered``, which its mark
    refuses too: chosen anyway, it would take the slot every pass), a schedule's control

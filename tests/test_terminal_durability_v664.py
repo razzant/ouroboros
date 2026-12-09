@@ -47,6 +47,7 @@ def test_assign_keeps_unsafe_pending_when_terminal_write_is_not_durable(tmp_path
     monkeypatch.setattr(workers, "reconstruct_task_cost", lambda *_a, **_k: _available_cost_fields(calls=1))
     monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=events.append))
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": None)
     monkeypatch.setattr(
         "ouroboros.task_results.write_task_result",

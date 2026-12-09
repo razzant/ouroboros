@@ -21,6 +21,7 @@ from supervisor.events_budget import budget_fence_selected, budget_hold_fact
 from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
 from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+from ouroboros.usage_admission import needs_paid_admission  # noqa: F401 -- the worker's start gate reads it here
 
 
 def _pool():
@@ -646,35 +647,31 @@ def _foreign_roots_refused(candidate) -> bool:
     return True
 
 
-def needs_paid_admission(task: Dict[str, Any]) -> bool:
-    """Owner 2A at the queue: whether a row's next attempt needs PAID admission, which alone a reached
-    global limit refuses (``usage_accounting.paid_admission`` before any price is known). The worker's own
-    opening rules name the route (``route_choice``) over what its dispatch resolves: a delegated child's frozen
-    row selects its route (``subagent_runtime.configured_actor_route``), never Main. A continuation saved on
-    another route, or a subscription route whose receipts carried cash, is admitted here and refused by its
-    first reservation, which is the authority. An unresolvable route keeps the money stop."""
-    from types import SimpleNamespace
-    from ouroboros import route_choice
-    from ouroboros.provider_models import provider_for_model
-    from ouroboros.usage_accounting import paid_admission
+_PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by task id (``_price_queue_at_limit``)
 
-    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    try:
-        actor = task.get("configured_subagent")
-        if str(task.get("delegation_role") or "").lower() == "subagent" and isinstance(actor, dict):
-            from ouroboros.subagent_runtime import configured_actor_route, validate_subagent_snapshot
-            from ouroboros.supervisor_route import validate_cognitive_route
 
-            model, local = configured_actor_route(validate_subagent_snapshot(actor),
-                                                  validate_cognitive_route(task.get("parent_cognitive_route")))
-            metadata = {**metadata, "model": model, "use_local_model": local}
-        ctx = SimpleNamespace(task_metadata=metadata, primary_route=None)
-        route_choice.bind_task_route(ctx, metadata, presence=bool(task.get("_presence_turn")))
-        model, use_local, _choice = route_choice.open_route(ctx, None)
-    except Exception:
-        log.warning("Route of queued %s unresolved; the money stop holds it", task.get("id"), exc_info=True)
+def _price_queue_at_limit(remaining: float) -> bool:
+    """Off Q, once a tick and only at a reached limit: owner 2A's one question for every queued row no other hold keeps
+    (the pause sweep and the chooser skip those), in one ``usage_admission.global_limit_refusals`` (``read="warm"``: no
+    tariff is read on this thread). Under Q they read only this map: a row it does not name, or whose tariff is being
+    read, waits this tick. False: the money read failed, and the tick stops as for an unavailable money authority."""
+    from ouroboros.usage_admission import global_limit_refusals
+
+    _PAID_AT_LIMIT.clear()
+    if remaining > 0:
         return True
-    return paid_admission(provider_for_model(model, use_local=use_local), None)
+    with _queue_lock:
+        rows = {str(row.get("id") or ""): dict(row) for row in _pool().PENDING if not (
+            isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume")
+            or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))}
+    if not rows:
+        return True  # nothing to answer: no read
+    try:
+        _PAID_AT_LIMIT.update(global_limit_refusals(rows, root=_pool().DRIVE_ROOT, read="warm"))
+    except Exception:
+        log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
+        return False
+    return True
 
 
 def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,
@@ -739,8 +736,9 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     if (_foreign_roots_refused(candidate) or not autonomous_work_enabled(candidate, _pool().DRIVE_ROOT)
             or not _pool().repo_writer_task_allowed(candidate)):
         return True
-    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt.
-    return remaining <= 0 and not candidate.get("_owner_wait_resume") and needs_paid_admission(candidate)
+    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt. The tick's off-Q
+    # answer decides (``_price_queue_at_limit``): a row it does not name, or whose tariff is being read, waits.
+    return remaining <= 0 and not candidate.get("_owner_wait_resume") and _PAID_AT_LIMIT.get(task_id) is not False
 
 
 def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
@@ -852,6 +850,8 @@ def _assign_before_capacity():
     except Exception:
         log.error("Task assignment blocked: monetary authority unavailable")
         return None
+    if not _price_queue_at_limit(remaining):
+        return None
     with _queue_lock:
         if remaining <= 0:
             planned = []
@@ -864,8 +864,8 @@ def _assign_before_capacity():
                     continue  # Held, not paused: no second pause row over the hold (an admission's: no receipt).
                 if task.get("_owner_wait_resume"):
                     continue  # Restore the checkpoint; the loop still owns its budget stop.
-                if not needs_paid_admission(task):
-                    continue  # owner 2A: $0 work is neither paused nor stripped of its grant at the limit
+                if _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                    continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
                     # single-use grant returns to its exact pause, never to a
@@ -967,8 +967,8 @@ def _assign_before_capacity():
                     _pool().send_with_budget(
                         int(st["owner_chat_id"]),
                         "🚫 Model budget reached. Queued tasks that need paid model calls are paused before "
-                        "dispatch; subscription and local work continues. Raising the limit does not resume "
-                        "them automatically: Resume continues each one.",
+                        "dispatch; work whose next call can still run free continues. Raising the limit does not "
+                        "resume them automatically: Resume continues each one.",
                         role="system", system_type="budget_notice")
                 queue.persist_queue_snapshot(reason="budget_paused_before_dispatch")
             # Selection still runs (and repairs stale grants); capacity upkeep stays possible at zero money.

@@ -573,18 +573,20 @@ def fetch_cloudru_pricing(*, timeout_sec: float = 5.0) -> Dict[str, Tuple[Option
     is the SSOT for ALL cloud.ru models (no hardcoded per-model table). Models with
     ``is_billable=false`` is an exact free row; missing billability or an absent
     explicit ``OUROBOROS_RUB_USD_RATE`` stays unknown. Returns {} when the catalog
-    cannot be queried. Tuples are ``(input, cached_read, cache_write, output)``."""
+    cannot be queried. Tuples are ``(input, cached_read, cache_write, output)``.
+    The one ``cloudru`` catalog every connection reads is the public endpoint's: a built-in
+    connection moved to another base (reported cost only) fills it with nothing (#5062)."""
     import logging
     log = logging.getLogger("ouroboros.llm")
 
-    from ouroboros.llm_routing import resolve_target
+    from ouroboros.llm_routing import provider_reported_cost_only, resolve_target
 
     try:
         target = resolve_target("cloudru::")  # the built-in connection's key and endpoint, as dispatch reads them
     except Exception:
         return {}  # a switched-off built-in connection prices nothing
     api_key, base_url = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
-    if not api_key:
+    if not api_key or provider_reported_cost_only(target):
         return {}
     try:
         import requests

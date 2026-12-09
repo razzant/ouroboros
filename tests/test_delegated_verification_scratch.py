@@ -71,15 +71,22 @@ def test_blocked_checks_return_to_the_integrator_without_widening_access(investi
 
 
 def test_a_folder_investigation_copy_keeps_its_evidence_channel_and_a_folder_product_none():
-    """A non-Git copy is captured whole. An evidence-only investigation's copy IS its retained evidence
-    (its PURPOSE line names .review-evidence/), so its binding never denies that folder; a folder
+    """A non-Git copy is captured whole. An evidence-only investigation's copy IS its retained evidence, so its
+    binding never denies it; the PURPOSE line names no folder of its own, since each copy's binding says what comes
+    back: a copy of a Project's prepared folder also names which files become results (``FOLDER_RESULTS``). A folder
     product's copy still retains none."""
-    from ouroboros.delegate_start_instructions import INVESTIGATION_INSTRUCTION, directory_copy_binding_instruction
+    from ouroboros.delegate_start_instructions import (
+        FOLDER_RESULTS,
+        INVESTIGATION_INSTRUCTION,
+        directory_copy_binding_instruction,
+    )
 
     investigation = directory_copy_binding_instruction("/authority", investigation=True)
     assert "no evidence folder" not in investigation and "every file you leave in it" not in investigation
     assert f"outside this copy goes outside every Git working tree ({scratch_fact()})" in investigation
-    assert "under .review-evidence/. Evidence is retained indefinitely" in INVESTIGATION_INSTRUCTION
+    assert FOLDER_RESULTS not in investigation
+    assert FOLDER_RESULTS in directory_copy_binding_instruction("/authority", investigation=True, results=True)
+    assert ".review-evidence" not in INVESTIGATION_INSTRUCTION and "binding names where" in INVESTIGATION_INSTRUCTION
     product = directory_copy_binding_instruction("/authority")
     assert "no evidence folder is retained for this run" in product and "safe_test" not in product
 

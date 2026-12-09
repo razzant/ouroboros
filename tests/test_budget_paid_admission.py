@@ -11,6 +11,7 @@ with nothing saved keeps the honest terminal (holding is no permission to replay
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from tests._usage_store_testing import ledger_rows
 from tests.worker_pool_support import affirm_ready
 
 SUBSCRIPTION = "claudexor::codex=gpt-6-astra"
+PAID_API = "openai::gpt-5.2"  # a direct API route no catalog prices: unknown, so it pays at a reached limit
 
 
 @pytest.fixture
@@ -61,6 +63,8 @@ def _row(data_root, reservation):
     ("claudexor", None, True, True),    # ... whose own receipts already carried cash
     ("local", None, False, False),      # the local lane
     ("openai", 0.0, False, False),      # a known $0 price
+    ("openai", 0.0, True, True),        # ... whose route's receipts carried cash after all: refused from the next call
+    ("openai", None, False, True),      # an unknown price on an API route
     ("claudexor", 0.2, False, True),    # a known price decides, whatever the route
 ])
 def test_paid_admission_is_the_one_rule(provider, bound, billed, paid):
@@ -275,7 +279,8 @@ def test_a_doors_read_of_the_global_limit_is_the_reservations(data_root, monkeyp
     with pytest.raises(ua.BudgetExceeded):
         ua.reserve_attempt(paid)
     from ouroboros import settings_setup_contract
-    resolve, limits = settings_setup_contract.resolve_total_budget_usd, iter([1.0, 5.0])
+    # The quick read, then the bracket around the deciding snapshot: raised between its two samples, it pins again.
+    resolve, limits = settings_setup_contract.resolve_total_budget_usd, iter([1.0, 1.0, 5.0, 5.0, 5.0])
     monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", lambda: next(limits))
     assert global_limit_reached(data_root) is False  # raised while the door read: the deciding read counts the new limit
     monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", resolve)
@@ -300,6 +305,298 @@ def test_a_doors_read_of_the_global_limit_is_the_reservations(data_root, monkeyp
         global_limit_reached(data_root)
 
 
+def test_a_deciding_read_pins_again_when_the_limit_moved_under_it(data_root, monkeypatch):
+    """D2 (W3, #5062): a settlement and a raise both land while a door's snapshot is pinned. Pairing the pinned spend
+    with the raised limit would admit on a wallet spent at every instant; the limit is sampled before the pin and
+    inside it, and a change pins again (within the read's one deadline), so the decision sees both together."""
+    import contextlib
+    from ouroboros import settings_setup_contract, usage_admission, usage_store
+    from ouroboros.usage_admission import global_limit_reached
+
+    class Snapshot:
+        def __init__(self, spend):
+            self.spend = spend
+
+        def exceeds_limit(self, limit):
+            return self.spend >= limit - 1e-9
+
+    pinned, pins = iter([0.30, 1.30]), []  # the second pin sees the settlement that landed meanwhile
+
+    @contextlib.contextmanager
+    def hold(root, **kwargs):
+        pins.append(kwargs["remaining_sec"]())
+        yield Snapshot(next(pinned))
+
+    @contextlib.contextmanager
+    def display(root, *, allow_stale=False):
+        yield Snapshot(0.30)
+
+    limits = iter([0.30, 0.30, 1.0, 1.0, 1.0])  # the quick read; before and inside pin 1 (raised); pin 2
+    monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", lambda: next(limits))
+    monkeypatch.setattr(usage_store, "read", display)
+    monkeypatch.setattr(usage_store, "hold", hold)
+    assert global_limit_reached(data_root) is True  # $1.30 against $1: no longer admitted
+    assert len(pins) == 2 and all(0 < left <= usage_admission.USAGE_LOCK_TIMEOUT_SEC for left in pins)
+
+
+def test_a_limit_that_keeps_moving_is_the_doors_typed_unavailable(data_root, monkeypatch):
+    """No retry count: the deciding read re-pins within its one deadline, then says ``UsageLockUnavailable``."""
+    import itertools
+    from ouroboros import settings_setup_contract, usage_admission
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    _reach_global_limit(data_root)
+    limits = itertools.cycle([1.0, 2.0])
+    monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", lambda: next(limits))
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", 0.2)
+    with pytest.raises(ua.UsageLockUnavailable):
+        usage_admission.global_limit_reached(data_root)
+
+
+def test_a_fractional_limit_leaves_no_room_where_the_fence_says_reached(data_root, monkeypatch):
+    """R4: $0.30 settled against TOTAL_BUDGET = repr(0.1 + 0.2): the reservation's predicate says reached, and the
+    projection's room says 0 with it, so every ``remaining <= 0`` reader agrees with the fence and the doors."""
+    from ouroboros.usage_admission import global_limit_reached
+
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", data_root / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", repr(0.1 + 0.2))
+    spent = ua.reserve_attempt(_paid(data_root, reservation_usd=0.3, task_id="spender", global_limit_usd=None))
+    ua.mark_dispatched(spent)
+    ua.settle_attempt(spent, {}, cost_usd=0.3, cost_final=True)
+    projection = ua.usage_projection(data_root, global_limit_usd=0.1 + 0.2)
+    assert projection["settled_usd"] == 0.3 and projection["remaining_known_usd"] == 0.0
+    assert global_limit_reached(data_root) is True
+    with pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(_paid(data_root, reservation_usd=0.01, global_limit_usd=None))
+
+
+# ---- the one question every door asks (#5062): the reservation's own evidence, tariffs read only at the limit ------
+
+@pytest.fixture
+def tariffs(monkeypatch):
+    """A fresh process's catalog, counted (``tests._usage_store_testing.fresh_tariff_reads``)."""
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    return fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+
+
+@pytest.mark.parametrize("main, local, refused, reads", [
+    ("vendor/free-model", "", False, 1),  # every endpoint bills $0 at every length: it runs at the reached limit
+    ("vendor/paid-model", "", True, 1),  # one positive endpoint pays
+    ("vendor/unlisted-model", "", True, 1),  # a read with no rows: unknown pays
+    (PAID_API, "", True, 0),  # no catalog prices a direct API route: unknown pays, nothing to read
+    (SUBSCRIPTION, "", False, 0),  # the subscription engine whose receipts carried no cash
+    ("local-model", "true", False, 0),  # the local lane
+    ("claudexor@gone::codex=gpt-6-astra", "", True, 0),  # an unresolvable engine never passes as unbilled
+])
+def test_the_one_question_at_a_reached_limit(data_root, monkeypatch, tariffs, main, local, refused, reads):
+    from ouroboros.usage_admission import global_limit_refuses
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", main)
+    monkeypatch.setenv("USE_LOCAL_MAIN", local)
+    _reach_global_limit(data_root)
+    assert global_limit_refuses({"metadata": {}}, root=data_root, read="fetch") is refused
+    assert len(tariffs.reads) == reads
+    assert global_limit_refuses({"metadata": {}}, root=data_root, read="fetch") is refused
+    assert len(tariffs.reads) == reads  # once per route and process: fresh rows, or a failed read's cooldown
+
+
+def test_a_route_whose_receipts_carried_cash_is_refused_and_its_neighbour_runs(data_root, monkeypatch, tariffs):
+    """R3 at the door: the evidence is the route's own ``model`` summary, read in the same snapshot as the limit."""
+    from ouroboros.usage_admission import global_limit_refusals
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    billed = ua.reserve_attempt(_subscription(data_root))
+    ua.mark_dispatched(billed)
+    ua.settle_attempt(billed, {}, cost_usd=1.0, cost_final=True)  # the engine billed a key after all
+    works = {"billed": (SUBSCRIPTION, False, "", True), "other": ("claudexor::codex=gpt-6-sol", False, "", True)}
+    assert global_limit_refusals(works, root=data_root, read="fetch") == {"billed": True, "other": False}
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # raised: nothing is refused, and nothing is read
+    assert global_limit_refusals(works, root=data_root, read="fetch") == {"billed": False, "other": False}
+    assert tariffs.reads == []
+
+
+def test_a_known_zero_tariff_that_settled_cash_is_refused_from_its_next_call(data_root, tariffs):
+    """R3 at the reservation and at a review wave's $0 seat (amendment 2): a cached zero admits at the reached limit
+    until the route's own receipt shows a charge; then its next call is refused, so a tariff that turns paid overshoots
+    by one call, never by a TTL."""
+    from ouroboros.pricing import tariff_read_pending
+
+    assert tariff_read_pending("vendor/free-model", provider="openrouter", processing_mode="ordinary", warm=True)
+    assert tariffs.settled()
+    _reach_global_limit(data_root)
+    request = _paid(data_root, model="vendor/free-model", provider="openrouter", reservation_usd=None,
+                    estimate_ordinary_pool=True, allow_live_fetch=False)
+    wave = dict(models=["vendor/free-model"], root_task_id="review", prompt_chars=40, use_local=False,
+                global_limit_usd=1.0)
+    assert ua.review_wave_admission(data_root, **wave)["fits"] is True  # a known $0 seat, its model never charged
+    first = ua.reserve_attempt(request)
+    assert _row(data_root, first)["reservation_upper_bound_usd"] == 0.0
+    ua.mark_dispatched(first)
+    ua.settle_attempt(first, {}, cost_usd=0.5, cost_final=True)
+    refused_wave = ua.review_wave_admission(data_root, **wave)
+    assert (refused_wave["fits"], refused_wave["binding_axis"], refused_wave["slot_bounds"]) == (False, "global", [0.0])
+    with pytest.raises(ua.BudgetExceeded) as refused:
+        ua.reserve_attempt(request)
+    assert refused.value.limit_scope == "global" and len(tariffs.reads) == 1
+
+
+def test_the_server_search_add_on_leaves_a_free_route_unknown(data_root, monkeypatch, tariffs):
+    """The sender gives a loop round on OpenRouter its configured server web search, an add-on no tariff bounds: a
+    task whose contract allows the network reads as unknown (paid); one that forbids it keeps its free tariff."""
+    from ouroboros.usage_admission import global_limit_refuses
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    monkeypatch.setenv("OUROBOROS_MAIN_WEB_SEARCH", "on")
+    _reach_global_limit(data_root)
+    assert global_limit_refuses({"metadata": {}}, root=data_root, read="fetch") is True
+    assert tariffs.reads == []
+    offline = {"metadata": {}, "task_contract": {"allowed_resources": {"web": False}}}
+    assert global_limit_refuses(offline, root=data_root, read="fetch") is False
+    assert len(tariffs.reads) == 1
+
+
+def test_a_door_prices_its_text_projection_and_reads_a_non_text_fact_as_the_reservation(data_root, monkeypatch,
+                                                                                        tariffs):
+    """#5144 at the door (#5062): a $0 text tariff stating a conditional media meter runs at the reached limit on the
+    doors' own projection, which carries no message content (a task row holds its images as a field or file
+    references, so an image turn is priced by its text tariff and its media call meets the reservation's gate); a
+    projection that carries non-text input reads that same gate: unknown, so refused."""
+    from dataclasses import replace
+    from ouroboros import usage_admission
+    from ouroboros.pricing import PricingSchedule
+
+    tariffs.lists["vendor/free-vision"] = {"vendor": PricingSchedule((0.0, None, None, 0.0), source={
+        "endpoint_tag": "vendor", "service_tier": None, "processing": "standard", "conditional_charges": ["image"]})}
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-vision")
+    _reach_global_limit(data_root)
+    image_turn = {"metadata": {}, "attachment_images": [{"relpath": "attachments/a.png", "is_image": True}]}
+    assert usage_admission.global_limit_refuses(image_turn, root=data_root, read="fetch") is False
+    projected = usage_admission.projected_pricing_request
+    monkeypatch.setattr(usage_admission, "projected_pricing_request",
+                        lambda *args, **kwargs: replace(projected(*args, **kwargs), has_nontext_input=True))
+    assert usage_admission.global_limit_refuses(image_turn, root=data_root, read="fetch") is True
+    assert len(tariffs.reads) == 1
+
+
+@pytest.mark.parametrize("budget", ["100", "0"], ids=["room", "no-limit"])
+def test_with_room_or_no_limit_no_door_reads_a_tariff(data_root, monkeypatch, tariffs, budget):
+    from ouroboros.usage_admission import global_limit_refuses
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/paid-model")
+    _reach_global_limit(data_root)  # $1 known
+    for read in ("fetch", "warm", "cache"):
+        assert global_limit_refuses({"metadata": {}}, root=data_root, read=read) is False
+    assert tariffs.reads == []
+
+
+@pytest.mark.parametrize("budget, model, refused, reads", [
+    ("100", "vendor/paid-model", False, 0),  # room: the exact read admits, and no tariff is read
+    ("1", "vendor/free-model", False, 1),  # reached: the tariff is read once, after the money, and decides
+    ("1", "vendor/paid-model", True, 1),
+], ids=["funded", "reached-free", "reached-paid"])
+def test_a_quick_read_that_cannot_answer_decides_the_money_before_any_tariff(data_root, monkeypatch, tariffs, budget,
+                                                                             model, refused, reads):
+    """F2 (#5062): a quick display read held off by a real SQLite commit lock is no reached limit. The door decides the
+    money with the exact read first, so a funded door admits with no tariff read; only a reached limit goes on to the
+    tariff and the deciding read."""
+    import threading
+    from ouroboros.usage_admission import global_limit_refuses
+    from tests.test_usage_projection_contention import _held_exclusive
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    _reach_global_limit(data_root)  # $1 known
+    answer = []
+    door = threading.Thread(target=lambda: answer.append(global_limit_refuses({"metadata": {}}, root=data_root,
+                                                                              read="fetch")), daemon=True)
+    with _held_exclusive(data_root):
+        door.start()
+        door.join(1.5)  # past the quick read's display wait: the door waits for its exact read
+        assert door.is_alive() and answer == [] and tariffs.reads == []
+    door.join(30)
+    assert answer == [refused] and len(tariffs.reads) == reads
+
+
+@contextlib.contextmanager
+def _inaccessible_ledger(data_root):
+    """While held, this process cannot enter the ledger's directory (no chmod): the store's file identity
+    (``store.file_identity``, an ``os.stat`` of ``state/usage.sqlite``) meets the native ``PermissionError``."""
+    import errno
+    import os
+
+    ledger, stat = os.fspath(data_root / "state" / "usage.sqlite"), os.stat
+
+    def refused(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == ledger:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), ledger)
+        return stat(path, *args, **kwargs)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "stat", refused)
+        yield
+
+
+@pytest.mark.parametrize("read, late", [("fetch", False), ("fetch", True), ("cache", False)],
+                         ids=["quick-read", "deciding-read", "display-read"])
+def test_a_ledger_this_process_cannot_enter_is_unreadable_typed_at_each_money_read(data_root, monkeypatch, tariffs,
+                                                                                   read, late):
+    """B (#5062, third review): the store's file identity raises a native ``OSError`` for anything but a missing file.
+    Met by any of the one question's money reads (the quick read; the deciding read, the directory turning
+    inaccessible once the quick read answered; a display's read), it is the typed unreadable ledger each door answers
+    as unavailable money authority: an ``UsageAccountingError`` that is neither lock contention to wait out nor a
+    spent budget. The same read on the readable store answers."""
+    from ouroboros import usage_admission
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", PAID_API)  # no catalog prices it: unknown, so it pays, and nothing is read
+    _reach_global_limit(data_root)
+    works = {"main": {"metadata": {}}}
+    assert usage_admission.global_limit_refusals(works, root=data_root, read=read) == {"main": True}
+    shut = contextlib.ExitStack()  # the directory turns inaccessible at once, or once the quick read has answered
+    if late:
+        deciding = usage_admission._deciding_read
+
+        def inaccessible_then_decide(root, decide):
+            shut.enter_context(_inaccessible_ledger(data_root))
+            return deciding(root, decide)
+        monkeypatch.setattr(usage_admission, "_deciding_read", inaccessible_then_decide)
+    else:
+        shut.enter_context(_inaccessible_ledger(data_root))
+    with shut, pytest.raises(ua.UsageAccountingError) as unreadable:
+        usage_admission.global_limit_refusals(works, root=data_root, read=read)
+    assert isinstance(unreadable.value.__cause__, PermissionError)
+    assert not isinstance(unreadable.value, (ua.UsageLockUnavailable, ua.BudgetExceeded))
+    assert tariffs.reads == []
+
+
+def test_a_door_that_may_read_joins_a_read_in_flight_and_a_loop_door_skips_it(data_root, monkeypatch, tariffs):
+    """While a background read of a cold tariff is in flight, a loop door answers None (skip this tick, never a
+    refusal) and a door that may read waits for that read and decides on its rows: no ``{}`` verdict, one read."""
+    import threading
+    from ouroboros.usage_admission import global_limit_refuses
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    _reach_global_limit(data_root)
+    tariffs.gate.clear()
+    assert global_limit_refuses({"metadata": {}}, root=data_root, read="warm") is None  # claimed and started
+    answer = []
+    door = threading.Thread(target=lambda: answer.append(global_limit_refuses({"metadata": {}}, root=data_root,
+                                                                              read="fetch")))
+    door.start()
+    door.join(0.3)
+    assert door.is_alive() and answer == []  # waiting for the read in flight
+    assert global_limit_refuses({"metadata": {}}, root=data_root, read="cache") is True  # a display: unknown pays
+    tariffs.gate.set()
+    door.join(5)
+    assert answer == [False] and [read[1] for read in tariffs.reads] == ["pricing-warm"]
+    assert global_limit_refuses({"metadata": {}}, root=data_root, read="warm") is False
+
+
 # ---- the queue (pre-worker hold, owner 2A) and saved work at the limit (owner 4A) ----------------------
 
 def _install_queue(tmp_path, monkeypatch):
@@ -316,6 +613,8 @@ def _install_queue(tmp_path, monkeypatch):
     queue.init_queue_refs(workers.PENDING, workers.RUNNING, workers.QUEUE_SEQ_COUNTER_REF)
     monkeypatch.setattr(workers, "load_state", lambda: {"owner_chat_id": 0})
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_kwargs: 0.0)
+    # The live limit every door's one question reads is reached too: a zero allowance, no ledger spend needed.
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
     sent = []
     workers.WORKERS[0] = affirm_ready(SimpleNamespace(
         wid=0, busy_task_id=None, reaping=False, in_q=SimpleNamespace(put=lambda task: sent.append(dict(task)))))
@@ -325,7 +624,7 @@ def _install_queue(tmp_path, monkeypatch):
 @pytest.mark.parametrize("main, local, dispatched", [
     (SUBSCRIPTION, "", True),
     ("some-local-model", "true", True),
-    ("openai/gpt-5.2", "", False),  # paid admission: paused before dispatch, as before
+    (PAID_API, "", False),  # paid admission: paused before dispatch, as before
 ])
 def test_at_the_limit_the_queue_pauses_only_work_that_needs_paid_admission(
         tmp_path, monkeypatch, main, local, dispatched):
@@ -346,7 +645,7 @@ def test_at_the_limit_a_row_its_admission_holds_is_neither_paused_nor_given_a_ca
     from ouroboros.task_results import load_task_result
     from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 
-    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+    monkeypatch.setenv("OUROBOROS_MODEL", PAID_API)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
     _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
     workers.PENDING.append({"id": "root", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1})
@@ -357,6 +656,49 @@ def test_at_the_limit_a_row_its_admission_holds_is_neither_paused_nor_given_a_ca
     assert sent == [] and rows["root"]["_budget_pause"]["status"] == "paused_before_dispatch"
     assert "_budget_pause" not in rows["held"] and rows["held"][ADMISSION_RECEIPT_HOLD] == "an-admission"
     assert load_task_result(tmp_path, "held") is None
+
+
+@pytest.mark.parametrize("hold", ["receipt", "hold", "refusal"])
+def test_at_the_limit_the_pre_pass_asks_nothing_about_a_row_another_hold_keeps(tmp_path, monkeypatch, hold):
+    """L1 (#5062): the pause sweep and the chooser skip a row another hold keeps before they read the tick's answer, so
+    the pre-pass resolves no route for it (an unresolvable one would log every tick); an ordinary row beside it is
+    asked and, its route unresolvable at the reached limit, paused."""
+    from ouroboros import usage_admission
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    held = {"receipt": {ADMISSION_RECEIPT_HOLD: "an-admission"},  # an admission whose receipt is unknown
+            "hold": {"_budget_pause_hold": {"reason": "saved_work_hold", "door": "panic"}},  # an explicit hold
+            "refusal": {"_owner_hold": True}}[hold]  # a continuation refusal
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")  # an engine that does not resolve
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    asked, route = [], usage_admission.task_route
+    monkeypatch.setattr(usage_admission, "task_route", lambda task: asked.append(task.get("id")) or route(task))
+    row = {"admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1}
+    workers.PENDING.extend([{"id": "held", **row, **held}, {"id": "ordinary", **row}])
+    workers.assign_tasks()
+    assert asked == ["ordinary"] and sent == []
+    rows = {task["id"]: task for task in workers.PENDING}
+    assert "_budget_pause" not in rows["held"]
+    assert rows["ordinary"]["_budget_pause"]["status"] == "paused_before_dispatch"
+
+
+def test_an_unresolvable_route_logs_its_traceback_once_per_work_and_error(data_root, monkeypatch, caplog):
+    """L1 (#5062): a loop door asks about an unresolvable route on every pass while the limit stays reached; its
+    traceback is logged once per work and error in this process, its repeats at debug."""
+    import logging
+    from ouroboros import usage_admission
+
+    monkeypatch.setattr(usage_admission, "_UNRESOLVED_LOGGED", set())
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")
+    _reach_global_limit(data_root)
+    with caplog.at_level(logging.DEBUG, logger=usage_admission.__name__):
+        for _ in range(2):
+            assert usage_admission.global_limit_refusals({"queued": {"id": "queued", "metadata": {}}}, root=data_root,
+                                                         read="warm") == {"queued": True}
+    said = [(record.levelno, bool(record.exc_info)) for record in caplog.records if "unresolved" in record.getMessage()]
+    assert said == [(logging.WARNING, True), (logging.DEBUG, False)]
 
 
 def _scheduled_child(kind, target, parent_route, tid="child", root="root"):
@@ -383,11 +725,11 @@ def _scheduled_child(kind, target, parent_route, tid="child", root="root"):
 
 
 @pytest.mark.parametrize("main, kind, target, parent_route, paid", [
-    ("openai/gpt-5.2", "api_model", SUBSCRIPTION, ("openai/gpt-5.2", "inherited"), False),
+    (PAID_API, "api_model", SUBSCRIPTION, (PAID_API, "inherited"), False),
     # A nanny supervises its run on the parent's cognition: a parent that chose its own route hands that route down.
-    ("openai/gpt-5.2", "agent_session", "codex=gpt-6-astra", (SUBSCRIPTION, "parent_switch"), False),
+    (PAID_API, "agent_session", "codex=gpt-6-astra", (SUBSCRIPTION, "parent_switch"), False),
     # ... a parent following Main hands Main down, live.
-    ("openai/gpt-5.2", "agent_session", "codex=gpt-6-astra", ("openai/gpt-5.2", "inherited"), True),
+    (PAID_API, "agent_session", "codex=gpt-6-astra", (PAID_API, "inherited"), True),
 ])
 def test_a_queued_childs_paid_admission_is_its_own_routes_not_mains(monkeypatch, main, kind, target, parent_route,
                                                                     paid):
@@ -399,6 +741,7 @@ def test_a_queued_childs_paid_admission_is_its_own_routes_not_mains(monkeypatch,
 
     monkeypatch.setenv("OUROBOROS_MODEL", main)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
     child = _scheduled_child(kind, target, parent_route)
     assert "model" not in child["metadata"] and "model" not in child  # the queue holds intent only
     assert needs_paid_admission(child) is paid
@@ -408,13 +751,84 @@ def test_a_queued_childs_paid_admission_is_its_own_routes_not_mains(monkeypatch,
 
 
 def test_at_the_limit_the_queue_runs_a_free_child_of_a_paid_main(tmp_path, monkeypatch):
-    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+    monkeypatch.setenv("OUROBOROS_MODEL", PAID_API)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
     _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
-    free = _scheduled_child("api_model", SUBSCRIPTION, ("openai/gpt-5.2", "inherited"))
+    free = _scheduled_child("api_model", SUBSCRIPTION, (PAID_API, "inherited"))
     workers.PENDING.append({**free, "admitted_dispatch": "none", "priority": 1})
     workers.assign_tasks()
     assert [task["id"] for task in sent] == ["child"] and workers.PENDING == []
+
+
+def test_the_queue_decides_off_its_lock_and_waits_while_a_tariff_is_read(tmp_path, monkeypatch, tariffs):
+    """At a reached limit one pre-pass per tick answers every queued row off Q (``_price_queue_at_limit``): a cold
+    tariff is read on a short-lived thread, never on the loop or under Q, and its row waits that tick (neither
+    dispatched nor paused); a read that completed with no price pauses it (unknown pays); a zero tariff dispatches."""
+    import threading
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/unlisted-model")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    tariffs.gate.clear()
+    workers.PENDING.append({"id": "root", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1})
+    workers.assign_tasks()
+    assert sent == [] and "_budget_pause" not in workers.PENDING[0]  # its tariff is being read: it waits
+    tariffs.gate.set()
+    assert tariffs.settled()
+    workers.assign_tasks()  # the read found no price: unknown pays
+    assert sent == [] and workers.PENDING[0]["_budget_pause"]["status"] == "paused_before_dispatch"
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    workers.PENDING.append({"id": "free", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1})
+    workers.assign_tasks()
+    assert sent == [] and tariffs.settled()
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["free"]
+    assert [read[0] for read in tariffs.reads] == ["vendor/unlisted-model", "vendor/free-model"]
+    loop = threading.current_thread().name
+    assert all(thread == "pricing-warm" != loop and not under_q for _model, thread, under_q in tariffs.reads)
+
+
+@pytest.mark.parametrize("model, dispatched", [("vendor/free-model", True), ("vendor/unlisted-model", False)],
+                         ids=["free-rows", "failed-read"])
+def test_a_read_that_completes_between_the_ticks_two_looks_decides_this_tick(tmp_path, monkeypatch, tariffs, model,
+                                                                             dispatched):
+    """F1 (#5062): the tick looks at the cached tariff, then asks whether a read is pending. A read in flight (another
+    door's, or the last tick's) that completes between the two left its rows settled: the tick answers from them, so a
+    free row dispatches instead of being paused as unknown; a read that completed with no price still pays."""
+    from ouroboros import pricing
+
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    tariffs.gate.clear()
+    assert pricing.tariff_read_pending(model, provider="openrouter", processing_mode="ordinary", warm=True)
+    pending = pricing.tariff_read_pending
+
+    def completed_first(*args, **kwargs):  # the read in flight completes after the tick's first look at the cache
+        tariffs.gate.set()
+        assert tariffs.settled()
+        return pending(*args, **kwargs)
+
+    monkeypatch.setattr(pricing, "tariff_read_pending", completed_first)
+    workers.PENDING.append({"id": "root", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1})
+    workers.assign_tasks()
+    if dispatched:
+        assert [task["id"] for task in sent] == ["root"] and workers.PENDING == []
+    else:
+        assert sent == [] and workers.PENDING[0]["_budget_pause"]["status"] == "paused_before_dispatch"
+    assert [read[0] for read in tariffs.reads] == [model]  # the one read, completed before the tick decided
+
+
+def test_a_status_display_reads_no_tariff_and_starts_no_read(tmp_path, monkeypatch, tariffs):
+    """The evolution status asks the one question at a reached limit as a display: Main's cold tariff stays unread,
+    neither on the GET's thread nor in the background."""
+    from ouroboros import pricing
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    queue, _state, _workers, _sent = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(queue, "budget_remaining", lambda _st, **_kwargs: 0.0)  # the display's own binding: reached
+    assert queue.get_evolution_status_snapshot()["budget_remaining_usd"] == 0.0  # so it asks
+    assert tariffs.reads == [] and pricing._pricing_fetch_in_progress == set()
 
 
 def _prior_dispatch(tmp_path, task_id):
@@ -429,6 +843,7 @@ def test_a_dispatched_row_with_saved_work_is_held_and_resumes_not_failed(tmp_pat
     from ouroboros.task_results import load_task_result
     from supervisor import task_admission
 
+    monkeypatch.setenv("OUROBOROS_MODEL", PAID_API)
     queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
     _prior_dispatch(tmp_path, "saved")
     workers.PENDING.append({"id": "saved", "type": "task", "chat_id": 0, "priority": 1, "_attempt": 2,
@@ -453,6 +868,7 @@ def test_a_dispatched_row_with_saved_work_is_held_and_resumes_not_failed(tmp_pat
 def test_a_dispatched_row_with_nothing_saved_keeps_the_honest_terminal(tmp_path, monkeypatch):
     from ouroboros.task_results import load_task_result
 
+    monkeypatch.setenv("OUROBOROS_MODEL", PAID_API)
     _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
     _prior_dispatch(tmp_path, "retry")
     workers.PENDING.append({"id": "retry", "type": "task", "chat_id": 0, "priority": 1, "_attempt": 2,
@@ -472,12 +888,14 @@ _SESSION_ROW = {"kind": "agent_session", "target_id": "codex=gpt-6-astra"}
     (SUBSCRIPTION, ({"kind": "api_model", "target_id": SUBSCRIPTION}, _SESSION_ROW), True),  # every actor is free
     (SUBSCRIPTION, ({"kind": "api_model", "target_id": "openai/gpt-test"}, _SESSION_ROW), False),  # a paid seat
     ("openai/gpt-test", (_SESSION_ROW,), False),  # its resolver opens on a paid Main
+    (SUBSCRIPTION, (_SESSION_ROW,), None),  # F4: Main's one question cannot read the ledger
 ])
 def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(data_root, monkeypatch, main, pool,
                                                                               admitted):
     """The update's resolver and every seat of its commit-review wave are the actors it starts: all free, it goes
     on at the reached limit (the wave answered by the reservation's own ``review_wave_admission``); a paid one keeps
-    the refusal before anything is changed."""
+    the refusal before anything is changed; a ledger the one question cannot read (``admitted`` None) is the door's
+    own answer that the budget authority is unavailable, never a spent budget."""
     import json
     import ouroboros.pricing as pricing
     import supervisor.git_ops as git_ops
@@ -488,6 +906,7 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
         pass
 
     _reach_global_limit(data_root)  # $1 known against the $1 limit
+    monkeypatch.setenv("TOTAL_BUDGET", "1")  # the live limit the one question reads
     monkeypatch.setattr(state, "DRIVE_ROOT", data_root)
     monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1.0)
     monkeypatch.setattr(state, "load_state", lambda: {})
@@ -504,6 +923,12 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
     (data_root / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    if admitted is None:
+        from ouroboros import usage_admission
+
+        def unreadable(_root, _decide):  # the deciding read's own typed answer at its deadline
+            raise ua.UsageLockUnavailable("usage store busy", reason="contention")
+        monkeypatch.setattr(usage_admission, "_deciding_read", unreadable)
     plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
     tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
     if admitted:
@@ -511,13 +936,222 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
             control._start_assisted_merge_fenced(plan, tx)
     else:
         response = control._start_assisted_merge_fenced(plan, tx)
-        assert response.status_code == 409 and "needs model budget" in json.loads(response.body)["error"]
+        said = "budget authority is unavailable" if admitted is None else "needs model budget"
+        assert response.status_code == 409 and said in json.loads(response.body)["error"]
+
+
+def _cloudru_reviewer(monkeypatch, billable):
+    """One API reviewer seat on the public built-in Cloud.ru connection, whose provider-wide catalog the production
+    parser reads from an offline ``/models`` answer billing it as ``billable[0]`` says; returns each read's billing."""
+    import json
+    import requests
+    from unittest.mock import MagicMock
+    from ouroboros import pricing
+
+    for name in ("_cached_pricing", "_pricing_fetched_at", "_pricing_observed_at", "_pricing_retry_after"):
+        monkeypatch.setattr(pricing, name, {})
+    monkeypatch.setattr(pricing, "_pricing_fetch_in_progress", set())
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+    monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "cloudru::reviewer"}}]}))
+    reads = []
+
+    def get(url, **_kwargs):
+        assert url == "https://foundation-models.api.cloud.ru/v1/models", url
+        reads.append(billable[0])
+        response = MagicMock()
+        response.json.return_value = {"data": [{"id": "reviewer", "metadata": {
+            "is_billable": billable[0], "prompt_tokens_cost": 100, "generated_tokens_cost": 200}}]}
+        return response
+    monkeypatch.setattr(requests, "get", get)
+    return reads
+
+
+def _at_the_update_door(data_root, monkeypatch):
+    """The assisted update's money door at the reached $1 limit, its resolver opening on the subscription Main."""
+    import supervisor.state as state
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    _reach_global_limit(data_root)
+    monkeypatch.setattr(state, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setattr(state, "load_state", lambda: {})
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+
+
+@pytest.mark.parametrize("previous, current, expired, pays, reads", [
+    (True, False, True, False, 1),  # an expired catalog whose seat is now free: read once, admitted
+    (False, True, True, True, 1),  # ... whose seat is now paid: read once, refused
+    (True, True, False, True, 0),  # a fresh positive tariff: refused, nothing read
+    (False, False, False, False, 0),  # a fresh zero: admitted, nothing read
+], ids=["expired-now-free", "expired-now-paid", "fresh-paid", "fresh-zero"])
+def test_the_update_door_decides_each_seat_by_its_fresh_size_free_tariff(data_root, monkeypatch, previous, current,
+                                                                        expired, pays, reads):
+    """U + A (#5062): before any packet exists the update door asks each API seat the one question, so a provider-wide
+    catalog past its TTL decides nothing: read once on this request's thread, its current price decides."""
+    from ouroboros import pricing
+    from ouroboros.gateway import control
+
+    _at_the_update_door(data_root, monkeypatch)
+    billable = [previous]
+    catalog_reads = _cloudru_reviewer(monkeypatch, billable)
+    assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
+    if expired:
+        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+    billable[0] = current
+    assert control._assisted_update_pays() is pays
+    assert catalog_reads == [previous] + [current] * reads
+
+
+def test_the_update_door_refuses_a_seat_free_only_below_a_band_its_packet_may_reach(data_root, monkeypatch, tariffs):
+    """U (#5062): a tariff free up to 950,000 prompt tokens and paid past them is paid at the door, whatever the packet
+    will be; the numeric estimate at the wave's sample size still says $0 and only discloses."""
+    import json
+    from ouroboros.gateway import control
+    from ouroboros.pricing import PricingSchedule
+    from ouroboros.tools.review_admission import managed_update_wave_estimate, managed_update_wave_inputs
+
+    _at_the_update_door(data_root, monkeypatch)
+    band = PricingSchedule((0.0, None, None, 0.0), ((950_000, (1.0, None, None, 2.0)),),
+                           source={"endpoint_tag": "vendor", "service_tier": None, "processing": "standard"})
+    tariffs.lists["vendor/banded"] = {"vendor": band}
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "vendor/banded"}}]}))
+    assert managed_update_wave_inputs()["prompt_chars"] // 4 < 950_000  # the sample sits in the free band
+    assert control._assisted_update_pays() is True
+    assert managed_update_wave_estimate(0.0)["estimated_wave_usd"] == 0.0 and len(tariffs.reads) == 1
+
+
+@pytest.mark.parametrize("case", ["free", "paid", "unreadable-before-a-tariff", "unreadable-after-a-fetched-zero",
+                                  "inaccessible-before-a-tariff", "inaccessible-after-a-fetched-zero", "roster"])
+def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_apart(data_root, monkeypatch,
+                                                                                      tariffs, case):
+    """B (#5062): at the reached limit the update door keeps three outcomes apart. A seat's ledger read that fails (a
+    real SQLite hold, or a ledger directory this process can no longer enter, whose file identity raises a native
+    PermissionError; before any tariff or after a fetched zero) is the existing 'budget authority is unavailable'
+    409; a paid seat is 'needs model budget'; both unwind the stash. A roster the review pool rejects is no money
+    answer: it leaves the door as its own error, for the update's error path. A free seat goes on."""
+    import contextlib
+    import json
+    import supervisor.git_ops as git_ops
+    from ouroboros import pricing, usage_admission, usage_store
+    from ouroboros.gateway import control
+    from tests.test_usage_projection_contention import _held_exclusive
+
+    class Admitted(Exception):
+        pass
+
+    _at_the_update_door(data_root, monkeypatch)
+    route = ({"kind": "agent_session", "target_id": "off", "credential_profile_id": "p"} if case == "roster" else
+             {"kind": "api_model", "target_id": "vendor/paid-model" if case == "paid" else "vendor/free-model"})
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True, "route": route}]}))
+    unwound = []
+    monkeypatch.setattr(control, "_unwind_stashed_update", lambda _tx, context: unwound.append(context) or "")
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    for module in (usage_admission, usage_store):  # every ledger wait this door may meet, scaled
+        monkeypatch.setattr(module, "USAGE_LOCK_TIMEOUT_SEC", 0.3)
+    plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
+    tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
+    with contextlib.ExitStack() as held:
+        holding, decide, fetch = [], usage_admission._deciding_read, pricing._fetch_live_rows
+
+        def hold_once():  # from here on the ledger cannot be read: a real SQLite hold, or its directory shut
+            if not holding:
+                holding.append(held.enter_context(_held_exclusive(data_root) if case.startswith("unreadable")
+                                                  else _inaccessible_ledger(data_root)))
+
+        if case.endswith("-before-a-tariff"):  # from just after Main's deciding read
+            monkeypatch.setattr(usage_admission, "_deciding_read",
+                                lambda root, decision: (decide(root, decision), hold_once())[0])
+        elif case.endswith("-after-a-fetched-zero"):  # from just after the seat's catalog read
+            monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: (fetch(*args), hold_once())[0])
+        if case == "free":
+            with pytest.raises(Admitted):  # past the money door: on to the rescue snapshot
+                control._start_assisted_merge_fenced(plan, tx)
+        elif case == "roster":
+            with pytest.raises(ValueError, match="concrete harness route"):  # not money: the update's own error path
+                control._start_assisted_merge_fenced(plan, tx)
+        else:
+            response = control._start_assisted_merge_fenced(plan, tx)
+            said = "needs model budget" if case == "paid" else "budget authority is unavailable"
+            assert response.status_code == 409 and said in json.loads(response.body)["error"]
+    assert unwound == ([] if case in ("free", "roster") else ["assisted_admission_failed"])
+    assert len(tariffs.reads) == (0 if case == "roster" or case.endswith("-before-a-tariff") else 1)
+
+
+@pytest.mark.parametrize("budget, model, admitted, reads", [
+    ("1", "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
+    ("1", "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused
+    ("100", "vendor/paid-model", True, 0),  # funded: cached tariffs only, nothing read
+], ids=["reached-free", "reached-paid", "funded"])
+def test_the_commit_gates_wave_reads_an_unknown_seats_tariff_once_before_refusing(data_root, monkeypatch, tariffs,
+                                                                                  budget, model, admitted, reads):
+    """F5 (#5062): a worker's tariff cache is its own, so the commit review of an update the server admitted on a free
+    seat's tariff starts cold there. At the reached limit the binding commit-gate wave reads each unknown seat's tariff
+    once, on its own thread, before refusing; a funded wave reads none."""
+    import threading
+    from types import SimpleNamespace
+    from ouroboros.tools import review_admission, review_helpers
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    seat = {"surface": "commit_review", "slot_id": "critic", "model": model, "prompt_chars": 400,
+            "max_completion_tokens": 100, "use_local": False, "processing_preference": ""}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="resolver", root_task_id="resolver")):
+        refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
+    assert (refusal is None) is admitted, refusal
+    assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)] * reads
+
+
+@pytest.mark.parametrize("budget, previous, current, expired, admitted, reads", [
+    ("1", True, False, True, True, 1),  # reached, an expired catalog whose seat is now free: read once, admitted
+    ("1", False, True, True, False, 1),  # ... whose seat is now paid: read once, refused
+    ("1", True, True, False, False, 0),  # reached, a fresh positive price: refused, nothing read
+    ("1", False, False, False, True, 0),  # reached, a fresh zero: admitted, nothing read
+    ("100", False, True, True, True, 0),  # funded, an expired catalog: admitted, nothing read
+], ids=["reached-expired-now-free", "reached-expired-now-paid", "reached-fresh-paid", "reached-fresh-zero",
+        "funded-expired"])
+def test_the_commit_gates_binding_wave_never_prices_by_an_expired_catalog(data_root, monkeypatch, budget, previous,
+                                                                          current, expired, admitted, reads):
+    """A (#5062): the commit gate's binding wave prices its packets by fresh rows only. A provider-wide catalog past
+    its TTL is unknown there, so at the reached limit its second look reads it once on this thread and the current
+    price decides; a funded wave reads nothing, and a passive estimate keeps the cached price, stale or not."""
+    from ouroboros import pricing
+    from ouroboros.tools import review_admission, review_helpers
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    billable = [previous]
+    catalog_reads = _cloudru_reviewer(monkeypatch, billable)
+    assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
+    if expired:
+        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+    billable[0] = current
+    passive = ua.review_wave_admission(data_root, models=["cloudru::reviewer"], root_task_id="display",
+                                       prompt_chars=400, max_completion_tokens=100, use_local=False)
+    stale = passive["slot_bounds"][0]
+    assert stale is not None and (stale > 0) is previous  # the cached price, stale or not, and nothing read
+    seat = {"surface": "commit_review", "slot_id": "critic", "model": "cloudru::reviewer", "prompt_chars": 400,
+            "max_completion_tokens": 100, "use_local": False, "processing_preference": ""}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="resolver", root_task_id="resolver")):
+        refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
+    assert (refusal is None) is admitted, refusal
+    assert catalog_reads == [previous] + [current] * reads
 
 
 @pytest.mark.parametrize("member_routes, refused", [
     ((), False),  # review-only late work: the answered root runs nothing again, its unsent review is never sent
     ((SUBSCRIPTION, "small-model (local)"), False),  # every member it lets start is free
-    ((SUBSCRIPTION, "openai/gpt-5.2"), True),  # a member that pays: the mixed Resume stays refused
+    ((SUBSCRIPTION, PAID_API), True),  # a member that pays: the mixed Resume stays refused
 ])
 def test_at_the_limit_an_answered_roots_resume_refuses_only_work_that_needs_paid_admission(
         tmp_path, monkeypatch, member_routes, refused):
@@ -560,3 +1194,44 @@ def test_at_the_limit_the_owners_resume_of_an_answered_roots_unsent_late_review_
     outcome = queue.resume_budget_paused_task("answered")
     assert outcome.get("ok") is True and outcome.get("late_phase") == "resumed", outcome
     assert not owner_pause.fence_closed(owner_pause.read_fence(tmp_path, "answered")) and sent == []
+
+
+@pytest.mark.parametrize("model, admitted", [("vendor/free-model", True), ("vendor/paid-model", False)])
+def test_the_reservation_prices_an_unknown_ordinary_bound_once_more_at_a_reached_limit(data_root, tariffs, model,
+                                                                                       admitted):
+    """R6: a fresh worker holds no endpoint list and the ordinary pool's reservation reads none, so its bound is
+    unknown; refused at the reached limit, it reads the tariff once outside the money transaction and decides again.
+    With room nothing is read."""
+    request = _paid(data_root, model=model, provider="openrouter", reservation_usd=None, estimate_ordinary_pool=True,
+                    prompt_tokens_estimate=1000, max_completion_tokens=100)
+    ua.release_attempt(ua.reserve_attempt(request))  # room: no second look, no read
+    assert tariffs.reads == []
+    _reach_global_limit(data_root)
+    if admitted:
+        assert _row(data_root, ua.reserve_attempt(request))["reservation_upper_bound_usd"] == 0.0
+    else:
+        with pytest.raises(ua.BudgetExceeded):
+            ua.reserve_attempt(request)
+    assert [read[0] for read in tariffs.reads] == [model]
+
+
+@pytest.mark.parametrize("nontext, admitted", [(False, True), (True, False)], ids=["text-only", "non-text"])
+def test_the_second_look_keeps_the_media_gate(data_root, tariffs, nontext, admitted):
+    """#5144 x R6: the reservation's one second look prices with the request's own non-text fact, so a $0 text tariff
+    stating a conditional media meter is admitted at the reached limit for a text-only call, while a call carrying
+    non-text input stays unknown after its read and, on an API route, pays (R3): refused."""
+    from ouroboros.pricing import PricingSchedule
+
+    tariffs.lists["vendor/free-vision"] = {"vendor": PricingSchedule((0.0, None, None, 0.0), source={
+        "endpoint_tag": "vendor", "service_tier": None, "processing": "standard", "conditional_charges": ["image"]})}
+    request = _paid(data_root, model="vendor/free-vision", provider="openrouter", reservation_usd=None,
+                    estimate_ordinary_pool=True, prompt_tokens_estimate=1000, max_completion_tokens=100,
+                    has_nontext_input=nontext)
+    _reach_global_limit(data_root)
+    if admitted:
+        assert _row(data_root, ua.reserve_attempt(request))["reservation_upper_bound_usd"] == 0.0
+    else:
+        with pytest.raises(ua.BudgetExceeded) as refused:
+            ua.reserve_attempt(request)
+        assert refused.value.limit_scope == "global"
+    assert [read[0] for read in tariffs.reads] == ["vendor/free-vision"]  # the second look read it, once

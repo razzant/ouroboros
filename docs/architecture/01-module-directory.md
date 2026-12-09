@@ -1,6 +1,6 @@
 # 1.1 Module Directory
 
-This part gives me my module directory: a curated, hand-kept row per module or file group of my code (unlisted modules and pages exist), grouped as the tree is, with what each is for and the sections that own it. `query_code`'s architecture fact `module_map` gives the live projection of the same addresses with each file's own lead.
+I group selected modules and file groups by tree in my hand-kept directory, with purpose and owning section. Other modules and pages exist. `query_code`'s `module_map` projects the same addresses live with each file's lead.
 
 ```
 User → launcher.py (desktop/native) — lifecycle over packaged seed or managed checkout (Runtime topology; §2)
@@ -104,7 +104,7 @@ ouroboros/ — agent core and shared runtime (§6)
   deployment_policy.py, deployment_extensions.py, execution_domain.py, work_domain.py, work_skill_payloads.py — deployment settings, Safety, body, extensions, work domains (§7; §13)
   remote_placement.py, remote_recipients.py — pick the computer; admit what a server may receive (§6.3)
   remote_engines.py, remote_ssh.py, remote_identity.py — hold the tunnel, prove its principal, mark whose work (§6.3)
-  remote_workspace.py, remote_collector.py, remote_returns.py, remote_fact_mirror.py — send the folder; bring results home (§6.3)
+  remote_workspace.py, remote_directory.py, remote_collector.py, remote_returns.py, remote_fact_mirror.py, remote_retirement.py — send the folder; bring results home; retire it (§6.3)
   remote_deadline.py, remote_stops.py — renew the permission; deliver Panic's owed stops (§6.3)
   runtime_mode_policy.py — protected-path policy (§6 Safety and runtime mode)
   secret_masking.py — Settings/MCP wire placeholders and secret repair (§7)
@@ -288,7 +288,7 @@ ouroboros/ — agent core and shared runtime (§6)
   delegate_source_coverage.py — oversized work-order custody; incomplete source blocks PASS/apply
   delegate_evidence.py — read-side execution evidence (§11.1)
   delegate_output.py — retained terminal JSON with physical-task reads (§6 Terminal products)
-  delegate_directory.py, workspace_file_outputs.py — directory apply/discard, folder results with before/after identities (§6 Terminal products)
+  delegate_directory.py, workspace_file_outputs.py, delegate_folder_results.py — directory apply/discard, folder results with before/after identities, an investigation's results as task files (§6 Terminal products)
   delegate_activity.py, delegate_feed.py — typed activity/cursor; body feed (§6 Delegated activity)
   delegate_containment.py — engine-derived isolation facts (§6 Access disclosure)
   delegate_progress.py — current run views, streamed activity (§6 Delegated subagents)

@@ -59,6 +59,7 @@ _CONTEXT["properties"].update(preferred_mode={"enum": ["", "max", "low", "nano"]
     "enum": ["", "memory", "request", "route", "window", "after_start"]},  # retained before these facts carry neither
     prefix={"type": ["object", "null"]},  # what the candidate did to its route's cached start (transcript_prefix)
     requested_load_window={"type": ["integer", "null"], "minimum": 0},
+    target_input_tokens=_NULL_INT,
     no_memory_tokens=_NULL_INT)  # Low's missed target at the start: the request with no memory (memory_floor)
 _CAPTURE = _object({
     **{key: _STRING for key in ("attempt_id", "model", "provider", "provider_code", "provider_error_type", "provider_error")},
