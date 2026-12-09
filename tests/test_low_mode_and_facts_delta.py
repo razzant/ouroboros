@@ -450,7 +450,6 @@ def test_native_ollama_keeps_reasoning_while_generic_compatible_drops_flat_reaso
     assert r_tokens >= 1800
 
     # ContextFitPlan stored projection rebind preserves route_api_surface="ollama/chat" in estimated_tokens.
-    from ouroboros.context_fit import _request_tokens
     from tests._context_fit_fixtures import _plan
     plan = _plan(preferred="low", window=1_000_000)
     ollama_plan = type(plan)(**{**plan.__dict__, "provider": "openai-compatible",

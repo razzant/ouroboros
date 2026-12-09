@@ -868,47 +868,86 @@ def emergency_address_view(
         candidate, c_refs = compaction._materialize_replacements(messages, proposal)
         return candidate, c_refs, refs_out
 
-    def _unit_raw_saving(u: _AtomicUnit) -> int:
-        # Price BOTH the unit's fact line and its serialized member address entry inside a merged capsule
-        # so short units whose per-member capsule footprint exceeds their body are never admitted.
-        member = compaction._canonical_json({"unit_id": u.unit_id, "raw_sha256": u.raw_sha256})
-        added_chars = len(compaction._canonical_json(facts_by_id[u.unit_id] + "\n," + member)) - 2
-        member_tokens = math.ceil(((added_chars + 3) // 4) * density)
-        return int(u.context_size_tokens) - member_tokens
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+    empty_chars = estimate_context_prompt_tokens([], chars=True)
+    base_addr = compaction._canonical_json({"checkpoint_ref": dict(checkpoint_ref), "units": []})
 
-    # Pre-group eligible units into maximal contiguous runs so the 48-token capsule envelope is
-    # amortized across adjacent small units rather than skipping every unit of a profitable run.
-    profitable: List[tuple[_AtomicUnit, int]] = []
-    run: List[tuple[_AtomicUnit, int]] = []
+    def _hdr_chars(lbl: str) -> int:
+        row = {"role": "user", "content": [{"type": "text", "text": f"[{lbl}]\nSource reference: {base_addr}\n"}]}
+        return estimate_context_prompt_tokens([row], chars=True) - empty_chars - 2  # +1 array comma, -3 first-member sep
+
+    base_hdr, over_hdr = _hdr_chars(label), _hdr_chars(label + "; chosen_body_exceeds_usable_input")
+
+    def _unit_net_chars(u: _AtomicUnit) -> int:
+        member = compaction._canonical_json({"unit_id": u.unit_id, "raw_sha256": u.raw_sha256})
+        removed = estimate_context_prompt_tokens(messages[u.start:u.end + 1], chars=True) - empty_chars + 1
+        return removed - (len(compaction._canonical_json(facts_by_id[u.unit_id] + "\n," + member)) - 2)
+
+    def _optimal_subruns(block: Sequence[tuple[_AtomicUnit, int]]) -> List[List[tuple[_AtomicUnit, int]]]:
+        """Exact 2-state DP maximizing sum(net_chars) - (#capsules)*H over one contiguous block."""
+        hdr = over_hdr if any(u.unit_id in oversized for u, _ in block) else base_hdr
+        out_v, in_v, out_prev, in_ext = 0, -10**12, [], []
+        for _u, g in block:
+            close = in_v > out_v
+            ext = (in_v + g) >= (out_v - hdr + g)
+            out_prev.append(close)
+            in_ext.append(ext)
+            out_v, in_v = (in_v if close else out_v), ((in_v if ext else out_v - hdr) + g)
+        if max(out_v, in_v) <= 0:
+            return []
+        state_in, runs_rev, cur = in_v > out_v, [], []
+        for idx in range(len(block) - 1, -1, -1):
+            if state_in:
+                cur.append(block[idx])
+                if not in_ext[idx]:
+                    runs_rev.append(cur[::-1])
+                    cur, state_in = [], False
+            else:
+                state_in = out_prev[idx]
+        if cur:
+            runs_rev.append(cur[::-1])
+        return [r for r in reversed(runs_rev) if sum(g for _, g in r) > (
+            over_hdr if any(u.unit_id in oversized for u, _ in r) else base_hdr)]
+
+    blocks: List[List[tuple[_AtomicUnit, int]]] = []
     for u in eligible:
-        raw_gain = _unit_raw_saving(u)
-        if raw_gain <= 0:
-            if run and sum(g for _, g in run) > 48:
-                profitable.extend((ru, rg - (48 if i == 0 else 0)) for i, (ru, rg) in enumerate(run))
-            run = []
-            continue
-        if run and run[-1][0].end + 1 != u.start:
-            if sum(g for _, g in run) > 48:
-                profitable.extend((ru, rg - (48 if i == 0 else 0)) for i, (ru, rg) in enumerate(run))
-            run = []
-        run.append((u, raw_gain))
-    if run and sum(g for _, g in run) > 48:
-        profitable.extend((ru, rg - (48 if i == 0 else 0)) for i, (ru, rg) in enumerate(run))
+        nc = _unit_net_chars(u)
+        if blocks and blocks[-1][-1][0].end + 1 == u.start:
+            blocks[-1].append((u, nc))
+        else:
+            blocks.append([(u, nc)])
+    profitable: List[tuple[_AtomicUnit, int, int, int]] = []
+    run_id = 0
+    for block in blocks:
+        for sub in _optimal_subruns(block):
+            hdr = over_hdr if any(u.unit_id in oversized for u, _ in sub) else base_hdr
+            profitable.extend((u, run_id, nc, hdr) for u, nc in sub)
+            run_id += 1
 
     rebuilt, capsule_refs, reclaimed = messages, [], base_delta
     selected: List[_AtomicUnit] = []
     source_refs: List[Dict[str, Any]] = []
-    pending: List[_AtomicUnit] = []
-    pending_delta = reclaimed
     cursor = 0
-
-    def _flush_pending() -> None:
-        nonlocal selected, rebuilt, capsule_refs, source_refs, reclaimed, pending, pending_delta
-        if not pending:
-            return
-        # Rare fallback when a custom measure_candidate penalizes one unit inside a multi-unit batch.
-        if measure_candidate is not None and len(pending) > 1:
-            for u in pending:
+    while cursor < len(profitable) and reclaimed < goal:
+        needed = max(1, goal - reclaimed)
+        batch, est_chars, cur_rid, cur_rchars, last_nc = [], 0, -1, 0, 0
+        while cursor < len(profitable):
+            u, rid, nc, hdr = profitable[cursor]
+            if batch and cur_rchars > 0 and last_nc > 0 and math.floor((est_chars / 4) * density) >= needed:
+                break
+            cursor += 1
+            batch.append(u)
+            step = nc - hdr if rid != cur_rid else nc
+            cur_rid, cur_rchars, est_chars, last_nc = rid, (step if rid != cur_rid else cur_rchars + nc), est_chars + step, nc
+        if not batch:
+            break
+        trial_selected = [*selected, *batch]
+        candidate, refs, s_refs = _build_candidate(trial_selected)
+        delta = before_tokens - measure(candidate)
+        if delta > reclaimed:
+            selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
+        elif measure_candidate is not None and len(batch) > 1:
+            for u in batch:
                 one_selected = [*selected, u]
                 c_one, r_one, sr_one = _build_candidate(one_selected)
                 d_one = before_tokens - measure(c_one)
@@ -916,50 +955,6 @@ def emergency_address_view(
                     selected, rebuilt, capsule_refs, source_refs, reclaimed = one_selected, c_one, r_one, sr_one, d_one
                     if reclaimed >= goal:
                         break
-        pending, pending_delta = [], reclaimed
-
-    while cursor < len(profitable) and reclaimed < goal:
-        if pending and pending[-1].end + 1 != profitable[cursor][0].start:
-            _flush_pending()
-            if reclaimed >= goal:
-                break
-        needed = max(1, goal - (pending_delta if pending else reclaimed))
-        batch: List[_AtomicUnit] = []
-        est_gain = 0
-        while cursor < len(profitable) and (est_gain < needed or not batch):
-            u, gain = profitable[cursor]
-            # Keep accumulating inside one contiguous run while carrying a losing pending prefix;
-            # when no prefix is pending, allow independently profitable separated runs to share one batch.
-            if pending and (batch[-1] if batch else pending[-1]).end + 1 != u.start:
-                break
-            cursor += 1
-            batch.append(u)
-            est_gain += gain
-        if not batch:
-            break
-        trial_selected = [*selected, *pending, *batch]
-        candidate, refs, s_refs = _build_candidate(trial_selected)
-        delta = before_tokens - measure(candidate)
-        if delta > reclaimed:
-            selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
-            pending, pending_delta = [], reclaimed
-        else:
-            # If an unpending batch spanned multiple runs and failed, isolate its first run cleanly.
-            if not pending and len(batch) > 1:
-                split_at = next((i for i in range(1, len(batch)) if batch[i - 1].end + 1 != batch[i].start), None)
-                if split_at is not None:
-                    cursor -= len(batch) - split_at
-                    batch = batch[:split_at]
-                    trial_selected = [*selected, *batch]
-                    candidate, refs, s_refs = _build_candidate(trial_selected)
-                    delta = before_tokens - measure(candidate)
-                    if delta > reclaimed:
-                        selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
-                        continue
-            # Keep accumulating within the same contiguous run so adjacent units share the real capsule envelope.
-            pending.extend(batch)
-            pending_delta = delta
-    _flush_pending()
     if reclaimed <= 0:  # no measurable shrink: the receipt names no unit, as none left the view
         return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection,
                                   checkpoint_ref=checkpoint_ref, fit=_dominant_host_section_fit(messages))

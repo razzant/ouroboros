@@ -699,6 +699,67 @@ def test_separated_profitable_tool_turns_batch_without_quadratic_remeasurement(t
     assert calls <= 4, f"expected O(1) batched measurements across 24 separated runs, got {calls}"
 
 
+def test_exact_capsule_dp_bridges_short_interior_unit_and_rejects_losing_separated_runs(tmp_path):
+    """Exact compact-JSON capsule pricing must:
+    (a) bridge a short 120-char interior result inside [500, 500, 120, 500, 500] into one profitable capsule,
+    (b) drop borderline losing prefixes (20x168 chars) before profitable tails (4x420 chars),
+    (c) exclude separated losing turns (500 or 375 chars) so they never poison a later large turn, and
+    (d) skip 24 separated 500-char turns in <= 2 measurements without quadratic re-probing."""
+    # (a) Short interior bridge: [500, 500, 120, 500, 500] saves > 32 tokens as one merged capsule.
+    m_bridge = _prefix()
+    for i, size in enumerate((500, 500, 120, 500, 500)):
+        m_bridge += _tool(f"br-{i}", invocation=f"br-occ-{i}", text="x" * size, facts={"status": "ok"})
+    _, r_bridge = emergency_address_view(
+        m_bridge, _request(m_bridge, 32), rung="bodies",
+        observation=_observation(m_bridge), drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_bridge.status == "applied" and r_bridge.goal_reached and len(r_bridge.selected_unit_ids) == 5
+    _assert_exact_restore(tmp_path, m_bridge, _request(m_bridge, 32), r_bridge)
+
+    # (b) Borderline 168-char prefix (20 units) never poisons 4x500-char tail.
+    m_border = _prefix()
+    for i in range(20):
+        m_border += _tool(f"bshort-{i}", invocation=f"bshort-occ-{i}", text="s" * 168, facts={"status": "ok"})
+    for i in range(4):
+        m_border += _tool(f"btail-{i}", invocation=f"btail-occ-{i}", text="x" * 500, facts={"status": "ok"})
+    _, r_border = emergency_address_view(
+        m_border, _request(m_border, 32), rung="bodies",
+        observation=_observation(m_border), drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_border.status == "applied" and r_border.goal_reached and len(r_border.selected_unit_ids) == 4
+
+    # (c) Separated losing 375-char / 500-char turns never piggyback on large turns.
+    m_sep = [*_prefix(), *_tool("big-a", invocation="occ-a", text="a" * 12_000, facts={"status": "ok"}),
+             {"role": "user", "content": "next"},
+             *_tool("small-b", invocation="occ-b", text="b" * 375, facts={"status": "ok"}),
+             {"role": "user", "content": "next2"},
+             *_tool("big-c", invocation="occ-c", text="c" * 12_000, facts={"status": "ok"})]
+    rebuilt_sep, r_sep = emergency_address_view(
+        m_sep, _request(m_sep, 5_400), rung="bodies",
+        observation=_observation(m_sep), drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_sep.status == "applied" and r_sep.goal_reached and len(r_sep.selected_unit_ids) == 2
+    assert any(row.get("tool_call_id") == "small-b" for row in rebuilt_sep)
+
+    # (d) 24 separated 500-char turns are filtered before measure() (no quadratic re-probing).
+    m_lose = _prefix()
+    for i in range(24):
+        m_lose += _tool(f"l-{i}", invocation=f"l-occ-{i}", text="m" * 500, facts={"status": "ok"})
+        m_lose.append({"role": "user", "content": f"u-{i}"})
+    lose_calls = 0
+
+    def count_lose(rows):
+        nonlocal lose_calls
+        lose_calls += 1
+        return cc._context_tokens_for_messages(rows, 1.0)
+
+    _, r_lose = emergency_address_view(
+        m_lose, _request(m_lose, 100_000), rung="bodies",
+        observation=_observation(m_lose), measure_candidate=count_lose, drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_lose.status == "no_measurable_shrink" and lose_calls <= 2
+
+
 def test_failed_checkpoint_does_not_publish_any_emergency_view(tmp_path, monkeypatch):
     messages = [*_prefix(), *_tool(invocation="known", facts={"status": "ok"})]
     original = deepcopy(messages)
