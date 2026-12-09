@@ -121,6 +121,15 @@ def test_a_tasks_checkpoint_parts_live_in_its_private_call_container(tmp_path):
         assert hashlib.sha256(raw).hexdigest() == part["sha256"] and raw == _json_bytes(json.loads(raw))
 
 
+def test_a_checkpoint_expands_without_a_task_hint_from_the_task_its_state_names(tmp_path):
+    _ctx, limit_ctx = _state_fixture(tmp_path)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    document = json.loads(_file(tmp_path).read_bytes())
+    assert document["format"] == wc.WORKING_SHARED_FORMAT and document["state"]["task_id"] == "pause-task"
+    expected = wc.read_working(tmp_path, "pause-task", 1)[1]
+    assert wc.expand_working(tmp_path, document) == expected, "an unhinted expand reads the container its state names"
+
+
 @pytest.mark.parametrize("boundary", chosen_rows([*wc.BOUNDARIES, wc.RESUMED], 0, 2, 4))
 def test_restore_at_every_boundary_yields_the_same_continuation_state(tmp_path, boundary):
     from ouroboros.owner_wait import continuation_state
