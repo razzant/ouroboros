@@ -531,3 +531,30 @@ def test_a_receipted_local_git_seat_saves_what_its_patch_rules_leave_out_before_
     blobs = [row["path"] for row in tss.list_sources(root, TASK, category="workspace_residual") if "/blobs/" in row["path"]]
     saved = {tss.get_source_bytes(root, TASK, rel) for rel in blobs}
     assert {b"weights op-end", b"weights op-pass"} <= saved, blobs
+
+
+def test_a_receipted_local_git_seat_whose_named_gap_the_residual_capture_cannot_take_still_goes(tmp_path, monkeypatch):
+    """A local Git seat whose own receipt names a gap (a populated gitlink folder) goes in the prune pass as at the
+    run's end: the residual capture cannot take that folder, and the receipt already names it."""
+    import subprocess
+
+    repo, root = tmp_path / "author", tmp_path / "data"
+    repo.mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    (repo / "f.txt").write_bytes(b"v0\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, capture_output=True)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"160000,{head},nested"], cwd=repo, check=True,
+                   capture_output=True)
+    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    area = _seat(root, source, "op-pass")
+    (area / "nested").mkdir(exist_ok=True)
+    (area / "nested" / "probe.txt").write_bytes(b"nested reviewer output")
+    _custody(monkeypatch, settled=[area])
+
+    assert rp.prune_review_checkouts(root, set())["released"] == 1 and not area.exists()
+    receipt = rc._receipt(root, TASK, "op-pass")
+    assert receipt["status"] == "partial"
+    assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
