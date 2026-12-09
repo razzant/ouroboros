@@ -14,9 +14,10 @@ takes the pooled path (the ``budget_pause`` frame parks the RUNNING row). The ``
 ``consume`` is the supervisor's consumer for those frames.
 
 Each attempt on a held store still spends its whole busy wait before it reports contention: 10 s on the
-current store (``store.STORE_WAIT_SEC``), 45 s on the money store (``USAGE_LOCK_TIMEOUT_SEC``). What the
-lane does next does not depend on that length, so ``short_waits`` cuts both to ``SHORT_WAIT_SEC`` through
-their call-time seams (``store.acquisition_budget``, the money store's read bound); production keeps its own.
+current store (``store.STORE_WAIT_SEC``), 45 s on the money store (``USAGE_LOCK_TIMEOUT_SEC``: its reads and the
+one question's deciding read). What the lane does next does not depend on that length, so ``short_waits`` cuts both
+to ``SHORT_WAIT_SEC`` through their call-time seams (``store.acquisition_budget``, the money store's read bound and
+the deciding read's deadline); production keeps its own.
 """
 
 from __future__ import annotations
@@ -38,7 +39,10 @@ SHORT_WAIT_SEC = 0.05
 
 @pytest.fixture(autouse=True)
 def short_waits(monkeypatch):
+    from ouroboros import usage_admission
+
     monkeypatch.setattr(usage_store, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)  # ``_deciding_read``'s own deadline
     with store.acquisition_budget(SHORT_WAIT_SEC):
         yield
 
@@ -1014,13 +1018,12 @@ def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, 
     """The start gate's one question rereads settled usage after contention, before the waiting turn's body: at the
     spent budget the turn is refused, the carrier returning its end (no raise) with the notice once. The wait writes
     no ledger-unavailable traceback: the gate's only money read is the question's, which waits typed."""
-    from ouroboros import usage_admission, usage_accounting as ua
+    from ouroboros import usage_accounting as ua
     from supervisor import state
     from tests._usage_store_testing import fresh_tariff_reads
 
     fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 10.0)  # the live $10
-    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)  # the question's exact read's own
     usage_store.migrate_from_journal(lane.root)
     reservation = ua.reserve_attempt(ua.AttemptRequest(
         model="m", provider="openai", reservation_usd=10.0, global_limit_usd=10.0,
@@ -1073,14 +1076,12 @@ def test_a_transient_money_hold_in_the_one_question_waits_inside_the_before_star
     which reaches that owner unchanged: the unstarted turn waits as the rest of its preparation does, and once the hold
     clears a subscription turn starts once with no budget notice while a paid route is still refused
     (``budget_exhausted``), its carrier returning the turn's end."""
-    from ouroboros import usage_admission
     from ouroboros.task_results import load_task_result
     from tests._usage_store_testing import fresh_tariff_reads
 
     monkeypatch.setenv("OUROBOROS_MODEL", model)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # reached
-    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)  # its exact read's own deadline
     fresh_tariff_reads(monkeypatch)  # no catalog answers a tariff
     usage_store.migrate_from_journal(lane.root)
     _hold(lane, lane.root / usage_store.STORE_REL)
@@ -1428,6 +1429,7 @@ def test_control_inside_successful_strict_budget_read_prevents_body(lane, monkey
     # the read keeps production's wait (``short_waits`` would end it first).
     monkeypatch.setattr(_usage_wait, "ACQUISITION_SLICE_SEC", 2.0)
     monkeypatch.setattr(usage_store, "USAGE_LOCK_TIMEOUT_SEC", USAGE_LOCK_TIMEOUT_SEC)
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", USAGE_LOCK_TIMEOUT_SEC)  # the deciding read's
     monkeypatch.setenv("OUROBOROS_DIRECT_TURN_STOP_WAIT_SEC", "0.01")
     entered = threading.Event()
     reads, answers, failures = [], [], []
