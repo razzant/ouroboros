@@ -380,8 +380,11 @@ def test_a_repairs_words_are_a_private_source_no_projection_names(tmp_path, monk
     from starlette.testclient import TestClient
 
     from ouroboros import evidence_packs
-    from ouroboros.artifacts import collect_task_artifact_records, task_artifact_dir_path
+    import pathlib
+
+    from ouroboros.artifacts import collect_task_artifact_records
     from ouroboros.gateway.tasks import api_task_get, api_tasks_list
+    from tests._source_store_helpers import list_retained_sources, retained_source_exists
     from tests.test_mermaid_delivery import _done, _words
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -389,7 +392,8 @@ def test_a_repairs_words_are_a_private_source_no_projection_names(tmp_path, monk
     write_task_result(tmp_path, "t1", "running", root_task_id="t1")
     op_id = mermaid_repair.operation_id("t1", "answer", "llm-1", _REJECTED)
     _done(tmp_path, op_id, {"answer": unsent})
-    (source,) = (task_artifact_dir_path(tmp_path, "t1") / "source_handles" / "context_checkpoints").iterdir()
+    (name,) = list_retained_sources(tmp_path, "t1")  # a loose file or a row of the task's sources.sqlite (#5160)
+    source = pathlib.PurePosixPath("source_handles", "context_checkpoints", name)
     assert source.name.startswith(mermaid_repair._source(op_id) + "-")
     app = Starlette(routes=[Route("/api/tasks", endpoint=api_tasks_list, methods=["GET"]),
                             Route("/api/tasks/{task_id}", endpoint=api_task_get, methods=["GET"])])
@@ -408,7 +412,8 @@ def test_a_repairs_words_are_a_private_source_no_projection_names(tmp_path, monk
     assert _words(tmp_path, op_id, {"answer": _REJECTED}) == {"answer": unsent}
     write_task_result(tmp_path, "t1", "completed", root_task_id="t1")
     legacy.pack_task(tmp_path, "t1")
-    assert not source.exists() and evidence_packs.packed_handle_names(tmp_path, "t1") == [source.name]
+    assert not retained_source_exists(tmp_path, "t1", source)
+    assert evidence_packs.packed_handle_names(tmp_path, "t1") == [source.name]
     assert _words(tmp_path, op_id, {"answer": _REJECTED}) == {"answer": unsent}
 
 

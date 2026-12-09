@@ -323,7 +323,11 @@ def _remove_checkout(entry: pathlib.Path) -> str:
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
             from ouroboros.worktree_removal import remove_worktree
-            rc, err = remove_worktree(repo, git=lambda *args: _git_bytes(common, ["--git-dir", str(common), *args]))
+            git = lambda *args: _git_bytes(common, ["--git-dir", str(common), *args])  # noqa: E731
+            if _preparation_left(entry):  # a preparation may still be writing: Git's plain removal, never forced out
+                rc, _out, err = git("worktree", "remove", "--force", str(repo))
+            else:
+                rc, err = remove_worktree(repo, git=git)
             if rc:
                 return f"{entry.name}: Git worktree removal failed: {err.strip()}"
     elif left := _preparation_left(entry):
@@ -578,8 +582,11 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 holds.note("run_open" if over is False else "task_live", home.name)
                 return True
             receipt = _receipt(data_root, task_id, operation) if operation else {}
-            # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host.
-            local_git = (marker.get("source") or {}).get("kind") == "git_tree" and not marker.get("remote")
+            # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host,
+            # and one whose frozen tree is not recorded keeps its copy: a capture against the parent would take the
+            # author's staged candidate for the reviewer's work.
+            basis = marker.get("source") or {}
+            local_git = basis.get("kind") == "git_tree" and bool(basis.get("tree")) and not marker.get("remote")
             if (over or receipt.get("status") == "capture_failed") and operation and receipt.get("status") not in _RECEIPTED:
                 _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
                 receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts

@@ -497,6 +497,7 @@ def _fresh_operator_lane(root: str) -> None:
         readme.write_text(staged, encoding="utf-8")  # only the index differs from the tested candidate
         facts["index"] = _review_tests_facts(ctx, True)
         shared.git(repo, "add", "README.md")
+        (tmp / "other-browsers").mkdir()  # the gate keeps a host browser folder only when it exists (#5160)
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp / "other-browsers"))
         facts["other_browsers_path"] = _review_tests_facts(ctx, True)
         if browsers_path is None:  # the stub armed nothing; the parent reports that fact first
@@ -531,6 +532,7 @@ def test_a_fresh_operator_lane_binds_its_test_proof_after_the_tool_catalog(tmp_p
     env["PYTHONPATH"] = os.pathsep.join([str(site), str(REPO)])
     owner_path = str(tmp_path / "owner-browsers")
     if browsers_path == "explicit":
+        os.mkdir(owner_path)  # an owner folder that exists, which the gate keeps as given
         env["PLAYWRIGHT_BROWSERS_PATH"] = owner_path
     child = ("import sys\nfrom tests.test_external_review_operator_lane import _fresh_operator_lane\n"
              "_fresh_operator_lane(sys.argv[1])\n")
