@@ -677,3 +677,21 @@ def test_child_main_runs_the_due_jobs_and_prints_the_report(root, monkeypatch):
     assert maintenance._report_fields(json.dumps({"status": "completed", "jobs": {"unknown_job": {}}}).encode()) == {}
     assert maintenance._report_fields(json.dumps(
         {"status": "completed", "jobs": {"evidence_index": {"state": "done", "items": -1}}}).encode()) == {}
+
+
+
+def test_a_call_container_that_cannot_place_a_part_now_makes_the_read_wait_beside_an_unreadable_loose_copy(
+        root, monkeypatch):
+    """The call container's answer that where a part lies cannot be learned now (``EvidenceUnavailable``) makes the read
+    wait, as the skeleton placement's same answer does, even when the loose path of the whole failed to open first."""
+    raw = json.dumps({"messages": ["held in the call container"]}).encode("utf-8")
+    ref = {"sha256": hashlib.sha256(raw).hexdigest(), "kind": "json", "encoding": "gzip", "size": len(raw)}
+    (root / "observability" / "blobs" / f"{ref['sha256']}.json.gz").mkdir(parents=True)  # opening it fails
+
+    def cannot_place_a_part(*_args, **_kwargs):
+        raise packs.EvidenceUnavailable("evidence_unavailable: the packs catalog cannot answer now", reason="damaged")
+
+    monkeypatch.setattr(obs, "container_blob_bytes", cannot_place_a_part)
+    with pytest.raises(packs.EvidenceUnavailable) as waiting:
+        packs.blob_bytes(root, ref, expected_kind="json", task_id="skeleton-waits")
+    assert waiting.value.reason == "damaged"
