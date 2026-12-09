@@ -1286,6 +1286,31 @@ def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path
     assert newer_row.review_record_id == second and (later == "bound" or newer_row.status != "reviewed"), newer_row
 
 
+@pytest.mark.parametrize("task_drive", ["bound_row", "no_row"])
+def test_an_unreadable_root_is_remembered_while_the_duty_reads_its_other_root(tmp_path, task_drive):
+    """A duty's attempt row is looked up on every root it admits: with the canonical review state unreadable, the row
+    bound to the duty's record on the author's own drive is still read; with no such row there, the final collection
+    gets the read failure (a read to retry, the duty stays owed), never a definite gap."""
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    canonical, drive = tmp_path / "canonical", tmp_path / "drive"
+    for root in (canonical, drive):
+        for sub in ("logs", "locks", "state"):
+            (root / sub).mkdir(parents=True)
+    if task_drive == "bound_row":
+        update_state(drive, lambda state: state.record_attempt(CommitAttemptRecord(
+            ts="2026-10-16T00:00:00+00:00", commit_message="review", task_id=TASK, tool_name="review_change", attempt=1,
+            paid=True, status="reviewed", phase="review", review_record_id="rl-kept", review_retry_key="round-1")))
+    (canonical / "state" / "advisory_review.json").write_text("{broken", encoding="utf-8")
+    duty = {"surface": "change", "task_id": TASK, "record_id": "rl-kept", "retry_key": "round-1", "attempt": 0,
+            "canonical_root": str(canonical), "drive_root": str(drive)}
+    if task_drive == "bound_row":
+        assert review_pause._left_attempt(duty, strict=True).review_record_id == "rl-kept"
+    else:
+        with pytest.raises(OSError):
+            review_pause._left_attempt(duty, strict=True)
+
+
 def test_a_wave_its_author_collects_while_the_pass_runs_is_left_as_its_author_closed_it(tmp_path, monkeypatch):
     """The pass's first read only selects: a held wave whose author collects it (its row closes with its own outcome)
     and ends while the pass handles an earlier wave is read again at its turn and left as its author closed it, with no
