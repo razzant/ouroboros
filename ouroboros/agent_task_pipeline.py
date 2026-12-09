@@ -1306,13 +1306,13 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         artifact_record = verification_refs.get("artifact")
         if artifact_record and artifact_record not in artifacts:
             artifacts.append(artifact_record)
-        collected_artifacts = collect_task_artifact_records(env.drive_root, str(task.get("id") or ""))
-        artifacts = merge_artifact_records(artifacts, collected_artifacts)
-        provisional = {
-            **existing,
-            "artifacts": artifacts,
-        }
-        artifact_bundle = artifact_bundle_from_result(provisional)
+        from ouroboros.delegate_folder_results import returned_files
+
+        artifacts = merge_artifact_records(
+            artifacts,
+            returned_files(task.get("budget_drive_root") or env.drive_root, str(task.get("id") or ""), env.drive_root),
+            collect_task_artifact_records(env.drive_root, str(task.get("id") or "")))
+        artifact_bundle = artifact_bundle_from_result({**existing, "artifacts": artifacts})
         outcome_axes = dict(outcome_axes)
         existing_artifact_axis = (
             (existing.get("outcome_axes") or {}).get("artifacts")

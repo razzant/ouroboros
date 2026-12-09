@@ -5,7 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ouroboros import delegate_custody as custody, subagents
+from ouroboros import delegate_custody as custody, delegate_start_instructions, subagents
 from ouroboros.delegate_registration_policy import persistent_registration, record_persistent
 from ouroboros.tools import delegate
 from ouroboros.delegate_shared import delegate_payload
@@ -328,8 +328,8 @@ def test_retry_preserves_recorded_binding_evidence(full_run, monkeypatch, histor
     facts["lost_start"] = True
     with monkeypatch.context() as prior:
         if historical:
-            prior.setattr(delegate, "execution_binding_fingerprint", lambda *args: "")
-            prior.setattr(delegate, "execution_binding_text", lambda *args, **kwargs: "")
+            prior.setattr(delegate_start_instructions, "execution_binding_fingerprint", lambda *args: "")
+            prior.setattr(delegate_start_instructions, "execution_binding_text", lambda *args, **kwargs: "")
         initial = delegate_payload(delegate._delegate_start(ctx, "Exact original assignment."))
     invocation = initial["pending_invocation_id"]
     drive = custody.custody_root(ctx)
