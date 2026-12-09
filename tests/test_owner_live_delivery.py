@@ -249,10 +249,12 @@ class TestSupervisorPhotoChatZero:
         assert sent == [0]
 
 
+@pytest.mark.parametrize("key", ["task_attempt", "reply_attempt"])
 @pytest.mark.parametrize("attempt", [0, 2, None])
-def test_a_chat_row_frame_hands_its_attempt_to_the_row_writer(attempt):
+def test_a_chat_row_frame_hands_its_attempt_to_the_row_writer(attempt, key):
     """The handler of each frame that becomes an outgoing chat row passes the attempt the frame names to that row's
-    writer as ``reply_attempt`` (0 is one); a frame naming none passes nothing, and a progress line never does."""
+    writer as ``reply_attempt`` (0 is one), whether its producer named it (``task_attempt``: the worker's final) or
+    its task's endpoint did (``reply_attempt``); a frame naming none passes nothing, and a progress line never does."""
     import base64
 
     from supervisor import events_chat_delivery as delivery
@@ -273,7 +275,7 @@ def test_a_chat_row_frame_hands_its_attempt_to_the_row_writer(attempt):
     ctx = types.SimpleNamespace(bridge=_Bridge(), append_jsonl=lambda *a, **k: None, DRIVE_ROOT=None, RUNNING={},
                                 send_with_budget=send_with_budget)
     blob = base64.b64encode(b"x" * 120).decode()
-    frame = {"chat_id": 5, "task_id": "t-1", **({} if attempt is None else {"task_attempt": attempt})}
+    frame = {"chat_id": 5, "task_id": "t-1", **({} if attempt is None else {key: attempt})}
     delivery._handle_send_message({**frame, "type": "send_message", "text": "words"}, ctx)
     delivery._handle_send_message({**frame, "type": "send_message", "text": "a step", "is_progress": True}, ctx)
     delivery._handle_send_photo({**frame, "type": "send_photo", "image_base64": blob}, ctx)

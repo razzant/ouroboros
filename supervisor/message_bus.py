@@ -47,6 +47,12 @@ class MessageTransportError(RuntimeError):
     """The physical send failed after its durable dialogue append."""
 
 
+def _with_durable_addresses(msg: Dict[str, Any], canonical: str, compat: str) -> Dict[str, Any]:
+    """The durable addresses ride the LIVE frame too: without them a packaged desktop shell can only save
+    this media after a history reload (the bridge cannot be handed a data: URI)."""
+    return {**msg, **{key: url for key, url in (("download_url", canonical), ("download_url_compat", compat)) if url}}
+
+
 def _chat_media_download_url(task_id: str, data: bytes, mime: str) -> Tuple[str, str]:
     """Return ``(canonical_url, compat_url)`` for stored outbound chat media.
 
@@ -675,7 +681,7 @@ class LocalChatBridge:
             return True, "ok"
         download_url, download_url_compat = _chat_media_download_url(task_id, photo_bytes, mime)
         b64_str = base64.b64encode(photo_bytes).decode("ascii")
-        msg = {
+        msg = _with_durable_addresses({
             "type": "photo",
             "role": "assistant",
             "image_base64": b64_str,
@@ -684,14 +690,7 @@ class LocalChatBridge:
             "ts": utc_now_iso(),
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
-        }
-        # The durable addresses ride the LIVE frame too: without them a
-        # packaged desktop shell can only save this media after a history
-        # reload (the bridge cannot be handed a data: URI).
-        if download_url:
-            msg["download_url"] = download_url
-        if download_url_compat:
-            msg["download_url_compat"] = download_url_compat
+        }, download_url, download_url_compat)
         stored = log_chat(
             "out",
             int(chat_id or 0),
@@ -738,7 +737,7 @@ class LocalChatBridge:
             return True, "ok"
         download_url, download_url_compat = _chat_media_download_url(task_id, video_bytes, mime)
         b64_str = base64.b64encode(video_bytes).decode("ascii")
-        msg = {
+        msg = _with_durable_addresses({
             "type": "video",
             "role": "assistant",
             "video_base64": b64_str,
@@ -747,14 +746,7 @@ class LocalChatBridge:
             "ts": utc_now_iso(),
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
-        }
-        # The durable addresses ride the LIVE frame too: without them a
-        # packaged desktop shell can only save this media after a history
-        # reload (the bridge cannot be handed a data: URI).
-        if download_url:
-            msg["download_url"] = download_url
-        if download_url_compat:
-            msg["download_url_compat"] = download_url_compat
+        }, download_url, download_url_compat)
         stored = log_chat(
             "out",
             int(chat_id or 0),

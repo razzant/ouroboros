@@ -184,7 +184,8 @@ def test_lane_tasks_get_the_full_endpoint_and_pooled_tasks_the_telemetry_stamp()
 
 def test_either_endpoint_names_its_attempt_on_a_chat_row_frame_that_names_none():
     """The chat row a frame becomes records which attempt said it: the task's endpoint names the attempt it was made
-    for on text that is not progress, media, links, a card and a question, in either lane (a first direct turn's is 0).
+    for, as ``reply_attempt``, on text that is not progress, media, links, a card and a question, in either lane (a
+    first direct turn's is 0). It never adds ``task_attempt`` to such a frame (the delivery receipts read that key).
     A pooled frame gains nothing else; a frame naming its attempt, another task's and an unnumbered task's stay."""
     from supervisor.log_addressing import task_event_queue
 
@@ -197,15 +198,18 @@ def test_either_endpoint_names_its_attempt_on_a_chat_row_frame_that_names_none()
     pooled = task_event_queue(inner, {"id": "t2", "chat_id": 7, "_attempt": 2, "_execution_owner": {
         "kind": "pooled", "lane": LANE_PROJECT, "task_id": "t2", "task_attempt": 2}})
     for kind in ("send_message", "send_photo", "send_video", "send_document", "send_links", "send_card", "send_quiz"):
-        assert sent(pooled, type=kind, task_id="t2") == {"type": kind, "task_id": "t2", "task_attempt": 2}
-    assert "task_attempt" not in sent(pooled, type="send_message", task_id="t2", is_progress=True)
-    assert "task_attempt" not in sent(pooled, type="task_done", task_id="t2")
-    assert sent(pooled, type="send_message", task_id="t2", task_attempt=1)["task_attempt"] == 1
-    assert "task_attempt" not in sent(pooled, type="send_photo", task_id="other")
+        assert sent(pooled, type=kind, task_id="t2") == {"type": kind, "task_id": "t2", "reply_attempt": 2}
+    for unsaid in (sent(pooled, type="send_message", task_id="t2", is_progress=True),
+                   sent(pooled, type="task_done", task_id="t2"), sent(pooled, type="send_photo", task_id="other")):
+        assert "reply_attempt" not in unsaid and "task_attempt" not in unsaid
+    assert sent(pooled, type="send_message", task_id="t2", task_attempt=1) == {
+        "type": "send_message", "task_id": "t2", "task_attempt": 1}  # its producer's own stays, nothing beside it
+    assert sent(pooled, type="send_message", task_id="t2", reply_attempt=1)["reply_attempt"] == 1
     direct = task_event_queue(inner, {"id": "t1", "chat_id": 7, "_is_direct_chat": True, "_execution_owner": {
         "kind": "direct", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER, "task_id": "t1", "task_attempt": 0}})
-    assert sent(direct, type="send_message", task_id="t1")["task_attempt"] == 0
-    assert "task_attempt" not in sent(task_event_queue(inner, {"id": "t3", "chat_id": 7}), type="send_card", task_id="t3")
+    said = sent(direct, type="send_message", task_id="t1")
+    assert said["reply_attempt"] == 0 and "task_attempt" not in said
+    assert "reply_attempt" not in sent(task_event_queue(inner, {"id": "t3", "chat_id": 7}), type="send_card", task_id="t3")
 
 
 def test_carrier_phase_frames_land_on_the_row_and_titles_broadcast(pool):

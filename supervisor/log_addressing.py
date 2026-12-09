@@ -266,8 +266,9 @@ class TurnEventQueue:
     lane (its start phases are read there: ``worker_chat_lane.TurnPhaseFrames``).
     ``attempt``, the physical attempt it was made for, numbers its own live frames that
     name none: drained after the task's next assignment, such a frame never takes that
-    attempt's RUNNING owner (``address_task_event``). A chat-row frame is numbered in
-    either lane (``_CHAT_ROW_KINDS``): the row its handler stores records which attempt said it.
+    attempt's RUNNING owner (``address_task_event``). A chat-row frame that names no attempt
+    gains ``reply_attempt`` in either lane (``_CHAT_ROW_KINDS``): the row its handler stores
+    records which attempt said it, and the frame's ``task_attempt`` stays as its producer left it.
     """
 
     def __init__(self, inner: Any, task_id: Any, chat_id: Any, initiator: Any = "",
@@ -343,12 +344,14 @@ class TurnEventQueue:
             if isinstance(resolution, dict):
                 self._lineage.update(task_lineage(resolution))
             return item
-        if self._attempt is not None and data.get("task_attempt") is None and (
-                kind == "log_event" or kind in _CHAT_ROW_KINDS and not data.get("is_progress")):
-            data["task_attempt"] = self._attempt
+        if (self._attempt is not None and kind in _CHAT_ROW_KINDS and not data.get("is_progress")
+                and data.get("task_attempt") is None and data.get("reply_attempt") is None):
+            data["reply_attempt"] = self._attempt  # its own key: no reader of a frame's ``task_attempt`` sees a change
         if self._telemetry_only and kind not in _TELEMETRY_KINDS:
             return item
         self.stamp_payload(data)
+        if kind == "log_event" and self._attempt is not None and data.get("task_attempt") is None:
+            data["task_attempt"] = self._attempt
         if self._telemetry_only:
             return item
         # The turn's origin label (a consciousness wake-up) rides the

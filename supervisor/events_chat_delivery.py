@@ -45,9 +45,13 @@ HOST_NARRATION = "host_narration"
 
 
 def _said(evt: Dict[str, Any]) -> Dict[str, int]:
-    """What the chat row of a frame records of who said it: the attempt the frame names (its producer's own:
-    the worker's final, its endpoint ``TurnEventQueue``), as ``reply_attempt``; a frame naming none adds none."""
-    return {"reply_attempt": evt["task_attempt"]} if type(evt.get("task_attempt")) is int else {}
+    """What the chat row of a frame records of who said it, as ``reply_attempt``: the attempt its producer named
+    (the worker's final and a recovered completion carry ``task_attempt``), else the one its task's endpoint added
+    (``TurnEventQueue``: ``reply_attempt``); a frame naming none adds none."""
+    for key in ("task_attempt", "reply_attempt"):
+        if type(evt.get(key)) is int:
+            return {"reply_attempt": evt[key]}
+    return {}
 
 
 def _on_consumer(handler):
