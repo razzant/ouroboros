@@ -944,6 +944,9 @@ def restore_pending_from_snapshot(
     unreadable snapshot or an interrupted restore never grants the process
     custody of it (``_keeps_saved_queue``).
     """
+    from ouroboros.installation_stop import hold_input
+
+    hold_input(_queue().DRIVE_ROOT, None)  # only a restore that ends below names its Panic input (#5015)
     if _queue().PENDING:
         return 0
     key = str(pathlib.Path(_queue().QUEUE_SNAPSHOT_PATH).absolute())
@@ -1116,20 +1119,27 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
         # whose exact budget pause was complete on disk, parked under its own id like a paused RUNNING row (#1196).
         direct_roots = dict(_queue().PRIOR_DIRECT_ROOTS)
         from ouroboros.delegate_recovery import boot_door
+        from ouroboros.installation_stop import hold_input
+        door = boot_door(_queue().DRIVE_ROOT, seen=(seen := []))  # one look: its door and Panic input (#5015)
+        held = seen[0] if seen else None  # the input this restore holds work by; an unreadable snapshot holds none
+        if snap.get("_snapshot_invalid") and held:
+            log.warning("Queue snapshot unreadable at restore: the Panic input %s is kept for a later start.", held)
+            held = None  # no receipt: a later restore that reads the snapshot holds its work by that input (#5015)
         try:
             envelopes = _saved_envelope_rows(snapshot_pending, running_rows)
         except Exception:
             _queue().PRIOR_DIRECT_ROOTS["retry_pausing_envelopes"] = {
-                "door": boot_door(_queue().DRIVE_ROOT) or "app_stop", "fences": (set(), False, False)}
+                "door": door or "app_stop", "fences": (set(), False, False)}
             log.warning("Boot will retry the saved pause envelopes before replacing the snapshot", exc_info=True)
             envelopes = []
         running_rows = running_rows + envelopes
         direct_caught = _absent_direct_ids(direct_roots.get("task_ids") or [], snapshot_pending, running_rows)
         if unread and not direct_caught and not envelopes:
+            hold_input(_queue().DRIVE_ROOT, held)
             return 0
         snapshot_pending, unseen_pauses, consumed_rows, prior_roots = _retain_snapshot_pending(  # #1183 handoffs
             snapshot_pending, running_rows, stale=stale, certified=ts_unix is not None, direct_caught=direct_caught,
-            handoffs=(handoffs := {}))
+            handoffs=(handoffs := {}), door=door)
         # This boot decided the returns; a later stop can never reuse the transaction.
         consume_return_transaction(_queue().DRIVE_ROOT, fresh_return_transaction(_queue().DRIVE_ROOT))
         fenced_running = _fence_snapshot_running_rows(
@@ -1161,6 +1171,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
             _RESTORED.add(key)
         if changed or normalized or activity_restored:
             _publish_restored()
+        hold_input(_queue().DRIVE_ROOT, held)
         return restored
     except Exception:
         _RESTORE_FAILED.add(key)

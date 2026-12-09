@@ -90,9 +90,9 @@ from tests.system_e2e.harness import (
     assert_settings_keyless,
     clone_repo,
     keyless_settings,
-    message_text,
     require_lane,
     submit_running,
+    turn_texts,
     wait_until,
     write_settings_file,
 )
@@ -314,8 +314,9 @@ class HostAuthGate:
 
 
 def _user_texts(body: dict) -> list:
-    return [message_text(m) for m in (body.get("messages") or [])
-            if isinstance(m, dict) and m.get("role") == "user"]
+    """The turn's own user rows: the loopback stub's route sends the host context notice, which lists other work, in
+    front of them, on messages of its own when paged (``turn_texts``)."""
+    return turn_texts(body)
 
 
 def _event_labels(run: str, body: dict) -> list:
@@ -600,7 +601,10 @@ def _run_s33(candidate, root: pathlib.Path, *, held_turns: bool, slow_auth: bool
         try:
             settings = keyless_settings(stub, OUROBOROS_PRESENCE_MAX_ACTIVE=S33_MAX_ACTIVE,
                                         OUROBOROS_MAX_WORKERS=2,
-                                        OUROBOROS_CONSCIOUSNESS_SAFETY_MODE="off")
+                                        OUROBOROS_CONSCIOUSNESS_SAFETY_MODE="off",
+                                        # The stub names itself llama.cpp (``/props``), a local engine that admits one
+                                        # call at a time unless chosen: the held calls must be in flight together.
+                                        OUROBOROS_MODEL_MAX_CONCURRENCY=0)
             assert_settings_keyless(settings)
             write_settings_file(data_root / "settings.json", settings)
             _seed_behavior(data_root)
