@@ -1057,7 +1057,7 @@ def _unread_review(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any,
     """A settled review the index names (``row``: its id, subject and verdict) whose record cannot be read now
     (``_read``): still the known review of this answer, of it under earlier words, or of an earlier version, never an
     absent one (no wave is bought, Required's floor included) and never a running one (nothing settles it later: no
-    late verdict is promised and no mark owed). Its indexed verdict is put before its author unless it is the one told
+    late verdict is promised; a departed Presence author owes its mark, ``left="unread"``). Its indexed verdict is put before its author unless it is the one told
     last (``_told_last``: a handback's, its bound run's or a review tool's whole response naming a settled
     verdict), so one that settled anew is told even when its words were asked about already; the owner words its
     reviewers did not see are asked about once (``_result_review_request_asked``). A reasoned finish taken without it is
@@ -1178,8 +1178,8 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
     """Presence speech is never held. A Required review of its result still runs: its author departs at
     once (``review_pause.departed_binding``), nobody waits for the seats, and the outcome settles as a late
     mark in the room the work came from (#1738); a review that settled at once, and a $0 refusal (the result
-    reviews' paid-cycle allowance is spent), are bound like any other. An outcome that settled unread owes that
-    mark itself (``left="unread"``) until a saved whole receipt of it ends the duty
+    reviews' paid-cycle allowance is spent), are bound like any other. An outcome that settled unread, or whose record
+    cannot be read now, owes that mark itself (``left="unread"``) until a saved whole receipt of it ends the duty
     (``review_waiting.acknowledge_delivery``)."""
     if record is None and owed:
         from ouroboros import review_pause
@@ -1201,9 +1201,11 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
         record = settled_result_record(ctx, subject.diff_sha) or (  # else its $0 refusal, read as delivery reads it
             settled_result_record(ctx, subject.diff_sha, refusal=True)
             if outcome.get("state") != "pending" and not _unread(ctx) else None)
-        if record is None and _unread(ctx):  # settled, unread now: bound by its indexed verdict, nothing owed
-            return _unread_review(ctx, None, llm_trace, subject, _indexed(_result_rows(ctx), _unread(ctx)),
-                                  content=str(content or ""), speech=True)
+        if record is None and _unread(ctx):  # settled, unread now: bound by its indexed verdict, its mark owed below
+            row = _indexed(_result_rows(ctx), _unread(ctx))
+            review_pause.owe_unwaited_review(ctx, surface=RESULT_KIND, left="unread", record_id=_unread(ctx),
+                                             retry_key=str(row.get("review_wave_id") or ""))
+            return _unread_review(ctx, None, llm_trace, subject, row, content=str(content or ""), speech=True)
     if record is not None:
         earlier = str((record.get("subject") or {}).get("diff_sha") or "") != subject.diff_sha
         _bind_review_run(llm_trace, record, subject.diff_sha, "advisory", earlier_request=earlier)
