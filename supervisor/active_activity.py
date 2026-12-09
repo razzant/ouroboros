@@ -296,6 +296,8 @@ class DirectActivityEntry:
         }
         if self.execution is not None:
             row["turn_phase"] = self.execution.phase
+        if getattr(self, "executor", ""):
+            row["executor"] = str(self.executor)
         # Keep the historical static shape for an actor that has not entered
         # its task context yet. Once the direct turn owns a live model wait,
         # publish the same optional fields as managed/post-task activities.
