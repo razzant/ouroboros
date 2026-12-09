@@ -21,6 +21,7 @@ import re
 import sqlite3
 import stat
 import uuid
+import zlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.finalization_timing import (  # noqa: F401 — compatibility exports
@@ -396,6 +397,50 @@ def container_blob_bytes(
     if size not in (-1, len(raw)) or hashlib.sha256(raw).hexdigest() != sha256:
         raise EvidenceCorrupt("evidence_corrupt: observability blob ref failed size or sha256 verification")
     return raw
+
+
+def export_call_bodies_for_older_body(drive: Any, target_kind: str, report: Dict[str, Any]) -> None:
+    """The private call containers' share of the export at a version switch (``store_switch._export_drive``): a body
+    that reads call bodies only as loose files (``BEFORE_CONTAINERS``, ``STEP_1``) gets them back as private gzip
+    files at their names under ``observability/blobs/`` of their own drive. On a child drive that is every body (an
+    older body settles and removes the drive without knowing its call containers); on the root, the bodies of the
+    tasks that are not over (``task_source_export._task_over``). A loose file holding the same bytes is kept, a
+    differing one replaced; no row is deleted; a container that cannot be read or written is recorded in
+    ``report["skipped_containers"]`` and the rest go on. A ``CURRENT`` body reads the containers: nothing is written."""
+    from ouroboros import task_source_export as tse, task_source_store as tss
+    from ouroboros.evidence_packs import read_loose_gzip
+
+    if target_kind == tse.CURRENT:
+        return
+    drive = pathlib.Path(drive)
+    folder = _observability_dir(drive) / "call_containers"
+    try:
+        containers = sorted(folder.glob("*.sqlite"))
+    except OSError as exc:
+        report.setdefault("skipped_containers", []).append(tse._skip_record("", folder, exc))
+        return
+    for container in containers:
+        task = container.stem
+        try:
+            child = tss._child_drive_target(tss.container_path_for_task(drive, task)) is not None
+            if not child and tse._task_over(drive, task):
+                continue
+            for row in tss.list_sources(drive, task, category=tss.OBSERVABILITY_BLOB_CATEGORY,
+                                        container_path=container):
+                raw = tss.get_source_bytes(drive, task, row["path"], container_path=container)
+                target = _observability_root(drive) / "blobs" / f"{row['path']}.gz"
+                target.parent.mkdir(exist_ok=True)
+                _chmod_private_dir(target.parent)
+                try:
+                    if raw is None or read_loose_gzip(target) == raw:
+                        continue
+                except (OSError, EOFError, zlib.error):
+                    pass  # absent or damaged: written below
+                _publish_blob_file(target, raw, keep=False)
+                report["call_bodies"] = report.get("call_bodies", 0) + 1
+                report["bytes"] = report.get("bytes", 0) + len(raw)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            report.setdefault("skipped_containers", []).append(tse._skip_record(task, container, exc))
 
 
 def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path) -> pathlib.Path:
