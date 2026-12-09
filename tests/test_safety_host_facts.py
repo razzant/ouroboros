@@ -221,49 +221,102 @@ def _folders(tmp_path, *names):
     return made
 
 
-def _own_repository(h):
-    """What one check tells the checker's model about where Ouroboros's own repository is."""
-    ok, _ = safety.check_safety("run_command", {"cmd": ["sh", "-c", "echo note >> .github/workflows/ci.yml"]}, ctx=h.ctx)
-    assert ok and len(h.calls) == 1
-    body = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
-    return json.loads(body.split("\nProposed tool call:\n", 1)[0])["work"].get(safety_evidence.OWN_REPOSITORY)
+def _spelled(*folders):
+    """Each folder as the host spells it and as it resolves: the two spellings the fact carries."""
+    return list(dict.fromkeys(s for folder in folders for s in (str(folder), str(folder.resolve()))))
 
 
-def test_a_check_names_ouroboros_own_repository_and_never_the_project_folder(supervisor, tmp_path):
-    """Rule 4 of prompts/SAFETY.md protects its names only under ``work.ouroboros_repository``: the system repo as
-    the dispatch's protected-path gate places it. The folder the work runs in is no part of it, whatever it is
-    called and whatever it holds, so a project's own ``ci.yml`` is told from Ouroboros's by a host fact."""
+def _work_context(tmp_path, body, **facts):
+    """A real tool context of one work, as the agent builds it: the body is the system repo unless a fact says more."""
+    from ouroboros.tools.tool_context import ToolContext
+
+    drive = tmp_path / "install" / "data"
+    drive.mkdir(parents=True, exist_ok=True)
+    facts.setdefault("task_metadata", {})
+    return ToolContext(repo_dir=facts.pop("repo_dir", body), drive_root=drive, task_id="work",
+                       system_repo_dir=facts.pop("system_repo_dir", body), **facts)
+
+
+def _named(ctx):
+    return safety_evidence.own_repository(ctx).get(safety_evidence.OWN_REPOSITORY)
+
+
+def test_a_check_tells_the_checker_where_ouroboros_own_repository_is(supervisor, tmp_path):
+    """Rule 4 of prompts/SAFETY.md protects its names only under ``work.ouroboros_repository``, so the rendered
+    request must carry that fact: the system repo, never the folder the work runs in."""
     h = supervisor
     body, project = _folders(tmp_path, "install/repo", "install/projects/ouroboros-clone")
-    h.ctx.system_repo_dir, h.ctx.repo_dir, h.ctx.workspace_root, h.ctx.cwd = body, project, project, project
+    h.ctx.system_repo_dir, h.ctx.repo_dir, h.ctx.workspace_root = body, project, project
 
-    assert _own_repository(h) == [str(body.resolve())]
+    ok, _ = safety.check_safety("run_command", {"cmd": ["sh", "-c", "echo note >> .github/workflows/ci.yml"]}, ctx=h.ctx)
+
+    assert ok and len(h.calls) == 1
+    bundle = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+    work = json.loads(bundle.split("\nProposed tool call:\n", 1)[0])["work"]
+    assert work[safety_evidence.OWN_REPOSITORY] == _spelled(body) and list(work)[-1] == safety_evidence.OWN_REPOSITORY
 
 
-def test_a_bound_candidate_and_the_serving_checkout_are_both_ouroboros_own_repository(supervisor, tmp_path):
-    h = supervisor
+def test_a_project_room_or_an_external_workspace_is_never_ouroboros_own_repository(tmp_path):
+    """Whatever the folder is called and whatever it holds (a clone of Ouroboros too): the dispatch's gate calls it
+    foreign, and so does the fact."""
+    body, room, elsewhere = _folders(tmp_path, "install/repo", "install/projects/ouroboros-clone", "code/ouroboros")
+    in_a_room = _work_context(tmp_path, body, project_id="p1",
+                              task_metadata={"project_id": "p1", "_project_room_dir": str(room)})
+    outside = _work_context(tmp_path, body, workspace_root=elsewhere, workspace_mode="external")
+
+    assert _named(in_a_room) == _spelled(body) and _named(outside) == _spelled(body)
+
+
+def test_a_bound_candidate_and_the_running_checkout_are_both_ouroboros_own_repository(tmp_path):
     candidate, serving = _folders(tmp_path, "worktrees/copies.noindex/body_work", "install/repo")
-    h.ctx.system_repo_dir, h.ctx.serving_repo_dir, h.ctx.repo_dir = candidate, serving, candidate
+    bound = _work_context(tmp_path, candidate, serving_repo_dir=serving)
 
-    assert _own_repository(h) == [str(candidate.resolve()), str(serving.resolve())]
+    assert _named(bound) == _spelled(candidate, serving)
 
 
-@pytest.mark.parametrize("copied_from_the_body", [True, False])
-def test_an_acting_childs_copy_is_ouroboros_own_repository_only_when_it_copies_the_body(supervisor, tmp_path,
-                                                                                         copied_from_the_body):
-    h = supervisor
+@pytest.mark.parametrize("child, record, named", [
+    ({"mode": "acting_subagent", "surface": "self_worktree"}, {"source_is_system_repo": True}, True),
+    ({"mode": "acting_subagent", "surface": "self_worktree"}, {"source_is_system_repo": False}, False),
+    # A read-only helper of a child that works in a foreign copy inherits the folder and no record of its source.
+    ({"mode": "local_readonly_subagent"}, None, False),
+])
+def test_a_childs_copy_is_named_only_for_an_acting_child_that_copied_the_body(tmp_path, child, record, named):
+    """The dispatch's own condition for its protected-path gate: an acting ``self_worktree`` child whose copy the
+    host admitted as a copy of the body."""
     body, copy = _folders(tmp_path, "install/repo", "worktrees/copies.noindex/child")
-    h.ctx.system_repo_dir, h.ctx.repo_dir, h.ctx.workspace_root, h.ctx.workspace_mode = body, copy, copy, "self_worktree"
-    h.ctx.task_metadata["workspace_copy"] = {"execution_root": str(copy), "source_is_system_repo": copied_from_the_body}
+    metadata = {"workspace_copy": {"execution_root": str(copy), **record}} if record else {}
+    ctx = _work_context(tmp_path, body, workspace_root=copy, workspace_mode="self_worktree", task_metadata=metadata,
+                        task_constraint={**child, "write_root": str(copy)} if "surface" in child else child)
 
-    assert _own_repository(h) == [str(body.resolve())] + ([str(copy.resolve())] if copied_from_the_body else [])
+    assert _named(ctx) == _spelled(body, *([copy] if named else []))
+
+
+def test_naming_the_repository_opens_and_creates_nothing(tmp_path):
+    """An acting child whose folder is not resolved yet names the body alone, and the fact makes no folder for it."""
+    (body,) = _folders(tmp_path, "install/repo")
+    ctx = _work_context(tmp_path, body, project_id="p1", workspace_mode="self_worktree",
+                        task_metadata={"project_id": "p1"},
+                        task_constraint={"mode": "acting_subagent", "surface": "self_worktree"})
+    before = sorted(tmp_path.rglob("*"))
+
+    assert _named(ctx) == _spelled(body) and sorted(tmp_path.rglob("*")) == before
+
+
+def test_a_repository_behind_a_link_is_named_as_configured_and_as_it_resolves(tmp_path):
+    """The host keeps the configured spelling, so a command or a connector may type either one."""
+    (real,) = _folders(tmp_path, "volume/Ouroboros/repo")
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "Ouroboros").symlink_to(real.parent, target_is_directory=True)
+    configured = tmp_path / "home" / "Ouroboros" / "repo"
+
+    assert _named(_work_context(tmp_path, configured)) == [str(configured), str(real.resolve())]
 
 
 def test_a_context_without_a_repository_states_no_folder(supervisor):
-    h = supervisor
-    for name in ("system_repo_dir", "serving_repo_dir", "repo_dir"):
-        if hasattr(h.ctx, name):
-            delattr(h.ctx, name)
+    """No key rather than an empty or invented folder: an unset or empty value and a test double name nothing."""
+    from types import SimpleNamespace
+    from unittest import mock
 
-    assert _own_repository(h) is None
-
+    assert safety_evidence.own_repository(supervisor.ctx) == {}
+    assert safety_evidence.own_repository(SimpleNamespace(system_repo_dir="", repo_dir="")) == {}
+    assert safety_evidence.own_repository(mock.MagicMock()) == {}
