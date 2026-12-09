@@ -14,7 +14,7 @@ import json
 
 import pytest
 
-from ouroboros import confined_files, safety, safety_gates, secret_masking
+from ouroboros import confined_files, safety, safety_evidence, safety_gates, secret_masking
 from tests._safety_fixtures import supervisor as supervisor_fixture
 
 supervisor = supervisor_fixture
@@ -211,3 +211,59 @@ def test_a_setting_saved_with_a_final_newline_is_masked_as_a_command_carries_it(
     safety.check_safety("run_command", {"cmd": ["open-gate", "plum-jam-seven", "north"]}, ctx=h.ctx)
     sent = h.calls[-1]["user_prompt"]
     assert "plum-jam-seven" not in sent and "open-gate" in sent and "north" in sent
+
+
+def _folders(tmp_path, *names):
+    made = []
+    for name in names:
+        made.append(tmp_path / name)
+        made[-1].mkdir(parents=True)
+    return made
+
+
+def _own_repository(h):
+    """What one check tells the checker's model about where Ouroboros's own repository is."""
+    ok, _ = safety.check_safety("run_command", {"cmd": ["sh", "-c", "echo note >> .github/workflows/ci.yml"]}, ctx=h.ctx)
+    assert ok and len(h.calls) == 1
+    body = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+    return json.loads(body.split("\nProposed tool call:\n", 1)[0])["work"].get(safety_evidence.OWN_REPOSITORY)
+
+
+def test_a_check_names_ouroboros_own_repository_and_never_the_project_folder(supervisor, tmp_path):
+    """Rule 4 of prompts/SAFETY.md protects its names only under ``work.ouroboros_repository``: the system repo as
+    the dispatch's protected-path gate places it. The folder the work runs in is no part of it, whatever it is
+    called and whatever it holds, so a project's own ``ci.yml`` is told from Ouroboros's by a host fact."""
+    h = supervisor
+    body, project = _folders(tmp_path, "install/repo", "install/projects/ouroboros-clone")
+    h.ctx.system_repo_dir, h.ctx.repo_dir, h.ctx.workspace_root, h.ctx.cwd = body, project, project, project
+
+    assert _own_repository(h) == [str(body.resolve())]
+
+
+def test_a_bound_candidate_and_the_serving_checkout_are_both_ouroboros_own_repository(supervisor, tmp_path):
+    h = supervisor
+    candidate, serving = _folders(tmp_path, "worktrees/copies.noindex/body_work", "install/repo")
+    h.ctx.system_repo_dir, h.ctx.serving_repo_dir, h.ctx.repo_dir = candidate, serving, candidate
+
+    assert _own_repository(h) == [str(candidate.resolve()), str(serving.resolve())]
+
+
+@pytest.mark.parametrize("copied_from_the_body", [True, False])
+def test_an_acting_childs_copy_is_ouroboros_own_repository_only_when_it_copies_the_body(supervisor, tmp_path,
+                                                                                         copied_from_the_body):
+    h = supervisor
+    body, copy = _folders(tmp_path, "install/repo", "worktrees/copies.noindex/child")
+    h.ctx.system_repo_dir, h.ctx.repo_dir, h.ctx.workspace_root, h.ctx.workspace_mode = body, copy, copy, "self_worktree"
+    h.ctx.task_metadata["workspace_copy"] = {"execution_root": str(copy), "source_is_system_repo": copied_from_the_body}
+
+    assert _own_repository(h) == [str(body.resolve())] + ([str(copy.resolve())] if copied_from_the_body else [])
+
+
+def test_a_context_without_a_repository_states_no_folder(supervisor):
+    h = supervisor
+    for name in ("system_repo_dir", "serving_repo_dir", "repo_dir"):
+        if hasattr(h.ctx, name):
+            delattr(h.ctx, name)
+
+    assert _own_repository(h) is None
+

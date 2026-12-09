@@ -302,14 +302,19 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     LLM supervisor is the only gate for MCP/extension tools, so it needs the
     exact names). It must equal ``PROTECTED_RUNTIME_PATHS`` plus the
     ``ouroboros/contracts/`` prefix — a drifted list silently stops protecting
-    whatever was added to the policy module."""
+    whatever was added to the policy module. The marker is the rule's scope:
+    the names are protected only under the folders the host states as
+    Ouroboros's own repository (``safety_evidence.OWN_REPOSITORY``). Without
+    that scope the Supervisor read a project's ``.github/workflows/ci.yml`` as
+    protected."""
     from ouroboros.runtime_mode_policy import (
         PROTECTED_RUNTIME_PATH_PREFIXES,
         PROTECTED_RUNTIME_PATHS,
     )
+    from ouroboros.safety_evidence import OWN_REPOSITORY
 
     safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
-    marker = "(`PROTECTED_RUNTIME_PATHS` and prefix in `ouroboros/runtime_mode_policy.py`):"
+    marker = f"modifying a protected path under `work.{OWN_REPOSITORY}`:"
     start = safety_md.find(marker)
     assert start != -1, "SAFETY.md lost its protected-path mirror sentence"
     sentence = safety_md[start + len(marker):].split("\n", 1)[0].split("`. ", 1)[0]  # the list ends its sentence

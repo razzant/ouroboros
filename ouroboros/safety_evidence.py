@@ -196,6 +196,26 @@ def _bound_write_targets(tool_name, binding):
             for item in items if isinstance(item, ResolvedResourceBinding)]
 
 
+OWN_REPOSITORY = "ouroboros_repository"  # the bundle's ``work`` key that prompts/SAFETY.md rule 4 reads
+
+
+def own_repository_roots(ctx) -> list:
+    """The folders that are Ouroboros's own repository for this work, as the protected-path gate of the dispatch
+    places them (``tool_resolution.body_relative_path``): the system repo (the bound candidate while one is bound),
+    the checkout the server runs from, and an acting child's admitted copy of the body. A project folder is none of
+    them, a clone of Ouroboros opened as a project included. A displayed fact: no path is opened, no digest reads it."""
+    from ouroboros.tools.tool_resolution import _coerce_real_path, active_repo_dir_for
+    from ouroboros.workspace_copies import is_system_copy
+
+    body = _coerce_real_path(getattr(ctx, "system_repo_dir", None)) or _coerce_real_path(getattr(ctx, "repo_dir", None))
+    if body is None:
+        return []
+    places = [body, _coerce_real_path(getattr(ctx, "serving_repo_dir", None))]
+    if is_system_copy(ctx):
+        places.append(active_repo_dir_for(ctx))
+    return list(dict.fromkeys(str(place.resolve(strict=False)) for place in places if place is not None))
+
+
 def call_subject(tool_name, arguments, binding, document=None):
     """Bind arguments to the checked editor targets, cost-cap decision or held browser document, as applicable.
 
