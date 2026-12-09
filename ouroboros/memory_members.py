@@ -59,8 +59,7 @@ from ouroboros.tool_capabilities import result_window
 NO_LEAD = " (record opening, no lead)"  # the view's label (``memory_view._page_label``, ``_note_pointer``)
 NOT_ACTIVATED = "chronicle not activated"
 RELATIONS = {"page": "seals", "part": "folds", "account": "cites", "selection": "replaces", "legacy": "retells"}
-_SELECTORS = ("rows", "story", "owner_words", "source_ref", "proposed_selection", "after_seq", "revision", "task_id",
-              "period", "from", "to")
+_SELECTORS = ("rows", "story", "owner_words", "source_ref", "after_seq", "revision", "task_id", "period", "from", "to")
 _ORDER = "listed order"
 
 

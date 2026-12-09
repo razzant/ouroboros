@@ -1333,3 +1333,75 @@ def test_archive_locator_needs_freshness_and_durable_dispatch():
                                current_task={"task_attempt": 1, "admitted_dispatch_attempt": 1}) == "scheduled"
     assert _merge_queue_status("running", "scheduled", row, queue_fresh=True,
                                current_task={"task_attempt": 2, "admitted_dispatch_attempt": 2}) == "running"
+
+
+def test_exact_resume_verifies_refreshed_pause_ref_off_lock_and_never_reads_under_queue_lock(tmp_path, monkeypatch):
+    """Stale queued marker -> newer durable pause verifies off-Q; mid-race rotation refuses off-read."""
+    from ouroboros import artifacts, budget_pause, owner_pause
+    from ouroboros.control_actor import owner_door
+    from supervisor import budget_resume, continuation_admission
+    from tests._budget_pause_exact_helpers import _idle_worker
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(owner_pause, "read_fence", lambda *_a, **_kw: {})
+    monkeypatch.setattr(continuation_admission, "action_writers", lambda *_a, **_kw: [])
+    _idle_worker(workers, [])
+
+    tid = "pause-refresh"
+    task, row1 = _parked(tmp_path, monkeypatch, task_id=tid, scope="global")
+    ref2 = artifacts.store_actor_source_bytes(tmp_path, tid, category="context_checkpoints", source_id="p2", data=b'{"step":2}', extension="json")
+    row2 = {**row1, "pause_id": "pause-2", "pause_generation": int(row1.get("pause_generation") or 1) + 1, "source_ref": ref2}
+    budget_pause.set_budget_pause(tmp_path, tid, row2)
+
+    lock_reads = []
+    real_read = artifacts.read_actor_source_bytes
+
+    def spy_read(*args, **kwargs):
+        lock_reads.append(queue._queue_lock._is_owned())
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", spy_read)
+    with owner_door("api_task_resume"):
+        res = queue.resume_budget_paused_task(tid)
+    assert res["ok"] is True and lock_reads and not any(lock_reads)
+
+    # Rotate to pause-3 during observe_exact_resume -> must refuse selection_authority_changed with 0 lock reads.
+    task_b, row_b1 = _parked(tmp_path, monkeypatch, task_id="pause-rot", scope="global")
+    ref_b3 = artifacts.store_actor_source_bytes(tmp_path, "pause-rot", category="context_checkpoints", source_id="p3", data=b'{"step":3}', extension="json")
+    row_b3 = {**row_b1, "pause_id": "pause-3", "pause_generation": int(row_b1.get("pause_generation") or 1) + 2, "source_ref": ref_b3}
+    real_obs = budget_resume.observe_exact_resume
+    rot_reads = []
+
+    def rotate_during_obs(*args, **kwargs):
+        out = real_obs(*args, **kwargs)
+        budget_pause.set_budget_pause(tmp_path, "pause-rot", row_b3)
+        return out
+
+    monkeypatch.setattr(budget_resume, "observe_exact_resume", rotate_during_obs)
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", lambda *a, **kw: rot_reads.append(queue._queue_lock._is_owned()) or real_read(*a, **kw))
+    with owner_door("api_task_resume"):
+        res_rot = queue.resume_budget_paused_task("pause-rot")
+    assert res_rot["ok"] is False and res_rot["error"] == "selection_authority_changed"
+    assert rot_reads and not any(rot_reads)
+
+
+def test_observe_exact_resume_prefers_nested_checkpoint_pause_id(tmp_path, monkeypatch):
+    """Nested checkpoint.pause_id takes precedence over stale outer pause_id."""
+    from ouroboros import artifacts, budget_pause, owner_pause
+    from supervisor import budget_resume, continuation_admission
+
+    monkeypatch.setattr(owner_pause, "read_fence", lambda *_a, **_kw: {})
+    monkeypatch.setattr(budget_pause, "observe_task_runs", lambda *_a, **_kw: {"runs": []})
+    monkeypatch.setattr(continuation_admission, "action_writers", lambda *_a, **_kw: [])
+    tid = "pause-nested-id"
+    ref = artifacts.store_actor_source_bytes(tmp_path, tid, category="context_checkpoints", source_id="nested", data=b"{}", extension="json")
+    task = {
+        "id": tid, "root_task_id": tid,
+        "_budget_pause": {
+            "pause_id": "outer-stale-id", "reason": "budget",
+            "checkpoint": {"pause_id": "inner-fresh-id", "source_ref": ref},
+        },
+    }
+    ext, refusal = budget_resume.observe_exact_resume(None, task, tid, tmp_path, gaps=[])
+    assert refusal is None and ext is not None
+    assert ext["verified_source_ref"] == [("inner-fresh-id", ref, True)]

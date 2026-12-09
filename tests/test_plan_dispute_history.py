@@ -264,12 +264,13 @@ def test_late_feedback_stays_historical_and_missing_source_is_a_gap(tmp_path):
 
 def test_missing_secondary_source_does_not_erase_the_verified_wave(tmp_path):
     from ouroboros.artifacts import store_actor_source_bytes
+    from tests._source_store_helpers import delete_retained_source
 
     ref = store_actor_source_bytes(tmp_path, "task-1", category="context_checkpoints", source_id="room",
                                    data=b"room source", extension="jsonl")
     wave = _wave(tmp_path, 1, dialogue_source_ref=ref,
                  dispositions=[{"finding_id": "s1:f", "decision": "reject", "rationale": RATIONALE}])
-    (task_artifact_dir_path(tmp_path, "task-1") / ref["path"]).unlink()
+    delete_retained_source(tmp_path, "task-1", ref)
     history = artifacts.plan_review_dispute_history(tmp_path, "task-1", {"waves": [wave]})
     assert history["status"] == "source_unavailable"
     assert history["rounds"][0]["dispositions"][0]["rationale"] == RATIONALE

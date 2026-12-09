@@ -619,11 +619,11 @@ def test_a_cold_restore_keeps_the_tasks_own_start_not_the_restore_fit(tmp_path, 
     its model role, an exact Resume's checkpoint keeps the source's (written before the rebind), and the restore lays
     it onto the new plan before every rebind: the restored task still started in Max, so its Low is ``after_start``.
     A source written before the start was carried (an old checkpoint right after Update) has no known start: it is
-    ``UNKNOWN_START`` through every later checkpoint and restore, its Low names no cause and the next-start read says
-    the original start is not known; nothing is reread and the restore's own fit never becomes the task's start."""
+    ``UNKNOWN_START`` through every later checkpoint and restore and its Low names no cause; nothing is reread and the
+    restore's own fit never becomes the task's start."""
     import ouroboros.context
     import ouroboros.loop
-    from ouroboros import context_fit, memory_counterfactual as mc, memory_view as mv, owner_wait, working_checkpoint
+    from ouroboros import context_fit, owner_wait, working_checkpoint
     from ouroboros.context_fit import UNKNOWN_START
     from ouroboros.context_measurement import mode_cause
     from ouroboros.owner_wait import resume_native_loop
@@ -672,11 +672,6 @@ def test_a_cold_restore_keeps_the_tasks_own_start_not_the_restore_fit(tmp_path, 
         again = json.loads(json.dumps(owner_wait.continuation_state(registry._ctx, [], {}, {}, 4, [], set())))
         assert again["context_start"] == list(expected), name
         assert context_fit.restored_start(fresh, again["context_start"]).start == expected, name
-        lines = "\n".join(mc.counterfactual_lines(mc.counterfactual_starts(
-            rebound, {"as captured": mv.snapshot_from_json(rebound.core.memory_view_json)})))
-        assert ("This task's original start is not known: its continuation did not carry it." in lines) is (
-            name == "legacy") and ("This task started in max" in lines) is (name == "carried"), name
-        assert "This task started in low" not in lines, name
     for malformed in (["", ""], ["huge", ""], ["low", "after_start"], ["low"], "max", {"mode": "max"}):
         assert context_fit.restored_start(fresh, malformed).start == UNKNOWN_START, malformed
 

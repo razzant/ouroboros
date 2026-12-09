@@ -73,13 +73,22 @@ class RemoteSent(TypedDict):
 
 
 class RemoteReturned(TypedDict):
-    """What came home from the session's host copy (its card's Still to come, once it returned)."""
+    """What came home from the session's host copy (its card's Still to come, once it returned), or, ``unlisted``,
+    how its return settled with nothing delivered."""
 
-    state: str  # applied | already_applied | no_changes | outputs_returned (full receipt still owed)
+    # Delivered: applied | already_applied | no_changes | outputs_returned (full receipt still owed) | returned (a
+    # No-folder room's folder copy: its results came home as files, never applied; ``RemoteReturn.settle``).
+    # Settled with nothing delivered: unlisted (a folder copy whose list of changed files never came back, once
+    # nothing of it waits; ``delegate_folder_results._unlisted``), its changed and evidence counts and ``at`` null
+    state: str
     changed_files: Optional[int]
     ignored: Optional[int]
     evidence_files: Optional[int]
     at: Optional[float]  # an observed delivery time, never a verification time; null if never recorded
+    # unlisted only: released (the owner let its files go) | unavailable (its engine no longer held that list, so its
+    # files could not be fetched) | ended (the run ended without success and made no list: no file work product);
+    # absent from a delivered receipt and from any receipt kept before it
+    outcome: NotRequired[Literal["released", "unavailable", "ended"]]
 
 
 class RemoteEnforcement(TypedDict):

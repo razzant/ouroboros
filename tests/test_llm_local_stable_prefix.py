@@ -898,7 +898,7 @@ def test_a_quoted_notice_before_an_image_keeps_its_own_native_row(install_http):
 
 def test_the_tool_aware_projection_prices_the_plans_own_route_unless_told_another(tmp_path, monkeypatch):
     """``projected_tokens_with_tools`` without a provider prices this plan's own route at its own address: on a
-    person's own server, the send that carries the notice, as the start and the forecast price it."""
+    person's own server, the send that carries the notice, as the start prices it."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
 
     local = "http://127.0.0.1:8080/v1"
@@ -910,11 +910,10 @@ def test_the_tool_aware_projection_prices_the_plans_own_route_unless_told_anothe
         "max", TOOLS, provider=plan.provider) == sent != int(estimate_context_prompt_tokens(rows, TOOLS) * ratio)
 
 
-def test_the_forecast_and_the_plan_price_a_local_servers_notice_at_the_window_edge(tmp_path, monkeypatch):
+def test_the_plan_prices_a_local_servers_notice_at_the_window_edge(tmp_path, monkeypatch):
     """At the smallest window where a public compatible gateway starts in Max, the person's own server starts lower: its
-    send carries the notice. The chronicle's next-start forecast (``memory_counterfactual.counterfactual_starts``) and the plan's
-    tool-aware projection price that send, at the plan's own address, so neither promises a Max the start refuses."""
-    from ouroboros import memory_counterfactual as mc, memory_view as mv
+    send carries the notice. The plan's tool-aware projection prices that send at the plan's own address, so it
+    promises no Max the start refuses."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
 
     public, local = "https://compat.invalid/v1", "http://127.0.0.1:8080/v1"
@@ -924,8 +923,6 @@ def test_the_forecast_and_the_plan_price_a_local_servers_notice_at_the_window_ed
         low, high = (low, middle) if _start(tmp_path, monkeypatch, middle, public).initial_mode == "max" else (middle + 1, high)
     plan = _start(tmp_path, monkeypatch, high, local)
     assert _start(tmp_path, monkeypatch, high - 1, public).initial_mode != "max" and plan.initial_mode != "max"
-    forecast = mc.counterfactual_starts(plan, {"as captured": mv.snapshot_from_json(plan.core.memory_view_json)})
-    assert forecast["arms"]["as captured"]["mode"] == plan.initial_mode
     rows, ratio = plan.messages_for("max"), plan.projection("max").calibration_ratio
     sent = int(estimate_context_prompt_tokens(rows, TOOLS, provider="openai-compatible", base_url=local) * ratio)
     assert plan.projected_tokens_with_tools("max", TOOLS, provider="openai-compatible") == sent > int(

@@ -670,12 +670,18 @@ def own_reach(ctx: Any, task_id: str) -> Any:
         try:
             if not repair_call_available(ctx, "read_file"):
                 return False
-            _root, binding, refusal = read_admission(ctx, "artifact_store", ref["path"])
+            _root, binding, refusal = read_admission(ctx, "artifact_store", ref["path"], allow_virtual=True)
             if refusal is not None or binding is None:
                 return False
             target = binding.target_path.resolve()
-            return any(target == (task_artifact_dir_path(root, task_id) / ref["path"]).resolve() for root in roots) and (
-                target.stat().st_size == ref["size"])
+            matched = next((root for root in roots if target == (task_artifact_dir_path(root, task_id) / ref["path"]).resolve()), None)
+            if matched is None:
+                return False
+            if target.is_file():
+                return target.stat().st_size == ref["size"]
+            from ouroboros.evidence_packs import handle_info
+            info = handle_info(matched, task_id, ref["path"])
+            return isinstance(info, dict) and info.get("size") == ref["size"]
         except Exception:  # noqa: BLE001 -- an address whose admission cannot be read opens nothing
             return False
     return reach

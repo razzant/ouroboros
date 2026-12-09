@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -411,6 +412,27 @@ def _copy_untracked(repo_dir: pathlib.Path, worktree: pathlib.Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _shared_qa_caches(source=None) -> dict:
+    """The package cache and browser folder every gate run shares instead of filling its own tree.
+
+    The host's own ``UV_CACHE_DIR`` / ``PLAYWRIGHT_BROWSERS_PATH`` when it names an existing directory
+    (Playwright's ``0``, its bundled browsers, passes through as it is), else the data root's
+    ``package-downloads/uv`` and ``playwright-browsers`` (PERSISTENCE). Nothing is created here: uv and
+    Playwright make the folder on first use."""
+    from ouroboros.config import resolve_data_dir
+    from ouroboros.workspace_preflight import package_downloads_root
+
+    source, data = os.environ if source is None else source, resolve_data_dir()
+    fallbacks = {"UV_CACHE_DIR": package_downloads_root(data) / "uv",
+                 "PLAYWRIGHT_BROWSERS_PATH": data / "playwright-browsers"}
+    chosen = {}
+    for key, fallback in fallbacks.items():
+        value = str(source.get(key) or "").strip()
+        bundled = key == "PLAYWRIGHT_BROWSERS_PATH" and value == "0"
+        chosen[key] = value if bundled or (value and os.path.isdir(value)) else str(fallback)
+    return chosen
+
+
 def _preflight_env(temp_root: pathlib.Path, repo_worktree: pathlib.Path, *, create=True, cwd=None,
                    workers: Optional[int] = None, node: Optional[str] = None) -> dict:
     from ouroboros.test_environment import (
@@ -423,9 +445,11 @@ def _preflight_env(temp_root: pathlib.Path, repo_worktree: pathlib.Path, *, crea
     temp_root = pathlib.Path(temp_root).resolve(strict=False)
     # The scrub drops settings keys (`test_environment.settings_keys`), secret suffixes,
     # `NODE_OPTIONS`, `VIRTUAL_ENV`, `PLAYWRIGHT_NODEJS_PATH`, OUROBOROS_/GH_/GIT_/PYTEST_/PYTHON/UV_/PIP_
-    # prefixes and launch descriptors; writable paths are re-rooted under `temp_root`.
+    # prefixes and launch descriptors; writable paths are re-rooted under `temp_root`, except the shared
+    # package cache and browser folder (`_shared_qa_caches`).
     env = node_environment(without_launch_descriptors(isolated_environment(  # ``node``: the one the gate's lane ran
         temp_root, repo_worktree, create=create, keep=DIAGNOSTIC_OUTPUT_KEYS)), node)
+    env.update(_shared_qa_caches())
     # PREPENDED, so `-p ouroboros_preflight_probe` resolves to the gate's own
     # worker-count plugin and not to anything the candidate tree or the
     # operator's PYTHONPATH happens to shadow it with.
@@ -932,7 +956,10 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
     The marker is the enclosing layers' retention protocol; this decision does
     not depend on the marker write succeeding. A marker beneath the proven root
     keeps its own folder and everything else goes (``retained_folders``), the
-    worktree's registration with it unless the marker sits in that worktree."""
+    worktree's registration with it unless the marker sits in that worktree.
+    A worktree Git refuses to remove because its lock still reads ``initializing``
+    (an interrupted ``git worktree add``) is removed with ``--force --force``,
+    after one ``git worktree unlock`` when that still fails."""
     from ouroboros.test_environment import release_except_retained, retain_tree, retained_folders
     from ouroboros.test_evidence import remove_scratch_tree
     kept = {} if unproven else retained_folders(temp_root)
@@ -940,6 +967,7 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
         retain_tree(temp_root, f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}")
         return
     if worktree_added and worktree not in kept:
+        from ouroboros.workspace_residual import is_initializing_worktree_lock
         removed = subprocess.run(
             ["git", "worktree", "remove", "--force", str(worktree)],
             cwd=str(repo),
@@ -947,6 +975,14 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
             text=True,
             timeout=30,
         )
+        if removed.returncode and is_initializing_worktree_lock(worktree, removed.stderr):
+            removed = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree)],
+                                     cwd=str(repo), capture_output=True, text=True, timeout=30)
+            if removed.returncode:
+                subprocess.run(["git", "worktree", "unlock", str(worktree)],
+                               cwd=str(repo), capture_output=True, text=True, timeout=15)
+                removed = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree)],
+                                         cwd=str(repo), capture_output=True, text=True, timeout=30)
         if removed.returncode:
             retain_tree(temp_root, f"git worktree removal failed: {removed.stderr}")
             return
@@ -1112,6 +1148,15 @@ def _with_reading(evidence, message, result, label, cause, inventory, max_output
     return _prepend_reading(message, f"Pytest diagnostics unavailable: {gap}", max_output)
 
 
+def _open_preflight_root(evidence) -> pathlib.Path:
+    temp_root = gate_root(evidence=evidence)
+    from ouroboros.workspace_residual import stamp_preflight_owner
+
+    with contextlib.suppress(OSError):
+        stamp_preflight_owner(temp_root.parent)
+    return temp_root
+
+
 def _run_hermetic_pytest(
     repo_dir: pathlib.Path | str,
     *,
@@ -1170,7 +1215,7 @@ def _run_hermetic_pytest(
         if evidence is not None:
             evidence["block_cause"] = "source_index"
         return source_index_error
-    temp_root = gate_root(evidence=evidence)
+    temp_root = _open_preflight_root(evidence)
     worktree = temp_root / "repo"
     worktree_added = False
     unproven_teardown = ""
@@ -1425,6 +1470,11 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
     from ouroboros.test_evidence import evidence_directory, finish_gate
 
     repo = pathlib.Path(repo_dir).resolve()
+    try:
+        from ouroboros.workspace_residual import sweep_abandoned_preflight_trees
+        sweep_abandoned_preflight_trees(repo)
+    except Exception:
+        pass
     try:
         evidence = {"path": evidence_directory(repo, ctx=ctx,
             parent=getattr(ctx, "_preflight_evidence_parent", None))} if (repo / ".git").exists() else None

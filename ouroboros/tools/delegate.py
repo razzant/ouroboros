@@ -36,11 +36,10 @@ from ouroboros.subagent_work_order import (  # noqa: F401 - compatibility re-exp
     assignment_instructions as _assignment_instructions,
     host_instructions as _host_instructions,
     session_design_navigation,
-    session_host_references,
     start_assignment, start_owner_evidence,
 )
 from ouroboros.subagent_work_order import (
-    bind_continuation_memory, in_place_scratch, knowledge_notes_parameter, prepare_start_prompt, session_host_sources, session_service_directories,
+    bind_continuation_memory, in_place_scratch, knowledge_notes_parameter, prepare_start_prompt, session_host, session_service_directories,
 )
 from ouroboros.delegate_source_coverage import (
     add_terminal_source_verification,  # noqa: F401  (leaf reads it through _delegate() at call time)
@@ -51,9 +50,7 @@ from ouroboros.delegate_reply import REPLY_TO_SCHEMA
 from ouroboros.subscription_census import note_limit_failure
 from ouroboros.delegate_supervision import delegate_wait_entry as _delegate_wait_entry
 from ouroboros.delegate_start_instructions import (
-    directory_copy_binding_instruction,
-    execution_binding_fingerprint,
-    execution_binding_text,
+    start_copy_binding,
 )
 from ouroboros.subagent_runtime import (  # noqa: F401 - shared primitive re-export
     delegate_start_entry as _delegate_start_entry,
@@ -506,7 +503,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows)
             instructions = _host_instructions(
                 authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context)
-            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")))
+            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")), scope_paths=scope_paths)
             if refusal:
                 return refusal
             readonly_root, root, instructions = inputs.scope_root, inputs.scope_root or root, instructions + inputs.instruction
@@ -524,7 +521,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 elif not (checkout := snapshot_checkout(ctx, target_root, preparation)):
                     try:
                         authority, directory_options, resource_ref = prepare_directory_execution(
-                            ctx, gateway, target_root, authority, directory_strategy, scope_paths, readonly_root)
+                            ctx, gateway, target_root, authority, directory_strategy, scope_paths, inputs)
                     except ValueError as exc:
                         return directory_execution_refusal(exc)
                     snapshot, snap_error = None, ""
@@ -545,13 +542,9 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             execution_root = (root if directory_options.get("isolation") == "live" else "") if directory_options else delegated_execution_workspace_root(gateway, authority, root)
             scope_root = (readonly_root or target_root) if execution_root or directory_options or (snapshot and authority.mode == "plan") else root
             service = session_service_directories(ctx, gateway, route, authority, snapshot=snapshot, payload=authority_source == "skill_payload", execution_root=execution_root or root)
-            if snapshot is not None:
-                binding_fingerprint = execution_binding_fingerprint(execution_root or root, target_root)
-                run_binding = execution_binding_text(execution_root or root, target_root, binding_fingerprint,
-                                                     evidence_root="" if authority_source == "skill_payload" else None, granted_scratch=service.scratch)
-            elif directory_options and directory_options.get("isolation") == "envelope":
-                binding_fingerprint = execution_binding_fingerprint("", target_root, "directory_copy")
-                run_binding = directory_copy_binding_instruction(target_root, binding_fingerprint, investigation=authority.investigation)
+            binding_fingerprint, run_binding = start_copy_binding(authority, execution_root or root, target_root, snapshot, directory_options,
+                                                                  resource_ref, payload=authority_source == "skill_payload", service=service,
+                                                                  gateway=gateway) or (binding_fingerprint, run_binding)
             instructions += run_binding  # and the same text in a continuation's prompt, which a resumed session reads (#2513)
             sticky = authority.mode == "plan" or bool(continuation.custody.get("thread_id"))
             # The one workspace fact its preparation, claim, retry and readers share: the body's execution folder, else
@@ -575,8 +568,10 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             from ouroboros.held_note_sources import session_selection
 
             memory = session_selection(ctx)  # one final read after preparation, never on retry_of
-            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service,
-                                                    start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0], prompt_heads=continuation.heads, selection=memory)
+            references, host_sources = session_host(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, snapshot=snapshot, reference=resource_ref,
+                                                    payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0],
+                                                    prompt_heads=continuation.heads, selection=memory)
+            instructions += references
             held = getattr(ctx, "_session_held_heads", None)  # a continuation's prompt prints them, after its instructions are whole
             if continuation.facts:
                 # One-shot continueFrom may add packet framing outside the catalog's ordinary ASK budget, and
@@ -589,7 +584,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             request_body = _start_request(ctx, route, authority, scope_root, prompt,
                                           seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           **({"directory_options": directory_options} if directory_options else {}))
-            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot)}, actor, gateway, route)
+            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **host_sources}, actor, gateway, route)
             if not continuation.facts:
                 prepare_start_prompt(ctx, request_body, gateway, selection=memory, bindings=linked_sources)
             if sticky:  # typed checks under the project lock, released before the thread creation below

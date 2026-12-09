@@ -688,12 +688,11 @@ class TaskModelWait:
     def waits_allowed(self) -> bool:
         """Whether this work has an owner-facing wait surface at all.
 
-        Direct Presence turns and bounded program returns do not; the
+        Direct and moved Presence turns and bounded program returns do not; the
         reason-specific Place quota rule lives in ``owner_wait_allowed``.
         """
-        from ouroboros.extension_late_result import restricted_return
-
-        return not self.task.get("_presence_turn") and not restricted_return(self.task)
+        from ouroboros.task_carrier import owner_wait_surface
+        return owner_wait_surface(self.task)
 
     @property
     def place_bound(self) -> bool:

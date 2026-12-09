@@ -9,7 +9,7 @@ import {
 } from './route_editor_primitives.js';
 import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
-import { sourceMark } from './model_source_mark.js';
+import { ownSourceMark, sourceMark } from './model_source_mark.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 export const LOCAL_SOURCE = 'local';
@@ -495,7 +495,7 @@ export function describeRoute(index, raw, { tier } = {}) {
     return {
         route, key: routeKey(route), id: modelPart(route), short: shortName(route), source: id, lane,
         // Said only while the settings name the cache tier the figure is of (`cacheTier`, model_catalog_store.js).
-        sourceLabel, pay, price,
+        sourceLabel, cannotSend, pay, price,
         cacheWrite: !showCatalogRate || omitted ? '' : cacheWriteWords(listed?.price, index?.cacheTier),
         window, listed: Boolean(listed),
         available: listed?.available ?? null,
@@ -507,6 +507,53 @@ export function describeRoute(index, raw, { tier } = {}) {
         facts: [sourceLabel, price || pay, window ? `${window} window` : '', own?.computerLabel || remote?.engine || '']
             .filter(Boolean).join(' · '),
     };
+}
+
+/** Concise connection or source label used when disambiguating two routes with the same short model name. */
+export function shortSourceLabel(said, index = null) {
+    if (!said) return '';
+    if (said.lane === 'remote') {
+        const where = said.computerLabel || said.computer;
+        return where ? `${said.sourceLabel} (${where})` : said.sourceLabel || '';
+    }
+    if (said.lane === 'api') {
+        const parts = connectionParts(said.source);
+        if (parts.name) {
+            const conn = Array.isArray(index?.connections) ? index.connections.find((entry) => entry?.id === said.source) : null;
+            return String(conn?.label || parts.name).trim() || said.sourceLabel;
+        }
+    }
+    return said.sourceLabel || '';
+}
+
+const laneGroup = (lane) => (lane === 'remote' ? 'subscription' : lane);
+function markCollidesAcrossLanes(said, index, own) {
+    if (!own || !index) return false;
+    const myGroup = laneGroup(said.lane);
+    const entries = Array.isArray(index.sources) ? index.sources : [];
+    if (entries.some((entry) => laneGroup(entry.lane) !== myGroup && ownSourceMark(entry)?.body === own.body)) return true;
+    if (myGroup !== 'api' && Array.isArray(index.connections)) {
+        return index.connections.some((entry) => entry?.enabled && entry?.configured
+            && ownSourceMark({ lane: 'api', kind: entry.kind || connectionParts(entry.id).kind })?.body === own.body);
+    }
+    return false;
+}
+
+/**
+ * Source words for a collapsed work card's model face: empty when the brand mark alone uniquely identifies
+ * the provider and access lane; explicit words when there is no unique brand mark (Local, custom
+ * openai-compatible gateways, icon-less built-in providers, unknown harnesses), when two different access
+ * lanes share a brand mark (e.g., OpenAI API and Codex subscription), when the connection cannot send, or
+ * when two routes on the same line share the same short model name (`forceDisambiguate`).
+ */
+export function cardFaceSourcePrefix(said, index = null, { forceDisambiguate = false } = {}) {
+    if (!said) return '';
+    if (said.cannotSend || said.lane === 'local' || said.kind === 'openai-compatible') return said.sourceLabel;
+    const own = ownSourceMark(said);
+    if (!own || markCollidesAcrossLanes(said, index, own)) return said.sourceLabel;
+    if (!forceDisambiguate) return '';
+    // Remote cards render the computer glyph beside the model name, so avoid repeating the computer in the prefix.
+    return said.lane === 'remote' ? said.sourceLabel : shortSourceLabel(said, index);
 }
 
 /** Whether the route's API source is none this catalog read listed: the settings read then says why. */

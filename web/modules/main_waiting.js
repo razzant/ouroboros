@@ -358,6 +358,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             }
         }
         if (node) land(node, resumeDoor(target));
+        if (node && target.kind === 'question') owner().addressQuestion?.(target.row.task_id, target.row.quiz_id);
         requestAnimationFrame(update);
     });
     let queued = false;

@@ -480,13 +480,14 @@ def _recorded(root, at, quiz_id, words, *, decision="quiz_answer", chat_id=1):
 LATE_WORDS = "HTML, with the totals on top"
 
 
-def _asked(root, quiz_id, *, chat_id=1, named=True, files=None, at=0):
+def _asked(root, quiz_id, *, chat_id=1, named=True, files=None, at=0, text=None):
     """``asker``'s published question card, named and holding the publication it still owed as ``message_bus.send_quiz``
     stores it (before ``mark_published``), or as cards were before they were named."""
     owed = {"question_delivery": {"kind": "publication", "state": "owed"}} if named else {}
     asked = ds.append(root, "chat", {"ts": _ts(at), "direction": "out", "chat_id": chat_id, "task_id": "asker", "type": "quiz",
-                                     "text": "**Which format for the weekly report?**\n\nThe [draft](https://example.invalid) "
-                                             "compares three.", "quiz": {**QUESTION, "quiz_id": quiz_id, **owed},
+                                     "text": text or "**Which format for the weekly report?**\n\nThe [draft]"
+                                                     "(https://example.invalid) compares three.",
+                                     "quiz": {**QUESTION, "quiz_id": quiz_id, **owed},
                                      **({"attachments": files} if files else {}),
                                      **({"client_message_id": f"quiz_publication:asker:{quiz_id}"} if named else {})})
     return format_address(row_address(asked.row))
@@ -579,6 +580,29 @@ def test_a_pages_quotes_cost_its_own_scope_however_many_questions_they_name(tmp_
         assert not any("room_label" in shown[address]["reply_to"] for address in answers.values())  # found here
         costs[count] = len(parses), probes.count((("task_id", "asker"),))
     assert costs[3] == costs[1] and costs[1][1] == 1, costs
+
+
+@pytest.mark.parametrize("asked, title", [
+    ("Is `2**8` the [cap][limits]?\n\n[limits]: https://example.invalid/l", "Is 2**8 the cap?"),
+    ("**Pick [a [b] c](https://example.invalid/u)** or \\(x^2\\)?", "Pick a [b] c or x^2?"),
+    ("Fish &amp; chips or `a &amp; b`?", "Fish & chips or a &amp; b?"),
+])
+def test_a_late_answers_question_quote_reads_the_words_its_card_draws(tmp_path, monkeypatch, asked, title):
+    """The quote over a later answer is the question's first line as its card draws it, read from the stored card
+    (``drawn_words``), as a Reply to the card previews it: code keeps its marks, a link shows its label only. One quote
+    reads the card's Markdown once."""
+    from ouroboros import markdown_source
+    from ouroboros.chat_references import question_quote, reference_from_row
+
+    read, words = [], markdown_source.markdown_words
+    monkeypatch.setattr(markdown_source, "markdown_words", lambda text: read.append(text) or words(text))
+
+    _asked(tmp_path, "qz-late", text=asked)
+    row, _ = _late(tmp_path, 5, "qz-late", LATE_WORDS)
+    assert question_quote(tmp_path, 1, row)["snippet"] == title
+    assert read == [asked]
+    stored = next(r for r in dialogue_test.chat_rows(tmp_path) if r.get("type") == "quiz")
+    assert stored["text"] == asked and reference_from_row(stored, tmp_path)["snippet"].startswith(title)
 
 
 def test_only_the_owners_rooms_that_show_the_answer_quote_its_question(tmp_path):
@@ -771,9 +795,9 @@ def test_a_one_off_legacy_lookup_stops_at_its_first_exact_hit(tmp_path, monkeypa
     assert len(pulled) == 1, pulled  # first exact hit: 61 cards of the asker, one row read
 
 
-def test_a_legacy_question_published_in_two_rooms_quotes_neither(tmp_path):
-    """One never-named question witnessed in two rooms is the migration's ambiguous case: neither room's
-    quote picks the first publication by insertion order, while a unique legacy publication still quotes."""
+def test_a_legacy_question_published_as_two_rows_quotes_neither(tmp_path):
+    """One never-named question witnessed as two different rows, in two rooms or in one, is ambiguous: no quote picks
+    the first publication by insertion order, while a unique one still quotes, also when its row is read twice."""
     from ouroboros.chat_references import question_quote
 
     first, second, unique = (create_project(tmp_path, slug) for slug in ("first-room", "second-room", "unique-room"))
@@ -783,7 +807,12 @@ def test_a_legacy_question_published_in_two_rooms_quotes_neither(tmp_path):
     bind_task_to_project(tmp_path, "worker", second["id"], origin={"ref": _origin(row), "text": row["text"]})
     assert question_quote(tmp_path, first["chat_id"], row) == {}
     assert question_quote(tmp_path, second["chat_id"], row) == {}
-    _asked(tmp_path, "qz-one", chat_id=unique["chat_id"], named=False)
+    for at in (2, 3):
+        _asked(tmp_path, "qz-same-room", chat_id=first["chat_id"], named=False, at=at)
+    again, _ = _late(tmp_path, 7, "qz-same-room", "yes", chat_id=first["chat_id"])
+    assert question_quote(tmp_path, first["chat_id"], again) == {}
+    for _ in range(2):  # the same row, as an archive and its import hold it
+        _asked(tmp_path, "qz-one", chat_id=unique["chat_id"], named=False)
     alone, _ = _late(tmp_path, 6, "qz-one", "yes", chat_id=unique["chat_id"])
     bind_task_to_project(tmp_path, "worker-2", unique["id"], origin={"ref": _origin(alone), "text": alone["text"]})
     assert question_quote(tmp_path, unique["chat_id"], alone)["derived_question"] is True
@@ -841,3 +870,38 @@ def test_a_legacy_question_quotes_only_from_a_whole_chat_history(tmp_path, monke
         assert quoted() == {"qz-two-rooms": None, "qz-one-room": "Which format for qz-one-room?", "qz-named": named}
     else:
         assert quoted() == {"qz-two-rooms": None, "qz-one-room": None, "qz-named": named}
+
+
+def test_a_questions_own_row_is_the_one_card_in_its_publication_chat_whatever_room_shows_it(tmp_path, monkeypatch):
+    """The census and the detail name a question's card for its Reply: the one row standing in the chat its proven
+    publication fixed, so a work moved from Main to a Project still quotes its card in Main. A card published before
+    cards were named is sought (its asker's rows) only for the detail's current questions, never by a census; two
+    different rows, in one room or two, name none, while one row an archive holds twice is still one; a card that
+    stands only in another room, an unproven publication or a history not yet whole name none either."""
+    from ouroboros.chat_references import published_question_addresses
+
+    other = create_project(tmp_path, "other-room")["chat_id"]
+    moved = _asked(tmp_path, "qz-moved")  # named, in Main; its work now shows it in a Project
+    elsewhere = _asked(tmp_path, "qz-elsewhere", chat_id=other)  # named, in another room than its publication
+    legacy = _asked(tmp_path, "qz-legacy", named=False, at=1)
+    _asked(tmp_path, "qz-twice", named=False, at=2)
+    _asked(tmp_path, "qz-twice", named=False, at=3)  # a second, different row in the same room
+    _asked(tmp_path, "qz-two-rooms", named=False, at=4)
+    _asked(tmp_path, "qz-two-rooms", named=False, chat_id=other, at=4)
+    archived = _asked(tmp_path, "qz-archived", named=False, at=5)
+    assert _asked(tmp_path, "qz-archived", named=False, at=5) == archived  # the same row read again from its archive
+    asked = [("asker", quiz, 1) for quiz in ("qz-moved", "qz-elsewhere", "qz-legacy", "qz-twice", "qz-two-rooms",
+                                             "qz-archived")] + [("asker", "qz-unproven", None)]
+    read = []
+    real = ds.iter_probes
+    monkeypatch.setattr(ds, "iter_probes", lambda root, stream, keys, **kw: read.append(list(keys)) or real(
+        root, stream, keys, **kw))
+    census = published_question_addresses(tmp_path, asked)
+    assert census == {("asker", "qz-moved"): moved}
+    assert len(read) == 1 and all(column == "client_message_id" for column, _ in read[0]), read  # one named lookup
+    legacy_keys = {key[:2] for key in asked}
+    detail = published_question_addresses(tmp_path, asked, legacy=legacy_keys)
+    assert detail == {("asker", "qz-moved"): moved, ("asker", "qz-legacy"): legacy, ("asker", "qz-archived"): archived}
+    assert published_question_addresses(tmp_path, [("asker", "qz-elsewhere", other)]) == {("asker", "qz-elsewhere"): elsewhere}
+    monkeypatch.setattr(ds, "range_coverage", lambda *_a, **_k: {"imported": False, "gaps": 0, "pending": 1})
+    assert published_question_addresses(tmp_path, asked, legacy=legacy_keys) == {("asker", "qz-moved"): moved}

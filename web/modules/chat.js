@@ -26,7 +26,7 @@ import { createOwnerSendReceipts } from './chat_send_receipts.js';
 import { createChatDecision } from './chat_decision.js';
 import { createRoomWork } from './room_work.js';
 import { SERVER_ANSWERS_EVENT } from './ws.js';
-import { disposeCardModel, followCardCatalogue } from './card_model.js';
+import { disposeCardModel, followCardCatalogue, paintCardModel } from './card_model.js';
 import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, ownStopPress, promoteChildCard, reconcileWorkState, roomStatusView, syncCardControls } from './work_status.js';
 import { statusMarkHtml } from './status_mark.js';
 import { createMainWaiting } from './main_waiting.js';
@@ -289,6 +289,7 @@ export function createChatInstance({
         removeMessageNode: (node) => withStableViewport(() => { releaseMessageNode(node); return true; },
             { excludeAnchorNode: node }),
         focusAfterRemoval: () => input?.focus?.({ preventScroll: true }),
+        stampReply: (bubble, row) => replies.stamp(bubble, row),
     });
 
     // Sent attachment messages not yet confirmed saved: "Send again" with one id, kept by this tab across a reload.
@@ -508,7 +509,7 @@ export function createChatInstance({
         activity: (record) => currentActivity(record), follow: portals.follow,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
-        readControls: cardOffer, afterAction: reread });
+        readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow });
 
     let childHoldRead = false;
     async function refreshChildProjectHolds() {
@@ -1136,6 +1137,7 @@ export function createChatInstance({
                 <div class="chat-live-activity" data-live-activity></div>
             </div>
             <div class="chat-live-foot" data-live-foot>
+                <div class="chat-live-model" data-live-model hidden></div>
                 <div class="chat-live-meta" data-live-meta></div>
                 <div class="chat-live-foot-end" data-live-foot-end></div>
             </div>
@@ -1162,6 +1164,7 @@ export function createChatInstance({
             disclosureEl: part('disclosure'),
             footEl: part('foot'),
             footEndEl: part('foot-end'),
+            modelEl: part('model'),
             metaEl: part('meta'),
             reviewSummaryEl: part('review-summary'),
             toggleEl: part('toggle'),
@@ -1684,6 +1687,7 @@ export function createChatInstance({
         cancelableTaskIds.delete(record.groupId);
         missingManagedTaskIds.delete(record.groupId);
         syncCancelRunButton(record);
+        paintCardModel(record, null);
         modelWaits.finish(record.groupId);
         // A lost task_done is healed only by refetching; a block nobody sees
         // owes no refetch.
@@ -2664,7 +2668,8 @@ export function createChatInstance({
         if (historyStamps(messagesDiv).some(([id, node]) => ids.has(id) && historyNodeIsProtected(node, messagesDiv))) return true;
         return [...liveCardRecords.values()].some(record =>
             [...(record.historyIds || [])].some(id => ids.has(id))
-            && [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv)));
+            && (Boolean(record.modelEl?.querySelector?.('[aria-expanded="true"]'))
+                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv))));
     }
 
     // One retirement path per message node: media, decision views and markdown go with it.

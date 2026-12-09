@@ -465,7 +465,7 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
 # A start view's receipt fact (``rescued_start``): the serving instance's exact count that admitted it whole.
 EXACT_VIEW_KEY = "exact_view_tokens"
 # The fact of a view a refused send walked for its exact input pointer (``exact_input_delivery``): the pointer is the
-# send's, never a rescue its start chose (``memory_counterfactual.rescued_inputs``, Astra r13).
+# send's, never a rescue its start chose (Astra r13).
 SENT_POINTER_KEY = "input_pointer_at_send"
 
 
@@ -517,22 +517,19 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
     return json.loads(pointer), replace(plan, **{f"{mode}_projection": view})
 
 
-def start_view(plan: Any, user_content_json: str, *, core: Any = None, governance: Any = None,
-               retain: Any = None, shape: Any = None) -> Tuple[Any, str]:
+def start_view(plan: Any, user_content_json: str) -> Tuple[Any, str]:
     """``user_content_json`` walked as a fresh start of this plan's one captured frame by the start's own fitter
-    (``context_fit._view_projections``): its core (``core``: another memory in it), books (``governance``: rendered
-    once for several walks), the tool schemas in the shape the start priced (``shape``: its density, tools and their
-    observed price, ``context_measurement.counterfactual_start_shape``), window record, reply and working reserves,
-    density and owner mode. ``retain`` prices a host step's section at the address its capture would publish and writes
-    nothing (``memory_counterfactual.counterfactual_starts``)."""
+    (``context_fit._view_projections``): its core and books, the tool schemas in the shape the start priced (its
+    density, tools and their observed price, ``context_measurement.counterfactual_start_shape``), window record, reply
+    and working reserves, density and owner mode."""
     from ouroboros import context_fit as cf
 
-    core, record = core or plan.core, plan.window_record
+    core, record = plan.core, plan.window_record
     return cf._view_projections(
-        core, governance or {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
+        core, {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
         preferred=plan.preferred_mode, window_tokens=record.total_equivalent, known_window=record.usable is not None,
-        output_reserve=plan.output_reserve_tokens, window_record=record, **(shape or cf.counterfactual_start_shape(plan)[0]),
-        working_reserve_tokens=plan.working_reserve_tokens, retain=retain, provider=plan.provider,
+        output_reserve=plan.output_reserve_tokens, window_record=record, **cf.counterfactual_start_shape(plan),
+        working_reserve_tokens=plan.working_reserve_tokens, provider=plan.provider,
         nano_base=getattr(plan, "start_nano_base", None), reasoning_effort=getattr(plan, "start_reasoning_effort", ""),
         base_url=getattr(plan, "route_base_url", ""))
 

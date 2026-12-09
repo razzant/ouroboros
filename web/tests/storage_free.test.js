@@ -296,7 +296,7 @@ test('what the pool leaves out is named by reason, item by item, and the saved g
     const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
     assert.match(html, /Kept ·[\s\S]*2 unique work not verified saved · 1 still in use/);
     const reasons = trayHtml(free('ready', { pool: pool({ excluded: [{ reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 }] }) }), read());
-    assert.match(reasons, /1 files only a patch rule calls disposable · 2 for another reason/, 'a reason this client lacks words for is still counted');
+    assert.match(reasons, /1 a repository or files outside its patch could not be saved first · 2 for another reason/, 'a reason this client lacks words for is still counted');
     assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Worktree · unique work not verified saved/);
     assert.match(html, /data-free-excluded="unreadable_record"[\s\S]*Other item · their task record could not be read[\s\S]*\/data\/state\/headless_tasks\/z\.json/);
     assert.doesNotMatch(html.split('data-free-excluded')[1], /size unknown/, 'an item the pool leaves out is not sized, which says nothing');
@@ -384,7 +384,7 @@ test('every reason the server can send has its own words; none falls through to 
 // retirers send (`storage_free._KEPT_REASONS`, the seat and checkout listers), and the hold classes the five server
 // retirers, the retirement job's closed recovery gate (`source_recovery_pending`) and the compression job's log plane
 // (`closed_set_unrecorded`, `prior_workers_unconfirmed`, `closed_set_changed`) report on a place's remover line.
-const CONTRACT_CAUSES = ['child_result_unadopted', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
+const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
     'inputs_uncustodied', 'unread_mailbox_uncustodied', 'verification_receipts_uncustodied', 'raw_evidence_uncustodied',
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',
@@ -397,7 +397,8 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'child_refs_pending', 'call_i
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
     'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
     'younger_than_retention', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
-    'closed_set_changed'];
+    'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
+    'artifact_registration_unreadable'];
 
 test('every exact cause reads its own words from the one map, the same in the Free tray and on the Storage line', () => {
     const escape = (said) => said.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -16,12 +16,16 @@ import threading
 import pytest
 
 from ouroboros import evidence_packer as packer, evidence_packs as packs, obligations, observability as obs, store
-from ouroboros import usage_store
+from ouroboros import task_source_store as tss, usage_store
 from supervisor import terminal_delivery
 from tests.test_evidence_packs import _blob, _handle_path, _loose, _result, _task
 from tests.test_evidence_packs import root as root
 
 LIVE = ("requested", "scheduled", "running", "interrupted")
+
+
+def _handle_unpacked(root, task_id, handle):
+    return _handle_path(root, task_id, handle).exists() or tss.get_source_info(root, task_id, handle["path"]) is not None
 
 
 def _money(root, task, state, monkeypatch):
@@ -97,7 +101,7 @@ def test_a_terminal_task_under_an_open_review_waits_like_a_live_one_until_the_re
     reviewer was handed the absolute path of the retained packet), so the task is neither packed nor its
     shared blob unlinked, the packet path stays, and the task rests; the pointer closing moves its stamp,
     and the next pass packs and unlinks everything, the packet still readable through the resolver."""
-    from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
+    from ouroboros.artifacts import store_actor_source_bytes
 
     raw = b'{"shared": "evidence"}'
     done, _ = _task(root, "done", blobs=1, payloads=[raw])
@@ -105,7 +109,6 @@ def test_a_terminal_task_under_an_open_review_waits_like_a_live_one_until_the_re
     packet = b'{"goal": "accept the delivered answer", "evidence": "' + b"y" * 4000 + b'"}'
     ref = store_actor_source_bytes(root, "reviewed", category="context_checkpoints", source_id="review-packet",
                                    data=packet, extension="json")
-    path = (task_artifact_dir_path(root, "reviewed") / ref["path"]).resolve()  # the absolute path a session reads
     pointer = {"surface": surface, "state": "dispatched", "retry_key": "task_acceptance:d1",
                "controller": {"pid": 1, "birth": "b", "session": "s"}}
     _result(root, "reviewed", acceptance_debt={"debt_id": "d1"}, review_operations={"owner-1": pointer})
@@ -113,7 +116,7 @@ def test_a_terminal_task_under_an_open_review_waits_like_a_live_one_until_the_re
     report = packer.run_pass(root)
     assert (report["packed"], report["kept"], report["reading"], report["live"], report["swept"]) == (1, 1, 1, 0, 2)
     assert report["unlinked"] == 1  # the packed task's own handle; the shared blob stays for the reader
-    assert path.exists() and _loose(refs[0]) and _loose(refs[1]) and _handle_path(root, "reviewed", handle).exists()
+    assert _handle_unpacked(root, "reviewed", ref) and _loose(refs[0]) and _loose(refs[1]) and _handle_unpacked(root, "reviewed", handle)
     assert not packs.published_generations(root, "reviewed") and packs.blob_bytes(root, done[0]) == raw
     packer.run_pass(root)
     assert packer.changed_tasks(root) == []  # the reviewed task rests until its review fact moves
@@ -121,7 +124,7 @@ def test_a_terminal_task_under_an_open_review_waits_like_a_live_one_until_the_re
     assert packer.changed_tasks(root) == ["reviewed"] and _packable(root, "reviewed")
     report = packer.run_pass(root)
     assert (report["packed"], report["unlinked"], report["kept"], report["reading"]) == (1, 4, 0, 0)
-    assert not path.exists() and not any(_loose(r) for r in refs) and not _handle_path(root, "reviewed", handle).exists()
+    assert not _handle_unpacked(root, "reviewed", ref) and not any(_loose(r) for r in refs) and not _handle_unpacked(root, "reviewed", handle)
     assert packs.handle_bytes(root, "reviewed", ref["path"]) == packet
     assert packs.blob_bytes(root, refs[0]) == raw and packs.blob_bytes(root, refs[1]) == b'{"own": true}'
 
@@ -136,7 +139,7 @@ def test_a_live_task_is_never_packed_and_its_shared_blob_waits_for_its_own_pass(
     assert _packable(root, "done") and not _packable(root, "live")
     report = packer.run_pass(root)
     assert (report["packed"], report["kept"], report["live"], report["swept"]) == (1, 1, 1, 2)
-    assert _loose(refs[0]) and all(_loose(ref) for ref in live) and _handle_path(root, "live", live_handle).exists()
+    assert _loose(refs[0]) and all(_loose(ref) for ref in live) and _handle_unpacked(root, "live", live_handle)
     assert not packs.published_generations(root, "live") and packs.blob_bytes(root, refs[0]) == raw
     packer.run_pass(root)
     assert packer.changed_tasks(root) == []  # the live task rests until its status moves
@@ -217,7 +220,8 @@ def test_missing_records_are_reported_and_the_rest_packs(root):
     gone, gone_handle = _task(root, "gone", blobs=2)
     for ref in gone:
         pathlib.Path(ref["path"]).unlink()
-    _handle_path(root, "gone", gone_handle).unlink()
+    _handle_path(root, "gone", gone_handle).unlink(missing_ok=True)
+    tss.delete_source(root, "gone", gone_handle["path"])
     report = packer.run_pass(root)
     assert (report["packed"], report["missing"], report["faults"]) == (1, 3, 0)
     [row] = _rows(root, "gap")
@@ -263,16 +267,16 @@ def test_only_this_tasks_own_evidence_defers_its_unlink(root, monkeypatch, chang
         report = packer.run_pass(root)
     assert report["faults"] == 0
     if change == "own_manifest":
-        assert report["unlinked"] == 0 and _loose(refs[0]) and _handle_path(root, "packing", handle).exists()
+        assert report["unlinked"] == 0 and _loose(refs[0]) and _handle_unpacked(root, "packing", handle)
         assert "packing" in packer.changed_tasks(root)
         assert packer.run_pass(root)["unlinked"] == 3  # generation 2 for the late member, then everything goes
     elif change == "own_review":
-        assert report["unlinked"] == 0 and _loose(refs[0]) and _handle_path(root, "packing", handle).exists()
+        assert report["unlinked"] == 0 and _loose(refs[0]) and _handle_unpacked(root, "packing", handle)
         assert "packing" in packer.changed_tasks(root)
         assert packer.run_pass(root)["unlinked"] == 0 and _loose(refs[0])  # kept while the review is open
         _result(root, "packing", review_operations={"op": {"surface": "task_acceptance", "state": "closed"}})
         assert packer.run_pass(root)["unlinked"] == 2  # the generation already written serves the unlink
-        assert not _loose(refs[0]) and not _handle_path(root, "packing", handle).exists()
+        assert not _loose(refs[0]) and not _handle_unpacked(root, "packing", handle)
     else:
         assert report["unlinked"] == 2 and not _loose(refs[0]) and not _handle_path(root, "packing", handle).exists()
     assert packs.blob_bytes(root, refs[0]).startswith(b'{"message"')

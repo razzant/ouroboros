@@ -164,7 +164,7 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 for facts in (twin_a, twin_b):
                     assert facts["chipText"] == "Cursor" and facts["chipHeight"] > 0, facts
                 assert lone["chipText"] == "", lone
-                assert root["titleWeight"] == "500", root
+                assert root["titleWeight"] == "600", root
                 # Root history uses the same text for its title and latest event;
                 # duplicate activity reserves no band, while metadata stays visible.
                 assert root["activityDisplay"] == "none" and root["activityLines"] == 0, root
