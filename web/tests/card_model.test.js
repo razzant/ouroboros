@@ -1616,16 +1616,17 @@ test('fallback keeps required source prefix, same-source short collision uses fu
     assert.equal(retryCard.said('name'), 'glm-5.3', 'historical Retry receipt never overwrites newer published server state');
     assert.equal(retryCard.toasts.at(-1)[0], 'Stays on claude-opus-5.5: your choice from now on.', 'toast names original Keep model');
     closeCardModel();
-    // Out-of-order late 409 from an earlier act cannot clear a newer act's saved 503, and a 503 arriving
-    // while the sheet is already reopened renders Retry live inside that open sheet.
-    let resolveFirst;
+    // Out-of-order late 409 from an earlier act cannot clear a newer act's saved 503 or toast,
+    // and clicking the still-shown Retry replays the newer act's requestId (pins state.actSeq on catch).
+    let rejectFirst;
     let calls = 0;
     const raceCard = card({
         confirm: async () => { closeCardModel(); return { fingerprint: FP }; },
         answer: () => {
             calls += 1;
-            if (calls === 1) return new Promise((_res, rej) => { resolveFirst = rej; });
-            throw Object.assign(new Error('Wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } });
+            if (calls === 1) return new Promise((_res, rej) => { rejectFirst = rej; });
+            if (calls === 2) throw Object.assign(new Error('Wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } });
+            return { ok: true, task_id: 't1', applied: 'next_step', lead: lead(ASTRA, 'main') };
         },
     });
     raceCard.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner') }) });
@@ -1638,10 +1639,73 @@ test('fallback keeps required source prefix, same-source short collision uses fu
     await flush();
     await raceCard.pressAct('return');
     await flush();
-    // Late 409 from superseded first act must NOT wipe second act's saved 503 Retry.
-    resolveFirst(Object.assign(new Error('Stale'), { status: 409, body: { reason_code: 'model_action_state' } }));
+    const quiet409 = raceCard.toasts.length;
+    rejectFirst(Object.assign(new Error('Stale'), { status: 409, body: { reason_code: 'model_action_state' } }));
     await firstAct;
     await flush();
-    assert.equal(raceCard.popup().querySelector('.card-model-retry').hidden, false, 'late 409 does not clear newer saved 503');
+    assert.equal(raceCard.toasts.length, quiet409, 'superseded late 409 says nothing');
+    const raceRetry = raceCard.popup().querySelector('.card-model-retry');
+    assert.equal(raceRetry.hidden, false, 'late 409 does not clear newer saved 503');
+    raceRetry.click();
+    await flush();
+    assert.deepEqual([raceCard.ids.length, raceCard.ids[2]], [3, raceCard.ids[1]], 'shown Retry stays live and replays the newer act id');
+    closeCardModel();
+    // A 503 landing while a reopened sheet for the same card is open and idle renders Retry live there without a toast.
+    let rejectReopen;
+    let reopenCalls = 0;
+    const reopenCard = card({
+        answer: () => {
+            reopenCalls += 1;
+            if (reopenCalls === 1) return new Promise((_res, rej) => { rejectReopen = rej; });
+            return { ok: true, task_id: 't1', applied: 'next_step', lead: lead(GLM, 'owner') };
+        },
+    });
+    reopenCard.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner') }) });
+    reopenCard.fact().click();
+    await flush();
+    const pendingAct = reopenCard.pressAct('return');
+    await flush();
+    closeCardModel();
+    reopenCard.fact().click();
+    await flush();
+    assert.equal(reopenCard.popup().querySelector('.card-model-retry').hidden, true);
+    const quiet503 = reopenCard.toasts.length;
+    rejectReopen(Object.assign(new Error('Wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } }));
+    await pendingAct;
+    await flush();
+    const liveRetry = reopenCard.popup().querySelector('.card-model-retry');
+    assert.equal(liveRetry.hidden, false, '503 landing during reopened idle sheet shows Retry immediately');
+    assert.equal(reopenCard.toasts.length, quiet503, 'open sheet absorbs the 503 without duplicating a toast');
+    liveRetry.click();
+    await flush();
+    assert.deepEqual([reopenCard.ids.length, reopenCard.ids[1]], [2, reopenCard.ids[0]], 'reopened-sheet Retry replays original id');
+    closeCardModel();
+    // A superseded success from an older act neither toasts nor overwrites the card over a newer act's saved 503.
+    let resolveStale;
+    let staleCalls = 0;
+    const staleSuccessCard = card({
+        answer: () => {
+            staleCalls += 1;
+            if (staleCalls === 1) return new Promise((res) => { resolveStale = res; });
+            throw Object.assign(new Error('Wake failed'), { status: 503, body: { reason_code: 'model_wake_failed' } });
+        },
+    });
+    staleSuccessCard.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner') }) });
+    staleSuccessCard.fact().click();
+    await flush();
+    const staleAct = staleSuccessCard.pressAct('return');
+    await flush();
+    closeCardModel();
+    staleSuccessCard.fact().click();
+    await flush();
+    await staleSuccessCard.pressAct('wait');
+    await flush();
+    const quietSuccess = staleSuccessCard.toasts.length;
+    resolveStale({ ok: true, task_id: 't1', applied: 'next_step', lead: lead(GLM, 'owner') });
+    await staleAct;
+    await flush();
+    assert.equal(staleSuccessCard.toasts.length, quietSuccess, 'superseded success says nothing');
+    assert.equal(staleSuccessCard.said('name'), 'fallback from Settings · claude-opus-5.5', 'superseded success does not repaint card');
+    assert.equal(staleSuccessCard.popup().querySelector('.card-model-retry').hidden, false, 'newer Retry remains shown');
     closeCardModel();
 });
