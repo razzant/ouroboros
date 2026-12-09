@@ -149,6 +149,13 @@ def _value_digest(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
+def _projected_text(key: str, value) -> str | None:
+    """The text a projection writes for ``value`` (``config.apply_settings_to_env``): a budget of 5 or 30 as ``5.0``."""
+    from ouroboros import config
+
+    return config.setting_env_text(key, config._coerce_setting_value(key, value))
+
+
 def projected_settings(environ: Mapping) -> dict:
     """Values this process tree last projected, by digest."""
     record = _projection_record(environ) or {}
@@ -173,7 +180,7 @@ def operator_cap_inputs(environ: Mapping, *, record: Mapping | None = None, raw:
         if record and key in record and record[key] == (None if value is None else _value_digest(value)):
             prior = shadowed.get(key) if isinstance(shadowed, dict) else None
             value = prior if isinstance(prior, str) else None
-        elif legacy and (saved := raw.get(key)) not in (None, "") and value == str(saved):
+        elif legacy and (saved := raw.get(key)) not in (None, "") and value in (str(saved), _projected_text(key, saved)):
             value = None
         result[key] = value
     return result
@@ -253,7 +260,10 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
         if not theirs:
             record[key] = _value_digest(value)
     for key, original in caps.items():
-        if (value := environ.get(key)) == original:
+        # The launch input as the projection spells it (5 as 5.0) stays the operator's, so an older body handed this
+        # environment reads it as one; only a value that shadows it is our mirror, kept with the launch input.
+        if (value := environ.get(key)) == original or (
+                None not in (value, original) and value == _projected_text(key, original)):
             continue
         record[key] = _value_digest(value) if value is not None else None
         if original is not None:

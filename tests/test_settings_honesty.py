@@ -594,8 +594,8 @@ def test_legacy_equal_caps_are_mirrors_but_fresh_equal_inputs_survive(isolated_s
     from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, drop_projection
     from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
 
-    env = {OWNER_CAP_KEY: "10", SUBAGENT_CAP_KEY: "6"}
-    isolated_settings.write_text(json.dumps({key: int(value) for key, value in env.items()}), encoding="utf-8")
+    env = {OWNER_CAP_KEY: "10", SUBAGENT_CAP_KEY: "6", "TOTAL_BUDGET": "30.0"}  # an integer budget projects as 30.0
+    isolated_settings.write_text(json.dumps({key: int(float(value)) for key, value in env.items()}), encoding="utf-8")
     for marker in ({}, {PROJECTED_SETTINGS_ENV: "{}"}):
         projected = {**env, **marker}
         config.apply_settings_to_env(config.load_settings(), environ=projected)

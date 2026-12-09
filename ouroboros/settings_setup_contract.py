@@ -82,12 +82,10 @@ def resolve_total_budget_usd() -> Optional[float]:
     reader used to invent its own fallback for an absent key and they disagreed
     threefold on the same install ($1, no limit at all, $200): the same machine
     could reject a task at round one on the loop's money axis while the ledger
-    fence still allowed $200 of work. An absent key is not an owner decision --
-    ``config.apply_settings_to_env`` deliberately projects only what the
-    settings file actually says, so a raw harness run with no settings.json has
-    no entry at all -- so absence resolves to the product default here. A
-    non-positive value IS an owner decision and keeps its historical meaning of
-    no finite global budget.
+    fence still allowed $200 of work. An absent key is not an owner decision,
+    so absence (no saved value and no launch variable) resolves to the product
+    default here. A non-positive value IS an owner decision and keeps its
+    historical meaning of no finite global budget.
 
     A run cap a launcher set BEFORE settings load (``review_run_isolation``; its one
     producer is the isolated contributor review lane) is that process tree's whole

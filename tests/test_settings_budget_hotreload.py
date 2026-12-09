@@ -511,7 +511,7 @@ def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row
 
     from ouroboros import config
     from ouroboros.gateway import settings
-    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, projected_settings
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from ouroboros.subagent_runtime import apply_task_start_settings
 
@@ -528,6 +528,9 @@ def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row
     shown = float(launch) if launch else 200.0  # the product default
     expected = shown if shown > 0 else None  # a non-positive budget is no limit
     assert resolve_total_budget_usd() == expected
+    # The launch value, respelled 5.0 by the projection, stays the operator's, never our mirror an older body handed
+    # this environment (a rollback keeps it) would drop; the default projected without one is ours.
+    assert ("TOTAL_BUDGET" in projected_settings(os.environ)) is not bool(launch)
     workers = [dict(os.environ)]  # a worker started at boot inherits this projection
     if saved is None:
         assert client.post("/api/settings", json={"OUROBOROS_PER_TASK_COST_USD": 7.5}).status_code == 200
@@ -541,6 +544,7 @@ def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row
         assert undo.status_code == 200 and "TOTAL_BUDGET" not in json.loads(path.read_text(encoding="utf-8"))
         assert float(workers[-1]["TOTAL_BUDGET"]) == float(saved), "that worker's environment holds the undone save"
         assert undo.json()["changes"]["TOTAL_BUDGET"]["new"] == shown  # the receipt names the value in force again
+        assert ("TOTAL_BUDGET" in projected_settings(os.environ)) is not bool(launch)  # the launch value is theirs again
     assert client.get("/api/settings").json()["TOTAL_BUDGET"] == shown
     resolved = [resolve_total_budget_usd()]  # the server
     before = dict(os.environ)
