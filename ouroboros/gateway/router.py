@@ -21,6 +21,13 @@ def _kept_service_routes() -> list[BaseRoute]:
     return kept_service_routes()
 
 
+def _windows_hosting_routes() -> list[BaseRoute]:
+    """Settings › Host computer on Windows: hosting readiness, the switch, Setup/Undo (``/api/windows-hosting/*``)."""
+    from ouroboros.gateway.win_hosting import win_hosting_routes
+
+    return win_hosting_routes()
+
+
 def _ui_client_routes() -> list[BaseRoute]:
     """Installation-wide owner UI preferences and the install's
     interface language with its translation memory (``/api/ui/*``)."""
@@ -298,7 +305,7 @@ def collect_routes(
         Route("/api/settings", endpoint=settings_post, methods=["POST"]),
         Route("/api/settings/secret", endpoint=api_settings_secret, methods=["POST"]),
         Route("/api/settings/github-origin", endpoint=api_github_origin, methods=["GET", "HEAD", "POST"]),
-        *_ui_client_routes(),
+        *_ui_client_routes(), *_windows_hosting_routes(),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_get, methods=["GET"]),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_post, methods=["POST"]),
         Route("/api/desktop/background", endpoint=desktop_host.api_desktop_background_get, methods=["GET"]),

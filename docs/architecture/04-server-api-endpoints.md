@@ -161,6 +161,12 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/desktop/autostart` | host-OS state, `owner_audit`, no settings mirror |
 | GET | `/api/desktop/background` | |
 | POST | `/api/desktop/background` | persists `OUROBOROS_DESKTOP_KEEP_RUNNING`; `owner_audit` |
+| GET | `/api/windows-hosting/status` | Host computer card; off Windows `{"supported": false}`, POSTs 501 (§12) |
+| POST | `/api/windows-hosting/enable` | persisted switch, sign-in start, TLS door; `owner_audit` |
+| POST | `/api/windows-hosting/setup` | 202; one elevated step |
+| POST | `/api/windows-hosting/undo` | 202; from the checked receipt |
+| POST | `/api/windows-hosting/authorize-key` | administrator 202 (elevated), else 200 |
+| POST | `/api/windows-hosting/commands` | Copy commands; changes nothing |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
 | POST | `/api/providers/test` | |

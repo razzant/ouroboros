@@ -1080,7 +1080,9 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 545 -> 544: the bare ``state/peer_links`` was the Files predicate's spelling of that folder (``is_secret_file``), no
 # writer; peer state folders are now named by ``peer_link_store._PEER_FOLDERS``. Its writers' paths stay scanned.
 # 544 -> 545: the TLS letters door's owner-only identity ``state/peer_tls/door.pem`` (``peer_tls.ensure_identity``).
-EXPECTED_SCAN_PATHS = 545
+# 545 -> 548: Windows hosting's ``state/win_hosting.json`` (``win_hosting.save_state``) and its elevated step's
+# ``state/win_hosting_stage`` with ``state/win_hosting_stage/*`` (``win_hosting_setup._elevate``).
+EXPECTED_SCAN_PATHS = 548
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

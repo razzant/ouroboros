@@ -413,10 +413,12 @@ def _v3_rows(root: Any, shapes: set) -> bool:
 def tls_hosting(root: Any) -> bool:
     """Whether ``root`` hosts: the owner's switch, an unrevoked receiver v3 link or a live v3 invitation. Only then
     does the Windows TLS door admit connections that arrive through ``sshd``, each request authenticating itself."""
+    from ouroboros import win_hosting  # the switch persisted in state/win_hosting.json survives a restart
+
     with _TLS_DOORS_LOCK:
         if peer_channel._canonical_root(root) in _HOSTING:
             return True
-    return _v3_rows(root, {(3, "channel", "receiver")})
+    return win_hosting.hosting_enabled(root) or _v3_rows(root, {(3, "channel", "receiver")})
 
 
 def tls_door_wanted(root: Any) -> bool:

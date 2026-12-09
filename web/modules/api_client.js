@@ -702,6 +702,15 @@ export const apiClient = {
     desktopBackground: () => fetchJson('/api/desktop/background', { cache: 'no-store' }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
     setDesktopBackground: (enabled) => jsonPost('/api/desktop/background', { enabled: Boolean(enabled) }),
+    /** Windows hosting readiness on Settings → Host computer; `{supported: false}` off Windows. */
+    windowsHostingStatus: (init = {}) => fetchJson('/api/windows-hosting/status', { cache: 'no-store', ...init }),
+    setWindowsHosting: (enabled, force = false) => jsonPost('/api/windows-hosting/enable',
+        force ? { enabled: Boolean(enabled), force: true } : { enabled: Boolean(enabled) }),
+    /** 202 `{operation_id}`: one UAC prompt runs in the background; poll `windowsHostingStatus().operation`. */
+    windowsHostingSetup: (payload = {}) => jsonPost('/api/windows-hosting/setup', payload),
+    windowsHostingUndo: () => jsonPost('/api/windows-hosting/undo', {}),
+    windowsHostingAuthorizeKey: (key) => jsonPost('/api/windows-hosting/authorize-key', { key: String(key || '') }),
+    windowsHostingCommands: (payload = {}) => jsonPost('/api/windows-hosting/commands', payload),
     githubOrigin: () => fetchJson('/api/settings/github-origin', { cache: 'no-store' }),
     githubOriginChange: (payload) => jsonPost('/api/settings/github-origin', payload, { headers: APP_SETTINGS_ORIGIN }),
     /** `headers`: the caller's declared origin (`APP_SETTINGS_ORIGIN` from the app's own pages). */
