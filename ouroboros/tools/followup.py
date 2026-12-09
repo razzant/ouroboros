@@ -422,75 +422,27 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "schedule_followup",
                 "description": (
-                    "Create a named future task or note in the supervisor schedule table. Supply run_at "
-                    "for a one-shot ISO 8601 instant (naive = UTC), or cron for a recurring 5-field "
-                    "expression with an optional IANA timezone. The receipt includes the next due instant "
-                    "and this task's pending count. Schedules fire only while Ouroboros runs; after downtime "
-                    "a missed occurrence catches up once, without replaying every missed cron tick. "
-                    "A task wakes as an ordinary root through normal admission; objective becomes its text "
-                    "and can name the skill or knowledge containing the living procedure. With notify=true "
-                    "nothing wakes: the host shows objective verbatim in the owner's chat as a System row "
-                    "with written/due times, without a model call or context. Choose related work to keep "
-                    "the original verified money/deadline and Stop controls, or independent work; notes are "
-                    "independent. Either task relation can read this task's task_drive/artifact_store "
-                    "read-only, one hop, at paths you name. Root tasks only; Presence cannot leave notes. "
-                    "Independent work from a Presence conversation or work acting for a place names destination: "
-                    "without one nothing is scheduled. Elsewhere omit it. "
-                    "manage_schedules gets full definitions, updates a promise in place, disables future "
-                    "dispatch, or withdraws it with delete; withdrawal remains restorable for a while."
+                    "Create a one-shot (run_at ISO-8601, naive=UTC) or recurring (5-field cron + optional IANA timezone) "
+                    "future root task or owner chat note (notify=true, verbatim objective, no model call; root tasks only; Presence cannot leave notes). "
+                    "Fires only while Ouroboros runs (1 catch-up after downtime). "
+                    "relation='related' preserves this work's budget/deadline/Stop; 'independent' is separate (notes are always independent; Presence independent requires destination). "
+                    "Future tasks can read this task's drive/artifact_store one hop read-only. Manage via manage_schedules."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string", "description": "Optional label for this promise, in your own words."},
-                        "relation": {"type": "string", "enum": ["related", "independent"],
-                                     "description": "Explicit relationship to this work. Related preserves its original money and hard deadline; independent is separate work. Author/cron/text do not decide this. A note is always independent."},
-                        "destination": {"type": "string", "enum": ["place", "owner"], "description": (
-                            "Presence callers' independent work only. 'place': this place's promise. 'owner' schedules "
-                            "nothing: start the owner's private work with start_task(destination='owner', owner_quote=...) "
-                            "and let that new root schedule its follow-up.")},
-                        "run_at": {
-                            "type": "string",
-                            "description": "One-shot ISO 8601 instant to fire at/after (naive = UTC).",
-                        },
-                        "cron": {
-                            "type": "string",
-                            "description": "Recurring 5-field cron expression; mutually exclusive with run_at.",
-                        },
-                        "timezone": {
-                            "type": "string",
-                            "description": "Optional IANA timezone for cron (blank = system local timezone). Not for run_at: put the UTC offset into run_at itself (a zone beside an offset-carrying run_at is ignored).",
-                        },
-                        "objective": {
-                            "type": "string",
-                            "description": (
-                                "Plain-language objective for the future task (or the note's exact text), in your own words "
-                                f"(max {_MAX_OBJECTIVE_CHARS} chars; longer is a typed refusal, never truncated)."
-                            ),
-                        },
-                        "notify": {
-                            "type": "boolean",
-                            "description": "true = a note shown to the owner at the trigger without a model call (objective only, no context). Default false = a wake-up task.",
-                        },
-                        "context": {
-                            "type": "string",
-                            "description": (
-                                "Optional context the future task should start from (facts, ids, paths; "
-                                f"max {_MAX_CONTEXT_CHARS} chars; longer is a typed refusal, never truncated)."
-                            ),
-                        },
-                        "reasoning_effort": {
-                            "type": "string", "enum": list(EFFORT_SCALE),
-                            "description": "Optional: the reasoning effort each future task starts on; applied in "
-                                           "Cyber Pro only — otherwise the task starts at my human's recommended "
-                                           "level and the result says so. Omit for that level.",
-                        },
-                        "owner_words": {"type": "string", "description": (
-                            "Cite only a real request for this assignment. Your human's independent work does not wait "
-                            "for Consciousness to be on. " + _OWNER_WORDS_PARAM)},
-                        "mine": {"type": "boolean", "description": (
-                            "true: your own work waits while Consciousness is off. An uncited assignment you start "
-                            "from a wake or place waits too, even without mine.")},
+                        "name": {"type": "string", "description": "Optional schedule label."},
+                        "relation": {"type": "string", "enum": ["related", "independent"], "description": "related (shares budget/deadline) or independent (required for notes)."},
+                        "destination": {"type": "string", "enum": ["place", "owner"], "description": "Presence independent only: 'place' (schedules place promise); for owner work use start_task(destination='owner')."},
+                        "run_at": {"type": "string", "description": "One-shot ISO-8601 instant (naive=UTC)."},
+                        "cron": {"type": "string", "description": "Recurring 5-field cron (exclusive with run_at)."},
+                        "timezone": {"type": "string", "description": "Optional IANA timezone for cron (put offset in run_at instead)."},
+                        "objective": {"type": "string", "description": f"Future task objective or verbatim note text (<= {_MAX_OBJECTIVE_CHARS} chars)."},
+                        "notify": {"type": "boolean", "description": "true=verbatim owner chat note without model call; default false=wake task."},
+                        "context": {"type": "string", "description": f"Optional starting context (facts/ids/paths; <= {_MAX_CONTEXT_CHARS} chars)."},
+                        "reasoning_effort": {"type": "string", "enum": list(EFFORT_SCALE), "description": "Optional starting effort (Cyber Pro only; else owner default)."},
+                        "owner_words": {"type": "string", "description": "Cite real request (owner independent work ignores Consciousness Off). " + _OWNER_WORDS_PARAM},
+                        "mine": {"type": "boolean", "description": "true: own work (waits while Consciousness Off; uncited wake/place work waits too)."},
                     },
                     "required": ["objective", "relation"],
                 },
@@ -501,53 +453,29 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("manage_schedules", {
             "name": "manage_schedules",
             "description": (
-                "Read and change existing supervisor schedules. list pages bounded previews with "
-                "offset/limit and total/next_offset. get returns one full authored definition and current "
-                "lifecycle/outcome facts; oversized results stay readable through the persisted result source. "
-                "update changes supplied name, objective, context, run_at or cron, timezone, and starting "
-                "reasoning_effort in place; blank strings mean unchanged. objective is the future task's "
-                "text, naming the skill or knowledge with its living procedure, or a note's verbatim words "
-                "shown without waking a model. Every change requires a reason and is audited. Update "
-                "preserves policy holds and paused state; its receipt says if an unstarted claim was "
-                "reconsidered. Ordinary timing and lifecycle changes keep the assignment's author. "
-                "Taking over future firings is a separate action in the owner's Schedules interface. "
-                "A consumed one-shot re-arms only with a new run_at or a cron. "
-                "disable/delete stop future dispatch; admitted work keeps running. delete withdraws the "
-                "record, restorable for a while and retained until its accepted work settles and retention "
-                "expires. Generic restore cancels withdrawal (the row comes back enabled, even if paused before) or enables a paused row; a consumed one-shot "
-                "stays consumed. Held restore needs the observed hold_id; an unknown relation must first "
-                "be resolved. Exact hold release preserves enabled/deletion state, pending task identity, "
-                "money/deadline and other holds. Changes belong to a root turn; delegated tasks may "
-                "list/get only; Observe cannot update; "
-                "a Presence conversation lists, gets and deletes only the follow-ups related to its place: its own "
-                "and those of the owner's work begun by answering one of its questions. "
-                "Schedules fire only while Ouroboros runs, with one late "
-                "catch-up after downtime rather than replaying missed cron ticks."
+                "Inspect or modify supervisor schedules (list/get/update/disable/delete/restore; changes require root turn + reason; "
+                "delegated tasks list/get only; Observe cannot update; Presence is scoped to its own place + follow-on owner work). "
+                "update edits supplied non-blank fields keeping author/holds/pause (consumed one-shots need new run_at/cron). "
+                "disable/delete stop future runs without cancelling admitted work; delete is restorable until settled/expired. "
+                "restore re-enables or clears withdrawal (held rows need expected_hold_id; legacy unknown relation needs relation)."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["list", "get", "update", "disable", "delete", "restore"]},
-                "schedule_id": {"type": "string", "description": "Schedule id for get or a change."},
-                "reason": {"type": "string", "description": "Why this change is needed."},
-                "name": {"type": "string", "description": "Update: your label for the schedule. Blank means unchanged."},
-                "objective": {"type": "string", "description": f"Update: task objective or exact note text (max {_MAX_OBJECTIVE_CHARS} chars). Blank means unchanged."},
-                "context": {"type": "string", "description": f"Update: task context (max {_MAX_CONTEXT_CHARS} chars). Blank means unchanged; clearing context is not offered."},
-                "run_at": {"type": "string", "description": "Update: replace the trigger with a one-shot ISO 8601 instant (naive = UTC). Mutually exclusive with cron; blank means unchanged."},
-                "cron": {"type": "string", "description": "Update: replace the trigger with a recurring 5-field cron expression. Mutually exclusive with run_at; blank means unchanged."},
-                "timezone": {"type": "string", "description": "Update: IANA timezone. Blank means unchanged."},
-                "reasoning_effort": {"type": "string", "enum": [*EFFORT_SCALE], "description": "Update: starting effort for future tasks, applied in Cyber Pro only. Otherwise ignored with a disclosure. Omit it to leave the effort unchanged."},
-                "expected_hold_id": {"type": "string", "description": "Exact hold_id from list, required to restore a held row. A stale identity refuses."},
-                "relation": {"type": "string", "enum": ["related", "independent"], "description": "Resolve a legacy unknown relationship on restore. Related must bind the existing origin; no fresh budget is inferred."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
-                "owner_words": {"type": "string", "description": (
-                    "Update: read the whole message and cite the request that assigns the new objective or context. "
-                    "Two separate requests can come from one message. Your human's independent assignment "
-                    "does not wait for Consciousness to be on. "
-                    "Quote their verified words verbatim or the complete label they pressed. An earlier press already "
-                    "used for this schedule is not a fresh choice. Ordinary edits do not change whose work it is.")},
-                "mine": {"type": "boolean", "description": (
-                    "Update: the new objective or context is your own. Your own assignments, including an uncited "
-                    "one from a wake, wait while Consciousness is off.")},
+                "schedule_id": {"type": "string", "description": "Schedule id (get/changes)."},
+                "reason": {"type": "string", "description": "Required audit rationale for changes."},
+                "name": {"type": "string", "description": "Update label (blank=unchanged)."},
+                "objective": {"type": "string", "description": f"Update objective/note (<= {_MAX_OBJECTIVE_CHARS} chars; blank=unchanged)."},
+                "context": {"type": "string", "description": f"Update context (<= {_MAX_CONTEXT_CHARS} chars; blank=unchanged)."},
+                "run_at": {"type": "string", "description": "Update one-shot ISO-8601 (exclusive with cron)."},
+                "cron": {"type": "string", "description": "Update 5-field cron (exclusive with run_at)."},
+                "timezone": {"type": "string", "description": "Update IANA timezone."},
+                "reasoning_effort": {"type": "string", "enum": [*EFFORT_SCALE], "description": "Update starting effort (Cyber Pro only)."},
+                "expected_hold_id": {"type": "string", "description": "Exact hold_id from list to release a held row."},
+                "relation": {"type": "string", "enum": ["related", "independent"], "description": "Resolve legacy unknown relation on restore."},
+                "offset": {"type": "integer", "minimum": 0, "description": "List offset."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "List page size (1–20)."},
+                "owner_words": {"type": "string", "description": "Update: cite verbatim human request/fresh label for new objective/context."},
+                "mine": {"type": "boolean", "description": "Update: mark new objective/context as own work (waits if Consciousness Off)."},
             }, "required": ["action"], "additionalProperties": False},
         }, _manage_schedules, timeout_sec=30),
     ]

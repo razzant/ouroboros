@@ -777,55 +777,38 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
 
 def get_tools():
     return [ToolEntry("query_data", {"name": "query_data", "description": (
-        "Read runtime facts, money, pack indexes, typed JSON/JSONL and verified blobs. No paths accepted. "
-        "db, query, max_rows, snapshot and timeout_sec are op=sql only: omit them otherwise (another op refuses "
-        "any snapshot and other non-default values); op=jsonl bounds rows with tail. "
-        "Current SQL exposes task facts; use json/task_result for bodies. SQL defaults to guarded direct reads "
-        f"(holding the write lock at most {sql.CURRENT_HOLD_SEC:g} s; longer: snapshot=true). "
-        "Money SQL: read known spend from summaries (scope='global', key='') and check unknown_unmetered "
-        "separately (summing attempts.amount can miss imported string amounts in extra). "
-        "One SQL budget spans lock, optional snapshot and query; deadlines name the phase. "
-        "Supervised children bound functions outlasting interrupt, with separate startup/cleanup allowance. "
-        "save_as retains exact whole-record bytes in the calling task's artifact_store with path/sha256/size/source. "
-        "Projections use sorted UTF-8 JSON; store documents and multi-ID bundles are flagged reconstructed. "
-        "format=text saves one selected string exactly. Complete tool output is retained before any delivery cut. "
-        "kind=knowledge_history lists global knowledge writes (when, topic, mode, writer, focus, task, summary, sizes, "
-        "change delta) without the note bodies, about 1 KB a row (raise max_bytes or lower tail); knowledge_read gives the current text. "
-        "Results name their data plane; the owner's default queue files, money ledger, blob fallback and plane=canonical "
-        "logs need the caller's existing read of each file."),
+        "Read runtime SQL, money, pack indexes, typed JSON/JSONL and verified blobs (no paths). "
+        "db, query, max_rows, snapshot and timeout_sec are op=sql only (omit otherwise); op=jsonl bounds rows with tail. "
+        f"SQL defaults to guarded direct reads (<={sql.CURRENT_HOLD_SEC:g}s write-lock hold; longer: snapshot=true); use json/task_result for bodies. "
+        "Money SQL: read summaries (scope='global', key='') plus unknown_unmetered (summing attempts.amount can miss string extras). "
+        "save_as retains whole-record bytes in calling task's artifact_store (format=text saves one string); kind=knowledge_history lists global write metadata (~1 KB/row). "
+        "Owner-plane reads and plane=canonical logs respect caller read permissions."),
         "parameters": {"type": "object", "required": ["op"], "properties": {
             "op": {"enum": ["sql", "json", "jsonl", "blob"], "type": "string"},
             "db": {"enum": ["current", "money", "packs"], "type": "string", "default": "current",
                    "description": "op=sql only; another op accepts only the default current, as if omitted."},
-            "query": {"type": "string", "maxLength": 16384, "description": "One read-only SQL statement; BLOB cells return {hex:...}."},
+            "query": {"type": "string", "maxLength": 16384, "description": "Read-only SQL statement (BLOB->{hex:...})."},
             "kind": {"type": "string", "enum": ["task_result", *_FILES]},
             "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32,
-                    "description": "Task, run, review-record or skill names; one returns its value, several return an ID map."},
-            "child_task_id": {"type": "string", "description": "Owned descendant's execution drive; default caller drive. Task documents/ledger/skills and the default queue files use the installation owner's state."},
-            "plane": {"type": "string", "enum": ["canonical"], "description": (
-                "*_log kinds only: the installation's log instead of this drive's, with its archive segments and "
-                "the caller's existing read of each file; omit for this drive's or child_task_id's log.")},
+                    "description": "Task/run/review/skill ids (1->value, N->ID map)."},
+            "child_task_id": {"type": "string", "description": "Owned descendant drive (default caller drive)."},
+            "plane": {"type": "string", "enum": ["canonical"], "description": "*_log kinds only: installation log + archives (omit for drive/child log)."},
             "state_file": {"type": "string", "enum": list(_STATES), "default": "review_job", "description": "kind=skill_state only."},
-            "sha256": {"type": "string", "description": "Blob SHA-256; the host locates loose or packed bytes, locally first, then the owner's when absent and readable."},
+            "sha256": {"type": "string", "description": "Blob SHA-256 (local first, then owner store if readable)."},
             "blob_kind": {"type": "string", "enum": ["json", "txt", "bin"], "default": "json", "description": "op=blob only."},
-            "select": {"type": "string", "description": "Dotted keys, [n], [*], e.g. primary_output.text or [*].tool. Applied per ID after filter/tail, through a queue_snapshot's shared values."},
+            "select": {"type": "string", "description": "Dotted path with [n]/[*] applied per ID after filter/tail."},
             "filter": {"type": "object", "required": ["field", "op", "value"], "additionalProperties": False,
-                       "description": "op=jsonl only; keeps whole rows before tail.",
+                       "description": "op=jsonl only; filters rows before tail.",
                        "properties": {"field": {"type": "string"}, "op": {"type": "string", "enum": ["eq", "contains"]}, "value": {}}},
             "tail": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 100,
-                     "description": "JSONL: last matching rows; 0 reads from start. An 8 MiB scan window shared by ids (256 MiB for knowledge_history) reports scan_truncated. "
-                                    "A *_log tail continues into its newest archive segments; source.rotation names them, the unopened rest and gaps."},
+                     "description": "op=jsonl: last matching rows (0=from start; 8 MiB scan / 256 MiB for knowledge_history; *_log spans archives)."},
             "max_rows": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 100, "description": (
-                "op=sql only: rows returned before truncated=true. Another op accepts only the default 100, "
-                "as if omitted; op=jsonl bounds rows with tail.")},
+                "op=sql only: row cap; another op accepts only the default 100.")},
             "max_bytes": {"type": "integer", "minimum": 256, "maximum": sql.MAX_BYTES, "default": 65536, "description": (
-                "Output budget after select/filter/tail (canonical JSON counts); op=sql stops fetching rows at it "
-                f"(truncated=true) before select. The fixed {sql.MAX_BYTES >> 20} MiB input budget, shared by ids, "
-                "is separate and precedes select; a selected queue_snapshot spends only its file there.")},
-            "snapshot": {"type": "boolean", "default": False, "description": "SQL: opt in to a checked disposable snapshot; default false for every db. Copy/check share the operation budget."},
-            "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "maximum": 10, "default": 1,
-                            "description": "SQL operation seconds across acquisition/copy/check/query, not per phase. Executor startup/cleanup is separately bounded."},
-            "save_as": {"type": "string", "description": "One plain immutable artifact filename in the CALLING task."},
+                f"Output cap after select/filter/tail (separate {sql.MAX_BYTES >> 20} MiB input cap)."),},
+            "snapshot": {"type": "boolean", "default": False, "description": "op=sql: read disposable snapshot (shares timeout_sec)."},
+            "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "maximum": 10, "default": 1, "description": "op=sql total seconds (lock/snapshot/query)."},
+            "save_as": {"type": "string", "description": "Immutable artifact filename in calling task."},
             "format": {"type": "string", "enum": ["json", "text"], "default": "json"},
             **RESULT_VIEW_PARAMS,
         }}}, _query_data, timeout_sec=30)]

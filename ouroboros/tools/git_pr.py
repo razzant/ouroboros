@@ -650,21 +650,9 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("cherry_pick_pr_commits", {
             "name": "cherry_pick_pr_commits",
             "description": (
-                "Replay PR commits onto the current integration branch using "
-                "git cherry-pick --no-edit. By default each commit is created with "
-                "the original author name/email/date preserved — GitHub attribution "
-                "is real, not just a Co-authored-by annotation. Committer identity "
-                "is set explicitly from the repo-local git config (with Ouroboros "
-                "fallback when local identity is missing) for deterministic attribution. "
-                "Optional override_author={'name': 'X', 'email': 'Y'} rewrites "
-                "author name+email on every cherry-picked commit via git commit "
-                "--amend --author --date while preserving the original author DATE "
-                "and the repo-local committer (with Ouroboros fallback). Use when external contributor's "
-                "commits use placeholder identity (e.g. ran Ouroboros locally "
-                "without configuring git user.email). The override applies to "
-                "the entire batch uniformly. "
-                "Must be on an integrate/pr-N branch. "
-                "When stop_on_conflict=False, skipped SHAs are explicitly reported."
+                "Cherry-pick PR commits onto current integrate/pr-N branch preserving original author/date (committer from repo git config). "
+                "Optional override_author={name,email} uniformly rewrites placeholder author identity while keeping author date. "
+                "Reports skipped SHAs if stop_on_conflict=False."
             ),
             "parameters": {"type": "object", "properties": {
                 "shas": {"type": "array", "items": {"type": "string"},
@@ -706,13 +694,8 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("stage_pr_merge", {
             "name": "stage_pr_merge",
             "description": (
-                "Stage a no-fast-forward merge of an integration branch into the body's working branch "
-                "WITHOUT committing (git merge --no-ff --no-commit). Sets MERGE_HEAD so "
-                "commit_reviewed creates a proper merge commit with both parents. Target is "
-                "branch_dev (the bound candidate branch during self-development), the branch commit_reviewed commits "
-                "on: it keeps the staged merge there and refuses to switch branches while a merge is pending. The "
-                "integration-branch history (with original author commits) is permanently "
-                "linked. Finalize via commit_reviewed."
+                "Stage git merge --no-ff --no-commit of an integration branch onto the working/candidate branch (sets MERGE_HEAD "
+                "preserving author history; finalize via commit_reviewed)."
             ),
             "parameters": {"type": "object", "properties": {
                 "branch": {"type": "string",

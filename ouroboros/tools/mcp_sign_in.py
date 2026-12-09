@@ -93,12 +93,9 @@ def get_tools() -> list:
     return [ToolEntry("remote_mcp_sign_in", {
         "name": "remote_mcp_sign_in",
         "description": (
-            "Sign the owner in to a remote MCP server whose calls return MCP_AUTH_REQUIRED (an HTTP or SSE server "
-            "without saved credentials), or sign them out. begin returns the provider's sign-in link to give the "
-            "owner; usually their browser then comes back to this server and the sign-in finishes by itself. "
-            "complete finishes it from the full address their browser stopped on, when the owner pastes it. "
-            "sign_out forgets this installation's tokens and asks the provider to revoke them (revoked says what "
-            "it confirmed). Starting a sign-in sends nothing to the owner; whether and when to ask is your call."
+            "OAuth sign-in/out for a remote MCP server returning MCP_AUTH_REQUIRED. "
+            "begin returns a sign-in link (never sent to owner automatically); complete finishes from a pasted browser URL if needed; "
+            "sign_out clears local tokens and requests provider revocation."
         ),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["begin", "complete", "sign_out"]},

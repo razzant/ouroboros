@@ -1334,66 +1334,26 @@ def _skill_execution_failure(ctx, skill_name, script_rel, runtime_binary, timeou
 _REVIEW_SCHEMA = {
     "name": "skill_review",
     "description": (
-        "Run skill review by the review panel (paid; an unchanged snapshot's verdict replays free) on one "
-        "external skill package using the review pool configuration and scored against the "
-        "Skill Review Checklist section in docs/CHECKLISTS.md. Persists the "
-        "verdict to data/state/skills/<name>/review.json with a content "
-        "hash so a later edit invalidates the review automatically. "
-        "Max Review Cycles semantics: an identical request never buys a new "
-        "panel over a verdict — the settled verdict of the same subject REPLAYS free, "
-        "keyed by the shared reuse identity (the subject's bytes and rules, the "
-        "assigned seats, the answer contract and the round: "
-        "rebuttal, goal, scope), so only changed content, a changed panel or "
-        "contract, or a NEW rebuttal dispatches reviewers again. After a settled "
-        "wave formed no verdict, the identical request is a new paid wave; a "
-        "running or unknown one is collected, never sent again. The shared "
-        "OUROBOROS_REVIEW_MAX_CYCLES ceiling "
-        "bounds PAID panel dispatches per ceiling key (root task for "
-        "task-driven reviews; the current content snapshot for the manual "
-        "lane); on exhaustion the review is refused free with a typed "
-        "review_cycles_exhausted event and stays honestly PENDING — no verdict "
-        "is fabricated. Whether the payload may run is the skill's review_gate; "
-        "Cyber Pro leaves it to Ouroboros's "
-        "judgment, with the review as evidence, not a PASS."
+        "Run paid panel review of one external skill against the Skill Review Checklist in docs/CHECKLISTS.md, "
+        "persisting content-hashed verdict in data/state/skills/<name>/review.json. "
+        "Identical subject/panel/rebuttal replays free; only content/panel/new-rebuttal changes spend a cycle "
+        "(bounded by OUROBOROS_REVIEW_MAX_CYCLES; exhaustion stays honestly PENDING). Cyber Pro treats review as evidence."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "skill": {
-                "type": "string",
-                "description": "Skill name (directory name in OUROBOROS_SKILLS_REPO_PATH).",
-            },
-            "reviewers": {"type": "array", "items": {"type": "string"}, "description": "Enabled row ids/handles; omitted means the whole pool. Outside Cyber Pro name at least one ticked reviewer, with a reason when you name fewer than all. Unticked advisers are heard, not counted. Cyber Pro composes freely."},
-            "reason": {"type": "string", "description": "Why these reviewers; required for a narrowed panel outside Cyber Pro, including a re-review after blockers."},
-            "review_rebuttal": {
-                "type": "string",
-                "description": (
-                    "Optional rebuttal to prior review findings. Use only when "
-                    "you have code-grounded evidence that a previous finding was "
-                    "a false positive or already addressed. The rebuttal is "
-                    "identified by CONTENT: its sha256 buys exactly ONE paid "
-                    "panel wave when new to the current snapshot's streak; "
-                    "repeating an already-adjudicated rebuttal replays the "
-                    "recorded verdict free, and no rebuttal buys past the "
-                    "paid-cycle ceiling."
-                ),
-            },
-            "author_disposition": {
-                "type": "string",
-                "enum": ["accepted", "rejected", "partial", "deferred"],
-                "description": "Optional author finish for the current content hash. Keeps original critic evidence; changed or unavailable-review cases require current deterministic preflight. For terminal partial-feedback or unavailable outcomes, pass the returned review_reference.",
-            },
+            "skill": {"type": "string", "description": "Skill directory name."},
+            "reviewers": {"type": "array", "items": {"type": "string"}, "description": "Enabled row ids/handles (omitted=whole pool; outside Cyber Pro need >=1 ticked + reason if narrowed)."},
+            "reason": {"type": "string", "description": "Required when narrowing panel outside Cyber Pro."},
+            "review_rebuttal": {"type": "string", "description": "Code-grounded rebuttal to prior findings (new content hash buys 1 paid wave within cap)."},
+            "author_disposition": {"type": "string", "enum": ["accepted", "rejected", "partial", "deferred"], "description": "Author finish for current hash (needs author_rationale; pass review_reference for partial/unavailable)."},
             "review_reference": {
                 "type": "object", "properties": {"job_id": {"type": "string"}, "record_id": {"type": "string"}, "content_hash": {"type": "string"}},
                 "required": ["content_hash"],
-                "description": "The returned reference (record_id or job_id and content_hash). Alone it reads the original version at $0, including after its files change. With author_disposition or continue_seats it selects the review for that action. To request a new review with review_rebuttal, reviewers or reason, omit the reference.",
+                "description": "Returned reference (alone=$0 read; +author_disposition/continue_seats acts on it; omit for new wave).",
             },
-            "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": "With review_reference naming its record_id and content_hash: "
-                               + CONTINUE_SEATS_SCHEMA["description"] + " The record's own bytes are collected; changed bytes gain nothing."},
-            "author_rationale": {
-                "type": "string",
-                "description": "Required when author_disposition is supplied; explain why the author accepts, rejects, partially accepts, or defers the raw findings.",
-            },
+            "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": "With review_reference: " + CONTINUE_SEATS_SCHEMA["description"]},
+            "author_rationale": {"type": "string", "description": "Required with author_disposition."},
         },
         "required": ["skill"],
     },
@@ -1402,49 +1362,16 @@ _REVIEW_SCHEMA = {
 _EXEC_SCHEMA = {
     "name": "skill_exec",
     "description": (
-        "Run one manifest-declared script of a type=script skill. The skill must be "
-        "enabled and its review_gate must permit the current bytes: outside "
-        "Cyber Pro, a current executable reviewer verdict or a qualified "
-        "author acceptance of these exact bytes (the reviewer status "
-        "may then still be pending or stale); Cyber Pro leaves it to "
-        "Ouroboros's judgment. Blocking grants and isolated "
-        "dependencies still apply. Only type=script "
-        "skills execute via this substrate — type=instruction skills are "
-        "catalogued + reviewable but have no executable payload by "
-        "design; type=extension skills expose their own tools, routes and "
-        "handlers instead (calling skill_exec on an extension returns "
-        "SKILL_EXEC_EXTENSION pointing at that surface). The ``script`` "
-        "argument must match a "
-        "``name`` entry in the manifest's ``scripts:`` array (SKILL.md "
-        "body and assets/* are reviewed content but not executable). "
-        "Runtime allowlist: python/python3/bash/node/deno/ruby/go. The subprocess "
-        "runs with cwd=skill_dir, a scrubbed env (env_from_settings "
-        "keys only), panic-kill tracking, and a timeout from the "
-        "manifest (capped at 300s). OUROBOROS_RUNTIME_MODE does not gate "
-        "execution — light, advanced, and pro all let "
-        "reviewed + enabled skills run. Light still blocks repo "
-        "self-modification and the runtime_mode elevation ratchet."
+        "Run a manifest-declared script of an enabled type=script skill (needs passing/accepted review_gate outside Cyber Pro; "
+        "instruction skills have no scripts, extension skills expose own tools). "
+        "Allowed runtimes: python/python3/bash/node/deno/ruby/go; cwd=skill_dir, scrubbed env (env_from_settings only), timeout <=300s. Works in all runtime modes."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "skill": {
-                "type": "string",
-                "description": "Skill name (directory name in OUROBOROS_SKILLS_REPO_PATH).",
-            },
-            "script": {
-                "type": "string",
-                "description": (
-                    "Relative path of the script inside the skill directory "
-                    "(e.g. 'scripts/fetch.py'). Absolute paths and '..' "
-                    "traversal are rejected."
-                ),
-            },
-            "args": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Optional argv for the script.",
-            },
+            "skill": {"type": "string", "description": "Skill directory name."},
+            "script": {"type": "string", "description": "Manifest script relative path (no abs/'..')."},
+            "args": {"type": "array", "items": {"type": "string"}, "description": "Optional argv."},
         },
         "required": ["skill", "script"],
     },

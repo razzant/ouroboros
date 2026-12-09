@@ -1466,20 +1466,14 @@ def get_tools() -> List[ToolEntry]:
             "compare_subagent_patches",
             {
                 "name": "compare_subagent_patches",
-                "description": (
-                    "Read-only best-of-N helper: show several mutative children's returned "
-                    "workspace.patch candidates side by side (status, diffstat, changed-file counts, "
-                    "child summary, and a bounded diff preview) so you can pick the best one or "
-                    "synthesize across them. Applies and commits NOTHING — use integrate_subagent_patch "
-                    "to apply an isolated patch or verify shared files. Only sees patches reachable from your task drive roots."
-                ),
+                "description": "Read-only best-of-N diff comparison across mutative children's workspace.patch candidates (applies/commits nothing; use integrate_subagent_patch to apply/verify).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "task_ids": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "Child subagent task_ids of the candidates to compare.",
+                            "description": "Child task_ids to compare.",
                         },
                     },
                     "required": ["task_ids"],
@@ -1492,34 +1486,19 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "integrate_subagent_patch",
                 "description": (
-                    "Integrate a mutative child's result or record a rejection: self_worktree uses "
-                    "a source-bound apply/stage into its recorded source under your current write authority (clean copies support 3-way synthesis); native external_workspace "
-                    "verifies files already in the shared tree WITHOUT reapplying. Its capture is every change in "
-                    "that tree since the child's base, which may include other writers' work and names no author; "
-                    "results give each captured path's state since capture, and a mismatch stays undecided until "
-                    "you choose: decision='accept' with a reason records your acceptance of the result as it now "
-                    "stands beside that observation (never verification), or reject. A cancelled child stays "
-                    "cancelled, but its retained capture, once ready with nothing owed and no direct run of its own "
-                    "still live in its shared folder, can be decided these ways with a reason; only that capture is judged. "
-                    "Genesis is a standalone directory, not a repo patch. After the owner's Continue, the new root may "
-                    "also decide the FINISHED native result of a direct child of its recorded predecessor the same ways: "
-                    "apply/verify, accept a shared result as it stands, or reject (same checks; a "
-                    "decision already recorded on that exact result stands; the verdict names the original "
-                    "parent; old helpers stay outside its control). "
-                    "This never commits; self-modification still requires your "
-                    "commit_reviewed. For best-of-N pick a child "
-                    "and integrate it, or integrate several to synthesize. Own-body protected-path changes require Pro or "
-                    "Cyber Pro runtime mode (in Pro, a nested acting parent also needs protected_paths_grant). Conflicts "
-                    "are reported for you to resolve (vcs_read diff) or abort (vcs_restore). Writes a "
-                    "subagent_patch_verdict_<task_id>.json audit artifact; an earlier one stays readable beside it."
+                    "Apply, accept, or reject a mutative child's result (also Continue predecessor's finished direct child, or a cancelled child's ready capture with reason). "
+                    "self_worktree applies/stages into its recorded source; native external_workspace verifies files already in the shared tree WITHOUT reapplying "
+                    "(on mismatch choose accept+reason or reject). Genesis is a standalone directory, not a repo patch. "
+                    "This never commits (use commit_reviewed for own-body). For best-of-N pick a child and integrate it (or several to synthesize). "
+                    "Protected own-body edits need Pro/Cyber Pro. Writes subagent_patch_verdict_<task_id>.json."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "task_id": {"type": "string", "description": "The child subagent task_id whose workspace.patch to integrate."},
-                        "decision": {"type": "string", "enum": ["apply", "reject", "accept"], "default": "apply", "description": "apply = apply/stage an isolated self_worktree patch (a new file the source's ignore rules exclude is delivered unstaged and named), or verify shared external_workspace files already written; reject = record a rejection without applying; accept = external_workspace only, after reading its findings: record that you keep the shared result as it now stands, beside what the check observed; nothing is applied, reverted or marked verified."},
-                        "reason": {"type": "string", "description": "Rationale recorded in the verdict as given (why apply, accept, reject or synthesize); required for accept and for applying a cancelled child's capture: non-blank, at most 500 characters once each run of whitespace counts as one."},
-                        "target_root": {"type": "string", "description": "Optional target assertion: external_workspace verifies at the child’s recorded folder under your current read authority, without transfer; an explicit target must equal that folder. Isolated copies return to their recorded source under current write authority; legacy patches target your active root."},
+                        "task_id": {"type": "string", "description": "Child task_id."},
+                        "decision": {"type": "string", "enum": ["apply", "reject", "accept"], "default": "apply", "description": "apply (stage self_worktree / verify external_workspace), reject, or accept (external_workspace only, needs reason)."},
+                        "reason": {"type": "string", "description": "Verdict rationale (<=500 chars; required for accept or cancelled capture)."},
+                        "target_root": {"type": "string", "description": "Optional target assertion matching recorded folder."},
                     },
                     "required": ["task_id"],
                 },
@@ -1531,44 +1510,20 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "integrate_delegated_patch",
                 "description": (
-                    (
-                        'EXPLICITLY apply or reject the captured result of ONE terminal delegated run. Its starter or '
-                        'host-confirmed retry successor may decide it; terminal-owner orphan recovery remains available to '
-                        'top-level tasks. Current target authority still applies. Git runs edit a private execution '
-                        'snapshot; apply verifies its complete result against the recorded baseline under the repository '
-                        'lock, applies and stages changed files into the recorded target, and never commits. A terminal '
-                        "owner's orphan may return to its original target inside the configured projects/worktrees roots, "
-                        'including manually placed folders, under current write authority; no workspace is rebound. '
-                        'Skill-payload runs do a LIVE apply into the non-Git payload with content-hash CAS (nothing is '
-                        'staged into your active root) and make its review stale before reuse. Ordinary-folder copies use '
-                        'the complete engine manifest and per-file baseline. Select files with paths; retain the rest. After '
-                        'partial/refused apply, keep files written or already present and retry only the rest as a new '
-                        'attempt. Compare instead when a change may be half-applied, depends on one, or sits under a '
-                        'delivered/possibly created folder that is no longer a folder just before send. Also compare under a '
-                        'folder that replaced an original file/link: the engine cannot reproduce it on the baseline copy. A '
-                        'delivered folder removed after the check may be recreated. If an older apply lacked complete '
-                        'delivery records, compare then reject. Direct-folder work already changed the source. Apply '
-                        'acknowledges it; reject cannot undo it or promise rollback. Reject unapplied copies explicitly. '
-                        'Conflicts retain snapshot and results. A Git run whose private copy is gone with no usable capture '
-                        'and no pinned or Git-held result can only be rejected: that reject records the result as lost, '
-                        "keeps what a failed capture saved and applies nothing. A Git run's new .review-evidence/ files are "
-                        'retained beside its capture, never applied; while its surviving copy holds named evidence that '
-                        'could not be retained, apply and reject both refuse (INTEGRATE_DELEGATED_EVIDENCE_UNRETAINED) and '
-                        'keep the copy. Newly captured changes are shown before apply; reject can decide immediately, and '
-                        'eligible empty Git captures close as no_changes. An already ready capture can be applied; read it '
-                        'before deciding. Own-body protected-path changes require Pro or Cyber Pro runtime mode (in Pro, a '
-                        'nested acting parent also needs protected_paths_grant). Undisposed snapshots or directory-copy '
-                        'results remain custody debt; direct runs do not create that debt.'
-                    )
+                    "Explicitly apply or reject ONE terminal delegated run's captured result (starter, retry successor, or top-level orphan recovery; never commits). "
+                    "Git snapshots stage into recorded target; skill_payload applies live with CAS and stales review; ordinary-folder copies apply whole or selected paths "
+                    "(direct-folder edits already landed: apply acknowledges, reject cannot undo). "
+                    "Read newly captured changes before apply; lost Git copies can only reject; unretained .review-evidence/ blocks until resolved. "
+                    "Protected own-body edits need Pro/Cyber Pro; undisposed copies remain custody debt."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "run_id": {"type": "string", "description": "The delegated run whose captured patch to integrate (from delegate_start)."},
-                        "decision": {"type": "string", "enum": ["apply", "reject"], "default": "apply", "description": "apply = integrate the captured result: Git changes are STAGED into the recorded target (a new file its ignore rules exclude is delivered unstaged and named); skill changes are applied LIVE into the non-Git payload with content-hash CAS; directory copies use engine file delivery. reject = explicit discard of unapplied results, never an undo of direct effects."},
-                        "paths": {"type": "array", "items": {"type": "string"}, "description": "For an engine directory copy, optionally select a nonempty list of captured file paths to apply; omit for the complete result. Remaining changes stay retained until applied or explicitly rejected. Git and skill captures are whole-result operations: omit paths or pass [] for the complete capture; nonempty selections are unsupported there."},
-                        "reason": {"type": "string", "description": "Optional rationale recorded in the verdict and the durable disposition row."},
-                        "acknowledge_ambiguous": {"type": "boolean", "default": False, "description": "Set true ONLY after inspecting an INTEGRATE_DELEGATED_APPLY_AMBIGUOUS state (an apply left a durable intent with an unknown outcome): resolves that stale intent and re-runs the normal disposition guards, which re-verify the tree. A directory copy's apply instead resends only its original paths selection under the original key, and its reject has the engine discard what it still holds, keeping what that apply wrote. A no-op when no ambiguity is pending."},
+                        "run_id": {"type": "string", "description": "Delegated run_id."},
+                        "decision": {"type": "string", "enum": ["apply", "reject"], "default": "apply", "description": "apply (stage Git / live CAS skill / deliver folder copy) or reject (discard unapplied)."},
+                        "paths": {"type": "array", "items": {"type": "string"}, "description": "Directory copy only: subset of captured paths to apply (omit for all; unsupported on Git/skill)."},
+                        "reason": {"type": "string", "description": "Optional verdict rationale."},
+                        "acknowledge_ambiguous": {"type": "boolean", "default": False, "description": "True ONLY after inspecting INTEGRATE_DELEGATED_APPLY_AMBIGUOUS to settle stale intent (resends original directory-copy paths or re-verifies Git)."},
                     },
                     "required": ["run_id"],
                 },

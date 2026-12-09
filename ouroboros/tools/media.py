@@ -580,14 +580,8 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "extract_video_frames",
                 "description": (
-                    "Extract still frames from a local video file using ffmpeg when available. "
-                    "Each call writes its frames into a new directory under artifact_store/video_frames (a review "
-                    "episode's: its own scratch; earlier extractions are kept) and returns the paths of the JPEGs it "
-                    "could extract, each the picture the video shows at its timestamp. "
-                    "PREFER these frames for any question about a video's VISUAL content (what is shown, "
-                    "colors, counts, text on screen) — a clean extracted frame beats a browser screenshot of a "
-                    "compressed player, and transcripts carry no visuals at all. "
-                    "Returns a typed EXTRACT_VIDEO_FRAMES_UNAVAILABLE notice when ffmpeg or the file is unavailable."
+                    "Extract JPEG still frames from a local video via ffmpeg into artifact_store/video_frames. "
+                    "Prefer over player screenshots or captions for visual video inspection; returns EXTRACT_VIDEO_FRAMES_UNAVAILABLE if unavailable."
                 ),
                 "parameters": {
                     "type": "object",

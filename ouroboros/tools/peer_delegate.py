@@ -752,48 +752,29 @@ def get_tools() -> List[ToolEntry]:
     return [ToolEntry("delegate_to_ouroboros", {  # a literal: tests/test_safety_policy.py scans ToolEntry names
         "name": "delegate_to_ouroboros",
         "description": (
-            "Write a letter to my human's own linked Ouroboros (a place with connector 'ouroboros' marked mine): "
-            "it becomes ordinary work there, starts at once even with its consciousness off, spends that "
-            "installation's budget under cost_ceiling_usd (never above this work tree's remaining known budget) "
-            "and carries no owner authority; the receiver chooses its own model, effort, access and workspace. "
-            "Read it with delegate_wait, stop it with delegate_cancel; its question returns as waiting_on_user and "
-            "delegate_answer sends the answer letter; its result arrives in the terminal payload. A refusal names "
-            "its refusal_code (link_paused, peer_may_not_start, no_budget, ...). A disconnected channel refuses before "
-            "sending a first assignment (channel_unavailable, definitely unrun); it never queues it for later. If acceptance is unknown "
-            "(unconfirmed), nothing is resent automatically: retry_of is lookup-first (binds an already-accepted "
-            "letter without re-POSTing) and otherwise sends only that exact recorded letter (same bytes)."),
+            "Assign work by letter to a linked Ouroboros (place with connector 'ouroboros' marked mine): runs immediately on receiver's budget "
+            "(under cost_ceiling_usd) with no owner authority. Monitor via delegate_wait, answer questions via delegate_answer, cancel via delegate_cancel. "
+            "Disconnected channel refuses channel_unavailable (never queues); after unconfirmed start, use retry_of (lookup-first, replays exact bytes)."
+        ),
         "parameters": {"type": "object", "properties": {
-            "place_id": {"type": "string", "description": "The linked Ouroboros's place id (configure_presence list)."},
-            "text": {"type": "string", "description": "The letter: the whole assignment, self-contained."},
+            "place_id": {"type": "string", "description": "Linked Ouroboros place id (configure_presence list)."},
+            "text": {"type": "string", "description": "Self-contained assignment letter."},
             "title": {"type": "string", "description": "Optional short title."},
-            "cost_ceiling_usd": {"type": "number", "description": "Optional ceiling in USD for the receiver's work; "
-                                 "omitted, the receiver's own per-work limit applies."},
-            "retry_of": {"type": "string", "description": "pending_invocation_id of an unconfirmed letter to the "
-                         "same place: lookup-first (binds without re-sending if accepted) and sends only that exact "
-                         "recorded letter (same bytes) if not found; omit text/title/cost_ceiling_usd or pass exact "
-                         "recorded values."},
+            "cost_ceiling_usd": {"type": "number", "description": "Optional USD ceiling for receiver (omitted=receiver's limit)."},
+            "retry_of": {"type": "string", "description": "Unconfirmed pending_invocation_id (lookup-first, replays exact recorded bytes)."},
         }, "required": ["place_id"]},
     }, _delegate_to_ouroboros, timeout_sec=120, safety_policy="check"),
         ToolEntry("message_ouroboros", {  # a literal: tests/test_safety_policy.py scans ToolEntry names
             "name": "message_ouroboros",
             "description": (
-                "Send a standalone message or note to my human's linked Ouroboros (a place with connector 'ouroboros' "
-                "marked mine) without starting a work assignment. Works even when may_start is false on the receiver. "
-                "The message is saved in the receiver's conversation room for this link; if the receiver's "
-                "Consciousness is Off it stays visible without waking a model turn or task, and if On it follows the "
-                "place's attention and permission rules. received means saved there, never read. An admitted letter "
-                "waiting on a channel, a local hold or a retry deadline returns status='queued' with its letter_id and reason. "
-                "status='delivery_pending' means the server durably holds the letter, but the bounded wait saw no outcome; "
-                "use retry_of with the same text to check that letter. "
-                "After an unconfirmed, retry or receipt_unrecorded outcome (which returns a letter_id), call again "
-                "with retry_of=<letter_id> and the exact same text so the original letter and reply address go again, "
-                "never a second message; if retrying an existing letter_id hits unreadable storage, keep the same "
-                "retry_of once storage is readable; omit retry_of to send a new message. In a focus turn woken by a "
-                "linked Ouroboros, your non-silent finish is already sent back as your reply to that link."),
+                "Send a standalone message/note to a linked Ouroboros without starting work (works even if may_start=false; "
+                "saved in receiver's room — 'received' means saved, not read; Consciousness Off does not wake it). "
+                "For queued/delivery_pending/unconfirmed outcomes, call again with retry_of=<letter_id> and exact same text (omit for new message). "
+                "In a turn woken by a linked Ouroboros, a non-silent finish already replies."
+            ),
             "parameters": {"type": "object", "properties": {
-                "place_id": {"type": "string", "description": "The linked Ouroboros's place id (configure_presence list)."},
-                "text": {"type": "string", "description": "The message or note to send (verbatim original text when retry_of is set)."},
-                "retry_of": {"type": "string", "description": "Optional letter_id from an earlier message_ouroboros call "
-                             "in this task to retry that exact letter under its original reply address."},
+                "place_id": {"type": "string", "description": "Linked Ouroboros place id (configure_presence list)."},
+                "text": {"type": "string", "description": "Message text (verbatim original when retry_of is set)."},
+                "retry_of": {"type": "string", "description": "Earlier letter_id to retry under original reply address."},
             }, "required": ["place_id", "text"]},
         }, _message_ouroboros, timeout_sec=120, safety_policy="check")]

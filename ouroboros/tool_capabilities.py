@@ -37,8 +37,9 @@ GATEWAY_TOOL_NAMES: frozenset[str] = frozenset({TOOL_GATEWAY_NAME, MCP_GATEWAY_T
 
 # Unified standing built-in residency seeds (SSOT re-exported by ``ouroboros.tool_policy``).
 # Every new built-in defaults to on-demand automatically unless added here by explicit review.
-# Nano holds the 13-tool floor; Low and Max share the 51-tool standing seed (Nano 13 + 38), and stand
-# delegate_start too where the work can start an external coding session (tool_policy.agent_sessions_configured).
+# Nano holds the 13-tool floor; Low and Max share the 49-tool standing seed (Nano 13 + 36), and stand
+# the session trio (delegate_start, delegate_wait, delegate_message) where external sessions are configured
+# (tool_policy.agent_sessions_configured).
 NANO_STANDING_SEED: tuple[str, ...] = (
     "finish_task",
     "compact_context",
@@ -58,11 +59,11 @@ STANDARD_STANDING_SEED: tuple[str, ...] = NANO_STANDING_SEED + (
     # Web, browser, vision, batch edit, GitHub, route inspection & model switching (8)
     "web_search", "browse_page", "browser_action", "view_image", "edit_batch", "github_read", "inspect_route",
     "switch_model",
-    # Delegation & task-tree coordination (11)
+    # Delegation & task-tree coordination (9; session trio stands conditionally via tool_policy)
     "schedule_subagent", "wait_task", "wait_tasks", "get_task_result", "peek_task",
-    "forward_to_worker", "tree_note", "tree_read", "await_messages", "delegate_wait", "delegate_message",
+    "forward_to_worker", "tree_note", "tree_read", "await_messages",
 )
-# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 51 standing built-ins.
+# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 49 standing built-ins.
 CORE_TOOL_NAMES: frozenset[str] = frozenset(STANDARD_STANDING_SEED)
 
 # An actor's own working form: which model thinks (switch_model) and how its own
@@ -413,11 +414,9 @@ RESULT_VIEW_TAIL_ARG = "view_tail_chars"
 # The one schema fragment the process tools splice into their parameters.
 RESULT_VIEW_PARAMS: dict[str, dict[str, Any]] = {
     RESULT_VIEW_HEAD_ARG: {"type": "integer", "minimum": 0, "description": (
-        "Chars of the output's head to show in this turn when the complete output cannot be "
-        "delivered whole (pair with view_tail_chars). The complete output is kept as an exact, "
-        "readable source either way; this only shapes the first view.")},
+        "First-view head chars if output exceeds inline limit (full output stays readable; pair with view_tail_chars).")},
     RESULT_VIEW_TAIL_ARG: {"type": "integer", "minimum": 0,
-                           "description": "Chars of the output's tail to show in this turn (see view_head_chars)."},
+                           "description": "First-view tail chars (see view_head_chars)."},
 }
 
 # Declared range parameters (and read_file's accepted end_line) where a non-null value means the caller

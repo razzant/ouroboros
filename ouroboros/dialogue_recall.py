@@ -61,10 +61,8 @@ SPEAKER_WORDS = {"owner": "my human", "host": "host"}  # the mind's labels for t
 _CHUNK = 500  # SQL variables one statement names
 # The owner-facing sentence of ``chat_history``'s ``words`` (tools/control.py), beside the reader it describes.
 WORDS_DESCRIPTION = (
-    "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field "
-    "of one row (its text, a card's question, an option, the comment); a quoted part is an exact word or phrase. "
-    "search instead finds a literal piece of the rendered row (an id, a label, part of a word, text written "
-    "without spaces).")
+    "Alternatives (any may match): all word prefixes in any order in one row field (quotes=exact phrase); "
+    "use search for literal substring/ID match.")
 
 
 def _room(room_id: Any) -> Optional[int]:

@@ -30,16 +30,9 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 log = logging.getLogger(__name__)
 
 _DESCRIPTION = (
-    "Save your description of an official update for your human: Dashboard → Updates and the Apply "
-    "confirmation show it, and it stays after the update lands. Read the range first: query_data(op='json', "
-    "kind='update_material', select='text', max_bytes=<its text_bytes>), and vcs_read(root='system_repo', "
-    "action='show'|'diff') "
-    "where a message does not say what changed. text is Markdown in your human's language, as long and as "
-    "structured as the change needs; text_file={path, root} saves instead a Markdown file you wrote, trimmed "
-    "like text (addressed as in read_file). For a requested description, including retry or Continue, base_sha/target_sha "
-    "must match the original request. An independent writer can use a range offered in "
-    "query_data(op='json', kind='update_letter'): checked_key, material.key, key or request.key. expected_revision is that "
-    "record's revision (0 when it has none); a newer save is refused, never overwritten, so read it and decide."
+    "Save your Markdown update description (text or text_file={path,root}) shown in Dashboard -> Updates and Apply. "
+    "Read range first via query_data(op='json', kind='update_material') and vcs_read(root='system_repo'). "
+    "base_sha/target_sha must match the request (or offered update_letter range); expected_revision (0 if none) refuses stale overwrites."
 )
 
 

@@ -136,8 +136,9 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # `secret_files_from_settings` alongside `env_from_settings`: private 0600 files for a local macOS/Linux
     # foreground command. The full pin includes run_script's Node module format and the compact Settings help.
     # Rolled for #5201 (static-prefix prose trim across shell schemas; 643cacce... / 5a787f4e... before).
+    # Rolled again for lossless prose deduplication across shell schemas (0 structure drift; 72b81900... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "72b81900b73d57b3208b8093bef2b10d1223bd439b82fe56d8fec20c733924bf"
+        "25d997639588f964558f30efdd47218e291817d1d4bf009e4d159b12ae325042"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -158,7 +159,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "07523126cfa778f5d80f09abb5a691da60d115bd77fd02685bb59ca4bd73d60c"
+        "28e2aacf76cf722b66c55b8061a6fd817af26cf8fef647c7389df09a808eefc4"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

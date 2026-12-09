@@ -968,15 +968,8 @@ def _handle_skill_preflight(
 _PREFLIGHT_SCHEMA = {
     "name": "skill_preflight",
     "description": (
-        "Read-only payload syntax/contract validator for one skill. Runs Python "
-        "compile() (no __pycache__), bash -n, and node syntax checks (widget entries stay classic "
-        "unless entry_type: module declares ESM) on every reviewable file, or just `paths`, plus a manifest "
-        "parse, declared widget file existence, and render-schema validation. Cheap and offline (no LLM, no review.json mutation, "
-        "no review status change). Skill-development tasks use this before "
-        "calling skill_review so silly syntax errors are caught "
-        "without spending the review panel's tokens. Argv-only "
-        "subprocess invocation, cwd=skill_dir, scrubbed env, 30s "
-        "per-file cap, panic-tracked process group."
+        "Offline read-only validator for one skill (Python compile, bash -n, node syntax, manifest/widget/render-schema checks; "
+        "no LLM or review.json mutation; 30s/file cap). Run before skill_review."
     ),
     "parameters": {
         "type": "object",

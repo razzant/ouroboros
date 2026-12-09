@@ -58,16 +58,12 @@ def maintenance_tool_entries() -> list[ToolEntry]:
         ToolEntry("inspect_harness", {
             "name": "inspect_harness",
             "description": (
-                "Inspect vendor programs or one retained maintenance operation: for every program, its installed "
-                "version, the vendor's newest version when read, and which actions exist. "
-                "Read this when a harness may need an update or a previous update has an unconfirmed result. "
-                "It never starts an engine, installs a CLI, logs in or generates model output. "
-                "check_latest explicitly asks the engine for a vendor version check; missing evidence stays unknown. "
-                "Use operation_id alone to recover an existing operation, including a failed or cancelled update."
+                "Read-only check of installed harness CLIs (versions, vendor latest with check_latest=true, available actions) "
+                "or one retained maintenance operation (operation_id alone). Never starts engines/logins/models."
             ),
             "parameters": {"type": "object", "properties": {
-                "harnesses": {"type": "array", "items": {"type": "string"}, "description": "Exact harness ids from engine discovery; omit for all."},
-                "operation_id": {"type": "string", "description": "Read this retained operation; omit other selectors."},
+                "harnesses": {"type": "array", "items": {"type": "string"}, "description": "Exact harness ids (omit for all)."},
+                "operation_id": {"type": "string", "description": "Retained operation id (omit other selectors)."},
                 "fresh": {"type": "boolean", "default": False},
                 "check_latest": {"type": "boolean", "default": False},
             }, "additionalProperties": False},
@@ -75,24 +71,17 @@ def maintenance_tool_entries() -> list[ToolEntry]:
         ToolEntry("maintain_harness", {
             "name": "maintain_harness",
             "description": (
-                "Request the engine's declared CLI update/return capability, or cancel an operation. "
-                "Update with target latest also installs a program that is not installed. "
-                "Inspect first: available actions and refusal reasons come from the engine. "
-                "This changes installed program files in place; new native starts may fail, and returning a version "
-                "may require vendor network access. It never changes accounts or starts a login. "
-                "A this_attempt not_submitted response does not resolve an earlier lost POST. "
-                "Update requires a stable request_id: retain it and retry the SAME body and id after a lost reply, "
-                "never generate a new id to recover it. Acceptance is not success; inspect_harness(operation_id=...) "
-                "reads progress and terminal evidence. Cancel may return while termination remains unconfirmed. "
-                "The task's existing authority and Pause apply; no extra per-update owner confirmation is required."
+                "Update/install (target='latest'|'version') or cancel an engine CLI maintenance operation (inspect_harness first; never touches accounts/logins). "
+                "Updates modify files in place and require a stable request_id: reuse exact body+id after a lost reply, never mint a new id. "
+                "Track completion via inspect_harness(operation_id=...)."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["update", "cancel"]},
-                "harness": {"type": "string", "description": "Required for update: exact engine harness id."},
+                "harness": {"type": "string", "description": "update: exact engine harness id."},
                 "target": {"type": "string", "enum": ["latest", "version"], "default": "latest"},
-                "version": {"type": "string", "description": "Required for target=version: exact version to install. Omit for other targets."},
-                "request_id": {"type": "string", "description": "Required for update. Stable id, at most 256 printable ASCII characters; reuse with the same body after lost contact."},
-                "operation_id": {"type": "string", "description": "Required for cancel; inspect reads status separately."},
+                "version": {"type": "string", "description": "target=version: exact version to install."},
+                "request_id": {"type": "string", "description": "update: stable id (<=256 printable ASCII; reuse with same body after lost reply)."},
+                "operation_id": {"type": "string", "description": "cancel: operation id."},
             }, "required": ["action"], "additionalProperties": False},
         }, _maintain_harness),
     ]

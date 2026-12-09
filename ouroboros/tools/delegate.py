@@ -1290,123 +1290,46 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("delegate_start", {
             "name": "delegate_start",
             "description": (
-                (
-                    'Start and supervise a configured agent-session; schedule_subagent runs API actors and, on this row, '
-                    'a nanny watching from its own view. Your rounds send your whole view while it runs. Round facts '
-                    'give measured size. Subscription is requested; expired auth, paid routes or fallback may bill. Read '
-                    'terminal cost in delegate_wait (zero, billed, estimated, undisclosed). Time, quota and a worker '
-                    'slot count too. Root/route cannot widen authority; access can only lower native rights. In '
-                    'engine-scoped state a run may not see owner sessions and is no courier to them. Read-only runs only '
-                    'read and answer; input_files can pin a git_range; omit folder options. Git writers never commit; '
-                    "use a PRIVATE SNAPSHOT unless workspace='in_place' (your write root). Folders: "
-                    'directory_strategy=direct (default; edits land there, no full rollback) or copy with scope_paths. '
-                    'Inspect delegate_wait.workspace_capture (full manifest and bytes). Only integrate_delegated_patch '
-                    'applies copies; reject there too. Only a top-level task can edit one existing user-managed skill '
-                    "(root='skill_payload', bucket, skill_name) in a private snapshot. Apply changes the live payload "
-                    'and stales review. New skills need a manifest first. Seeded native: system repo; markerless native: '
-                    'external. knowledge_notes sends whole notes by knowledge_read address, even declared. A scheduled '
-                    "child's first start defaults to its selection. Continue or replace: reselect or send none; [] does "
-                    'not erase history. Unknown start: retry_of without selectors; look up or replay the saved request '
-                    'and receipt. Direct starts need subagent_id. For fresh configured work the host attempts a start '
-                    'before the first round; read its receipt. Restores follow the continuation receipt. New prompt, new '
-                    'run. Empty-prompt replacement needs verified terminal settlement or typed proof no run exists. '
-                    'Continue via continue_from. Returns run_id for delegate_wait/delegate_cancel. Verify output; host '
-                    'verification receipts are yours. Route refused? Pick a configured alternative, wait, narrow or '
-                    'report blocked. No extra Claudexor review panel (ordinary default is none on 3.9.8+; '
-                    'older/recovered runs may retain review; receipt names engine_version). Engine review, execution, '
-                    'integration and Ouroboros review differ.'
-                )
+                "Start and supervise a configured agent-session (returns run_id for delegate_wait/delegate_cancel; direct starts need subagent_id; "
+                "for fresh configured work the host attempts a start before the first round — read its receipt). "
+                "Subscription is requested; expired auth, paid routes or fallback may bill (read terminal cost in delegate_wait: zero, billed, estimated, undisclosed). "
+                "Access can only lower native rights; a run may not see owner sessions. Read-only runs only read/answer (input_files can pin a git_range; omit folder options). "
+                "Git writers never commit and use a PRIVATE SNAPSHOT unless workspace='in_place'; folders use directory_strategy='direct' or 'copy' with scope_paths. "
+                "Inspect delegate_wait.workspace_capture; Only integrate_delegated_patch applies copies, reject there too. "
+                "Only a top-level task can edit one existing user-managed skill (root='skill_payload', bucket, skill_name) in a private snapshot (apply stales review; new skills need a manifest first). "
+                "knowledge_notes sends whole notes by knowledge_read address, even declared (continue/replace: reselect or send none; [] does not erase history). "
+                "Unknown start: retry_of without selectors to look up or replay the saved request and receipt; continue via continue_from. Verify outputs; host verification receipts are yours."
             ),
             "parameters": {
                 "type": "object",
                 "required": [],
                 "properties": {
                 "prompt": {"type": "string", "description":
-                    "Direct start: a complete standalone task (why the work exists, decisions, material paths); "
-                    "the session receives my human's words verbatim, marks, the knowledge outline and notes selected "
-                    "with knowledge_notes. Shared input adds claimed and linked note heads, not the whole room. Each "
-                    "new start or Continue can carry eligible linked sources' whole rows since their recorded link "
-                    "positions, including other people's words as context; the input can grow and repeat. Only a fresh "
-                    "ASK start checks a matching catalog text limit and refuses with ranges rather than cutting rows. "
-                    "Otherwise the engine can refuse the complete input. The run starts in my write root; "
-                    "a path named here does not move it: for another repository, schedule a child whose workspace is that repository. "
-                    "Direct retry_of: omit or pass '' to replay the recorded request; other text must equal "
-                    "the original call's. Configured-session retry/replacement: optional advisory coordination "
-                    "only, never sent with retry_of; the host supplies the canonical work order."},
-                "subagent_id": {"type": "string", "description":
-                    "Exact agent_session id from Available subagents, required for direct starts including continue_from. "
-                    "Omit for the configured snapshot and retry_of."},
+                    "Direct start: standalone task (purpose, decisions, paths; starts in write root — use schedule_subagent for another repo). "
+                    "Receives owner words, marks, knowledge outline and knowledge_notes (shared adds claimed/linked note heads & eligible linked source rows). "
+                    "Direct retry_of: omit/'' to replay recorded request. Configured-session replacement: optional advisory note only (never with retry_of)."},
+                "subagent_id": {"type": "string", "description": "Exact agent_session id (required for direct starts/continue_from; omit for configured snapshot/retry_of)."},
                 **computer_request_parameters(),
-                "mode": {"type": "string", "enum": ["ask", "plan", "agent"], "description":
-                    "Omit for access-derived execution. ask/plan are read-only. Plan artifacts return questions to the starter; "
-                    "continue_from with mode=plan clarifies, mode=agent implements the frozen plan within its recorded ceiling."},
-                "override_plan_readiness": {"type": "boolean", "description":
-                    "Explicitly implement despite open or unverified plan questions; only with continue_from and mode=agent. Recorded before send."},
-                "access": {"type": "string", "enum": list(SESSION_ACCESS_LOWERING), "description":
-                    "Lower native access to readonly or workspace_write; omit to inherit the captured profile (new mutating "
-                    "sessions default full; ordinary continue_from keeps the narrower prior access). Plan implementation uses its recorded ceiling. Explicit readonly "
-                    "authority wins. Omit on retry_of."},
-                "effort": {"type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto", "description":
-                    "The run's reasoning effort: auto/omitted = the delegating work's level, clamped into its helper "
-                    "bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied as asked; "
-                    "otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds runs at the "
-                    "nearest bound. The receipt says so. Omit on retry_of."},
-                "root": {"type": "string", "enum": ["active_workspace", "skill_payload"],
-                    "default": "active_workspace", "description":
-                    "active_workspace (default/omitted): ordinary delegation. skill_payload: one installed "
-                    "user-managed payload you can already write, selected by bucket and skill_name."},
-                "bucket": {"type": "string", "description":
-                    "With root='skill_payload': the payload location "
-                    "(external|clawhub|ouroboroshub|user_repo)."},
-                "skill_name": {"type": "string", "description":
-                    "With root='skill_payload': the exact skill name."},
-                "workspace": {"type": "string", "enum": ["copy", "in_place"], "description":
-                    "Git writers only. copy (default) gives the run a private copy whose diff you apply or reject. "
-                    "in_place lets it work right in your own write root when that is safe, for example while you edit "
-                    "nothing there yourself: its edits land at once, nothing is captured for apply or reject, undo is "
-                    "through git, and two in-place writers in one folder mix their edits."},
-                "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description":
-                    "Ordinary folders: direct (default) edits the selected folder; copy prepares scope_paths separately "
-                    "for explicit application. Choose by task/owner preference. Read-only callers omit this and "
-                    "scope_paths; direct without scope equals omission."},
-                "scope_paths": {"type": "array", "items": {"type": "string"}, "description":
-                    "Relative copy inputs or direct-work capture paths, including future outputs; ['.'] selects the "
-                    "whole folder. Copy requires nonempty scope. "
-                    "Unselected large inputs stay at source. Direct work without selected/observed paths cannot "
-                    "claim a complete changed-file list."},
-                "max_seconds": {"type": "integer", "description":
-                    "Optional wall-clock ceiling, narrowed by the task deadline and remaining finite execution time; "
-                    "omit for no extra ceiling. Reaching it can interrupt useful work; inspect without ending the "
-                    "run via a delegate_wait checkpoint. Stop, money and custody stay separate."},
+                "mode": {"type": "string", "enum": ["ask", "plan", "agent"], "description": "Omit=access-derived; ask/plan=read-only; continue_from+plan clarifies, +agent implements frozen plan within ceiling."},
+                "override_plan_readiness": {"type": "boolean", "description": "With continue_from+mode=agent: implement despite open/unverified plan questions."},
+                "access": {"type": "string", "enum": list(SESSION_ACCESS_LOWERING), "description": "Lower access to readonly or workspace_write (omit=inherit; explicit readonly wins; omit on retry_of)."},
+                "effort": {"type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto", "description": "Reasoning effort: auto/omitted=current level clamped to helper bounds (Cyber Pro honors request; omit on retry_of)."},
+                "root": {"type": "string", "enum": ["active_workspace", "skill_payload"], "default": "active_workspace", "description": "active_workspace (default) or skill_payload (with bucket+skill_name)."},
+                "bucket": {"type": "string", "description": "With root='skill_payload': external|clawhub|ouroboroshub|user_repo."},
+                "skill_name": {"type": "string", "description": "With root='skill_payload': exact skill name."},
+                "workspace": {"type": "string", "enum": ["copy", "in_place"], "description": "Git writers: copy (default, private diff for apply/reject) or in_place (edits write root directly, git undo, no capture)."},
+                "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description": "Ordinary folders: direct (default) or copy (needs scope_paths; omit if read-only)."},
+                "scope_paths": {"type": "array", "items": {"type": "string"}, "description": "Relative copy inputs (required for copy; ['.']=whole folder) or direct capture paths."},
+                "max_seconds": {"type": "integer", "description": "Optional wall-clock ceiling (narrowed by deadline/budget; prefer delegate_wait checkpoint to inspect without stopping)."},
                 "continue_from": {"type": "string", "description":
-                    "Continue a finished run after cap, subscription limit, crash/restart, cancel or input_required. "
-                    "Prefer this when work is worth keeping. It must belong to your task line: yours, your confirmed "
-                    "retry predecessor's, or the predecessor's task tree in an owner-created Continue root. "
-                    "The engine reuses the session where possible, else briefs a new one with retained evidence; "
-                    "some work may need repeating. A writer keeps its undisposed private snapshot as one cumulative "
-                    "patch, superseding the old capture. Payload continuations keep the original target and baseline; omit "
-                    "the selector or repeat its exact bucket and name. prompt carries only new work/answers/corrections and may "
-                    "be empty. For resumable pool_exhausted or a limit with resetsAt, use "
-                    "await_messages(wake_at=resetsAt) before continuing. Needs an observed terminal (not settled "
-                    "money), not superseded, no ambiguous apply. Ordinary continuations never widen; plan implementation requires the starter's recorded ceiling. "
-                    "Never combine with retry_of."},
-                "continue_carrier": {"type": "string", "enum": ["auto", "packet"], "description":
-                    "With continue_from: auto (default) reuses the session where possible; packet starts a new "
-                    "session with retained evidence when the old session has gone astray. Omit for plan threads."},
-                **attachment_parameters("Until a scheduled child's first run starts, omitted attachment_paths keep its parent's selection. A continuation or replacement inherits none: pass them again. Omit both with retry_of."),
-                **input_files_parameter("continue_from retains its own new selection; nothing is inherited. Omit with retry_of: its result returns the original receipt."),
-                **knowledge_notes_parameter(
-                    "Checked before sending. This start includes whole current notes, even with declared input. "
-                    "The first start of a scheduled child defaults to its saved selection. Continuations and "
-                    "replacements do not inherit it. [] selects none for this start; older text may remain in the "
-                    "session. Omit with retry_of: it uses the recorded request and receipt, with no fresh read."),
-                "retry_of": {"type": "string", "description":
-                    "pending_invocation_id from an unknown start outcome (transport failure/lost response). "
-                    "Looks up the accepted run. A Resume risk decision makes it lookup-only. Otherwise it may replay "
-                    "the original request byte-identically under the same key. Omit subagent_id or receive a typed "
-                    "conflict: a retry keeps the actor it recorded. Prompt is optional. Other arguments keep their "
-                    "recorded values; a conflicting value is refused. Use a plain call for intended new work. "
-                    "It creates a new invocation even with identical prompt."},
+                    "Continue a settled run in your task line (after cap/limit/crash/cancel/input_required; not settled money/superseded/ambiguous apply; never with retry_of). "
+                    "Reuses session or briefs with retained evidence (cumulative snapshot). prompt carries only new instructions/answers (may be ''). "
+                    "For resetsAt limits, await_messages(wake_at=resetsAt) first."},
+                "continue_carrier": {"type": "string", "enum": ["auto", "packet"], "description": "With continue_from: auto (default, reuse session) or packet (fresh session with retained evidence; omit for plan threads)."},
+                **attachment_parameters("Scheduled child's first start inherits parent selection; continuations/replacements reselect; omit on retry_of."),
+                **input_files_parameter("continue_from selects anew; omit on retry_of."),
+                **knowledge_notes_parameter("Whole notes sent (even declared); child first start inherits, continuations/replacements reselect; []=none; omit on retry_of."),
+                "retry_of": {"type": "string", "description": "pending_invocation_id from unknown start: looks up or replays original request byte-identically (omit subagent_id/conflicting args)."},
                 },
             },
         }, _published_entry(_delegate_start_entry),
@@ -1414,69 +1337,34 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("delegate_wait", {
             "name": "delegate_wait",
             "description": (
-                'Wait for ordinary delegated runs ending, asking a question or needing attention. Selecting any reviewer run '
-                'refuses the entire wait and names its review surface. An existing terminal, new question or unacknowledged wake '
-                'answers immediately. Mail ends the wait and arrives separately at the next request as its sender\'s row. '
-                'Otherwise a sleep returns sleep_armed: it starts after this tool batch and yields acting capacity; with no '
-                'sleep_mode your process is released after state/obligations save unless named live custody or a conversation '
-                'turn keeps it warm. Explicit in_slot keeps the process and same-call result while yielding acting capacity; '
-                'warm/cold choose the sleep mode (warm keeps your process, cold releases it). The body observes the runs; their '
-                'progress streams to the human without waking you, and an unreachable daemon is told to the owner once per '
-                'outage. A selected run\'s terminal, a new question from any run you own, addressed owner/task mail, a direct '
-                'child\'s attention/terminal, a cancel, your deadline or the one-shot checkpoint wakes you, and this wait\'s '
-                'result is then owed to your next model request: it arrives there as a host notice, with no further call. Each '
-                'wake is delivered once and counts as shown only when shown whole. There is no wait window: a wait_sec an old '
-                'transcript passes is accepted and sizes nothing. A live run\'s answered read, a question\'s too, adds '
-                'observed_activity: its snapshot\'s tool rows and completed compactions, counted; typed where a catalog already '
-                'read announces it, else typed_fields says why. No count means unreported; unshown rows are counted, whole at '
-                'tool_rows_source, or a state says where. A checkpoint keeps its read\'s facts (observed_status) or refusal '
-                'whole (inspection_checkpoint). Without a continuation owner an omitted or in_slot mode waits in-process on the '
-                'same sources, and warm or cold answers only what is already there. Context-only place arrivals stay unread '
-                'until a genuine wake. A host-confirmed retry successor may retrieve a predecessor\'s proven terminal result; '
-                'live control stays with its starter. Usable terminal output returns before pending host capture/accounting; '
-                'rereading it is immediate, not a wait for that preparation. A wake\'s leaf_live_input is the route\'s declared '
-                "live-input capability ('unknown' when unread). A run that asks its user a question returns IMMEDIATELY as "
-                "status='waiting_on_user' with the full question set (interaction/question ids ride WHOLE, never truncated): "
-                'answer it with delegate_answer, or raise it with the escalate verb (parent-first) and keep waiting (a question '
-                'with a timeout_at benign-declines at the engine timeout; timeout_at=null waits until answered); the payload\'s '
-                'continuation=same_session fact means an answer (free_text included, e.g. a peer\'s original you relay) resumes '
-                'THIS session, each resumed turn a paid round. async_questions_only=true marks questions that hold nothing: the '
-                'agent keeps working, an answer reaches it as its next user message (delivered is that handoff, not proof it '
-                'was read), and an unanswered one closes at its timeout_at with nothing sent; an input_required terminal names '
-                'continuation=new_physical_run: answer it with delegate_start(subagent_id=..., continue_from=<run_id>, '
-                'prompt=<the answers>). An unfinished terminal carries the engine\'s resumable block (cause, resetsAt, '
-                'carriers) and one continuity line per continued try. A large terminal result is delivered as a bounded preview '
-                'plus an artifact: read output_delivery and finish reading the artifact before you rely on it. A '
-                'delegate_message receipt is reconciled HERE: timeline rows with its messageId (message.* receipts, or the '
-                'harness status row reading delivered) carry its outcome.'
+                "Wait for ordinary delegated runs ending, asking a question or needing attention (reviewer runs refuse; "
+                "already-ready terminal/question/wake returns immediately; unread mail ends wait and arrives next round; "
+                "context-only place arrivals stay unread). Default sleeps (releases process once saved unless live custody/turn holds it; "
+                "in_slot keeps process while yielding capacity; warm/cold choose sleep mode; wake result arrives next request as host notice). "
+                "Wakes on selected run terminal, any owned run question, mail, child terminal/beacon, cancel, deadline or one-shot checkpoint. "
+                "status='waiting_on_user' returns full questions: answer via delegate_answer (same_session resumes; async_questions_only=true does not block; "
+                "timeout_at benign-declines; escalate parent-first if above authority). input_required terminal (new_physical_run) is answered via "
+                "delegate_start(continue_from=...). Large outputs return preview+artifact (read artifact before relying). "
+                "Reconciles delegate_message receipts on timeline (message.* rows); resumable block gives cause/resetsAt."
             ),
             "parameters": {"type": "object", "properties": {
-                "run_id": {"type": "string", "description": "One run id; exclusive with runs."},
-                "runs": {"type": "array", "items": {"type": "string"}, "description": "Ordinary run ids to supervise; wake on any. Exclusive with run_id."},
-                "since_seq": {"type": "integer", "description": "Event cursor: advances past it are recorded as progress."},
-                "checkpoint_after_sec": {"type": "integer", "description":
-                    (
-                        'One-shot future inspection with checkpoint_reason. An earlier wake consumes it. Omit both or use 0 '
-                        'with empty reason for none.'
-                    )},
-                "checkpoint_reason": {"type": "string", "description":
-                    "Why one proactive inspection is worth a model call. No repeating cadence."},
+                "run_id": {"type": "string", "description": "Single run id (exclusive with runs)."},
+                "runs": {"type": "array", "items": {"type": "string"}, "description": "Run ids to watch; wake on any (exclusive with run_id)."},
+                "since_seq": {"type": "integer", "description": "Event cursor for progress."},
+                "checkpoint_after_sec": {"type": "integer", "description": "One-shot future inspection (needs checkpoint_reason; 0/omit=none)."},
+                "checkpoint_reason": {"type": "string", "description": "Why one proactive inspection is worth a call (no repeating cadence)."},
                 "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
-                    "How to wait, as wait_task chooses. Omitted: your process is released once your state is saved, "
-                    "unless live custody (named in the result) or a conversation turn keeps it; with no continuation "
-                    "owner it waits in this call. " + SLEEP_MODE_WORDS + "What is already there answers at once.")},
+                    "Omitted=auto sleep (releases process once saved unless live custody/turn holds it; in-process without continuation owner). "
+                    + SLEEP_MODE_WORDS + "Already-ready returns immediately.")},
             }},
         }, _published_entry(_delegate_wait_entry),  # no lifetime: no outer bound; the wait wakes on controls
            timeout_sec=None if (lifetime := get_task_abs_ceiling_sec()) is None else lifetime + 120),
         ToolEntry("delegate_cancel", {
             "name": "delegate_cancel",
             "description": (
-                "Cancel a stuck or misdirected delegated run, never just to hurry it. Partial artifacts "
-                "are retained, not a finished verdict/product. Only confirmed proves a terminal receipt; "
-                "requested, failed and containment_fault_run_may_still_be_live may still be running. "
-                "After verified settlement, preserve useful work with delegate_start(subagent_id=..., continue_from=<run_id>, "
-                "prompt=<corrections>), following that tool's selection/authority rules. The engine reuses "
-                "the session where possible, else retained evidence; some work may need repeating."
+                "Cancel a stuck or misdirected delegated run (never just to hurry it). Partial artifacts are retained. "
+                "Only 'confirmed' proves terminal settlement (requested/failed/containment_fault may still be live). "
+                "After verified settlement, preserve work via delegate_start(continue_from=<run_id>, prompt=<corrections>)."
             ),
             "parameters": {"type": "object", "required": ["run_id"], "properties": {
                 "run_id": {"type": "string", "description": "Run id from delegate_start."},
@@ -1486,85 +1374,40 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("delegate_answer", {
             "name": "delegate_answer",
             "description": (
-                "Answer a delegated run's pending interactive question — the status='waiting_on_user' payload from "
-                'delegate_wait names the interaction_id and its questions. For terminal plan artifacts omit interaction_id; '
-                'this creates a new plan answer turn on the same thread. Only the task that started the run may answer. A '
-                'disconnected linked Ouroboros refuses with channel_unavailable; nothing is sent or queued. Answer from held '
-                'task context. For a question above your authority (spend, scope, external action), use escalate parent-first, '
-                'keep waiting and relay the later mailbox reply here. At timeout_at an unanswered blocking question '
-                'benign-declines and the run continues on stated assumptions. Null waits for an answer. '
-                'async_questions_only=true, delivery=async: the agent works on. Delivered means handoff as its next user '
-                'message; no proof of reading or confirmed source_response. Unanswered async questions close at timeout_at '
-                'without sending. Typed outcomes: delivered; already_resolved (the run moved on — do not re-post); not_found; '
-                'rejected (a definite engine refusal of these rows — HTTP 400/409/413/422 only — fix them); '
-                'subscription_window_exhausted (a distinct outcome carrying reset_at — the answer did NOT land; retry the SAME '
-                'answers after reset_at); delivery_unknown (transport died mid-answer — re-check with delegate_wait and NEVER '
-                'post a different answer for the same interaction). A run on a route without a mid-run question channel that '
-                'ENDS needing input (outcome_facts.reason=input_required) is answered with delegate_start(subagent_id=..., '
-                'continue_from=<run_id>, prompt=<the answers>) — there is no rerun/decision verb, and custody stays with you. '
-                'For an over-budget work order, pass the host-verified source_response envelope alongside the ordinary answer; '
-                'the host checks its exact canonical range before recording coverage.'
+                "Answer a delegated run's pending interactive question (interaction_id + questions from delegate_wait waiting_on_user; "
+                "omit interaction_id for terminal plan artifacts; starter only; disconnected linked Ouroboros refuses channel_unavailable). "
+                "Escalate parent-first if above your authority. Outcomes: delivered, already_resolved, not_found, rejected (fix rows), "
+                "subscription_window_exhausted (retry SAME answers after reset_at), delivery_unknown (re-check via delegate_wait, never post different answers). "
+                "input_required terminals use delegate_start(continue_from=...). Partial work orders take verified source_response."
             ),
             "parameters": {"type": "object",
                            "required": ["run_id", "answers"],
                            "properties": {
                 "run_id": {"type": "string", "description": "Run id from delegate_start."},
-                "interaction_id": {"type": "string", "description":
-                    "The interaction being answered, from the waiting_on_user payload."},
+                "interaction_id": {"type": "string", "description": "Interaction id from waiting_on_user."},
                 "answers": {"type": "array", "items": {"type": "object", "properties": {
-                    "question_id": {"type": "string", "description":
-                        "The question's id from the waiting_on_user payload."},
-                    "selected_labels": {"type": "array", "items": {"type": "string"},
-                                        "description": "Labels of the chosen option(s)."},
-                    "free_text": {"type": "string", "description":
-                        "Free-text answer; omit when options were selected."},
-                }, "required": ["question_id"]}, "description":
-                    "One row per question you are answering."},
+                    "question_id": {"type": "string", "description": "Question id from waiting_on_user."},
+                    "selected_labels": {"type": "array", "items": {"type": "string"}, "description": "Chosen option label(s)."},
+                    "free_text": {"type": "string", "description": "Free-text answer (omit if options selected)."},
+                }, "required": ["question_id"]}, "description": "One row per answered question."},
                 "reply_to": REPLY_TO_SCHEMA,
-                "source_response": {"type": "object", "description":
-                    "Only for a partial work-order run: exact canonical source range "
-                    "receipt. The host verifies schema=1, kind=source_response, the "
-                    "full brief SHA, canonical selector, and text at start_char:end_char "
-                    "before delivering it."},
+                "source_response": {"type": "object", "description": "Partial work-order runs only: host-verified canonical source_response envelope (schema=1, brief SHA, selector, text)."},
             }},
         }, _published_entry(_delegate_answer), timeout_sec=120),
         ToolEntry("delegate_message", {
             "name": "delegate_message",
             "description": (
-                "Place one live message into a delegated run's RUNNING turn (a "
-                "correction, a new fact, a redirection) without cancelling it. The starter, "
-                "ancestors and same-tree tasks may send context; only the starter controls "
-                "answers, cancellation, continuation and integration. The host stamps and "
-                "retains the frame before sending; peer messages appear in its journal on "
-                "the starter's next receipt, without an extra wake. Capability-gated, never by harness "
-                "name: the route's catalog row declares liveInput (mid_turn / "
-                "next_tool_boundary / none) and the engine must list the operation; "
-                "otherwise the typed outcome is unsupported and nothing is sent. Typed "
-                "outcomes mirror the engine: delivered (the harness consumed it in the "
-                "live turn; obedience unproved); accepted (the acceptance boundary was "
-                "observed; consumption unproved until a timeline row with this message_id reads outcome=delivered); "
-                "rejected (an explicit refusal of THIS submission — see reason); "
-                "not_active (no live target: terminal/settled run, turn gap, attempt "
-                "mismatch, or a PENDING question — answer that with delegate_answer); "
-                "unsupported; delivery_unknown (it MAY have landed); not_found. Every "
-                "result returns message_id, the delivery identity: pass it back ONLY to "
-                "retry the SAME text after delivery_unknown (the engine replays the "
-                "stored receipt instead of delivering twice); after any other outcome a "
-                "new message needs a NEW id (omit message_id). A message steers only the current "
-                "attempt: the host never re-injects it (a continuation keeps it only as the engine's "
-                "session history or evidence; my human's rows the host placed ride the next continuation under their own heading), and it "
-                "is reconciled on the delegate_wait timeline (message.* rows)."
+                "Send a live mid-turn steering/context message to a running delegated run without cancelling (starter/ancestors/same-tree peers; "
+                "capability-gated by route liveInput, else outcome='unsupported'). "
+                "Outcomes: delivered, accepted (reconcile message.* on delegate_wait timeline), rejected, not_active (pending questions use delegate_answer), "
+                "unsupported, delivery_unknown, not_found. Pass returned message_id ONLY to retry the SAME text after delivery_unknown; omit for new messages. "
+                "Steers current attempt only (never re-injected on continuation)."
             ),
             "parameters": {"type": "object", "required": ["run_id", "text"], "properties": {
                 "run_id": {"type": "string", "description": "Run id from delegate_start."},
-                "text": {"type": "string", "description":
-                    "The message, retained verbatim inside a host-stamped JSON frame "
-                    "(non-empty; the engine bounds its length)."},
+                "text": {"type": "string", "description": "Non-empty message text (host-stamped)."},
                 "reply_to": REPLY_TO_SCHEMA,
-                "message_id": {"type": "string", "description":
-                    "ONLY the message_id a previous delivery_unknown result returned, to "
-                    "replay that exact message under its original key. Omit for a new "
-                    "message; never invent one."},
+                "message_id": {"type": "string", "description": "ONLY prior delivery_unknown message_id to replay exact text; omit for new messages."},
             }},
         }, _published_entry(_delegate_message), timeout_sec=120),
     ]

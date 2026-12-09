@@ -50,14 +50,11 @@ SLEEP_MODE_WORDS = ("in_slot keeps the process/call, yielding acting capacity. w
 # The schema fragment both task-wait catalog entries splice in (``tools/control.py``).
 SLEEP_PARAMS: Dict[str, Dict[str, Any]] = {
     "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
-        "Omitted: you sleep; your process is released once nothing live keeps it (what does is named and the "
-        "process stays) and timeout_sec is the wake time. " + SLEEP_MODE_WORDS + "A sleep wakes when this wait is "
-        "satisfied, a waited child raises an attention beacon, addressed mail or owner input arrives or an executor "
-        "of yours asks a question, and the wait's result then reaches your next request. A selected task whose "
-        "record is lost wakes it as unknown, never success.")},
+        "Omitted: sleep (releases process when saved; timeout_sec=wake time; wakes on completion, beacons, mail, "
+        "owner input, executor questions or lost task->unknown; result on next request). " + SLEEP_MODE_WORDS)},
     "wake_after_sec": {"type": "integer", "minimum": 1, "description": (
-        "A sleep only (not in_slot): also wake to inspect after this many seconds (not with wake_at). Omit to wake on events.")},
-    "wake_at": {"type": "string", "description": "A sleep only (not in_slot): an absolute ISO-8601 inspection time with timezone."},
+        "Sleep only (not in_slot/wake_at): inspect after N seconds.")},
+    "wake_at": {"type": "string", "description": "Sleep only (not in_slot): ISO-8601 inspection time with timezone."},
 }
 
 

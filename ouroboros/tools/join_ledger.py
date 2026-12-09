@@ -924,66 +924,47 @@ def get_tools() -> list[ToolEntry]:
     return [
         ToolEntry("resume_child_task", {
             "name": "resume_child_task",
-            "description": "After the owner resumes your root from a pause or saved application-stop hold, select ONE held task: "
-                           "a root may select any of its descendants; an intermediate parent may select its "
-                           "own direct children. Continuation keeps the same task id. "
-                           "Nothing resumes automatically and no fan-out happens: you name each child you still "
-                           "need, with a reason. The supervisor validates money, Stop/cancel intent, deadline and "
-                           "finite lifetime through the same seam the owner's Resume uses; the typed outcome is "
-                           "recorded as a budget_resume_child_outcome event. A held child reads status scheduled "
-                           "with a current_stop whose door is this tool. A grant removes only that stop; "
-                           "peek_task names any remaining project_admission_hold. Cancelled, completed or otherwise-stopped "
-                           "children are never revived; a child under a root that is still paused is refused. "
-                           "A following voluntary cold sleep checks the original selection without resending it.",
+            "description": (
+                "After root resume from pause/app-stop, explicitly resume ONE held descendant (root: any descendant; intermediate: direct child) "
+                "with same task_id and reason (nothing auto-resumes; validates budget/deadline/Stop; refuses cancelled/completed or under paused root; "
+                "peek_task shows any remaining project_admission_hold)."
+            ),
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
-                "reason": {"type": "string", "default": "", "description": "Why this child is still needed (recorded)."},
+                "reason": {"type": "string", "default": "", "description": "Recorded rationale."},
                 "accept_unknown": {"type": "array", "items": {"type": "string"},
-                                   "description": "Copy acceptable_unknown IDs from the refusal in your task mailbox. Give a reason. "
-                                                  "The start may still run and spend money. Its request becomes lookup-only."},
+                                   "description": "acceptable_unknown IDs from mailbox refusal (+reason; start becomes lookup-only)."},
             }, "required": ["task_id"]},
         }, _resume_child_task),
         ToolEntry("cancel_task", {
             "name": "cancel_task",
-            "description": "Request cancellation of a running/scheduled task by ID (durable intent; "
-                           "the supervisor confirms teardown and settles the outcome — the child shows "
-                           "cancel_state=pending until then). A child that already finished keeps its "
-                           "completed result: cancel means 'stop spending', not 'discard the result' "
-                           "(use discard_child_result for that). Delegated children may target only "
-                           "their own children. Give a short reason — it is recorded on the shared "
-                           "task-tree ledger, so a stopped child is an auditable decision, not a "
-                           "silent disappearance. An exact close_expired offer closes only that saved park of your own "
-                           "direct child; it never becomes an ordinary Stop if the offer changed.",
+            "description": (
+                "Request cancellation of a live/scheduled task with an audited reason (delegated tasks: own children only). "
+                "Stops spend without discarding already-completed results (use discard_child_result for that). "
+                "Exact close_expired offer closes only that saved park."
+            ),
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
-                "reason": {"type": "string", "default": "", "description": "Why you are stopping it (recorded for the tree + review)."},
-                "stop_action_id": {"type": "string", "maxLength": 200, "description": "Stable ID for this Stop action: reuse after an uncertain response; use a new ID for a later intended Stop. Omission preserves legacy behavior without exact-retry deduplication."},
-                "close_expired": {"type": "string", "description": "Exact offer from the host's deadline reminder. Do not omit it to retry a refused Close."},
+                "reason": {"type": "string", "default": "", "description": "Audited stop rationale."},
+                "stop_action_id": {"type": "string", "maxLength": 200, "description": "Retry key for this Stop (reuse after uncertain reply; new ID for later Stop)."},
+                "close_expired": {"type": "string", "description": "Exact host deadline-reminder offer (never omit to retry refused Close)."},
             }, "required": ["task_id"]},
         }, _cancel_task),
         ToolEntry("peek_task", {
             "name": "peek_task",
-            "description": "Look at a child task's CURRENT status (with the current_stop that holds it, if any), "
-                           "its latest coordination beacons "
-                           "(partial_finding/blocker/question/milestone) and a tail of its result — "
-                           "a PURE READ. Use this to check intermediate findings or decide whether to keep "
-                           "waiting / steer / cancel, without committing to a finalization decision. It "
-                           "changes no state: reading records no decision about the child's result.",
+            "description": "Read-only snapshot of a child's current status/current_stop, coordination beacons, and result tail (records no decision).",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
                 "view": {"type": "string", "enum": ["summary", "partials", "tail"], "default": "summary",
-                         "description": "summary = status+beacons+result tail; partials = beacons only; tail = result+trace tail."},
+                         "description": "summary (status+beacons+tail), partials (beacons), or tail (result+trace tail)."},
             }, "required": ["task_id"]},
         }, _peek_task),
         ToolEntry("discard_child_result", {
             "name": "discard_child_result",
-            "description": "Explicitly decide to finalize WITHOUT a child's result (abandon it on purpose). "
-                           "Requires a reason. This is the structured way to drop a child you no longer need "
-                           "so it stops being flagged before you finalize — use it instead of just ignoring "
-                           "the child, so the abandon is a logged judgment rather than a silent loss.",
+            "description": "Explicitly abandon an unneeded child's result with a logged reason so it stops flagging before finalization.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
-                "reason": {"type": "string", "description": "Why this child's result is not needed."},
+                "reason": {"type": "string", "description": "Why this result is not needed."},
             }, "required": ["task_id", "reason"]},
         }, _discard_child_result),
         ToolEntry("override_delegation_constraint", {

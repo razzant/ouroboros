@@ -1498,30 +1498,13 @@ def _review_change_tool_timeout_sec() -> Optional[float]:
 
 
 _DESCRIPTION = (
-    'Review without committing through one paid reviewer wave on a registered repo, recorded in the ledger. Only '
-    'commit_reviewed lands system-repo changes. In other repos choose review explicitly; it never self-starts or tests '
-    "(tests.policy=NOT_RUN). Freeze base..head commits, staged index or live worktree against base (default HEAD) in "
-    "isolation. Only a synchronous caller reads the body's staged index live. Mail mid-wave returns pending. Review "
-    'continues and [Review settled] arrives while this task runs. review_reference with read=true rereads the original '
-    'subject after edits for $0 without sending; alone it may send a chosen unsent continuation for pay. Body review '
-    'uses the body layer, other repos the universal core checklist. Panel: outside Cyber Pro an own-body review names '
-    'ticked reviewers, with a reason when narrowed (else a $0 refusal); Cyber Pro and other repositories compose '
-    'freely. Omitted means the whole pool; an enabled unticked row is an added critic (alone, Cyber Pro only: heard, '
-    'no verdict, no Required review). surface=preflight seats only the ONE enabled row you name, ticked or not: an '
-    'optional early look, never the commit panel. subject=system (surface=system) is /review: one row (Main by default) '
-    "reads the whole system against BIBLE.md and reports. subject=result (surface=result) reviews THIS task's result: "
-    'the reply (answer, default your latest), the files and effects the task produced, and what was asked; every seat '
-    "answers whether the result does what was asked, judged on the result, and on the method only where the owner's "
-    'words or explicit choice fixed it. On a Required root the own-body panel rule applies; delivering unreviewed, the '
-    'host seats the whole pool. A result revised after a review reached you is reviewed again only if you ask, delivery '
-    "being your own acceptance. Auto composes the named rows; Cyber Pro and a child's own result review compose "
-    "freely. Under Auto ask when another mind's check could change what you deliver or your human asks for one. Task "
-    'review Off refuses it; it counts its own paid cycles. Same subject, surface, panel and ask reuse the settled '
-    'verdict for free (reused=true), even after a guide change. A settled wave without verdict buys a new one, except '
-    'a fully answered adviser-only wave returns NOT_PERFORMED (reused=true). Collect running or unknown waves without '
-    'resending. Verdicts never lock. Returns JSON {record_id, aggregate, per_question, panel, rows, subject, '
-    "checklist, tests, cost, reused, findings; a code subject adds code_review_allowance, the work's one paid "
-    'code-review count, collected too} (+ report for subject=system).'
+    "Run a paid ledger-recorded review wave without committing (commit_reviewed lands system-repo commits; never runs tests). "
+    "Subjects: base..head, index, worktree (frozen in isolation), system (/review against BIBLE.md, 1 seat), or result "
+    "(this task's answer + produced files against what was asked; Required/Auto/Off policy). "
+    "Panel: own-body/Required outside Cyber Pro requires ticked reviewers (+reason if narrowed; omitted=whole pool; unticked=added critic; "
+    "surface=preflight takes 1 early-look seat). "
+    "Mail mid-wave returns pending ([Review settled] arrives later); review_reference+read=true rereads at $0 (alone may send unsent continuation). "
+    "Identical subject/surface/panel/ask reuses settled verdict at $0; verdicts never lock."
 )
 
 
@@ -1539,57 +1522,30 @@ def get_tools() -> List[ToolEntry]:
     from ouroboros.review_waiting import wake_on_schema
     properties = {
         "wake_on": wake_on_schema(),
-        "review_reference": {"type": "object", "description": (
-            "The exact reference a review returned. With read=true, read it without sending. Alone, also resume a "
-            "previously chosen but unsent continuation, which can incur cost. With continue_seats, record and "
-            "send a new choice.")},
-        "read": {"type": "boolean", "description": "With review_reference alone: a pure $0 read, never a send."},
+        "review_reference": {"type": "object", "description": "Returned review reference (+read=true=$0 read; alone may resume unsent continuation; +continue_seats sends new choice)."},
+        "read": {"type": "boolean", "description": "With review_reference: $0 read only."},
         # The lead fits the direct-OpenAI custom description bound by a few characters (#2628): the seat
         # shape lives in the prose and in parse_selections' $0 refusal, not in this wire's schema clause.
         "continue_seats": {"type": "array", "items": {"type": "object"}, "description": CONTINUE_SEATS_SCHEMA["description"]},
         # The same bound: its shape lives in this prose and in conclude_change's $0 refusal (Astra RQ1 F12).
-        "author_conclusion": {"type": "object", "description": (
-            "With review_reference alone, $0: {state: " + " | ".join(CONCLUSION_STATES) + ", rationale}: that code "
-            "review's change was given up, merged with no pr_merge receipt, or is in work (again, or beyond the one "
-            "delivery a merge ends). No seat is sent; no verdict, answer, standing, brief or card changes; a window "
-            "that cannot hold the work may show a concluded review's decisions as their list, each reviewer's words "
-            "one read away.")},
-        "root": _string("The bound repository: the active workspace or the system repository.",
-                        enum=list(ROOTS), default="active_workspace"),
-        "workspace_root": _string("A registered folder to review instead (schedule_subagent's workspace_root policy)."),
-        "subject": {"type": "string", "enum": list(PUBLIC_SUBJECT_KINDS),
-                    "description": ("base..head = commits between two revisions; index = staged; worktree = live; "
-                                    "system = the whole installed system (surface=system only); result = this "
-                                    "task's result against what was asked: reviewers get the reply and the produced "
-                                    "files frozen by digest, so a view of the result you looked at (a page, a slide, "
-                                    "a frame) reaches them only as a produced file.")},
-        "base": _string("Base revision (required for base..head; index/worktree default HEAD)."),
+        "author_conclusion": {"type": "object", "description": "With review_reference ($0): {state: " + " | ".join(CONCLUSION_STATES) + ", rationale} recording change disposition without sending seats."},
+        "root": _string("Bound repo: active_workspace or system_repo.", enum=list(ROOTS), default="active_workspace"),
+        "workspace_root": _string("Registered folder to review instead."),
+        "subject": {"type": "string", "enum": list(PUBLIC_SUBJECT_KINDS), "description": "base..head, index, worktree, system (surface=system), or result (reply + produced files)."},
+        "base": _string("Base revision (required for base..head; default HEAD)."),
         "head": _string("Head revision (base..head only)."),
-        "surface": _string("change = the panel review; preflight = one named row's early look; system = /review; "
-                           "result = goes with subject=result (implied by it).", enum=list(PUBLIC_SURFACES), default=SURFACE),
-        "answer": _string("subject=result only: the reply under review. Omitted = your latest reply in this task."),
-        "goal": _string("What the change is meant to achieve."),
-        "scope": _string("What the change deliberately covers."),
-        "author_questions": _names("Your own questions to the reviewers, passed verbatim."),
-        "reviewers": _names("Pool seats (counted) or enabled catalog rows outside the pool (added critics), by id "
-                            "or handle (see the panel rule)."),
-        "reason": _string("Why this panel; required for a narrowed panel outside Cyber Pro, recorded with it."),
-        "coupling_only": _names("Extra critics for the coupling question only; outside the quorum."),
-        "reviewer_effort": {"type": "string", "enum": list(EFFORT_SCALE), "description": (
-            "Panel strength for THIS wave; outranks each seat's effort (a compound route keeps its own). "
-            "Omitted = the owner's settings.")},
-        "review_rebuttal": _string("Your answer to earlier waves' findings; buys a new wave. Every later code "
-                                   "review of this task (this tool, the commit gate) reads it, whichever copy or "
-                                   "checkout it reviews; a result review takes its own."),
-        "treat_as_body": {"type": "boolean", "default": False, "description": (
-            "Raise a root whose body fact is unknown (git cannot place it: no remote, no copy binding) to the "
-            "body layer. A recognized body and a recognized foreign root are unchanged; the record notes the raise.")},
-        "since_review": _string(
-            "A review_record_id of an earlier change review of this same repository (another task or copy of "
-            "it) to compare with: seats are shown what changed since that review's subject, its verdict only as a "
-            "label of those earlier bytes; no PASS or finding carries over. An unknown, foreign or "
-            "unreadable record is a stated comparison gap. Omitted: the reviews this task already bound on this "
-            "checkout are compared."),
+        "surface": _string("change, preflight (1 early seat), system (/review), or result.", enum=list(PUBLIC_SURFACES), default=SURFACE),
+        "answer": _string("subject=result: reply under review (omitted=latest)."),
+        "goal": _string("Intended goal of the change."),
+        "scope": _string("Deliberate scope."),
+        "author_questions": _names("Questions passed verbatim to reviewers."),
+        "reviewers": _names("Pool seats (counted) or unticked catalog rows (critics) by id/handle."),
+        "reason": _string("Required when narrowing own-body panel outside Cyber Pro."),
+        "coupling_only": _names("Extra critics for coupling only (outside quorum)."),
+        "reviewer_effort": {"type": "string", "enum": list(EFFORT_SCALE), "description": "Panel effort override for this wave (omitted=settings)."},
+        "review_rebuttal": _string("Response to prior wave findings (buys new wave; carried to later code reviews)."),
+        "treat_as_body": {"type": "boolean", "default": False, "description": "Treat unknown-origin repo as body layer."},
+        "since_review": _string("Prior review_record_id of same repo to show delta since (no PASS/finding carries over)."),
         "frames_manifest": review_frames.FRAMES_MANIFEST_SCHEMA,
     }
     schema = {"name": "review_change", "description": _DESCRIPTION,

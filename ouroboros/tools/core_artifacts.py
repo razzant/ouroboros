@@ -342,80 +342,34 @@ def validate_quiz_payload(
 ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
     "name": "escalate",
     "description": (
-        (
-            'Escalate one decision outside your authority, or one your human asked you to ask, to the nearest '
-            'mind that holds it; within your authority, decide. A root task asks its human through a quiz card; '
-            'a subagent asks its parent through a typed mailbox frame, answered with forward_to_worker or '
-            'escalated higher verbatim. From Presence work in a place conversation, the card goes privately to '
-            'Main: in a private one with your human, briefly tell them through its connector what you asked and '
-            'where before any requested wait, so they can find it; in a shared one, judge what suits that '
-            'audience.\n'
-            '\n'
-            'A reader may see only this card, later or outside the room. Explain the work, decision and '
-            'consequences in ordinary words. Issue/spec/question numbers, functions and reviewer names alone '
-            "give no context. Identify whose fork it is: my human's words, their document, my idea or a "
-            'helper/reviewer proposal. Quote available human words exactly, disclose missing wording and label '
-            'my interpretation. Offer my proposal as its own option.\n'
-            '\n'
-            'Offer 0-6 real alternatives: none for an open question the human answers in their own words; with '
-            'options, mark your recommendation with recommended=true. A substantive position you or a helper set '
-            'aside is one of them, at its strongest, with its cost and why you set it aside. By default, state '
-            'the assumption you continue under and keep working. A card stays answerable, from Main after the '
-            'task ends too, and a late answer still arrives. Set wait_for_answer=true on a live root, including '
-            'an ordinary conversation, when the next step is irreversible or costly to redo, or the work cannot '
-            'go on without the answer; your judgment decides. A requested wait starts after this batch without '
-            'model calls. Its waiting questions share one wait. The first incoming message ends it, even from '
-            'another sender. Plain clarification ends this turn. A waited question keeps it live. Judge which '
-            'decisions to raise and when. Frame shared causes for all affected works and name them. Honor '
-            'applicable answers already in view, align open cards, and check if another work already asks. To '
-            'retire a question use action=close, quiz_id and a nonempty reason. question_task_id may name a '
-            'recorded Continue/retry predecessor or another finished task. Before finishing, close and explain '
-            'only your unanswered questions whose answer could no longer matter. Closure records your decision, '
-            'never human approval. Materials may name existing task artifacts the decision needs.'
-        )
+        "Escalate a decision outside your authority (or one asked by your human): roots post an owner quiz card "
+        "(Presence posts privately to Main); children message their parent (answered via forward_to_worker). "
+        "Make the card standalone for a reader outside the room: explain the work, fork source (human words/doc, your idea, helper/reviewer), "
+        "quote available human words, and give 0–6 options (none=open question; mark recommended=true; include strong discarded alternatives). "
+        "Default continues under stated assumption; set wait_for_answer=true on a live root when the next step is irreversible/costly or blocked "
+        "(shared batch wait ends on first incoming message). Retire obsolete questions with action='close' + quiz_id + reason (never implies approval)."
     ),
     "parameters": {"type": "object", "properties": {
         "reply_to": REPLY_TO_SCHEMA,
-        "request_id": {"type": "string", "description": "Stable ask retry key, at most 128 characters. Reuse it with identical question fields after uncertain delivery. After its wait ends, use a new request_id to wait again. With a retained Presence source, asks go privately to Main and omitted keys deduplicate identical asks from that work. Other roots mint a new ask when the key is omitted."},
+        "request_id": {"type": "string", "description": "Retry key (<=128 chars; reuse for uncertain delivery; new key to wait again)."},
         "action": {"type": "string", "enum": ["ask", "close"], "default": "ask"},
-        "quiz_id": {"type": "string", "description": "Existing question to close; used only with action=close."},
-        "question_task_id": {"type": "string", "description": "Question author for action=close; defaults to this task. Your own, a recorded Continue/retry predecessor's, or an already finished task's question may be closed; another live task's may not."},
-        "reason": {"type": "string", "description": "Required explanation shown beside an explicitly closed question. Silence or task completion is not approval."},
+        "quiz_id": {"type": "string", "description": "Question id to close (action=close)."},
+        "question_task_id": {"type": "string", "description": "Author task for action=close (own, predecessor, or finished task)."},
+        "reason": {"type": "string", "description": "Required explanation for action=close (silence is not approval)."},
         "materials": {"type": "array", "items": {"type": "object", "properties": {
-            "task_id": {"type": "string", "description": "Artifact's owning task; defaults to this task. Your task, descendants and recorded Continue/retry predecessors are supported."},
-            "name": {"type": "string", "description": "Exact registered artifact name from the task result inventory; never a filesystem path."},
-        }, "required": ["name"], "additionalProperties": False}, "description": "Existing artifacts needed to answer this question. Selected bytes are retained before publication; no automatic report attachment."},
-        "question": {"type": "string", "description": (
-            "The self-contained explanation of one decision, in the reader's language. "
-            "Markdown renders in chat. No quiz-specific character limit.")},
+            "task_id": {"type": "string", "description": "Owning task (default=this task; descendants/predecessors allowed)."},
+            "name": {"type": "string", "description": "Registered artifact name (not filesystem path)."},
+        }, "required": ["name"], "additionalProperties": False}, "description": "Existing artifacts needed for the decision."},
+        "question": {"type": "string", "description": "Self-contained decision explanation in reader's language (Markdown; no length cap)."},
         "options": {"type": "array", "items": {"type": "object", "properties": {
-            "label": {"type": "string", "description": (
-                "Short name of the choice, understandable to the reader on a button "
-                "(max 120 characters).")},
-            "detail": {"type": "string", "description": (
-                "What choosing this option changes for the human: what they gain and what "
-                "they give up, including any relevant cost, delay or lost capability (optional).")},
-            "recommended": {"type": "boolean", "description": (
-                "True on the one option you recommend; omitted or false otherwise.")},
-        }, "required": ["label"]}, "description": (
-            "Optional 0-6 mutually exclusive alternatives for this decision; omit for an open "
-            "question answered in the human's own words.")},
-        "stake": {"type": "string", "description": (
-            "What depends on this decision for the human or the work (optional).")},
-        "assumption": {"type": "string", "description": (
-            "What you will do while the question remains unanswered. Required when continuing "
-            "without a wait; may be empty when wait_for_answer=true. It is your assumption, "
-            "not the human's answer.")},
-        "wait_for_answer": {"type": "boolean", "default": False, "description": (
-            "Live roots: wait for addressed owner input before another model round. Waiting keeps "
-            "this work alive with what it holds — its browser, task-session connections, services "
-            "and, when it holds one, its folder's lane — until the answer, the wait bound, a restart or "
-            "another ending. Default false: the card stays answerable while the work goes on under its stated "
-            "assumption.")},
-        "max_wait_minutes": {"type": "integer", "description": (
-            "Optional positive whole-minute bound for wait_for_answer, within the task's "
-            "existing lifetime limit. On expiry, resume with a system notice; the card stays "
-            "answerable. Silence is not an answer.")},
+            "label": {"type": "string", "description": "Short button label (<=120 chars)."},
+            "detail": {"type": "string", "description": "Gains, tradeoffs, cost/delay (optional)."},
+            "recommended": {"type": "boolean", "description": "True on the single recommended option."},
+        }, "required": ["label"]}, "description": "0–6 mutually exclusive options (omit for open question)."},
+        "stake": {"type": "string", "description": "What depends on this decision (optional)."},
+        "assumption": {"type": "string", "description": "Fallback plan while unanswered (required if wait_for_answer=false)."},
+        "wait_for_answer": {"type": "boolean", "default": False, "description": "Live roots: pause keeping browser/services/lane until answer or expiry (default false continues under assumption)."},
+        "max_wait_minutes": {"type": "integer", "description": "Optional positive minute bound for wait_for_answer (silence is not approval)."},
     }},
 }
 

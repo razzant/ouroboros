@@ -1105,17 +1105,10 @@ def _submit_skill_to_hub(
 _PUBLISH_SCHEMA = {
     "name": "submit_skill_to_hub",
     "description": (
-        "Publish one immutable skill snapshot by opening a GitHub pull request: to the skill's origin "
-        "source when it came from one (the hub, the author's repository a hub entry points at, or a git "
-        "source), otherwise to the hub as one entry with its files, or to a git source the owner names. "
-        "A git destination this account may push to is merged at once. Before any change it compares the "
-        "skill's files and entry at the destination with the release the local copy was installed from "
-        "(destination_comparison); content changed there since that release, or any replaced content when the "
-        "copy has no recorded release there, stops the call until it is reconciled or deliberately replaced "
-        "(expected_destination_state). The result reports separately "
-        "files_published (pull_request | merged) and listed (when_merged | listed | needs_entry_update: a "
-        "hub entry pointing at the author's repository moves to the new commit in its own hub change). A "
-        "failed result is repair evidence for the next agent turn; success contains a validated PR receipt."
+        "Publish an immutable skill snapshot via GitHub PR (or direct merge if push-authorized) to its origin, hub, or named git source. "
+        "Pre-checks destination_comparison against the installed release: unexpected destination changes halt with destination_decision_required "
+        "until reconciled or explicitly replaced via expected_destination_state + replacement_rationale. "
+        "Reports files_published and listed separately; returns validated PR receipt or repair evidence."
     ),
     "parameters": {
         "type": "object",

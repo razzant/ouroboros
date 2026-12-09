@@ -1401,60 +1401,39 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("read_file", {
             "name": "read_file",
             "description": (
-                "Read a UTF-8 text file from a declared resource root. "
-                "With root omitted, relative paths use active_workspace; absolute paths select their permitted physical root, including user_files for home paths. "
-                "Use max_lines (default 2000) and start_line (default 1) to read large files in chunks. "
-                "The result header shows root:path and 'lines X\u2013Y of Z'; each displayed source line has a cat -n style number and tab. "
-                "Line numbers are display guides, not file content: exclude them when copying edit context. "
-                "Prefer this over cat/head/sed-as-reader in run_command; to locate code first use query_code "
-                "(symbols/definitions/callers) or search_code (text/regex), then read_file the hit."
+                "Read a UTF-8 file with cat -n line prefixes (display guides only — exclude when copying edit context). "
+                "Page large files via start_line/max_lines or start_char/max_chars. Prefer over cat/head/sed."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
-                "max_lines": {"type": "integer", "default": 2000,
-                              "description": "Maximum number of lines to return (default 2000)."},
-                "start_line": {"type": "integer", "default": 1,
-                               "description": "1-indexed line to start reading from (default 1 = beginning)."},
-                "start_char": {"type": "integer", "default": 0,
-                               "description": "Source-character cursor: skip this many characters (Unicode code points) "
-                                              "of the selected source window before adding display line numbers. Use it "
-                                              "to advance WITHIN a single line longer than what one turn can hold; a "
-                                              "partial result view names the exact start_char of its omitted range."},
-                "max_chars": {"type": "integer", "minimum": 1,
-                              "description": "Exact source-character budget for THIS view of the selected window, counted "
-                                             "after start_char; display line numbers are not counted. Choose the piece instead "
-                                             "of having the result cut from outside; the header names the next start_char. "
-                                             "Omit for the whole window."},
-                "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
-                "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
+                "max_lines": {"type": "integer", "default": 2000, "description": "Max lines (default 2000)."},
+                "start_line": {"type": "integer", "default": 1, "description": "1-indexed start line."},
+                "start_char": {"type": "integer", "default": 0, "description": "Source char offset within selected window (for advancing within long lines)."},
+                "max_chars": {"type": "integer", "minimum": 1, "description": "Max source chars after start_char (display prefixes excluded; omit for whole window)."},
+                "bucket": {"type": "string", "description": "For root=skill_payload."},
+                "skill_name": {"type": "string", "description": "For root=skill_payload."},
             }, "required": ["path"]},
         }, _read_file),
         ToolEntry("list_files", {
             "name": "list_files",
-            "description": "List a directory, or use depth/include for a bounded live tree. Gaps make complete=false. "
-                           "Generated subtrees are skipped only in code roots; symlink directories are not followed.",
+            "description": "List a directory or bounded tree (depth/include; gaps set complete=false; skips generated dirs in code roots; no symlink dir follow).",
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string", "default": "."},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
                 "max_entries": {"type": "integer", "default": 500},
-                "depth": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Tree levels; depth=1 with no include preserves the ordinary one-directory listing."},
-                "include": {"type": "string", "description": "Optional basename glob, including braces such as *.{py,js}; directories are traversed but not returned as matches."},
-                "max_scan": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000, "description": "Opt-in tree's examined-entry bound, not just match count; one additional lookahead detects a cut directory. Packed checkpoints are omitted with a direct listing recipe."},
-                "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
-                "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Tree depth (1=single dir)."},
+                "include": {"type": "string", "description": "Optional basename glob (e.g. *.{py,js})."},
+                "max_scan": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000, "description": "Max examined entries for tree scans."},
+                "bucket": {"type": "string", "description": "For root=skill_payload."},
+                "skill_name": {"type": "string", "description": "For root=skill_payload."},
             }, "required": []},
         }, _list_files),
         ToolEntry("write_file", {
             "name": "write_file",
             "description": (
-                (
-                'Create, overwrite or append UTF-8 files using path+content or files=[...]. Canonical output uses '
-                'root=artifact_store, created lazily. Omitted root selects active_workspace for relative paths and the '
-                'permitted physical root for absolute paths. Repo overwrites return a diff; check it. Invalid '
-                "Python/JSON is blocked unless force=true. Use mode='append' for chunks. bucket/skill_name apply only "
-                'to skill_payload.'
-            )
+                "Create, overwrite or append UTF-8 files (path+content or files=[...]; canonical outputs use root=artifact_store). "
+                "Repo overwrites return a diff; invalid Python/JSON blocks unless force=true."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -1464,26 +1443,16 @@ def get_tools() -> List[ToolEntry]:
                     "required": list(_WRITE_FILE_ITEM_KEYS)}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_DESCRIPTION},
                 "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "overwrite"},
-                "force": {"type": "boolean", "default": False, "description": "Bypass the shrink guard for an intentional full rewrite on any root where it applies (active_workspace via the repo guard; runtime_data/task_drive/skill_payload/artifact_store/user_files via the data-plane guard)."},
-                "bucket": {
-                    "type": "string",
-                    "description": "Skill payload bucket — set ONLY when root=skill_payload (skill authoring); leave empty for normal file edits.",
-                },
-                "skill_name": {
-                    "type": "string",
-                    "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise.",
-                },
+                "force": {"type": "boolean", "default": False, "description": "Bypass >30% shrink guard and syntax check for intentional rewrite."},
+                "bucket": {"type": "string", "description": "Only for root=skill_payload."},
+                "skill_name": {"type": "string", "description": "Only for root=skill_payload."},
             }, "required": []},
         }, _write_file, is_code_tool=True),
         ToolEntry("edit_text", {
             "name": "edit_text",
             "description": (
-                "Replace exactly one occurrence of old_str with new_str in a file, "
-                "or pass edits=[{old_str,new_str,count?}, ...] for ordered atomic "
-                "replacements in that SAME file. Do not mix the forms. "
-                "With root omitted, relative paths use active_workspace; absolute paths select their permitted physical root, including user_files for home paths. Result messages show root:path. "
-                "For several files use edit_batch or apply_patch; editor calls run one after another in call order. "
-                "Set bucket/skill_name ONLY for root=skill_payload (skill authoring); leave empty for normal edits."
+                "Replace one exact occurrence (old_str/new_str) or ordered atomic edits=[{old_str,new_str,count?}] in ONE file (don't mix forms; "
+                "use edit_batch/apply_patch across multiple files)."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -1493,52 +1462,41 @@ def get_tools() -> List[ToolEntry]:
                           "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items() if k != "path"},
                           "required": [k for k in _EDIT_BATCH_ITEM_REQUIRED if k != "path"]}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_DESCRIPTION},
-                "bucket": {"type": "string", "description": "Skill payload bucket — set ONLY when root=skill_payload; leave empty otherwise."},
-                "skill_name": {"type": "string", "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise."},
-                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},
+                "bucket": {"type": "string", "description": "Only for root=skill_payload."},
+                "skill_name": {"type": "string", "description": "Only for root=skill_payload."},
+                "force": {"type": "boolean", "default": False, "description": "Confirm >30% shrink."},
             }, "required": ["path"]},
         }, _edit_text, is_code_tool=True),
         ToolEntry("send_photo", {
             "name": "send_photo",
-            "description": (
-                "Send an image to this work's room (Presence-bound: local, not the place conversation). "
-                "Preferred: use file_path to send a local file. "
-                "Legacy: use image_base64 with raw base64 or __last_screenshot__. "
-                "Use after browse_page(output='screenshot') or browser_action(action='screenshot')."
-            ),
+            "description": "Send an image to this work's room (local only for Presence). Prefer file_path (legacy: image_base64 or __last_screenshot__).",
             "parameters": {"type": "object", "properties": {
-                "file_path": {"type": "string", "description": "Local image path (preferred): relative to the active workspace, or absolute."},
-                "image_base64": {"type": "string", "description": "Base64-encoded image data or __last_screenshot__"},
-                "caption": {"type": "string", "description": "Optional caption for the photo"},
+                "file_path": {"type": "string", "description": "Local image path (preferred)."},
+                "image_base64": {"type": "string", "description": "Base64 PNG or __last_screenshot__"},
+                "caption": {"type": "string", "description": "Optional caption"},
             }, "required": []},
         }, _send_photo),
         ToolEntry("send_video", {
             "name": "send_video",
-            "description": "Send a local video file to this work's room (Presence-bound: local, not the place conversation), with an optional caption. Requires file_path.",
+            "description": "Send a local video file to this work's room (local only for Presence).",
             "parameters": {"type": "object", "properties": {
-                "file_path": {"type": "string", "description": "Local video path: relative to the active workspace, or absolute."},
-                "caption": {"type": "string", "description": "Optional caption for the video"},
+                "file_path": {"type": "string", "description": "Local video path."},
+                "caption": {"type": "string", "description": "Optional caption"},
             }, "required": ["file_path"]},
         }, _send_video),
         ToolEntry("send_file", {
             "name": "send_file",
-            "description": (
-                "Send an arbitrary document/file to this work's room (Presence-bound: local, not the place conversation; e.g. a report, .md/.csv/.html, "
-                "PDF, archive, or code file — anything that is not an image or video). "
-                "Requires a local file_path; large files use a captured download reference. Deliver a finished file result "
-                "the owner can download, rather than only describing it or sending a screenshot."
-            ),
+            "description": "Deliver a local non-image/video file (.md/.csv/.html/PDF/archive/code) to this work's room (local only for Presence) for owner download.",
             "parameters": {"type": "object", "properties": {
-                "file_path": {"type": "string", "description": "Local file path: relative to the active workspace, or absolute."},
-                "caption": {"type": "string", "description": "Optional caption for the file"},
+                "file_path": {"type": "string", "description": "Local file path."},
+                "caption": {"type": "string", "description": "Optional caption"},
             }, "required": ["file_path"]},
         }, _send_file),
         ToolEntry("send_links", {
             "name": "send_links",
-            "description": "Send one or more HTTP(S) links as prominent clickable buttons in this work's room (Presence-bound: local, not the place conversation). "
-                           "A link may give `place` instead of `url`: `skill-sign-in/<skill>/<service>` opens that skill's card where the owner signs in to the service (no address, account or code goes into chat).",
+            "description": "Send clickable HTTP(S) link buttons to this work's room (local only for Presence), or place='skill-sign-in/<skill>/<service>' to open its sign-in card.",
             "parameters": {"type": "object", "properties": {
-                "title": {"type": "string", "description": "Optional heading above the buttons"},
+                "title": {"type": "string", "description": "Optional heading"},
                 "links": {"type": "array", "minItems": 1, "maxItems": _MAX_LINK_ACTIONS, "items": {
                     "type": "object", "properties": {
                         "label": {"type": "string"},
@@ -1552,23 +1510,16 @@ def get_tools() -> List[ToolEntry]:
                   safety_policy="skip"),
         ToolEntry("search_code", {
             "name": "search_code",
-            "description": (
-                (
-                'Search literal text (default) or regex under root/path. Returns root:file:line matches with context; '
-                'long lines include a read_file range around the first match. Skips binaries, caches, vendor '
-                'directories and files over 1MB. max_results bounds matches. Use query_code for definitions, callers, '
-                'references or impact.'
-            )
-            ),
+            "description": "Literal (default) or regex text search under root/path (skips binaries/caches/vendor/>1MB; use query_code for symbols/callers/impact).",
             "parameters": {"type": "object", "properties": {
-                "query": {"type": "string", "description": "Search pattern (literal or regex)"},
-                "path": {"type": "string", "default": ".", "description": "Subdirectory to search, relative to the selected root"},
+                "query": {"type": "string", "description": "Literal or regex pattern"},
+                "path": {"type": "string", "default": ".", "description": "Subdirectory under root"},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
-                "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
-                "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
-                "regex": {"type": "boolean", "default": False, "description": "Treat query as a regular expression"},
-                "max_results": {"type": "integer", "default": 200, "description": "Maximum number of matches to return (max 200)"},
-                "include": {"type": "string", "default": "", "description": "Basename glob, including brace alternatives (e.g. '*.py', '*.{js,css}'); applies on every backend"},
+                "bucket": {"type": "string", "description": "For root=skill_payload."},
+                "skill_name": {"type": "string", "description": "For root=skill_payload."},
+                "regex": {"type": "boolean", "default": False, "description": "Regex mode"},
+                "max_results": {"type": "integer", "default": 200, "description": "Max matches (<=200)"},
+                "include": {"type": "string", "default": "", "description": "Basename glob (e.g. '*.{js,css}')"},
             }, "required": ["query"]},
         }, _code_search),
         # A fresh copy per catalog, as the inline literals are.
@@ -1576,25 +1527,16 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("forward_to_worker", {
             "name": "forward_to_worker",
             "description": (
-                "Write an addressed task-tree message into a running, queued or requested task's mailbox: a child "
-                "or descendant of yours (delivered as the ancestor's message), any other task in your "
-                "tree — your parent, a sibling, or any task sharing your root (delivered as a message "
-                "from a peer task naming the relation — a contribution it weighs, never steering; relay "
-                "is refused there), or any active independent root the host lists or a source-bound "
-                "inline Presence turn (a message from an independent task). Presence observation gaps "
-                "are disclosed, also when the Presence root is in your own tree; a write never "
-                "proves a read. It is never labelled owner dialogue, files cannot be attached, the body "
-                "is limited to 8000 chars (longer is refused, never truncated). The task can read it on its "
-                "next mailbox check. If it ends before reading it, its result keeps it as unread mail. "
+                "Send a mailbox message (<=8000 chars, no files, never owner dialogue) to a live/queued task: "
+                "descendant (ancestor steering), same-tree peer (peer contribution, no relay), or host-listed independent root/Presence turn. "
+                "Read on next mailbox check (or retained unread if task ends; write never proves read). "
                 "To wait for a reply without spending model rounds, call await_messages."
             ),
             "parameters": {"type": "object", "properties": {
-                "task_id": {"type": "string", "description": "ID of the running, queued or requested task to forward to"},
-                "message": {"type": "string", "description": "Message text to forward (at most 8000 chars)"},
+                "task_id": {"type": "string", "description": "Target task ID"},
+                "message": {"type": "string", "description": "Message text (<=8000 chars)"},
                 "reply_to": REPLY_TO_SCHEMA,
-                "relayed_from_task_id": {"type": "string", "description":
-                    "Optional sibling/descendant task whose output this ancestor relays. "
-                    "The recipient sees both peer and ancestor provenance."},
+                "relayed_from_task_id": {"type": "string", "description": "Optional sibling/descendant task whose output this ancestor relays."},
             }, "required": ["task_id", "message"]},
         }, _forward_to_worker),
     ]

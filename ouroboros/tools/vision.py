@@ -726,25 +726,14 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "analyze_screenshot",
                 "description": (
-                    "Ask a vision model, in a separate call, about this task's last browser screenshot. "
-                    "Must call browse_page(output='screenshot') or browser_action(action='screenshot') first. "
-                    "Returns a text description and analysis of the screenshot. "
-                    "Use this to verify UI, check for visual errors, or understand page layout. "
-                    "For MEDIA CONTENT (a video/image inside the page), prefer extract_video_frames + "
-                    "view_image on the source file over screenshotting a compressed player rendering — "
-                    "a clean frame beats a low-res player capture."
+                    "Ask a separate vision model about this task's last browser screenshot (call browse_page/browser_action screenshot first). "
+                    "For video/image media inside a page, prefer extract_video_frames + view_image."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "prompt": {
-                            "type": "string",
-                            "description": "What to look for or analyze in the screenshot (default: general description)",
-                        },
-                        "model": {
-                            "type": "string",
-                            "description": "VLM model to use. Empty uses the active/vision slot resolution (OUROBOROS_MODEL_VISION empty->Main, then light/main/fallback candidates).",
-                        },
+                        "prompt": {"type": "string", "description": "What to inspect (default: general description)"},
+                        "model": {"type": "string", "description": "Optional VLM model (empty=vision slot resolution)."},
                     },
                     "required": [],
                 },
@@ -759,42 +748,18 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "vlm_query",
                 "description": (
-                    "Ask a vision model, in a separate call, to analyze one image (not your own native view; see view_image). "
-                    "Provide one of: file_path (local file, preferred — avoids large base64 in arguments), "
-                    "image_url (public URL), or image_base64 (base64-encoded PNG/JPEG). "
-                    "Use file_path for files already on disk (e.g. data/uploads/ attachments). "
-                    "Use for: analyzing charts, reading diagrams, understanding screenshots, checking UI. "
-                    "NOTE: this DELEGATES to a separate vision model — when you are vision-capable "
-                    "yourself, prefer view_image (native inline vision, no second-model handoff) for "
-                    "anything you need to REASON about rather than merely describe."
+                    "Ask a separate vision model to analyze an image (provide file_path [preferred], image_url, or image_base64). "
+                    "When vision-capable yourself, prefer view_image for inline reasoning."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "prompt": {
-                            "type": "string",
-                            "description": "What to analyze or describe about the image",
-                        },
-                        "file_path": {
-                            "type": "string",
-                            "description": "Local image path (preferred — avoids base64 in arguments): relative to the active workspace, or absolute inside the workspace, the uploads directory (data/uploads/), the skill-state tree (data/state/skills, e.g. a computer-use screenshot) or the task's artifact_store/task_drive (e.g. artifact_store/video_frames frames, artifact_store/attachments staged files).",
-                        },
-                        "image_url": {
-                            "type": "string",
-                            "description": "Public URL of the image to analyze",
-                        },
-                        "image_base64": {
-                            "type": "string",
-                            "description": "Base64-encoded image data",
-                        },
-                        "image_mime": {
-                            "type": "string",
-                            "description": "MIME type for base64 image (default: image/png)",
-                        },
-                        "model": {
-                            "type": "string",
-                            "description": "VLM model to use. Empty uses the active/vision slot resolution (OUROBOROS_MODEL_VISION empty->Main, then light/main/fallback candidates).",
-                        },
+                        "prompt": {"type": "string", "description": "What to analyze"},
+                        "file_path": {"type": "string", "description": "Local image path (preferred; workspace, uploads, skill-state, artifact_store/task_drive)."},
+                        "image_url": {"type": "string", "description": "Public image URL"},
+                        "image_base64": {"type": "string", "description": "Base64 PNG/JPEG"},
+                        "image_mime": {"type": "string", "description": "MIME for base64 (default image/png)"},
+                        "model": {"type": "string", "description": "Optional VLM model (empty=vision slot resolution)."},
                     },
                     "required": ["prompt"],
                 },
@@ -809,24 +774,14 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "view_image",
                 "description": (
-                    "Bring a LOCAL image file natively into your own context so you can SEE and reason "
-                    "about it directly (vision-capable models). Resource class: local_file_to_model — it "
-                    "reads a local file and attaches it into your context; it is NOT a web tool and works "
-                    "even when web/network access is disabled. LOCAL PATHS ONLY (inside the task workspace, "
-                    "uploads dir, or the task's artifact_store/task_drive — e.g. staged attachments under "
-                    "artifact_store/attachments — and the frames extract_video_frames returns); no URLs. "
-                    "Typical flow: after list_files reveals an image file "
-                    "(.png/.jpg/.jpeg/.gif/.webp) — including one you rendered yourself, e.g. a chart or a "
-                    "rendered toolpath — call view_image(path) and then analyze it inline. Prefer this over "
-                    "vlm_query when you need to reason about the image yourself rather than ask a separate model."
+                    "Attach a local image file natively into your context to inspect directly (no network/URLs; "
+                    "works offline; paths in workspace, uploads, skill-state, artifact_store/task_drive, or extracted video frames). "
+                    "Prefer over vlm_query when reasoning about images yourself."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Local image path: relative to the active workspace (list_files' default root), or absolute inside the workspace, uploads dir, the skill-state tree (data/state/skills) or the task's artifact_store/task_drive, or a frame path extract_video_frames returned.",
-                        },
+                        "path": {"type": "string", "description": "Local image path (relative to active_workspace or allowed absolute/frame path)."},
                     },
                     "required": ["path"],
                 },

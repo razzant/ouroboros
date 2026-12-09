@@ -37,9 +37,10 @@ NANO_SCHEMA_META_NAMES = META_TOOL_NAMES | frozenset({"compact_context"})
 NANO_STANDING_SET = frozenset(NANO_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 STANDARD_STANDING_SET = frozenset(STANDARD_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 NANO_RESIDENT_SCHEMA_NAMES = NANO_STANDING_SET
-# Stands in Low and Max where the work can start an external coding session itself (owner 6 Dec 2026);
-# everywhere else it stays on demand: mapped in Block B, callable through call_tool, its schema shown by enable_tools.
+# Stand in Low and Max where the work can start an external coding session itself (owner 6 Dec & 9 Dec 2026);
+# everywhere else all three stay on demand: mapped in Block B, callable through call_tool, schema via enable_tools.
 SESSION_STANDING_TOOL = "delegate_start"
+SESSION_STANDING_TOOLS = ("delegate_start", "delegate_wait", "delegate_message")
 
 
 def agent_sessions_configured() -> bool:
@@ -304,8 +305,8 @@ def select_tool_schemas(
     In Nano, ``standing=True`` selects ``NANO_STANDING_SET`` plus ``schema_names``; ``standing=False`` keeps
     only ``NANO_SCHEMA_META_NAMES`` plus ``schema_names`` (a live call's own base).
     In Low/Max, ``standing=True`` with ``call_tool`` available selects ``STANDARD_STANDING_SET`` plus
-    ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers, ``delegate_start`` where the work can start an external
-    coding session (``agent_sessions_configured``) and ``schema_names``; when ``call_tool`` is absent
+    ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers, ``SESSION_STANDING_TOOLS`` where external coding
+    sessions are configured (``agent_sessions_configured``) and ``schema_names``; when ``call_tool`` is absent
     (e.g. a frozen Presence ceiling, disabled door, or voice ``standing=False``), all permitted schemas stay."""
     available = {schema["function"]["name"] for schema in canonical_schemas}
     requested = _schema_names(
@@ -320,8 +321,8 @@ def select_tool_schemas(
     elif standing and TOOL_GATEWAY_NAME in available:
         pins = pinned_standing_names(canonical_schemas, configured=standing_pins)
         selected = set(requested) | STANDARD_STANDING_SET | pins
-        if SESSION_STANDING_TOOL in available and agent_sessions_configured():
-            selected.add(SESSION_STANDING_TOOL)
+        if any(name in available for name in SESSION_STANDING_TOOLS) and agent_sessions_configured():
+            selected.update(name for name in SESSION_STANDING_TOOLS if name in available)
         originals = tuple(schema for schema in canonical_schemas
                           if schema["function"]["name"] in selected
                           or tool_namespace(schema["function"]["name"]).startswith("mcp_"))

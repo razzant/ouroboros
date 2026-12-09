@@ -927,7 +927,7 @@ def knowledge_notes_parameter(text: str) -> dict[str, Any]:
     item = {"type": "object", "required": ["topic"], "additionalProperties": False,
             "properties": {"topic": {"type": "string"}, "scope": {"type": "string"}}}
     return {NAMED_NOTES: {"type": "array", "items": item,
-                          "description": "Select knowledge notes by knowledge_read address ({topic, scope?}). " + text}}
+                          "description": "Knowledge notes ({topic, scope?}). " + text}}
 
 
 class NamedNoteError(ValueError):

@@ -709,22 +709,22 @@ def get_tools() -> list[ToolEntry]:
         "required": ["root", "path"], "additionalProperties": False}
     return [
         ToolEntry(name="recover_image", schema={"name": "recover_image",
-            "description": "Recover a previous image attempt owned by this task by its request_id. Reads retained response bytes or observes its recorded engine operation and reconciles the original accounting attempt. Recreates ordinary image artifacts after a failed download/storage step. Never sends a generation, uploads inputs, changes billing source or reserves another attempt. A lost create reply with no recorded operation id remains unknown. After a bare TOOL_TIMEOUT or any image call that returned no request_id, call recover_image() without arguments BEFORE any new generation: it lists the current task's recorded image attempts, newest first (request_id, model, provider, ledger state, times), from the ledger only, one page at a time. Earlier tasks' attempts are not listed and another task's request_id grants nothing. Listing sends, settles and acknowledges nothing and chooses no attempt; an empty list means none was recorded when read.",
+            "description": "Recover a prior image attempt owned by this task by request_id (reconciles accounting and recreates failed artifacts without sending/billing anew). Call with no args BEFORE any new generation after a TOOL_TIMEOUT or missing request_id to list this task's ledger attempts newest-first.",
             "parameters": {"type": "object", "properties": {
-                "request_id": {"type": "string", "description": "The original attempt to recover; omit to list this task's attempts."},
-                "after_request_id": {"type": "string", "description": "Listing only: next_after_request_id of the previous page (older attempts)."}},
+                "request_id": {"type": "string", "description": "Attempt to recover (omit to list this task's attempts)."},
+                "after_request_id": {"type": "string", "description": "Pagination cursor (next_after_request_id)."}},
                 "required": []}}, handler=_recover_image, is_code_tool=False),
         ToolEntry(name="list_image_models", schema={"name": "list_image_models",
-            "description": "Discover connected image sources with source-qualified generation/edit evidence, billing and provider-reported pricing. Configured is not account-live verification. Choose for the task within budget, honoring explicit source/model requests. No default image slot or automatic chooser. Unknown model support is not a denial.",
-            "parameters": {"type": "object", "properties": {"model": {"type": "string", "description": "Optional exact source-qualified model to inspect, including unfamiliar names."}}, "required": []}},
+            "description": "List connected image generation/edit routes with capabilities, billing and pricing (no auto chooser).",
+            "parameters": {"type": "object", "properties": {"model": {"type": "string", "description": "Optional exact source-qualified model to inspect."}}, "required": []}},
             handler=_list_image_models, is_code_tool=False),
         ToolEntry(name="generate_image", schema={"name": "generate_image",
-            "description": "Create or edit images through an explicitly selected connected route from list_image_models, independent of the conversational model. With images, edit their original file bytes; without them, generate from text. Saves ordinary task artifacts accessible to the parent. Generation does not view or send: call view_image/send_photo/send_file separately when needed and authorized. Exactly one request; never retry or change billing source automatically after timeout, partial output, download, storage or delivery failure. After a bare TOOL_TIMEOUT or any call that returned no request_id, the attempt may still be running or billed: call recover_image() without arguments BEFORE any new generation. Unknown costs remain unknown within the existing task budget fence.",
+            "description": "Generate or edit (with images) images via an explicit route from list_image_models; saves task artifacts (call view_image/send_photo separately). Single attempt only — never auto-retry on timeout/failure; call recover_image() first if no request_id returned.",
             "parameters": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "model": {"type": "string", "description": "Explicit route: openai::<id>, openrouter::<id>, zai::<id>, or claudexor::<source>=<id>."},
-                "images": {"type": "array", "items": image_ref, "maxItems": 16, "description": "Optional original PNG/JPEG/WebP files to edit. Z.ai is text-only."},
-                "options": {"type": "object", "description": "Optional native image parameters for this source/model; omit unspecified defaults. OpenAI: n, size, quality, background, output_format, output_compression, moderation, input_fidelity. Z.ai: size, quality (hd|standard). Subscription: size, quality (low|medium|high|auto), background, n. OpenRouter: the endpoint's own supported_parameters from list_image_models (e.g. resolution, aspect_ratio, size, quality, output_format, background, seed, provider); provider validation and billing follow its own contract."},
-                "credential_profile_id": {"type": "string", "description": "Optional exact subscription account pin; an API source refuses it."}},
+                "images": {"type": "array", "items": image_ref, "maxItems": 16, "description": "Optional PNG/JPEG/WebP files to edit (Z.ai text-only)."},
+                "options": {"type": "object", "description": "Provider-native options (OpenAI: n/size/quality/background/output_format/output_compression/moderation/input_fidelity; Z.ai: size/quality; Subscription: size/quality/background/n; OpenRouter: endpoint supported_parameters)."},
+                "credential_profile_id": {"type": "string", "description": "Optional subscription account pin (API sources refuse)."}},
                 "required": ["prompt", "model"]}}, handler=_generate_image, is_code_tool=False),
     ]

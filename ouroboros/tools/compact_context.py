@@ -1048,51 +1048,40 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "compact_context",
                 "description": (
-                    (
-                        'Fold context under your working_note; no helper summarizes for you. Inspect needs no note; native '
-                        'restoration takes an empty one. Core, assignment, owner words, typed owner-directed dialogue and '
-                        'newer tail stay whole. Older call/result pairs are atomic. Exact bytes are checkpointed with CAS '
-                        'provenance before replacement so raw evidence remains retrievable. Notes stay unless '
-                        'replace_note_ids names them; restored sources and emergency records follow keep selection. A '
-                        'rewrite loses signed reasoning from the earliest change. Through folds on Main stand first-request '
-                        "host rows and each clean fold's call, result, receipt, facts and clock, unless a handed-over "
-                        'account or roster note arrived; a typed mark-change arrival ends what stands where it lands; later '
-                        'clean folds can still stand. Replacing a note releases its rows. Native review keeps no fold rows '
-                        'of its own and ignores schema_names, review_notes and review_transfers; it reports window evidence, '
-                        'serialized chars and previous input, never free tokens.'
-                    )
+                    "Fold context under your own working_note (no helper summarizes). Core, assignment, owner words, "
+                    "typed owner-directed dialogue and recent tail stay whole; older call/result pairs fold atomically with CAS checkpoints "
+                    "so raw bytes remain restorable. Notes stay unless replace_note_ids names them; rewriting loses signed reasoning from the earliest change. "
+                    "On Main, first-request host rows and clean fold rows stand across folds until a handed-over/mark-change arrival or replacement. "
+                    "Native review keeps no fold rows and ignores schema_names/review_notes/review_transfers."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms (none in native review); restore_view_address: whole note; next boundary. mode:max asks Max back from a window's Low. Main: no note with selectors except fold_last_n/untold owner duties. Receipt estimates reread; later uncached input."},
-                        "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
-                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
-                        "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
-                        "working_note": {"type": "string", "description": "For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
-                        "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},
-                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": "Capsule IDs this working_note replaces; the new note keeps their source addresses, the receipt names their first lines; an ID in keep_unit_ids is refused."},
+                        "view_address": {"type": "array", "items": {"type": "string"}, "description": "Inspected memory forms (restore_view_address for whole note; mode:max requests Max back from Low)."},
+                        "inspect": {"type": "boolean", "description": "Pin view_revision; return counts/tokens, unit IDs, restore_checkpoint, schemas (no mutation)."},
+                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page offset."},
+                        "expected_view_revision": {"type": "string", "description": "Inspected view_revision (omitted binds this send)."},
+                        "working_note": {"type": "string", "description": "Self-contained note: purpose, who decided what and status, scope, changes, corrections, open work; label inference/gaps, invent nothing; scoped grants/cancellations supersede only their scope."},
+                        "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units to keep (overrides keep_last_n; [] folds all eligible; omitted keeps all)."},
+                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": "Capsule IDs replaced by working_note (preserves source addresses; conflicts with keep_unit_ids)."},
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
                             "required": ["checkpoint_ref", "unit_id", "raw_sha256"]},
-                            "description": "Restore sources, no protocol replay; checkpoint_ref is restore_checkpoint (emergency records list members). Main: no note alone; native: explicit working_note (empty ok); selectors need note."},
-                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": "Select resident schemas in Nano; grants no permissions."},
+                            "description": "Restore raw sources from restore_checkpoint (no replay; native takes empty/explicit working_note)."},
+                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": "Nano resident schemas (grants no permissions)."},
                         "review_notes": {"type": "array", "items": {"type": "object", "properties": {
                             "bound_decision": {"anyOf": [{"type": "object"}, {"type": "string"}]},
                             "bound_decisions": {"type": "array", "items": {"anyOf": [{"type": "object"}, {"type": "string"}]}},
                             "remark": {"type": "string"}, "reason": {"type": "string"}},
                             "required": ["remark", "reason"], "additionalProperties": False},
-                            "description": "With working_note, observed decision_refs note a decision, a finding (decision_ref#n), closed history or ended answers as one; empty words withdraw; verdicts, contracts, open facts, gaps, stale refs stay whole."},
+                            "description": "With working_note: note observed decision_refs/findings/closed history (empty withdraws; verdicts/contracts/open facts/stale refs stay whole)."},
                         "review_transfers": {"type": "array", "items": {"type": "object", "properties": {
                             "source": {"type": "object"}, "operative_spec_sha256": {"type": "string"},
                             "decision_ids": {"type": "array", "items": {"type": "string"}}},
                             "required": ["source", "operative_spec_sha256", "decision_ids"]},
-                            "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; stale ones stay whole."},
-                        "keep_last_n": {
-                            "type": "integer",
-                            "description": "With working_note, no keep_unit_ids: recent tool units kept raw (0-20; 0 folds all eligible).",
-                        },
-                        "fold_last_n": {"type": "integer", "minimum": 1, "description": "With nonblank working_note, alone: fold the newest N completed tool units and everything after the first."},
+                            "description": "With working_note: declare attachment decisions transferred to named plan decisions (stale stays whole)."},
+                        "keep_last_n": {"type": "integer", "description": "With working_note (no keep_unit_ids): recent tool units kept raw (0–20; 0 folds all)."},
+                        "fold_last_n": {"type": "integer", "minimum": 1, "description": "With working_note alone: fold newest N completed tool units and everything after."},
                     },
                     "required": [],
                 },

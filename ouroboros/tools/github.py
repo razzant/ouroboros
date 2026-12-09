@@ -878,46 +878,27 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("pr_merge", {
             "name": "pr_merge",
             "description": (
-                "Merge a GitHub pull request so a receipt exists: one synchronous merge request for the exact head you "
-                "expect and the method (never auto-merge, a merge queue or admin; nothing is sent while GitHub shows "
-                "auto-merge or the PR blocked, behind or conflicting), records the host review record you name or the "
-                "review you declare beside what the host observes, reads GitHub back, and writes the receipt to this "
-                "task's record, its card and the PR body. A missing review is recorded loudly, never a lock. Call it "
-                "only to merge, never to check status: github_read(method='get', kind='pr', target=NUMBER, "
-                "repo='[HOST/]OWNER/REPO') reads a PR without merging. A plain repeat reads an earlier unknown or "
-                "queued request's receipt back and publishes it only if that receipt is still observed when the call "
-                "runs; otherwise it sends. continue_receipt_id is the explicit decision to send one new request "
-                "after an unconfirmed one. "
-                "Distinct from stage_pr_merge, which stages a local merge for a reviewed commit."
+                "Synchronously merge a GitHub PR at expected_head_sha (never auto-merge/queue/admin; refuses if blocked/behind/conflicting), "
+                "read GitHub back, and record a receipt on the task, card and PR body (missing review recorded loudly). "
+                "Call only to merge (read status via github_read); plain repeat reads back an earlier unconfirmed receipt; continue_receipt_id forces a new attempt. "
+                "Distinct from stage_pr_merge (local merge)."
             ),
             "parameters": {"type": "object", "properties": {
                 "number": {"type": "integer", "description": "PR number"},
-                "expected_head_sha": {"type": "string", "description": "The PR head you intend to merge; GitHub refuses if it moved"},
+                "expected_head_sha": {"type": "string", "description": "Expected PR head SHA (refuses if moved)"},
                 "method": {"type": "string", "enum": ["merge", "squash", "rebase"]},
-                "checks": {"type": "array", "description": "Execution declarations retained in the merge commit. Name full_battery and cost_contract explicitly; omissions stay unknown. Describe accepted FAILs and checks not run.",
+                "checks": {"type": "array", "description": "Check declarations recorded in merge commit (name full_battery and cost_contract explicitly).",
                            "items": {"type": "object", "properties": {
                                "name": {"type": "string"},
                                "status": {"type": "string", "enum": ["passed", "failed", "not_run", "unknown"]},
                                "detail": {"type": "string"}}, "required": ["name", "status"]}},
-                "review_task_ids": {"type": "array", "items": {"type": "string"}, "default": [],
-                                    "description": "Task ids of the reviews you rely on; the host records whether each "
-                                                   "completed, not its kind or reviewed subject"},
-                "reviewed_head_sha": {"type": "string", "default": "", "description": "The head those reviews covered (declared)"},
-                "reviewed_base_sha": {"type": "string", "default": "", "description": "The base those reviews covered (declared)"},
-                "review_scope": {"type": "string", "enum": ["full", "delta"], "default": "full",
-                                 "description": "delta = only the change since an earlier review; never counted as whole-PR coverage"},
-                "review_verdict": {"type": "string", "default": "", "maxLength": 40,
-                                   "description": "Your declared verdict, recorded as your statement, never as the host "
-                                                  "review result; must match ^[A-Za-z][A-Za-z0-9_ -]{0,39}$, e.g. PASS"},
-                "continue_receipt_id": {"type": "string", "default": "", "description": (
-                    "receipt_id of this task's latest unconfirmed or refused merge request for this PR: decide one "
-                    "new request for its same head and method while GitHub shows the PR open without a queue. That "
-                    "receipt keeps its own outcome; repeating this decision returns its request without sending "
-                    "again. Review arguments left empty reuse that receipt's review.")},
-                "review_record_id": {"type": "string", "default": "",
-                                     "description": "Id of the host review record to bind (e.g. the review_record_id commit_reviewed "
-                                                    "returns); the host then reads the reviewed subject and verdict from it instead "
-                                                    "of your declaration. An id with no record is refused before any merge"},
+                "review_task_ids": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Relied-on review task ids."},
+                "reviewed_head_sha": {"type": "string", "default": "", "description": "Declared reviewed head SHA"},
+                "reviewed_base_sha": {"type": "string", "default": "", "description": "Declared reviewed base SHA"},
+                "review_scope": {"type": "string", "enum": ["full", "delta"], "default": "full", "description": "delta = partial coverage only"},
+                "review_verdict": {"type": "string", "default": "", "maxLength": 40, "description": "Declared verdict matching ^[A-Za-z][A-Za-z0-9_ -]{0,39}$ (not host review)"},
+                "continue_receipt_id": {"type": "string", "default": "", "description": "Latest unconfirmed/refused receipt_id to explicitly send one new merge request for the same head/method."},
+                "review_record_id": {"type": "string", "default": "", "description": "Host review record id (e.g. from commit_reviewed; overrides declared review; unknown id refuses)."},
             }, "required": ["number", "expected_head_sha", "method"]},
         }, _pr_merge),
     ]
@@ -926,6 +907,6 @@ def get_tools() -> List[ToolEntry]:
     for entry in tools:
         entry.schema["parameters"]["properties"]["repo"] = {
             "type": "string", "default": "",
-            "description": "Explicit [HOST/]OWNER/REPO. Omit for the active Project repository, on its own host; required for a Project without a repository folder. An omitted HOST follows GitHub CLI host configuration.",
+            "description": "Explicit [HOST/]OWNER/REPO (omit for active Project repo; required without one).",
         }
     return tools

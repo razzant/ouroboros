@@ -257,32 +257,23 @@ def self_change_tool_entries() -> list:
         ToolEntry("prepare_self_change", {
             "name": "prepare_self_change",
             "description": (
-                "Prepare this task's own-body candidate BEFORE running tests, scripts or commands that author or "
-                "exercise Ouroboros's code: a separate checkout at the running body's commit, so unfinished work "
-                "never reaches the files the live server imports. Body file writes and acting self_worktree "
-                "children prepare it automatically; processes do not, so call this first for process-first work. "
-                "Idempotent. resume deliberately continues ONE exact retained candidate (its id, owner task or "
-                "branch) whose previous owner has ended. The receipt, like the first automatic bind, names other open "
-                "candidates with the paths they have changed, read at that moment. in_place is Cyber Pro's explicit "
-                "decision to edit the serving checkout directly instead. An ordinary call from a child is answered with the "
-                "workspace or copy its parent selected, whose candidate the parent prepares or resumes."),
+                "Prepare this task's isolated own-body checkout before process-first work on Ouroboros (body writes and acting self_worktree auto-prepare; idempotent). "
+                "resume continues an ended candidate; receipt lists other open candidates. in_place (Cyber Pro only) edits live checkout."
+            ),
             "parameters": {"type": "object", "properties": {
-                "resume": {"type": "string", "description": "Exact retained candidate to continue; omit for this task's own."},
-                "in_place": {"type": "boolean", "description": "Cyber Pro only: author the serving checkout directly."},
+                "resume": {"type": "string", "description": "Retained candidate id/task/branch to continue."},
+                "in_place": {"type": "boolean", "description": "Cyber Pro only: edit live checkout directly."},
             }, "required": []},
         }, _prepare_self_change),
         ToolEntry("request_restart", {
             "name": "request_restart",
             "description": (
-                "Ask supervisor to restart runtime after this task finalizes; confirmed acceptance holds new "
-                "independent background work for Restart, never the owner's conversation (saved only in the final "
-                "drain). An unconfirmed reply proves no acceptance. "
-                "evolution requires its exact active commit receipt. A restart alone adopts nothing: pass "
-                "adopt_commit (the exact reviewed commit of your body candidate) to adopt it locally at this "
-                "restart, after the running generation's readers have stopped."),
+                "Ask supervisor to restart runtime after this task finishes (holds new background work, never owner chat). "
+                "Pass adopt_commit (reviewed candidate SHA with passing post-commit test receipt) to adopt locally on restart."
+            ),
             "parameters": {"type": "object", "properties": {
                 "reason": {"type": "string"},
-                "adopt_commit": {"type": "string", "description": "Exact reviewed candidate commit SHA to adopt at this restart; it needs that commit's passing post-commit run on record: selected over the whole candidate delta, or full (verifier, cutover or broad changes, Cyber Pro's unreviewed commits). Only full evidence permits this adoption's automatic branch/tag push."},
+                "adopt_commit": {"type": "string", "description": "Reviewed candidate commit SHA to adopt (requires passing post-commit run; full run allows auto-push)."},
             }, "required": ["reason"]},
         }, _request_restart),
     ]
@@ -368,23 +359,23 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
 # The schema beside its handler: _chat_history reads exactly these argument names, so one place owns them.
 CHAT_HISTORY_SCHEMA = {
     "name": "chat_history",
-    "description": "Retrieve live and archived chat messages. Supports exact provenance/date filters, substring search or words, and pagination.",
+    "description": "Read live and archived chat messages with provenance/date filters, substring search or words, and pagination.",
     "parameters": {"type": "object", "properties": {
-        "count": {"type": "integer", "default": 100, "description": "How many rows to return. With words, the first of the requested order; otherwise the latest."},
-        "offset": {"type": "integer", "default": 0, "description": "How many rows to skip in that order. Without words, skip that many from the latest."},
-        "search": {"type": "string", "default": "", "description": "Text filter"},
-        "provider": {"type": "string", "default": "", "description": "Exact transport provider"},
-        "account_id": {"type": "string", "default": "", "description": "Exact transport account ID"},
-        "conversation_id": {"type": "string", "default": "", "description": "Exact transport conversation ID"},
-        "thread_id": {"type": "string", "default": "", "description": "Exact transport thread ID"},
-        "actor_id": {"type": "string", "default": "", "description": "Exact platform actor ID"},
-        "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 lower timestamp bound"},
-        "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 upper timestamp bound"},
-        "snapshot": {"type": "string", "default": "", "description": "Opaque snapshot returned by the first page; reuse it with offset to refuse shifted/mixed pages"},
+        "count": {"type": "integer", "default": 100, "description": "Rows to return (latest, or first in order with words)."},
+        "offset": {"type": "integer", "default": 0, "description": "Rows to skip."},
+        "search": {"type": "string", "default": "", "description": "Literal substring filter"},
+        "provider": {"type": "string", "default": "", "description": "Transport provider"},
+        "account_id": {"type": "string", "default": "", "description": "Transport account ID"},
+        "conversation_id": {"type": "string", "default": "", "description": "Transport conversation ID"},
+        "thread_id": {"type": "string", "default": "", "description": "Transport thread ID"},
+        "actor_id": {"type": "string", "default": "", "description": "Platform actor ID"},
+        "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 start"},
+        "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 end"},
+        "snapshot": {"type": "string", "default": "", "description": "Page-1 snapshot cursor for stable offset pagination"},
         "words": {"type": "array", "items": {"type": "string"}, "description": WORDS_DESCRIPTION},
-        "room_id": {"type": "string", "description": "With words: one room's chat id (1 is Main)."},
-        "voice": {"type": "string", "enum": ["owner"], "description": "With words: only rows of my human's own words, a card they answered included."},
-        "order": {"type": "string", "enum": ["newest", "oldest"], "description": "With words: newest (default) or oldest first by recorded time; oldest puts an original before its later restatements."},
+        "room_id": {"type": "string", "description": "With words: room chat id ('1'=Main)."},
+        "voice": {"type": "string", "enum": ["owner"], "description": "With words: owner messages and card answers only."},
+        "order": {"type": "string", "enum": ["newest", "oldest"], "description": "With words: newest (default) or oldest first."},
     }, "required": [], "additionalProperties": False},
 }
 

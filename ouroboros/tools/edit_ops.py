@@ -120,10 +120,7 @@ _EDIT_BATCH_ITEM_PROPERTIES: Dict[str, Dict[str, Any]] = {
 }
 _EDIT_BATCH_ITEM_KEYS: Tuple[str, ...] = tuple(_EDIT_BATCH_ITEM_PROPERTIES)
 _EDIT_BATCH_ITEM_REQUIRED: Tuple[str, ...] = ("path", "old_str", "new_str")
-_FILE_ROOT_DESCRIPTION = (
-    "When omitted, relative paths use active_workspace; absolute paths select the permitted "
-    "physical root (including user_files for home paths). Explicit roots remain explicit."
-)
+_FILE_ROOT_DESCRIPTION = "Omitted: relative->active_workspace, absolute->permitted root (incl. user_files)."
 
 
 # ---------------------------------------------------------------------------
@@ -1538,59 +1535,34 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("apply_patch", {
             "name": "apply_patch",
             "description": (
-                "Apply a context-anchored multi-file patch (no line numbers). Validation is "
-                "atomic: every file and hunk must resolve before ANYTHING is written, so "
-                "an unmatched hunk aborts the whole patch untouched (a mid-write disk "
-                "error is the one case that can leave earlier files applied, and it says "
-                "so). Format:\n"
-                "*** Begin Patch\n"
-                "*** Update File: relative/path.py\n"
-                "@@ def some_function\n"
-                " context line (starts with a space)\n"
-                "-removed line\n"
-                "+added line\n"
-                "*** Add File: new/file.py\n"
-                "+each line of the new file prefixed with +\n"
-                "*** Delete File: old/file.py\n"
-                "*** End Patch\n"
-                "The optional @@ line is a lower bound: the hunk is searched at or after its first hit; "
-                "context must still match exactly once. Repeat '*** Update File:' to chain "
-                "edits on an already patched file. Delete File stores the file's exact bytes "
-                "as a task artifact first. On a repo root, a written file whose final Python/JSON "
-                "does not parse (Add File included) is reported as SYNTAX_WARNING after it is "
-                "applied, never refused; write_file keeps its own full-write check. "
-                "Prefer this over many edit_text calls for related multi-file changes. "
-                "NOT for rewrites touching most of a file — there the patch grows as "
-                "large as the file itself; use write_file instead."
+                "Context-anchored multi-file patch (atomic validation before write; no line numbers; use write_file for near-full rewrites). Format:\n"
+                "*** Begin Patch\n*** Update File: path.py\n@@ optional_anchor\n context\n-old\n+new\n"
+                "*** Add File: new.py\n+line\n*** Delete File: old.py\n*** End Patch\n"
+                "Optional @@ sets a lower-bound search line; context must match uniquely. Delete File saves bytes as a task artifact first. "
+                "Repo Python/JSON syntax errors warn after write (SYNTAX_WARNING)."
             ),
             "parameters": {"type": "object", "properties": {
-                "patch": {"type": "string", "description": "The full patch text (envelope lines optional)."},
+                "patch": {"type": "string", "description": "Patch text (envelope lines optional)."},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
-                "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
-                "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
-                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller); required to delete a file outside the repo roots."},
+                "bucket": {"type": "string", "description": "For root=skill_payload."},
+                "skill_name": {"type": "string", "description": "For root=skill_payload."},
+                "force": {"type": "boolean", "default": False, "description": "Confirm >30% shrink or non-repo Delete File."},
             }, "required": ["patch"]},
         }, _apply_patch, is_code_tool=True, mutates_worktree=True),
         ToolEntry("edit_batch", {
             "name": "edit_batch",
             "description": (
-                "Batch of COUNTED exact replacements across one or more files. "
-                "Each edit replaces ALL occurrences of old_str in its file and declares "
-                "the exact number it expects via count (default 1). Any count mismatch "
-                "aborts the WHOLE batch before anything is written, with per-edit "
-                "diagnostics (a mid-write disk error is the one case that can leave "
-                "earlier files applied, and it says so) — read the file(s) "
-                "first and state counts you verified. This is the safe 'replace all': "
-                "use count>1 for identical repeated edits instead of many edit_text calls."
+                "Counted exact replacements across files (atomic validation before write): each edit replaces ALL occurrences of old_str "
+                "matching expected count (default 1); any mismatch aborts all with diagnostics. Safe 'replace all'."
             ),
             "parameters": {"type": "object", "properties": {
                 "edits": {"type": "array", "items": {"type": "object",
                     "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items()},
                     "required": list(_EDIT_BATCH_ITEM_REQUIRED)}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
-                "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
-                "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
-                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},
+                "bucket": {"type": "string", "description": "For root=skill_payload."},
+                "skill_name": {"type": "string", "description": "For root=skill_payload."},
+                "force": {"type": "boolean", "default": False, "description": "Confirm >30% shrink."},
             }, "required": ["edits"]},
         }, _edit_batch, is_code_tool=True, mutates_worktree=True),
     ]

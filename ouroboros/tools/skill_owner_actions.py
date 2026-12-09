@@ -74,32 +74,16 @@ def _handle_skill_owner_action(
 _TOGGLE_SCHEMA = {
     "name": "toggle_skill",
     "description": (
-        "Enable or disable a skill. Disabled skills are excluded from "
-        "skill_exec regardless of review status. Enabling requires the "
-        "skill's review_gate to permit the current bytes (outside Cyber Pro: "
-        "a current executable reviewer verdict or a qualified author "
-        "acceptance of these exact bytes) and all blocking grants: host permissions, protected core keys "
-        "and keys covered by the last grant decision. Pending custom keys are not supplied but do not block. "
-        "Enabling installs or refreshes the declared isolated dependencies "
-        "itself (a review is never needed for packages) and repairs an enabled skill whose packages broke. "
-        "For selected-skill development, interpret the real owner request: "
-        "Repair and run authorizes enabling and leaving the repaired skill running. "
-        "The host resolves that task's original owner message when owner_source is omitted; "
-        "automatic repair-and-review alone grants no enable authority."
+        "Enable or disable a skill (enabling requires permitted review_gate outside Cyber Pro + blocking grants, and auto-installs/repairs isolated dependencies). "
+        "For selected-skill development, interpret actual owner authorization (Repair and run authorizes enabling; repair-and-review alone does not)."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "skill": {
-                "type": "string",
-                "description": "Skill name.",
-            },
-            "enabled": {
-                "type": "boolean",
-                "description": "True to enable, False to disable.",
-            },
-            "expected_content_hash": {"type": "string", "description": "Optional exact selected payload revision."},
-            "owner_source": {"type": "object", "description": "Existing owner source when enabling a selected skill; omitted uses the task's actual owner origin. Use a newer message/quiz/mailbox reply after an intentional disable. Same shape as skill_owner_action."},
+            "skill": {"type": "string", "description": "Skill name."},
+            "enabled": {"type": "boolean", "description": "True=enable, False=disable."},
+            "expected_content_hash": {"type": "string", "description": "Optional exact selected payload hash."},
+            "owner_source": {"type": "object", "description": "Owner source when enabling selected skill (omitted=task origin; same shape as skill_owner_action)."},
         },
         "required": ["skill", "enabled"],
     },
@@ -109,34 +93,21 @@ _TOGGLE_SCHEMA = {
 _OWNER_ACTION_SCHEMA = {
     "name": "skill_owner_action",
     "description": (
-        "Carry an already expressed owner instruction to one exact skill revision: "
-        "grant manifest-requested permissions/settings keys, perform eligible owner attestation, "
-        "delete a local external skill, or connect_mcp: write the skill's declared MCP servers as Settings rows and "
-        "turn MCP on, once the owner saw its preview (what will run, every other server it starts; usually a quiz) "
-        "and answered: that answer is the confirm's owner_source. Ordinary Repair does not imply these actions. "
-        "Interpret the referenced owner's actual words; do not invent a source or treat an ID "
-        "as approval. Host validates source membership, caller and revision. Attestation covers any skill origin "
-        "and requires deterministic preflight. "
-        "Use toggle_skill for ordinary enable/disable."
+        "Apply an already-expressed owner instruction to one exact skill revision: grant manifest permissions/keys, attest (requires preflight), "
+        "delete local external skill, or connect_mcp (preview=true first, then confirm with owner's answer as owner_source). "
+        "Ordinary Repair never implies these; use toggle_skill for enable/disable."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "skill": {"type": "string"},
             "action": {"type": "string", "enum": ["grant", "attest", "delete", "connect_mcp"]},
-            "expected_content_hash": {"type": "string", "description": "Current selected content hash from list_skills."},
-            "items": {"type": "array", "items": {"type": "string"}, "description": "For grant only: exact manifest-requested key/permission names, never secret values."},
-            "preview": {"type": "boolean", "description": "connect_mcp only: return the exact change and its disclosure; write nothing."},
-            "settings_digest": {"type": "string", "description": "connect_mcp confirm: the settings_digest its preview returned."},
-            "confirm_other_servers": {"type": "boolean", "description": "connect_mcp confirm: the owner accepted that the preview's other_servers start too."},
-            "owner_source": {
-                "type": "object",
-                "description": (
-                    "Existing source: {kind:'chat',ref:{chat_id,client_message_id,ts,text_sha256}}; "
-                    "{kind:'quiz',task_id,quiz_id}; or {kind:'mailbox',task_id,msg_id}. "
-                    "Quiz/mailbox must belong to this task; a quiz must already be answered."
-                ),
-            },
+            "expected_content_hash": {"type": "string", "description": "Current content hash from list_skills."},
+            "items": {"type": "array", "items": {"type": "string"}, "description": "grant only: manifest key/permission names (never secret values)."},
+            "preview": {"type": "boolean", "description": "connect_mcp: return preview without writing."},
+            "settings_digest": {"type": "string", "description": "connect_mcp confirm: settings_digest from preview."},
+            "confirm_other_servers": {"type": "boolean", "description": "connect_mcp confirm: owner accepted other_servers starting too."},
+            "owner_source": {"type": "object", "description": "{kind:'chat',ref:{chat_id,client_message_id,ts,text_sha256}} | {kind:'quiz',task_id,quiz_id} (answered) | {kind:'mailbox',task_id,msg_id}."},
         },
         "required": ["skill", "action", "expected_content_hash", "owner_source"],
     },
