@@ -431,6 +431,10 @@ def test_snapshot_restart_preserves_request_only_pause(tmp_path, monkeypatch, ou
     A Stop is ordinary custody's and the duty reads nothing for it; a working state proven lost ends the debt in a
     typed hold that keeps the row and its rolling bytes, and the row keeps that refusal through an ordinary save and
     load, also after an older body's own restore refusal, with no second archive read."""
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     from contextlib import nullcontext
 
     from ouroboros import budget_pause as bp

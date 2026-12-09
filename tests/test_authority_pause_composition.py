@@ -60,6 +60,7 @@ def test_child_pause_keeps_sibling_independent_and_resume_rechecks_original_mone
         patch_document(tmp_path, "R", lambda row: {**row, "billing_group": binding})
     if authority == "global_exhausted":
         monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     result = q.resume_budget_paused_task("child")
     errors = {"unreadable": "billing_authority_unavailable", "group_exhausted": "root_hard_cap_exhausted",
               "global_exhausted": "budget_still_exhausted"}
