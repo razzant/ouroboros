@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +15,7 @@ from ouroboros.tools.delegate_terminal_evidence import collect_and_deliver_termi
 from ouroboros.tools.registry import ToolContext
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests.test_delegate_body_collection import _until, started, terminal, money  # noqa: F401
-from tests.test_delegated_directory import DirectoryEngine, context
+from tests.test_delegated_directory import DirectoryEngine, _kept, context
 
 
 @pytest.mark.parametrize(("owner", "registration", "strategy"), [
@@ -72,7 +71,7 @@ def test_real_directory_producer_recovers_owed_capture_under_each_existing_owner
     fresh = current.run(ctx.drive_root, entry.run_id)
     assert fresh.patch_captured and not body.collection_pending(fresh)
     captured = body.capture_projection(ctx.drive_root, fresh)
-    assert Path(captured["file_outputs"][1]["path"]).read_bytes() == engine.body
+    assert _kept(captured["file_outputs"][1]["path"]) == engine.body, "read as read_file reads it"
     assert not engine.applies and not engine.decisions and not fresh.output_consumed
     assert fresh.patch_disposed == ""
     assert (entry.run_id in current.runs(ctx.drive_root, "state=?", (current.HELD,))) == (strategy == "copy")
