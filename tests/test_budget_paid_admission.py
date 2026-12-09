@@ -171,7 +171,9 @@ def test_unreadable_model_cash_matters_only_if_it_can_decide_the_wave(data_root,
     ("free", "standard", False, 0.0),
     ("metered", "standard", False, 0.005),
     ("uncatalogued", "standard", False, None),
-    ("free", "fast", False, None),
+    ("free", "fast", False, 0.0),  # Cloud.ru omits a tier it cannot carry: the ordinary request it sends (#5202)
+    ("metered", "fast", False, 0.005),
+    ("free", "priority", False, None),  # a word the send refuses is never priced as another tier
     ("free", "standard", True, None),
 ])
 def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
@@ -181,6 +183,7 @@ def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import _attempt_request
     from ouroboros.llm_routing import resolve_target
+    from ouroboros.model_slots import CALL_TIERS
 
     _reach_global_limit(data_root)
     # The first tuple is the cached tariff for an is_billable=false catalog row.
@@ -201,7 +204,7 @@ def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
     assert wave["binding_axis"] == "global" and wave["fits"] is (bound == 0.0)
     assert ledger_rows(data_root) == before
 
-    if tier == "standard":
+    if tier in CALL_TIERS:  # the physical request the send builds reserves exactly the review's bound
         target["processing_preference"] = tier
         payload = LLMClient()._build_remote_kwargs(target, [{"role": "user", "content": "test"}], "medium",
                                                    1000, "auto", None, None, skip_capability_fetch=True)
@@ -215,6 +218,30 @@ def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
             with pytest.raises(ua.BudgetExceeded) as refused:
                 ua.reserve_attempt(physical)
             assert refused.value.limit_scope == "global"
+
+
+@pytest.mark.parametrize("tier", ["standard", "fast"])
+def test_a_review_tier_on_a_transport_with_unknown_carriers_stays_unpriced(data_root, monkeypatch, tier):
+    """#5202: a known transport omits a tier it cannot carry and sends the ordinary request, which the review prices as
+    the update door does; a transport whose tier carriers are unknown may still bill the preference, so its review
+    seat stays unpriced while the update door's projection prices the request as sent."""
+    import time
+    from ouroboros import llm_routing, pricing
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.usage_admission import projected_pricing_request
+
+    monkeypatch.setattr(pricing, "_cached_pricing", {"cloudru": {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}})
+    monkeypatch.setattr(pricing, "_pricing_fetched_at", {"cloudru": time.time()})
+    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail("unexpected catalog fetch"))
+
+    def bound(review):
+        return ua._reservation_cost(projected_pricing_request(
+            "cloudru::free", tier, resolve_target, review=review, use_local=False,
+            prompt_tokens_estimate=25, max_completion_tokens=1000))
+
+    assert bound(review=True) == bound(review=False) == 0.0
+    monkeypatch.setattr(llm_routing, "processing_transport_modes", lambda _target: None)
+    assert bound(review=True) is None and bound(review=False) == 0.0
 
 
 @pytest.mark.parametrize("root_cap, group_cap, axis, fits", [

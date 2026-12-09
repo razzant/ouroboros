@@ -585,6 +585,7 @@ def projected_pricing_request(model, preference, resolve_target_for_model, *, re
         _resolver_route, apply_processing_preference, attempt_pricing_fields, openrouter_chat_routing,
         processing_transport_modes, submitted_processing_mode,
     )
+    from ouroboros.model_slots import CALL_TIERS
     from ouroboros.provider_models import provider_for_model, review_model_uses_local
     from ouroboros.usage_accounting import AttemptRequest
 
@@ -614,10 +615,10 @@ def projected_pricing_request(model, preference, resolve_target_for_model, *, re
             payload["tools"] = [tool]
     apply_processing_preference(target, payload)
     submitted = submitted_processing_mode(target, payload)
-    if review and tier and not submitted:
-        # An ordinary-only adapter sends Standard by omitting the field.
-        if tier != "standard" or processing_transport_modes(target) != ("standard",):
-            return replace(request, model=target["usage_model"], force_unknown_reservation=True)
+    if review and tier and not submitted and (tier not in CALL_TIERS or processing_transport_modes(target) is None):
+        # A word the send refuses or a transport with unknown tier carriers is never priced as another tier; a known one
+        # omits a tier it cannot carry and sends the ordinary request, priced as sent, as the update door does (#5202).
+        return replace(request, model=target["usage_model"], force_unknown_reservation=True)
     return replace(request, model=target["usage_model"], submitted_processing_mode=submitted,
                    **attempt_pricing_fields(target, payload))
 
