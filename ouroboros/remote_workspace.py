@@ -1384,7 +1384,7 @@ def _retain_workspace_returns(drive: Any, entry: Any, client: Any, ref: Mapping[
     if kind == "files":
         from ouroboros.delegate_directory import retain_remote_files_product
 
-        out["work_product"] = retain_remote_files_product(client, entry, product, capture, budget)
+        out["work_product"] = retain_remote_files_product(client, entry, product, capture, budget, drive)
     elif path and returns.plain_relative(path):
         target = capture / "work_product" / path
         target.parent.mkdir(parents=True, exist_ok=True)

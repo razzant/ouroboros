@@ -33,20 +33,21 @@ discard the journal answered for good is asked again under a new key, any other 
 from __future__ import annotations
 
 from functools import partial
+import errno
 import json
 import os
 import re
-import shutil
+import sqlite3
 import stat
 from pathlib import Path
 from posixpath import normpath
 from hashlib import sha256
 import subprocess
 
-from ouroboros import delegate_custody as custody
-from ouroboros.artifact_storage import clone_bytes, private_clones, temporary_sibling
+from ouroboros import delegate_custody as custody, task_source_store as tss
+from ouroboros.artifact_storage import temporary_sibling
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
-from ouroboros.artifacts import stream_artifact_file
+from ouroboros.artifacts import stream_artifact_file, task_artifact_dir_path
 from ouroboros.utils import atomic_write_json
 
 
@@ -392,10 +393,12 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
 
 
 def _download(gateway, run_id, source, destination, expected=None, *, secrets=(), budget=None, check_manifest=None,
-              place=None):
-    """``source``'s bytes read into a temporary beside ``destination``, verified, then put there: by ``place`` when
-    given (a remote folder copy's ``RemoteReturn._place``), which answers False when their address was freed while
-    they were read, so nothing stays here and nothing is spent."""
+              place=None, contain=None, local=None):
+    """``source``'s bytes read into a temporary beside ``destination`` (by ``local`` instead when given: a file still
+    unchanged in the run's folder, ``_local_source``), verified, then put there: by ``place`` when given (a remote
+    folder copy's ``RemoteReturn._place``), which answers False when their address was freed while they were read,
+    so nothing stays here and nothing is spent; by ``contain`` (the temporary and what the read measured) into the
+    task's container at ``destination``'s address (``_keep``)."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(destination)  # the atomic signature: no deliverable, and reaped after a hard kill
     try:
@@ -407,7 +410,8 @@ def _download(gateway, run_id, source, destination, expected=None, *, secrets=()
                 from ouroboros.remote_returns import ArtifactSink
 
                 stream = ArtifactSink(scan, budget, listing=check_manifest is not None)
-            measured = gateway.stream_run_artifact(run_id, source, stream, expected=expected)
+            measured = (local(stream) if local
+                        else gateway.stream_run_artifact(run_id, source, stream, expected=expected))
         if scan.found:
             return {"reason": "installation_settings", "size": scan.size}
         if budget is not None:
@@ -420,7 +424,9 @@ def _download(gateway, run_id, source, destination, expected=None, *, secrets=()
             check_manifest(temporary)
         record = {"kind": "workspace_file_output", "name": destination.name,
                   "path": str(destination), **measured, "immutable": True}
-        if place is None:
+        if contain is not None:
+            contain(temporary, measured)
+        elif place is None:
             temporary.replace(destination)
         elif not place(temporary, destination):
             return record
@@ -447,62 +453,79 @@ def _files_manifest_ref(product, *, require_source=True):
     return source, digest
 
 
-def _clone_from_source(rel_path, destination, expected, *, first, source_root, staging, mode, secrets):
-    """The capture's copy of a file still unchanged in ``source_root``: a clone of its bytes alone, made first by FIRST
-    (``artifact_storage.private_clones``), else None and the engine's own copy. Never a work-domain path (its bytes
-    reach the service only through the work domain) and only for an identity the manifest states whole. It is cloned
-    by its resolved name, inside ``source_root`` and naming the folder entry's own file (one device and inode), into a
-    folder of its own in custody staging that no other user may enter (0700, no ACL) and hashed and scanned there, so
-    stale bytes or a secret never reach the capture folder or another user; the kept file is cloned from it in the
-    capture folder with MODE, so it gets the ACL a streamed write there inherits."""
+def _container_call(fn, drive, task_id, path, *args, **kwargs):
+    """``fn``, a ``task_source_store`` call, for ``path``'s artifact address in its task's container; a failure of the
+    container is an ``OSError`` (EIO), which a capture retries or records as a gap as it does a failed download."""
+    relative = Path(path).relative_to(task_artifact_dir_path(drive, task_id)).as_posix()
+    try:
+        return fn(drive, task_id, relative, *args, **kwargs)
+    except (sqlite3.Error, tss.SourceContainerError) as exc:
+        raise OSError(errno.EIO, f"the task's source container: {exc}") from exc
+
+
+def _keep(gateway, run_id, source, destination, state, *, secrets, budget=None, store=None, local=None):
+    """One file side's verified bytes kept at ``destination``'s address: with ``store`` (its drive and task) as a
+    ``delegated_capture`` row of this run in the task's container, else as a loose file there. A row that already
+    holds the manifest's exact identity is reused and nothing is read, unless the capture scans for installation
+    secrets (an investigation's): bytes another run kept unscanned are never its own. Else ``local`` (a file still
+    unchanged in the run's folder) is read first, and the engine's copy when that read cannot prove it."""
+    from ouroboros.task_source_export import CAPTURE_CATEGORY
+
+    contain = None
+    if store is not None:
+        row = {"category": CAPTURE_CATEGORY, "source_id": run_id}
+        sha, size = state.get("sha256"), state.get("sizeBytes")
+        if (not secrets and isinstance(sha, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", sha) and type(size) is int
+                and (reused := _container_call(tss.reuse_source_by_sha, *store, destination,
+                                               sha.removeprefix("sha256:"), size, **row))):
+            return {"kind": "workspace_file_output", "name": destination.name, "path": str(destination),
+                    "size": reused["size"], "sha256": reused["sha256"], "immutable": True}
+
+        def contain(temporary, measured):
+            _container_call(tss.put_source_file, *store, destination, temporary, digest=measured["sha256"],
+                            size=measured["size"], **row)
+
+    if local is not None:
+        try:
+            return _download(gateway, run_id, source, destination, state, secrets=secrets, contain=contain,
+                             local=local)
+        except OSError:  # an identity mismatch included: the engine's copy is read instead
+            pass
+    return _download(gateway, run_id, source, destination, state, secrets=secrets, budget=budget, contain=contain)
+
+
+def _local_source(rel_path, expected, source_root):
+    """How a file still unchanged in ``source_root`` is read in place of the engine's copy (``_keep``): by its resolved
+    name, inside ``source_root`` and naming the folder entry's own file (one device and inode), for an identity the
+    manifest states whole, its bytes verified against that identity as they are read (``stream_artifact_file``, which
+    borrows a store file's held descriptor and refuses a WAL index). None, and the engine's copy, for a work-domain
+    path (its bytes reach the service only through the work domain) or an entry these checks disprove."""
     from ouroboros import work_domain
-    from ouroboros.secret_masking import SecretScan
 
     sha, size = expected.get("sha256"), expected.get("sizeBytes")
     if (not _manifest_relative(rel_path) or not isinstance(sha, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", sha)
             or type(size) is not int or work_domain.is_work(candidate := Path(source_root) / rel_path)):
         return None
-    private = temporary_sibling(staging / "clone")  # no "+" and no task's name: a crashed one goes with the staging
-    temporary, kept = private / destination.name, temporary_sibling(destination)  # kept: as a download's temporary
     try:
-        info = os.lstat(candidate)  # what the folder's entry already disproves makes no folder in staging
+        info = os.lstat(candidate)
         # os.path.realpath, not Path.resolve: an entry replaced since by a link loop is then an OSError (the engine's
         # copy) on every Python, where Path.resolve raised RuntimeError for it before 3.13
         if (not stat.S_ISREG(info.st_mode) or info.st_size != size
                 or not (real := Path(os.path.realpath(candidate, strict=True))).is_relative_to(
                     Path(os.path.realpath(source_root, strict=True)))
-                or not os.path.samestat(info, os.stat(real))):  # the name it is cloned by reaches the entry's file
+                or not os.path.samestat(info, os.stat(real))):  # the name it is read by reaches the entry's file
             return None
-        staging.mkdir(parents=True, exist_ok=True)
-        private.mkdir(mode=0o700)  # before the clone, which may have its source's mode until FIRST sets 0600
-        try:
-            if not first(real, temporary):
-                return None
-        except BaseException:  # its helper's end unconfirmed: the folder stays, and goes with the staging
-            private = None
-            raise
-        scan = SecretScan(secrets)  # one read: stale bytes fail the identity before a secret could withhold them
-        measured = stream_artifact_file(temporary, scan, expected={"sha256": sha.removeprefix("sha256:"),
-                                                                   "size": size, "immutable": True})
-        if scan.found:
-            return {"reason": "installation_settings", "size": scan.size}
-        if not clone_bytes(temporary, kept, mode):
-            return None
-        os.replace(kept, destination)
-    except OSError:  # an identity mismatch included: the engine's copy is read instead
+    except OSError:
         return None
-    finally:
-        if private is not None:
-            shutil.rmtree(private, ignore_errors=True)
-        kept.unlink(missing_ok=True)
-    return {"kind": "workspace_file_output", "name": destination.name, "path": str(destination), **measured,
-            "immutable": True}
+    return partial(stream_artifact_file, real, expected={"sha256": sha.removeprefix("sha256:"), "size": size})
 
 
 def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct, budget=None, way=None,
-                         clone=None):
+                         source_root=None, store=None):
     """``way`` (``delegate_folder_results.RemoteReturn``, an evidence-only folder copy staged on a remote host): only
-    a created or content-changed file comes home, in its order and through it, and a gap is each path's own."""
+    a created or content-changed file comes home, in its order and through it, and a gap is each path's own.
+    ``store``: the drive and task whose container keeps the files (``_keep``); without it they stay loose.
+    ``source_root``: a local run's folder, whose still unchanged files are read there (``_local_source``)."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     records, retained, gaps = [], {}, []
@@ -526,17 +549,14 @@ def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct
                     _download, gateway, run_id, source, dest, state, secrets=secrets, budget=way.budget))
             if not way and identity not in retained:
                 dest = cap_dir / f"{side}-{index}"
-                cloned = clone(row["path"], dest, state) if clone else None
-                if cloned is not None:
-                    retained[identity] = cloned
-                else:
-                    try:
-                        retained[identity] = _download(gateway, run_id, source, dest,
-                                                       state, secrets=secrets, budget=budget)
-                    except (ClaudexorUnavailable, OSError) as exc:
-                        if budget is None:
-                            raise  # legacy local directory capture retains its existing retry path
-                        retained[identity] = {"reason": str(getattr(exc, "code", "") or type(exc).__name__)}
+                local = _local_source(row["path"], state, source_root) if source_root else None
+                try:
+                    retained[identity] = _keep(gateway, run_id, source, dest, state, secrets=secrets, budget=budget,
+                                               store=store, local=local)
+                except (ClaudexorUnavailable, OSError) as exc:
+                    if budget is None:
+                        raise  # legacy local directory capture retains its existing retry path
+                    retained[identity] = {"reason": str(getattr(exc, "code", "") or type(exc).__name__)}
             item = kept or retained[identity]
             if "reason" in item:
                 gaps.append({"path": row["path"], "side": side, **item})
@@ -589,8 +609,9 @@ def _bound_remote_files(path, entry):
     return original
 
 
-def retain_remote_files_product(gateway, entry, product, capture, budget):
-    """Return verified artifact bytes for this live directory manifest, not an inventory of all remote edits."""
+def retain_remote_files_product(gateway, entry, product, capture, budget, drive):
+    """Return verified artifact bytes for this live directory manifest, not an inventory of all remote edits: each
+    file a row of the task's container on ``drive`` (``_keep``), the listing a loose file in ``capture``."""
     from ouroboros.delegate_registration_policy import evidence_only
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.secret_masking import installation_secret_bytes
@@ -616,7 +637,7 @@ def retain_remote_files_product(gateway, entry, product, capture, budget):
         else:
             files.append(raw)
             records, gaps = _fetch_manifest_files(gateway, entry.run_id, original, cap, secrets=secrets,
-                                                   direct=True, budget=budget)
+                                                   direct=True, budget=budget, store=(drive, entry.task_id))
             files.extend(records)
             result.update(scope_paths=original["scopePaths"], manifest_complete=original["complete"], gaps=gaps,
                           complete=original["complete"] and not gaps)
@@ -649,8 +670,12 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
     changes, if any, were not captured (Apply applies nothing; Reject releases the copy).
     One capture fetches each content identity (digest and size) once: every file side keeps
     its own row, and a later side with the same identity names the first verified file.
-    Modes stay in the exact engine manifest; a kept file has a fresh write's mode, a clone of a still
-    unchanged source file included (``_clone_from_source``).
+    A local run keeps each file as a ``delegated_capture`` row of the run in the task's container at its
+    own address, a row that holds its identity reused with nothing read (``_keep``); a file still unchanged
+    in its folder is read there, verified, else the engine's copy (``_local_source``). The listing and this
+    record stay loose, as do a remote folder copy's files and a local investigation copy's, whose results
+    are published from them (``delegate_folder_results``); a reader reads a loose file first, then the
+    container. Modes stay in the exact engine manifest.
     """
     if not entry.settled and entry.terminal_state not in custody.TERMINAL_STATES:
         raise ValueError("the directory run has not completed")
@@ -664,8 +689,14 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
             releases = results.release_view(drive, entry)  # one read of them for this pass
             for record in {(row["name"], row.get("sha256"), row.get("size")): row for row in saved.get("file_outputs", [])
                            }.values():  # each physical file once: a later side of the same identity names it too
-                if not results.released_copy(drive, entry, cap_dir / record["name"], releases):  # freed: not read
-                    stream_artifact_file(cap_dir / record["name"], expected=record)
+                kept = cap_dir / record["name"]
+                if results.released_copy(drive, entry, kept, releases):  # freed: not read
+                    continue
+                if os.path.lexists(kept):  # loose first: an older capture's file, or one a damaged container left
+                    stream_artifact_file(kept, expected=record)
+                elif not _container_call(tss.verify_source_sha256, drive, entry.task_id, kept, record["sha256"],
+                                         record["size"]):
+                    raise FileNotFoundError(f"the capture keeps no file of its recorded identity: {kept}")
         return saved
     detail = gateway.get_run(entry.run_id)
     product = detail.get("workProduct") or {}
@@ -729,16 +760,11 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
     if way:
         file_records, gaps = _fetch_manifest_files(gateway, entry.run_id, original, cap_dir, secrets=secrets,
                                                    direct=direct, way=way)
-    else:  # a local run: a still unchanged source file may be cloned in place of the engine's copy
-        from ouroboros.payload_release_state import staging_dir
-
-        with private_clones() as first:  # Linux: the capture's one helper process opens the sources, ended with it
-            clone = (partial(_clone_from_source, first=first, source_root=source_root, staging=staging_dir(drive),
-                             mode=stat.S_IMODE(raw_path.stat().st_mode), secrets=secrets)
-                     if first else None)  # elsewhere no source file is statted, opened or staged for a clone
-            file_records, gaps = _fetch_manifest_files(
-                gateway, entry.run_id, original, cap_dir, secrets=secrets, direct=direct, clone=clone,
-            )
+    else:  # a local run: a still unchanged source file is read in its folder in place of the engine's copy
+        file_records, gaps = _fetch_manifest_files(
+            gateway, entry.run_id, original, cap_dir, secrets=secrets, direct=direct, source_root=source_root,
+            store=None if results.folder_evidence(entry) else (drive, entry.task_id),
+        )
     records = [raw, *file_records]
     status, gaps = results.settled_gaps(entry, gaps)
     if way:  # the complete listing's every path: come home, a final gap (withheld once marked) or a debt
@@ -1389,7 +1415,7 @@ def integrate_directory_result(ctx, entry, decision, reason, gateway, *, acknowl
     its record of the whole delivery closes it (``_nothing_held``, ``delivered_before``).
     Each answer publishes this call's typed file effect (``_effect``). A run that worked in a declared remote
     workspace is answered as its collection projects it (``worked_in_place_block``, refused as a Git run's explicit
-    disposition refuses it): its work is on that host, so no local file is captured, cloned, applied or discarded."""
+    disposition refuses it): its work is on that host, so no local file is captured, read, applied or discarded."""
     drive = custody.custody_root(ctx)
     if (remote := worked_in_place_block(drive, entry, gateway)) is not None:
         from ouroboros.tools.subagent_integration_delegated import _capture_failed_refusal
