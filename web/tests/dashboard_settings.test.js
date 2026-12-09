@@ -12,6 +12,7 @@ import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
 import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
+import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
 import { CODE_PREFIX, applyPayload, setMissTransport } from '../modules/i18n.js';
 import { campaignView, initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
@@ -65,12 +66,12 @@ function settingsServer(t, values = {}) {
 }
 
 const MOVED = {
-    'dashboard:consciousness': ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX',
+    'consciousness': ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX',
         'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'OUROBOROS_PRESENCE_MAX_ACTIVE'],
-    'dashboard:evolution': ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE',
+    'evolution': ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE',
         'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD', 'OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'],
-    'dashboard:updates': ['OUROBOROS_UPDATE_CHANNEL'],
-    'dashboard:storage': ['OUROBOROS_GC_RETENTION_DAYS'],
+    'updates': ['OUROBOROS_UPDATE_CHANNEL'],
+    'storage': ['OUROBOROS_GC_RETENTION_DAYS'],
 };
 
 test('each moved key is written by exactly one row, on its own tab; the doors write none and are found elsewhere', () => {
@@ -79,10 +80,10 @@ test('each moved key is written by exactly one row, on its own tab; the doors wr
         assert.deepEqual(rowsOf(page).flatMap((row) => row.keys).sort(), [...keys].sort(), `${page} writes nothing else`);
     }
     assert.deepEqual(rowById('OUROBOROS_BG_WAKEUP').keys, ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], 'the wake range is one row');
-    assert.deepEqual(rowsOf('dashboard:consciousness').map((row) => row.id), ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP',
+    assert.deepEqual(rowsOf('consciousness').map((row) => row.id), ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP',
         'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'consciousness-allowance', 'OUROBOROS_PRESENCE_MAX_ACTIVE', 'consciousness-model', 'consciousness-safety',
         'consciousness-places', 'consciousness-evolution']);
-    assert.deepEqual(rowsOf('dashboard:consciousness', { fold: true }).map((row) => row.id), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
+    assert.deepEqual(rowsOf('consciousness', { fold: true }).map((row) => row.id), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
     for (const id of ['consciousness-allowance', 'consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution']) {
         const door = rowById(id);
         assert.deepEqual([door.control.kind, door.keys, door.aliases], ['door', [], []], `${id}: search finds its setting in its own home`);
@@ -208,7 +209,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.deepEqual(sections.map(ids), [['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP', 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS',
         'consciousness-allowance', 'OUROBOROS_PRESENCE_MAX_ACTIVE'],
     ['consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution']], 'the doors in the picture\'s order');
-    assert.deepEqual(ids(card).sort(), rowsOf('dashboard:consciousness').map((row) => row.id).sort(), 'every row of the tab is drawn once');
+    assert.deepEqual(ids(card).sort(), rowsOf('consciousness').map((row) => row.id).sort(), 'every row of the tab is drawn once');
     const fold = card.querySelector('[data-settings-fold]');
     assert.equal(fold.querySelector('summary').textContent, 'More: conversations at once');
     assert.deepEqual(ids(fold), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
@@ -792,7 +793,7 @@ test('a card says what its rows add from the last read, and only then: captions 
     // A card without `rows` takes every row no other card names; its title and lead are text, never markup.
     const [first, rest] = host.querySelectorAll('section');
     assert.deepEqual(first.querySelectorAll('[data-setting-row]').map((node) => node.dataset.settingRow), ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'consciousness-allowance']);
-    assert.equal(rest.querySelectorAll('[data-setting-row]').length, rowsOf('dashboard:consciousness').length - 2);
+    assert.equal(rest.querySelectorAll('[data-setting-row]').length, rowsOf('consciousness').length - 2);
     assert.deepEqual([rest.querySelector('.dashboard-card-title').textContent, rest.querySelector('.dashboard-settings-lead').textContent, rest.querySelector('b')],
         ['B &lt;b&gt;', 'L &amp; l', null]);
     mounted.dispose();
@@ -2234,7 +2235,7 @@ test('Costs reads nothing for a setting saved while its page is not drawn, its o
     const { dashboard, calls, window, open } = costsInDashboard(t);
     const base = calls.length;
     const saved = (detail = { source: 'settings' }) => window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail }));
-    const own = (row) => ({ source: 'settings-row', page: 'dashboard:costs', row });  // a save of Costs' own row that lands after Back
+    const own = (row) => ({ source: 'settings-row', page: 'costs', row });  // a save of Costs' own row that lands after Back
     await arrowsToCosts(dashboard);
     saved();
     saved(own('TOTAL_BUDGET'));
@@ -2786,6 +2787,9 @@ test('a reconnect still reads once for a neighbouring tab the Dashboard shows, a
     const ws = socket();
     const env = costsInDashboard(t, { twoPanes: true, ws });
     const reads = () => env.calls.filter((call) => call === COSTS.settings).length;
+    // The neighbour's rows, mounted in its panel as its page mounts them: a page on screen is one the app has mounted.
+    const neighbour = mountTabSettings(env.dashboard.page.querySelector('#dashboard-panel-consciousness'), 'consciousness', { state: env.state });
+    t.after(() => neighbour.dispose());
     env.dashboard.activateTab('consciousness');
     await settle();
     const base = reads();
@@ -3268,4 +3272,71 @@ test('a card whose rows are all left out hides after a reconnect read whatever i
         assert.deepEqual(facts(), [false, false], `${mode}: a card with a row shown stays`);
         dashboard.destroy(); settings.dispose();
     }
+});
+
+test('a tab\'s settings are read when either list shows its page, left when it leaves, and read again at a reconnect for the page on screen', async (t) => {
+    // Storage's one body with its row, in its Dashboard panel as storage.js mounts them, and Settings' level for it
+    // (live_pages.js). The lists speak as the app's do: the shell's place, the Dashboard's tab, Settings' level.
+    const server = settingsServer(t, { OUROBOROS_GC_RETENTION_DAYS: 7 });
+    const content = new NodeStub(); content.id = 'content'; server.mount.appendChild(content);
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'activity', settingsPath: '' };
+    const sockets = new Set();
+    const ws = { on: (_type, fn) => { sockets.add(fn); return () => sockets.delete(fn); } };
+    const reconnect = async () => { sockets.forEach((fn) => fn({ previouslyConnected: true })); await settle(); };
+    const dashboard = initDashboard({ state, ws });
+    const panel = dashboard.page.querySelector('#dashboard-panel-storage');
+    const body = new NodeStub(); body.className = 'dashboard-body';
+    panel.appendChild(body);
+    const unmount = mountLivePage('storage', { state, body });
+    const rows = mountTabSettings(body, 'storage', { state });
+    const level = new NodeStub('section');
+    hostLivePage('storage', level);
+    t.after(() => { rows.dispose(); unmount(); dashboard.destroy(); });
+    const reads = () => server.calls.filter((url) => url === '/api/settings').length;
+    const place = (page) => { state.activePage = page; server.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const levelOf = (path) => { state.settingsPath = path; settingsShows(path, 'opened'); };
+    // Settings saved from somewhere that names no row (another window, a page that writes the document whole).
+    const savedElsewhere = async () => { server.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings' } })); await settle(); };
+    await settle();
+    assert.equal(reads(), 0, 'no list shows the page: nothing is read');
+    await reconnect();
+    await savedElsewhere();
+    assert.equal(reads(), 0, 'nor at a reconnect, nor for a save elsewhere');
+    // Settings opens the page: its rows are read where the one body now stands.
+    place('settings');
+    levelOf('storage');
+    await settle();
+    assert.deepEqual([reads(), body.parentElement, rowNode(body, 'OUROBOROS_GC_RETENTION_DAYS') !== null], [1, level, true], 'read once under Settings, in the one body');
+    await savedElsewhere();
+    assert.equal(reads(), 2, 'a save elsewhere reads again for a page Settings shows');
+    await reconnect();
+    assert.equal(reads(), 3, 'and so does a reconnect');
+    // Another level of Settings: the page has left, and nobody reads for it.
+    levelOf('models');
+    await reconnect();
+    await savedElsewhere();
+    assert.equal(reads(), 3, 'a page no list shows is read for by nobody');
+    // The Dashboard takes the body back and reads; a reconnect reads once more there.
+    place('dashboard');
+    dashboard.activateTab('storage');
+    await settle();
+    assert.deepEqual([reads(), body.parentElement], [4, panel], 'read under the Dashboard, in its panel again');
+    await reconnect();
+    assert.equal(reads(), 5);
+});
+
+test('Costs keeps its Refresh in the page, in sight, where no band took it', async (t) => {
+    // app.js hands Costs the Dashboard's band (`setControls`), and the control then goes with the page to the band of the
+    // list that shows it (live_pages.js). Mounted without a band the page keeps its own button, shown or not.
+    const { mount, routes, window } = setup(t);
+    for (const path of ['/api/cost-breakdown', '/api/settings', '/api/consciousness', '/api/claudexor/status?view=quota']) routes.set(path, response({}, 503));
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'costs' };
+    const costs = initCosts({ mount, state, openSettings() {}, openDashboardTab() {} });
+    t.after(() => costs.destroy());
+    const refresh = mount.querySelector('#page-costs').querySelector('#btn-refresh-costs');
+    assert.deepEqual([Boolean(refresh), refresh.hidden], [true, false], 'in the page, not hidden, while no list shows the page');
+    state.activePage = 'dashboard';
+    shown(window, 'costs');
+    await settle();
+    assert.deepEqual([refresh.parentElement, refresh.hidden], [mount.querySelector('#page-costs'), false], 'and where the page is shown');
 });

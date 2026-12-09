@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LIVING = (
     "Models", "Agents", "Your rules", "Permissions and checks", "Accounts and keys", "Claudexor engines",
     "Extensions", "Appearance", "Notifications", "Voice and calls", "Host computer",
+    # The pages a Settings row opens under Settings' own list as the Dashboard shows them (web/modules/live_pages.js).
+    "Consciousness", "Evolution", "Costs", "Updates", "Storage",
 )
 PENDING = {}
 # The public install pages tell people where to look in Settings too.
@@ -39,8 +41,11 @@ def test_written_settings_addresses_name_living_pages():
     # computer is the old name of Host computer: search still finds the page by it, a written address names it anew.
     broken = "Settings→Behavior; Settings › Advanced; Settings > Secrets; Settings->Providers; Settings → Accounts; Settings › Review; Settings > Runtime Limits; Settings → Tools; Settings › Computers; Settings › This computer › About"
     living = "Settings→Models; Settings › Agents; Settings > Your rules; Settings->Permissions and checks; Settings → Accounts and keys; Settings › Claudexor engines › Add engine; Settings › Extensions; Settings > Appearance; Settings->Notifications; Settings → Voice and calls; Settings › Host computer › Advanced; System Settings → Privacy & Security"
+    # The five pages Settings opens in place are addresses of Settings too; a page it never had stays dead beside them.
+    shared = "Settings › Consciousness; Settings → Evolution; Settings > Costs › Total budget; Settings->Updates; Settings › Storage"
     assert len(list(dead_addresses(broken))) == 10
     assert list(dead_addresses(living)) == []
+    assert [address for _line, address in dead_addresses(shared + "; Settings › Logs")] == ["Settings › Logs"]
     assert RELEASE_ROW.match("| 7.9.0 | 2026-10-28 | **feat: Settings → Accounts holds several API keys.**")
     assert not RELEASE_ROW.match("Add the key in Settings → Secrets.")
     tracked = subprocess.check_output(
