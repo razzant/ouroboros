@@ -767,11 +767,34 @@ def test_the_standing_is_read_from_files_alone_and_said_in_owner_words(world, mo
     if said is None:
         assert lines == []
         return
-    first = "Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). This version " \
+    first = "Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08 10:00 UTC). This version " \
             "pins the older 6.6.3"
     assert lines[0].startswith(first + said) and "is serving" not in " ".join(lines)
     main = "Main runs on this engine, so Main does not answer while it cannot start."
     assert (main in lines) is (next_start == "pin"), "Main's dependence is said only where nothing can start"
+
+
+def test_the_recorded_instant_is_said_to_the_minute_with_its_zone_and_stored_whole(world):
+    """The record keeps the instant its writer stamped (microseconds and offset); a person reads it to the minute in
+    UTC, in the standing and in the sentence before a move alike. A value that is no instant with its zone is said as
+    stored."""
+    import re
+
+    from ouroboros import engine_pin_policy
+
+    (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+    served.record_served(_body(version=KEPT_VERSION, sha=KEPT_BUILD))  # the real writer: utc_now_iso()
+    stamp = served.read_served()["recorded_at"]
+    assert stamp[10] == "T" and stamp.endswith("+00:00"), stamp
+    backward = engine_pin_policy.engine_pin_transition(world.pin, (KEPT_VERSION, KEPT_BUILD))
+    said = [engine_pin_policy.standing_lines(served.engine_standing())[0],
+            engine_pin_policy.engine_pin_lines(backward, served_at=stamp)[0]]
+    for sentence in said:
+        assert f"(recorded {stamp[:10]} {stamp[11:16]} UTC)" in sentence, sentence
+        assert not re.search(r"T\d\d:\d\d:\d\d|\+00:00", sentence), sentence
+    assert served.read_served()["recorded_at"] == stamp, "the record keeps its own value"
+    for raw in ("yesterday", "2026-12-09T00:00:06"):  # no instant, or one without its zone
+        assert f"(recorded {raw})" in engine_pin_policy.engine_pin_lines(backward, served_at=raw)[0]
 
 
 @pytest.mark.parametrize("case", ["copy", "no_copy"])

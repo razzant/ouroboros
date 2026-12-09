@@ -512,7 +512,7 @@ def test_the_before_the_move_sentence_leaves_what_starts_after_a_stop_to_the_tar
         backward)[1]
     assert engine_pin_lines(engine_pin_transition(_pin("6.6.5"), ("6.6.4", "d" * 40)), main=True) == []
     recorded = engine_pin_lines(backward, served_at="2026-12-08T10:00:00+00:00", subject="This version")
-    assert recorded[0] == ("Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). "
+    assert recorded[0] == ("Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08 10:00 UTC). "
                            "This version pins the older 6.6.3.")
     assert "is serving now" not in " ".join(recorded) and "this version's own code" in recorded[1]
 
@@ -544,7 +544,7 @@ def test_a_silent_engine_with_a_record_is_said_from_the_record_never_as_a_fresh_
     impact = update_impact.engine_impact(repo, plan["target_sha"])
     assert impact["serving"] is None and impact["direction"] == "unknown"
     assert impact["lines"][0] == ("Claudexor 4.7.0 served this computer's engine data (recorded "
-                                  "2026-12-08T10:00:00+00:00). The selected version pins the older 4.6.0.")
+                                  "2026-12-08 10:00 UTC). The selected version pins the older 4.6.0.")
     assert "4.6.0 cannot start with the data 4.7.0 used" in impact["lines"][1]
     _served_record(tmp_path / "data", version="4.6.0", build="a" * 40)
     assert update_impact.engine_impact(repo, plan["target_sha"])["lines"] == [], "the target pins what served: no alarm"
@@ -600,7 +600,7 @@ def test_apply_and_replace_stand_in_for_a_stopped_or_recovering_engine_as_restor
     effects = update_impact.update_effects(plan)
     restore = update_impact.engine_impact(repo, plan["target_sha"])
     assert restore["lines"][0] == ("Claudexor 4.7.0 served this computer's engine data (recorded "
-                                   "2026-12-08T10:00:00+00:00). The selected version pins the older 4.6.0.")
+                                   "2026-12-08 10:00 UTC). The selected version pins the older 4.6.0.")
     assert effects["engine"]["lines"] == effects["replacement_engine"]["lines"] == restore["lines"]
     record.unlink()
     effects = update_impact.update_effects(plan)

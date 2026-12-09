@@ -19,6 +19,7 @@ data, does the host write one Main row (``engine_floor_notice``, DESIGN "Chat au
 """
 
 import logging
+from datetime import datetime, timezone
 
 from ouroboros.claudexor_runtime import release_below
 
@@ -69,6 +70,17 @@ def _override_sentence(served: str) -> str:
             f"{served} or newer.")
 
 
+def _minute(stamp: str) -> str:
+    """The record's instant as a person reads it (DESIGN: an instant shown is humanized), to the minute in UTC:
+    ``2026-12-09 00:00 UTC``; a value that is no ISO instant with its zone is said as stored. The record keeps its
+    own value."""
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return str(stamp)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if moment.utcoffset() is not None else stamp
+
+
 def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = None,
                      subject: str = "The selected version", served_at: str = "") -> list:
     """What moving to ``transition``'s target pin does to this computer's engine, in owner words; never a refusal.
@@ -87,8 +99,8 @@ def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = 
     serving = (transition.get("serving") or {}).get("version")
     explicit = _explicit_binary()
     if transition.get("action") == "keep" and transition.get("direction") == "backward":
-        first = (f"Claudexor {serving} served this computer's engine data (recorded {served_at}). {subject} pins the "
-                 f"older {target}." if served_at else
+        first = (f"Claudexor {serving} served this computer's engine data (recorded {_minute(served_at)}). {subject} "
+                 f"pins the older {target}." if served_at else
                  f"Claudexor {serving} is serving now. {subject} pins the older {target}, so {serving} keeps serving.")
         stops = f"Once it stops ({_STOPS}), {target} cannot start with the data {serving} used"
         until = f"until an update to a version that pins {serving} or newer"
@@ -116,8 +128,8 @@ def standing_lines(standing: dict) -> list:
     if not record or not pin or standing.get("relation") not in ("below", "major_differs"):
         return []
     served = record["version"]
-    first = (f"Claudexor {served} served this computer's engine data (recorded {record['recorded_at']}). This version "
-             f"pins the older {pin}")
+    first = (f"Claudexor {served} served this computer's engine data (recorded {_minute(record['recorded_at'])}). "
+             f"This version pins the older {pin}")
     until = f"until an update to a version that pins {served} or newer"
     if standing.get("next_start") == "override":
         return [f"{first}. {_override_sentence(served)}"]
