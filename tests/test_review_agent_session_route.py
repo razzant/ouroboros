@@ -599,15 +599,16 @@ def test_retired_route_envs_are_ignored(monkeypatch):
 
 
 def _persisted_response_payloads(drive_root):
-    """Every persisted review response payload under ``drive_root``."""
-    import gzip
+    """Every persisted review response payload under ``drive_root``: each recorded call's body, read back through
+    the product reader (a task's call bodies live in its private call container)."""
+    from ouroboros.observability import read_blob_ref
 
     payloads = []
-    for path in sorted((drive_root / "observability" / "blobs").glob("*.json.gz")):
-        try:
-            payload = json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
-        except Exception:  # pragma: no cover - non-json blob
+    for path in sorted((drive_root / "observability" / "calls").glob("*/*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("full_payload_ref"), dict):
             continue
+        payload = read_blob_ref(drive_root, manifest["full_payload_ref"])
         if isinstance(payload, dict) and "message" in payload:
             payloads.append(payload)
     return payloads

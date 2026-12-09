@@ -136,7 +136,7 @@ def retain_generation_receipt(root, row: dict, payload, *, status_code: int = 20
     outcome = parse_generation_receipt(payload, binding["generation_id"], status_code=status_code)
     evidence = {**identity, "status_code": status_code, "response": payload,
                 "observed_at": utc_now_iso(), "retry_after": retry_after}
-    evidence_ref = write_blob(root, evidence, task_id=row.get("task_id"))
+    evidence_ref = write_blob(root, evidence)
     receipt = {**identity, **outcome, "evidence_ref": evidence_ref}
     if retry_after is not None:
         receipt["retry_after"] = retry_after

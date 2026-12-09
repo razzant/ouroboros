@@ -503,7 +503,7 @@ def _retain_sources(custody: Any, task_id: str, choices: List[_Choice]) -> None:
     from ouroboros.observability import persist_call, read_call_payload, write_blob
 
     for choice in choices:
-        choice.entry["request_ref"] = write_blob(custody, choice.body, kind="json", task_id=task_id)
+        choice.entry["request_ref"] = write_blob(custody, choice.body, kind="json")
         call_id, payload = f"{choice.entry['operation_id']}_prompt", choice.prompt_payload
         try:
             read_call_payload(custody, task_id=task_id or "review", call_id=call_id)

@@ -634,11 +634,6 @@ def _retain_single_ref(source_drive_root, canonical_drive_root, ref, *, task_id=
     return retained
 
 
-def promote_blob_ref(source_drive_root, canonical_drive_root, ref):
-    """Retain exact blob bytes; captured JSON is not a locator projection."""
-    return _retain_single_ref(source_drive_root, canonical_drive_root, ref)
-
-
 def promote_call_manifest_ref(source_drive_root, canonical_drive_root, ref, *, task_id):
     """Retain the exact manifest version and its marked call-id projection."""
     return _retain_single_ref(source_drive_root, canonical_drive_root, ref, task_id=task_id)
