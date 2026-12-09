@@ -746,7 +746,8 @@ def prepare_review_seat_release(
     receipt: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt.
-    ``receipt``: the seat's own durable capture receipt; the residual capture adds what its patch rules left out."""
+    ``receipt``: the seat's own durable capture receipt; the residual capture adds what its patch rules left out, and
+    a gap that receipt names (a populated gitlink, a nested worktree) does not stop it from taking the files beside."""
     from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
     from ouroboros.utils import atomic_write_json
 
@@ -764,6 +765,11 @@ def prepare_review_seat_release(
         if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         work = safe_checkout_work(area, git_meta)
+        if receipt is not None:  # a gap the seat's own receipt names stays that receipt's
+            gaps = receipt.get("gaps") or ()
+            named = {str(row.get("path") or "").rstrip("/") for row in gaps if isinstance(row, dict)}
+            work = {**work, **{key: [rel for rel in work[key] if rel.rstrip("/") not in named]
+                               for key in ("tracked", "untracked", "held_gitlinks")}}
         if not work.get("tip"):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         commit_base = _seat_commit_base(area, work, marker)

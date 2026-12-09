@@ -558,3 +558,83 @@ def test_a_receipted_local_git_seat_whose_named_gap_the_residual_capture_cannot_
     receipt = rc._receipt(root, TASK, "op-pass")
     assert receipt["status"] == "partial"
     assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
+
+
+def _receipted_seat_with_cache_file(tmp_path, operation, *, gitlink):
+    """A local Git seat whose reviewer wrote a non-ignored file the patch rules leave out (``.cache/``); with
+    ``gitlink`` the subject also tracks a gitlink the reviewer populated, a gap the seat's own receipt names."""
+    import subprocess
+
+    def git(cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    repo, root = tmp_path / "author", tmp_path / "data"
+    repo.mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+        git(repo, *args)
+    (repo / "f.txt").write_bytes(b"v0\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+    if gitlink:
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{git(repo, 'rev-parse', 'HEAD')},nested")
+    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    area = _seat(root, source, operation)
+    if gitlink:
+        (area / "nested").mkdir(exist_ok=True)
+        (area / "nested" / "probe.txt").write_bytes(b"nested reviewer output")
+    output = area / ".cache" / "calibration.bin"
+    output.parent.mkdir()
+    output.write_bytes(f"calibration {operation}".encode("utf-8"))
+    return root, area, output.read_bytes()
+
+
+def _saved_residual(root, wanted):
+    from ouroboros import task_source_store as tss
+
+    rows = tss.list_sources(root, TASK, category="workspace_residual")
+    return any(tss.get_source_bytes(root, TASK, row["path"]) == wanted for row in rows if "/blobs/" in row["path"])
+
+
+@pytest.mark.parametrize("release", ["terminal", "prune"])
+def test_a_receipted_seat_saves_its_ordinary_files_beside_a_named_gap_before_it_goes(tmp_path, monkeypatch, release):
+    """A gap the seat's own receipt names (a populated gitlink) does not stop the residual capture: the ordinary file
+    beside it reaches the task's container, then the copy goes with the gap, at the run's end and in the prune pass."""
+    operation = "op-" + release
+    root, area, wanted = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=True)
+    _custody(monkeypatch, settled=[area])
+    if release == "terminal":
+        rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
+    else:
+        assert rp.prune_review_checkouts(root, set())["released"] == 1
+    receipt = rc._receipt(root, TASK, operation)
+    assert receipt["status"] == "partial"
+    assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
+    assert _saved_residual(root, wanted) and not area.exists()
+
+@pytest.mark.parametrize("release", ["terminal", "prune"])
+def test_a_receipted_seat_whose_residual_the_container_refuses_now_stays_for_the_next_pass(tmp_path, monkeypatch,
+                                                                                          release):
+    """While another reader holds the task's container past its wait, the residual of a receipted seat cannot be
+    saved: the copy stays with the file, and the next prune pass saves the file and releases the copy."""
+    import contextlib
+
+    from ouroboros import task_source_store as tss
+
+    operation = "op-" + release
+    root, area, wanted = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False)
+    _custody(monkeypatch, settled=[area])
+    seed = "source_handles/context_checkpoints/other.bin"
+    tss.put_source(root, TASK, seed, b"another readable source", category="context_checkpoints", source_id="seed")
+    with monkeypatch.context() as short_wait, contextlib.closing(tss.iter_source_chunks(root, TASK, seed)) as reader:
+        short_wait.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)
+        assert next(reader) == b"another readable source"
+        if release == "terminal":
+            rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
+        else:
+            assert rp.prune_review_checkouts(root, set())["kept"] == 1
+    assert rc._receipt(root, TASK, operation)["status"] == "retained"
+    assert area.is_dir() and (area / ".cache" / "calibration.bin").read_bytes() == wanted
+    assert not _saved_residual(root, wanted)
+
+    assert rp.prune_review_checkouts(root, set())["released"] == 1
+    assert _saved_residual(root, wanted) and not area.exists()
