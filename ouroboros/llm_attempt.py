@@ -996,9 +996,6 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
         except PhysicalAttemptPreconditionFailed as exc:
             exc.candidate_manifest_ref = persisted["manifest_ref"]
             raise
-        from ouroboros.local_request_pages import note_sent_form
-
-        note_sent_form(request)  # an admitted local one notice: the rest of its turn keeps that form
         if prepare is not None:
             prepare(reservation, canonical_bytes=raw, sha256=request.candidate_raw_sha256,
                     size_bytes=request.candidate_raw_size_bytes)
@@ -1019,37 +1016,42 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any)
     awaits (``YieldedToOwnerTurn``, settled with no answer) goes again: the same prepared request as a new physical
     attempt behind that turn in the model's queue, past the same controls and its admission after a wait, spending no
     retry, backoff, cooldown or fallback. Never a strict send (``single_physical_send``), a yield the ledger did not
-    settle (``attempt_end_known``: it stays open) or one whose worker's caller left (``caller_left``)."""
+    settle (``attempt_end_known``: it stays open) or one whose worker's caller left (``caller_left``). A local one
+    notice its server got holds its turn's form on that route (``local_request_pages.reached_form``)."""
     from ouroboros._usage_wait import caller_left, retry_presend
+    from ouroboros.local_request_pages import reached_form
     sent, prepared = _deadline_checked_send(send, before_dispatch)
     while True:
         adopt_physical_attempt_capture(None)
         retry_presend(require_physical_dispatch_window, check=False)
-        try:
-            if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
-                return execute_physical_attempt(request, sent)
-            return execute_physical_attempt(request, sent, before_dispatch=prepared)
-        except YieldedToOwnerTurn as yielded:
-            capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
-            if single_physical_send_active() or not attempt_end_known(capture, yielded) or caller_left():
-                raise
+        with reached_form(request):
+            try:
+                if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
+                    return execute_physical_attempt(request, sent)
+                return execute_physical_attempt(request, sent, before_dispatch=prepared)
+            except YieldedToOwnerTurn as yielded:
+                capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
+                if single_physical_send_active() or not attempt_end_known(capture, yielded) or caller_left():
+                    raise
 
 
 async def _execute_candidate_async(request: AttemptRequest, send: Any, before_dispatch: Any) -> Any:
-    """``_execute_candidate`` for an async sender, the same repeat of a yielded send."""
+    """``_execute_candidate`` for an async sender, the same repeat of a yielded send and the same form note."""
     from ouroboros._usage_wait import presend_off_loop, retry_presend
+    from ouroboros.local_request_pages import reached_form
     sent, prepared = _deadline_checked_send(send, before_dispatch)
     while True:
         adopt_physical_attempt_capture(None)
         await presend_off_loop(retry_presend, require_physical_dispatch_window, check=False)
-        try:
-            if "before_dispatch" not in inspect.signature(execute_physical_attempt_async).parameters:
-                return await execute_physical_attempt_async(request, sent)
-            return await execute_physical_attempt_async(request, sent, before_dispatch=prepared)
-        except YieldedToOwnerTurn as yielded:
-            capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
-            if single_physical_send_active() or not attempt_end_known(capture, yielded):
-                raise
+        with reached_form(request):
+            try:
+                if "before_dispatch" not in inspect.signature(execute_physical_attempt_async).parameters:
+                    return await execute_physical_attempt_async(request, sent)
+                return await execute_physical_attempt_async(request, sent, before_dispatch=prepared)
+            except YieldedToOwnerTurn as yielded:
+                capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
+                if single_physical_send_active() or not attempt_end_known(capture, yielded):
+                    raise
 
 
 def _deadline_checked_send(send: Any, before_dispatch: Any):

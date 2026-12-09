@@ -634,27 +634,63 @@ def test_a_max_asked_back_on_the_built_in_model_is_counted_once_as_its_one_notic
 
 
 def test_a_turn_keeps_the_one_notice_it_sent_and_the_next_turn_pages_again():
-    """AGY Neon pc2-aud Z1, at the seam: an admitted one notice of a local server holds its turn's form
-    (``note_sent_form``); a paged send, a cloud send and another turn mark nothing and keep their pages."""
+    """AGY Neon pc2-aud Z1, at the note: a one notice that reached a local server holds its turn's form on that route
+    (``note_sent_form``); a paged send, a cloud send, another turn and (Astra pc2-r7 No. 3) another server the turn
+    reaches mark nothing there and keep their pages."""
     from types import SimpleNamespace
 
     from ouroboros import usage_accounting as ua
     from ouroboros.local_request_pages import note_sent_form, pages_allowed
 
-    def sent(round_id, notice):
+    def sent(round_id, notice, route="local"):
         return SimpleNamespace(sealed_layout={} if notice is None else {"local_notice": notice},
-                               physical_context=SimpleNamespace(round_id=round_id))
+                               physical_context=SimpleNamespace(round_id=round_id, route_fp=route))
 
-    def allowed(round_id):
-        with ua.bind_physical_attempt_context(replace(_nano(200_000), round_id=round_id)):
+    def allowed(round_id, route="local"):
+        with ua.bind_physical_attempt_context(replace(_nano(200_000), round_id=round_id, route_fp=route)):
             return pages_allowed(False)
 
     note_sent_form(sent("exec_z1a:round:1", {"message": 1, "pieces": [[1, 0, 10]]}))  # pages went: nothing to hold
     note_sent_form(sent("exec_z1b:round:1", None))  # a cloud send carries no local notice
     note_sent_form(sent("", {"message": 1, "part": "lead"}))  # a helper's send names no turn
     assert allowed("exec_z1a:round:2") and allowed("exec_z1b:round:2")
-    note_sent_form(sent("exec_z1a:round:2", {"message": 1, "part": "lead"}))  # its one notice went
-    assert not allowed("exec_z1a:round:3") and allowed("exec_z1c:round:1") and allowed("exec_z1b:round:3")
+    note_sent_form(sent("exec_z1a:round:2", {"message": 1, "part": "lead"}, route="go"))  # another server's one notice
+    assert allowed("exec_z1a:round:3") and not allowed("exec_z1a:round:3", route="go")
+    note_sent_form(sent("exec_z1a:round:3", {"message": 1, "part": "lead"}))  # its one notice went here
+    assert not allowed("exec_z1a:round:4") and allowed("exec_z1c:round:1") and allowed("exec_z1b:round:3")
+
+
+def test_a_one_notice_holds_its_turn_only_once_its_server_got_it(tmp_path):
+    """Astra pc2-r7 No. 2: the form a turn keeps is the one its server got (``reached_form`` around the physical
+    attempt in ``llm_attempt._execute_candidate``). A one notice refused after its admission but before the transport
+    (here the attempt limit; a row withdrawn in the model's queue ends the same way, ``released``) leaves the turn's
+    pages free; one its server answered holds them for the rest of the turn on that route."""
+    from contextlib import nullcontext
+
+    from ouroboros import llm_attempt as attempts, usage_accounting as ua
+    from ouroboros.local_request_pages import pages_allowed
+    from tests.test_physical_candidate_capture import _Response, _scope
+
+    turn = replace(_nano(80_000), round_id="exec_r7:round:1", route_fp="gguf")
+
+    def one_notice(limit):
+        target = {"provider": "openai-compatible", "usage_model": "fixture", "base_url": "http://127.0.0.1:8080/v1",
+                  "wire_layout": {"notice": {"message": 1, "part": "lead"}}}
+        candidate = attempts._physical_candidate({"model": "fixture", "messages": [{"role": "user", "content": SAID}]})
+        with ua.usage_scope(_scope(tmp_path)), ua.bind_physical_attempt_context(turn):
+            request = attempts._attempt_request(target, candidate)
+            with ua.physical_attempt_limit(0) if limit else nullcontext():
+                attempts._execute_candidate(request, _Response, attempts._candidate_before_dispatch(candidate, request))
+        return request
+
+    def allowed():
+        with ua.bind_physical_attempt_context(replace(turn, round_id="exec_r7:round:2")):
+            return pages_allowed(False)
+
+    with pytest.raises(ua.PhysicalAttemptLimitExceeded):
+        one_notice(limit=True)
+    assert ua.last_physical_attempt_capture().state == "released" and allowed()
+    assert one_notice(limit=False).sealed_layout["local_notice"] == {"message": 1, "part": "lead"} and not allowed()
 
 
 def test_a_joined_send_predicate_still_names_a_max_asked_back(monkeypatch):
