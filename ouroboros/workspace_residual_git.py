@@ -194,7 +194,7 @@ def safe_has_diff(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None
 def capture_git_commits(
     path: pathlib.Path, commit_base: str, tip: str, *, git: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bytes, bytes]:
-    """Capture unpushed commit patches and (for merge/patchless ranges) a verified bundle."""
+    """Capture unpushed commit patches and a verified bundle holding the tip (no ref may protect it)."""
     from ouroboros import work_domain
 
     if not commit_base:
@@ -212,44 +212,41 @@ def capture_git_commits(
     commits_bytes = res.stdout
     if len(commits_bytes) > _MAX_COMMIT_CAPTURE_BYTES:
         raise ResidualCaptureRefused("commits_unprotected", f"commit patches exceed size bound ({rev_spec})")
-    merges = _git(path, "rev-list", "--merges", rev_spec, env=op_env).stdout.strip()
-    bundle_bytes = b""
-    if merges or not commits_bytes:
-        if not tip:
-            raise ResidualCaptureRefused("commits_unprotected", f"missing HEAD tip for bundle capture ({rev_spec})")
-        is_anc = (
-            commit_base != "__root__"
-            and _git(path, "merge-base", "--is-ancestor", commit_base, "HEAD", env=op_env, check=False).returncode == 0
-        )
-        bundle_args = [f"^{commit_base}", "HEAD"] if is_anc else ["HEAD"]
-        private = work_domain.private_dir(path, "obo-residual-bundle-")
-        try:
-            tmp_bundle = private / "commits.bundle"
-            b_res = _git(path, "bundle", "create", str(tmp_bundle), *bundle_args, env=op_env, check=False)
-            if b_res.returncode != 0:
-                raise ResidualCaptureRefused("commits_unprotected", f"bundle create failed for {rev_spec}")
-            _git(path, "bundle", "verify", str(tmp_bundle), env=op_env)
-            heads = _git(path, "bundle", "list-heads", str(tmp_bundle), env=op_env).stdout.decode("utf-8", "replace")
-            if not any(line.split() == [tip, "HEAD"] for line in heads.splitlines()):
-                raise ResidualCaptureRefused("commits_unprotected", f"bundle missing expected HEAD tip {tip}")
-            if work_domain.is_work(path):
-                if work_domain.lstat(tmp_bundle).st_size > _MAX_COMMIT_CAPTURE_BYTES:
-                    raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
-                bundle_bytes = work_domain.read_bytes(tmp_bundle, limit=_MAX_COMMIT_CAPTURE_BYTES + 1)
-                if len(bundle_bytes) > _MAX_COMMIT_CAPTURE_BYTES:
-                    raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
-            else:
-                if tmp_bundle.stat().st_size > _MAX_COMMIT_CAPTURE_BYTES:
-                    raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
-                bundle_bytes = tmp_bundle.read_bytes()
-        except ResidualCaptureRefused:
-            raise
-        except Exception as exc:
-            raise ResidualCaptureRefused("commits_unprotected", f"could not create verified bundle for {rev_spec}: {exc}") from exc
-        finally:
-            work_domain.discard(private)
-        if not bundle_bytes:
-            raise ResidualCaptureRefused("commits_unprotected", f"empty bundle for {rev_spec}")
+    if not tip:
+        raise ResidualCaptureRefused("commits_unprotected", f"missing HEAD tip for bundle capture ({rev_spec})")
+    is_anc = (
+        commit_base != "__root__"
+        and _git(path, "merge-base", "--is-ancestor", commit_base, "HEAD", env=op_env, check=False).returncode == 0
+    )
+    bundle_args = [f"^{commit_base}", "HEAD"] if is_anc else ["HEAD"]
+    private = work_domain.private_dir(path, "obo-residual-bundle-")
+    try:
+        tmp_bundle = private / "commits.bundle"
+        b_res = _git(path, "bundle", "create", str(tmp_bundle), *bundle_args, env=op_env, check=False)
+        if b_res.returncode != 0:
+            raise ResidualCaptureRefused("commits_unprotected", f"bundle create failed for {rev_spec}")
+        _git(path, "bundle", "verify", str(tmp_bundle), env=op_env)
+        heads = _git(path, "bundle", "list-heads", str(tmp_bundle), env=op_env).stdout.decode("utf-8", "replace")
+        if not any(line.split() == [tip, "HEAD"] for line in heads.splitlines()):
+            raise ResidualCaptureRefused("commits_unprotected", f"bundle missing expected HEAD tip {tip}")
+        if work_domain.is_work(path):
+            if work_domain.lstat(tmp_bundle).st_size > _MAX_COMMIT_CAPTURE_BYTES:
+                raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
+            bundle_bytes = work_domain.read_bytes(tmp_bundle, limit=_MAX_COMMIT_CAPTURE_BYTES + 1)
+            if len(bundle_bytes) > _MAX_COMMIT_CAPTURE_BYTES:
+                raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
+        else:
+            if tmp_bundle.stat().st_size > _MAX_COMMIT_CAPTURE_BYTES:
+                raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
+            bundle_bytes = tmp_bundle.read_bytes()
+    except ResidualCaptureRefused:
+        raise
+    except Exception as exc:
+        raise ResidualCaptureRefused("commits_unprotected", f"could not create verified bundle for {rev_spec}: {exc}") from exc
+    finally:
+        work_domain.discard(private)
+    if not bundle_bytes:
+        raise ResidualCaptureRefused("commits_unprotected", f"empty bundle for {rev_spec}")
     return commits_bytes, bundle_bytes
 
 

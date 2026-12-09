@@ -65,20 +65,6 @@ def _branch_may_hold_commits(row: Dict[str, Any], base: str) -> bool:
         return True
 
 
-def _keeps_commits(row: Dict[str, Any], tip: str, base: str) -> Optional[bool]:
-    from ouroboros import subagent_worktrees as sw
-
-    if base and tip == base:
-        return _branch_may_hold_commits(row, base)
-    branch = str(row.get("branch") or "")
-    repo = pathlib.Path(str(row.get("git_dir") or row.get("repo_dir") or "."))
-    try:
-        held = bool(branch) and sw._git(repo, "merge-base", "--is-ancestor", tip, f"refs/heads/{branch}", check=False).returncode == 0
-    except Exception:
-        return None
-    return True if held else None
-
-
 def _container_target(root: pathlib.Path, task_id: str, fallback_key: str) -> Tuple[str, Optional[pathlib.Path]]:
     tid = str(task_id or "").strip()
     if tid:
@@ -209,9 +195,7 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         work = safe_checkout_work(path)
         if not work.get("tip"):
             return keep
-        kb = _keeps_commits(row, work["tip"], base)
-        if kb is None:
-            return {"remove": False, "keep_branch": True, "reason": "commits_unprotected"}
+        kb = _branch_may_hold_commits(row, base)
         resolved_data = _data_dir(data_dir)
         result: Dict[str, Any] = {}
         capture_failed = False
@@ -354,9 +338,7 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
             return {"refusal": "nested_repository"}
         base = str(row.get("base_sha") or "")
         unsaved = sorted({*work["tracked"], *work["untracked"], *safe_staged_diverging_paths(path)})
-        keep_branch = _keeps_commits(row, work["tip"], base)
-        if keep_branch is None:
-            return {"refusal": "commits_unprotected"}
+        keep_branch = _branch_may_hold_commits(row, base)
         commits_alone = bool(not base or work["tip"] != base)
         if not unsaved and not commits_alone:
             return {"refusal": "nothing_unsaved"}

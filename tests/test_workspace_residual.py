@@ -373,7 +373,7 @@ def test_residual_safety_nested_repo_staged_index_detached_commit_and_fifo(tmp_p
     assert len(staged_patches) == 1
     assert b"version B staged" in (tss.get_source_bytes(data, "t-staged", staged_patches[0]) or b"")
 
-    # Detached commit unreachable from branch stays held as commits_unprotected.
+    # A linear detached commit no ref holds is captured in a bundle holding the original tip, and the copy goes.
     h_det = sw.provision_worktree(repo_dir=repo, task_id="t-det", worktree_root=wtroot, data_dir=data)
     seed_result(data, "t-det", {"id": "t-det", "task_id": "t-det", "status": "completed"})
     p_det = Path(h_det.path)
@@ -381,8 +381,16 @@ def test_residual_safety_nested_repo_staged_index_detached_commit_and_fifo(tmp_p
     (p_det / "det.txt").write_text("detached commit\n", encoding="utf-8")
     _git(p_det, "add", "det.txt")
     _git(p_det, "commit", "-m", "detached work")
-    v_det = wr.plain_copy_verdict(sw._record_at(h_det.path, data), data, prepare=False)
-    assert v_det["remove"] is False and v_det["reason"] == "commits_unprotected"
+    det_tip = _git(p_det, "rev-parse", "HEAD").strip()
+    det_row = sw._record_at(h_det.path, data)
+    assert wr.plain_copy_verdict(det_row, data, prepare=False)["reason"] == "auto_capture_ready"
+    v_det = wr.plain_copy_verdict(det_row, data, prepare=True)
+    assert v_det["remove"] is True and v_det["reason"] == "auto_captured_residual", v_det
+    det_bundle = tmp_path / "det.bundle"
+    det_bundle.write_bytes(tss.get_source_bytes(data, "t-det", v_det["capture"]["bundle"]))
+    assert f"{det_tip} HEAD" in _git(repo, "bundle", "list-heads", str(det_bundle))
+    _git(repo, "fetch", "-q", str(det_bundle), "HEAD")
+    assert _git(repo, "show", f"{det_tip}:det.txt") == "detached commit\n"
 
 
 def test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_ignored_ones(tmp_path, monkeypatch):
