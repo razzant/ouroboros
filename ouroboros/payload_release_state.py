@@ -621,15 +621,17 @@ def check_source_release(placement, task_id, parts, *, anchor=None):
         raise ReleaseUnavailable("artifact_unavailable") from exc
 
 
-def require_file_available(path, *, anchor=None, identity=None):
+def require_file_available(path, *, anchor=None, identity=None, state=None):
     """Authorize an artifact's physical placement. Child replicas of a suffixed immutable publication
-    also need its content identity. A position outside a result store has no addressed release."""
+    also need its content identity. A position outside a result store has no addressed release.
+    ``state``: one pass's own read of that store's releases (``read_release_state``), asked instead of a new read."""
     position = _store_position(path, anchor=anchor)
     if position is None:
         return
     root, task_id, rel = position
     try:
-        state = read_release_state(root, task_id)
+        if state is None or state.store != store_of(root, task_id):
+            state = read_release_state(root, task_id)
         if not state.positions or not rel:
             return
         state.require_available(state.address(rel))

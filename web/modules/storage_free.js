@@ -30,7 +30,7 @@ export const FREE_GROUPS = {
     },
     working_copies: {
         label: 'Worktrees of finished work',
-        loss: 'Ready-to-use copies of code. Their results and commits are kept.',
+        loss: 'Ready-to-use copies of code. Their results, commits and changed files are saved first; what Git ignores in them (builds, caches, environments) is removed and listed.',
         unit: ['{n} copy', '{count} copies'],
     },
     review_evidence: {
@@ -84,7 +84,7 @@ export const KEPT_REASONS = {
     unreadable_record: 'their task record could not be read',
     restart: 'stopped by a restart',
     capture_unproven: 'unique work not verified saved',
-    unproven_excluded_inputs: 'files only a patch rule calls disposable',
+    unproven_excluded_inputs: 'a repository or files outside its patch could not be saved first',
     retained_evidence: 'marked as evidence, or could not be read through',
     undeclared_environment: 'no recorded owner',
     owner_keep: 'you asked to keep it',
@@ -139,7 +139,7 @@ export const OUTDATES_PLAN = new Set(['preview_outdated', 'unknown_group', 'unkn
 export const CAUSES = {
     task_live: 'the task has a live owner', liveness_unknown: 'whether the task is still in use could not be established',
     owner_paused: 'the task is paused', owner_processes_live: 'a process of this task is still running',
-    child_result_unadopted: 'the child result is not adopted yet', child_refs_pending: 'some result files are not copied yet',
+    child_result_unadopted: 'the child result is not adopted yet', adoption_deferred: 'child adoption is queued for the next pass', child_refs_pending: 'some result files are not copied yet',
     call_inventory_pending: 'model call records are not saved yet', call_inventory_changed: 'model call records changed during cleanup',
     inputs_uncustodied: 'input files are not saved yet', unread_mailbox_uncustodied: 'messages are not saved yet',
     verification_receipts_uncustodied: 'verification records are not saved yet', canonical_changed: 'the task record changed during cleanup',
@@ -164,6 +164,9 @@ export const CAUSES = {
     copy_registered: 'the copy is still registered', copy_present: 'the copy still exists',
     artifacts_not_terminal: 'the task’s files are still being saved', child_drive_mismatch: 'the task record names another folder',
     artifact_source_mismatch: 'a saved artifact differs from its source', not_own_drive: 'the folder is not its task’s own',
+    child_container_changed: 'the child’s saved sources changed during cleanup',
+    child_artifact_store_unsafe: 'the child’s saved files are reached through a link', child_artifact_store_unreadable: 'the child’s saved files could not be read',
+    artifact_registration_unreadable: 'the record of a saved file could not be read',
     admission_rollback_evidence: 'the folder holds evidence of a start', record_busy: 'the record is busy',
     record_unreadable: 'the record could not be read', custody_unreadable: 'the run custody could not be read',
     capture_incomplete: 'the capture of its work is incomplete', capture_failed: 'its capture failed',

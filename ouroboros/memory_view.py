@@ -55,7 +55,7 @@ from ouroboros.memory_view_account import (account_entries, account_lines, accou
                                          page_quote_lines, story_quote_rows as story_quote_rows, told_here, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status, retold_lines
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
-from ouroboros.memory_view_parts import mapping as _mapping, rendered as _rendered
+from ouroboros.memory_view_parts import RoomLines, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -506,8 +506,7 @@ def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[...
     The story is a function of its sources alone (this module's docstring): a capture of the stored chronicle at
     the journal size of the last one, with equal legacy units, and whose room labels, page writers' later terminal
     rows and helper route answer as they did, is that capture byte for byte, so it is reused in this process; any
-    other answer captures the story whole. A proposal's capture reads an unsaved selection: it neither reuses nor
-    keeps one. Its entries are shared, and no reader mutates them (as a parsed view's).
+    other answer captures the story whole. Its entries are shared, and no reader mutates them (as a parsed view's).
     """
     with capture(root, tail="terminal"):  # one state for the identity and every read; inside a capture, that one
         size, units = store.stored_state(), memory_inventory.legacy_units(store, root)
@@ -613,8 +612,8 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     """A verbatim lane-1 line with the facts its address line needs (head, size, position); my human's side is
     ``owner_speech``'s. ``heading``: the author as the row's head prints it under a room line that states its
     route (``label_under_route``), else ``author``; ``reaction_excerpt``: ``render_memory_row``'s. Only another
-    conversation's room sets them (``memory_view_conversations._write_lines``)."""
-    from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, wordless_reaction
+    conversation's room sets them (``memory_view_conversations._write_lines``). ``person``: ``recorded_person``."""
+    from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, recorded_person, wordless_reaction
     from ouroboros.memory_view_work import speech_facts
 
     row = texts.get(entry[0]["row_sha256"])
@@ -625,7 +624,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
             and reaction_target_excerpt(_mapping(wordless_reaction(row).get("target")))):
         facts["reaction_excerpt_omitted"] = True
     heading = heading or author
-    return {**facts, "owner_side": owner_speech(entry[1], author),
+    return {**facts, "owner_side": owner_speech(entry[1], author), "person": recorded_person(author),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
             "line": _row_line(entry, heading, texts, root, reaction_excerpt=reaction_excerpt),
@@ -1355,14 +1354,15 @@ def _room_heading(room: Mapping[str, Any]) -> str:
     return f"## This room ({room['label'] if own in room['label'] else room['label'] + ' ' + own})"
 
 
-def _room_text(room: Mapping[str, Any], gone: Mapping[str, List[str]], part=_rendered) -> str:
+def _room_text(room: Mapping[str, Any], gone: Mapping[str, List[str]], part=_rendered, pages=None) -> str:
     """``## This room (<label> [chat_id=<id>]) — head <n>``: the room page, the words that started it, a project
     root's sealed rows of its human (``project_words``; folded by F7 into dated addresses), notes, two lanes, and last
     the standing facts that change with every row (so the room's earlier bytes stay a reusable prefix). The heading
-    names the chat id its rows read in, which a ``row:`` address need not carry (``memory_view_work.row_reader``)."""
-    lines: List[str] = []
-    _room_runs(room, gone, lambda _key, make, *how: lines.extend(part(make(), *how)), lambda: len(lines))
-    return "\n".join(lines)
+    names the chat id its rows read in, which a ``row:`` address need not carry (``memory_view_work.row_reader``).
+    ``pages``: where the record's closed pages end in it (``memory_view_parts.RoomLines``)."""
+    lines = RoomLines(part, pages)
+    _room_runs(room, gone, lines.put, lambda: len(lines.drawn))
+    return lines.text()
 
 
 def room_block_chars(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]]) -> int:
@@ -1486,14 +1486,15 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
             "sealed_by", [item], "address")
 
 
-def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "", observe=None, part=_rendered) -> str:
+def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "", observe=None, part=_rendered,
+                pages=None) -> str:
     """Block C's memory middle: a helper's owner words, late reviews, marks, this room, then my other conversations.
     ``part`` separates program data from selected forms; ``observe`` sees named pieces before join; ``floor_note`` closes the block.
-    Before import completes, the room names the reason and a chronicle-free reader."""
+    Before import completes, the room names the reason and a chronicle-free reader. ``pages``: ``placed_pages``."""
     counted("view_renders", key=("room", id(snapshot), level.addressed, floor_note))
     draw = (lambda key, make: observe(key, make())) if observe is not None else lambda _key, make: make()
-    texts = _room_parts(snapshot, dict(level.addressed), draw, part=part)
-    return "\n\n".join(part for part in (*texts, floor_note if snapshot.active else "") if part)
+    texts = _room_parts(snapshot, dict(level.addressed), draw, part=part, pages=(found := {} if pages is not None else None))
+    return placed_pages(pages, found, texts, "\n\n".join(part for part in (*texts, floor_note if snapshot.active else "") if part))
 
 
 def room_chars(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "") -> int:
@@ -1517,9 +1518,9 @@ _ROOM_STEPS = ("F1", "F2", "F4", "F7", "F7p", "F7a", "F8", "F8a")  # the steps `
 
 
 def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]],
-                piece: Callable[[Any, Callable[[], str]], Any], part=_rendered) -> List[Any]:
+                piece: Callable[[Any, Callable[[], str]], Any], part=_rendered, pages=None) -> List[Any]:
     """The block's parts before the floor note, in order and joined by a blank line, each through ``piece``: its
-    price (``snapshot.piece``) or its text."""
+    price (``snapshot.piece``) or its text. ``pages``: ``_room_text``'s, and the room's place among the parts (``at``)."""
     from ouroboros import memory_view_conversations as conversations
 
     parts = [piece(("owner_words",), lambda: snapshot.owner_words)]
@@ -1541,7 +1542,9 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
         parts.append(piece(("marks",), lambda: _marks_text(ordinary, part=part)))
     if room:
         parts.append(piece(("room", tuple((step, gone.get(step, ())) for step in _ROOM_STEPS)),
-                           lambda: _room_text(room, gone, part=part)))
+                           lambda: _room_text(room, gone, part=part, pages=pages)))
+        if pages is not None:
+            pages["at"] = len(parts) - 1
     if snapshot.spec.other_conversations and snapshot.conversations:
         parts.extend(conversations.pieces(list(snapshot.conversations), gone, piece,
                      index=conversations.source_index(snapshot), part=None if part is _rendered else part))

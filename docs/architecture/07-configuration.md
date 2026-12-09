@@ -1,6 +1,6 @@
 # 7. Configuration (ouroboros/config.py)
 
-This part gives me my settings and environment: provider routes, model roles, context mode, budgets and paths. Settings have one home and default; the table projects `config.SETTINGS_DEFAULTS`, never a second authority. Owner edits commit through `gateway/owner_settings.py`; a stored setting is not yet the effective value, which environment, defaults and policy normalization decide.
+I configure provider routes, model roles, context mode, budgets and paths. Each has one home and default, projected here from `config.SETTINGS_DEFAULTS`. Owner edits commit through `gateway/owner_settings.py`. Environment, defaults and policy normalization determine the effective value from stored settings.
 
 `ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock while leaves own defaults and vocabularies (§10 invariant 3): `settings_scales.setting_effect` owns the six presentation timings (§3, outside actor snapshots) and `update_channels.py` owns update defaults.
 
@@ -100,7 +100,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | Consciousness model (empty inherits) |
 | OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage (not owner-guarded; `fallback_cooldown.py`; blank = none) |
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Redos when another model answers (0-5) |
-| OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint (awaited turns first; blank: APIs unlimited, built-in send/count/Test share 1; ≤0 off; live in Settings › Models › More; Claudexor owns its queue) |
+| OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint, a local engine's per server (awaited turns first, a background call on a local engine yields to one when every slot is taken, always with blank; blank: 1 for the built-in model, its count and Test, and an own server that stated itself a local engine (`model_concurrency.stated_local_engine`) and that this process reaches directly (`net_transport.reaches_directly`: only there can a send be cut), unlimited elsewhere; ≤0 off everywhere; live in Settings › Models › More; Claudexor owns its queue) |
 | OUROBOROS_PROJECT_NAMING_TIMEOUT_SEC | 60 | Project-naming ceiling |
 | OUROBOROS_PROJECT_NAMING_ASYNC_TIMEOUT_SEC | 8 | Inline naming bound on card→project (`gateway/projects.py`) |
 | OUROBOROS_UI_TRANSLATION_TIMEOUT_SEC | 120 | Translation batch ceiling, slot wait + call (`ui_translation.py`) |

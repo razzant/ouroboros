@@ -310,21 +310,30 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
     a recorded route's send joins it (the send copy's rows), its line stamped as on a copy just built (``fresh_source``: the
     person's quote of a line stays text), which the send then refreshes."""
     from ouroboros.request_wire_recovery import rebind_registered_source
-    from ouroboros.send_clock import split_clock_note, stamp_clock_note
+    from ouroboros.send_clock import joined_tail_layout, split_clock_note, stamp_clock_note
 
     if not role_order_refused(target, sent, error):
         return None
-    facts = []
+    facts, joined, notices = [], joined_tail_layout(target), []  # the refused copy's line, wherever its form put it
+    paged = (target.get("wire_layout") or {}).get("notice")
 
     def alternate(payload: Dict[str, Any]) -> Dict[str, Any]:
-        clock_free = split_clock_note(payload)[1]
-        messages, fact = alternating_turns(list(clock_free.get("messages") or []))
+        from ouroboros.local_request_pages import one_notice_rows
+
+        clock_free = split_clock_note(payload, joined=joined)[1]
+        rows = list(clock_free.get("messages") or [])
+        if (single := one_notice_rows(rows, paged)) is not None:  # a paged copy's other form is its one notice's
+            rows = single[0]
+            notices.append(single[1])
+        messages, fact = alternating_turns(rows)
         facts.append(fact)
         return stamp_clock_note({**clock_free, "messages": messages}, alternating=True, fresh_source=True)
 
     retry = rebind_registered_source(sent, alternate)
     retry = alternate(candidate) if retry is None else retry
-    target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: facts[-1]}
+    target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: facts[-1],
+                             **({"notice": {**notices[-1], **{key: paged[key] for key in ("stable_blocks",) if key in paged}}}
+                                if notices else {})}
     return retry
 
 

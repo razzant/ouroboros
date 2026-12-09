@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -33,8 +34,12 @@ def _setup(tmp_path, monkeypatch, *, direct=False, access="workspace_write"):
     ctx.project_id = "project"
     ctx.task_metadata = {"root_task_id": "sleeper", "project_id": "project"}
     limit.messages = [{"role": "user", "content": "original intent"}]
+    folder = tmp_path / "project-folder"  # the folder its runs write in: the lane its custody keeps
+    folder.mkdir(parents=True, exist_ok=True)  # callers may pass a store folder not made yet
+    ctx.workspace_root, ctx.workspace_mode = str(folder), "external"  # as its row records it (#4538: the lane)
     task = {"id": "sleeper", "type": "task", "chat_id": 0, "root_task_id": "sleeper", "_attempt": 1,
-            "project_id": "project", "budget_drive_root": str(tmp_path), "_is_direct_chat": direct}
+            "project_id": "project", "workspace_root": str(folder), "workspace_mode": "external",
+            "budget_drive_root": str(tmp_path), "_is_direct_chat": direct}
     write_task_result(tmp_path, "sleeper", "running", chat_id=0, project_id="project", root_task_id="sleeper")
     assert custody.emit(tmp_path, custody.STARTED, {"run_id": "run-one", "invocation_id": "invoke-one",
         "task_id": "sleeper", "root_task_id": "sleeper", "route": "route", "source": "delegate_start",
@@ -114,9 +119,11 @@ def test_exact_cold_transfer_park_wake_and_same_author_restore(tmp_path, monkeyp
     assert pause["state"] == "paused" and env.workers.RUNNING == {}
     task = env.workers.PENDING[0]
     holders = lane_holders(env.workers.RUNNING.values(), env.workers.PENDING)
-    assert holders == {"project": {"sleeper"}}
-    assert not candidate_is_leasable({"id": "foreign", "project_id": "project"}, set(), holders=holders)
-    assert candidate_is_leasable(task, set(), holders=holders)
+    assert holders == {("folder", task["workspace_root"]): {"sleeper"}}
+    foreign = {"id": "foreign", "project_id": "project", "workspace_root": task["workspace_root"],
+               "workspace_mode": "external"}
+    assert not candidate_is_leasable(foreign, holders)
+    assert candidate_is_leasable(task, holders)
     run = current.run(tmp_path, "run-one")
     assert not run.settled
     if terminal:
@@ -402,9 +409,13 @@ def test_retained_lane_dependency_blocks_cold_but_unencumbered_cold_survives(tmp
     from ouroboros import model_sleep, delegate_custody as custody
     from ouroboros.task_results import write_task_result
     env = _setup(tmp_path, monkeypatch)
+    folder = env.task["workspace_root"]  # the folder its retained custody keeps (#4538: a lane is a shared folder)
     write_task_result(tmp_path, "other-root", "scheduled", project_id="project", root_task_id="other-root")
+    other = {"id": "other-root", "root_task_id": "other-root", "workspace_root": folder, "workspace_mode": "external"}
+    (tmp_path / "state" / "queue_snapshot.json").write_text(json.dumps({"pending": [{"id": "other-root", "task": other}],
+                                                                       "running": []}))
     selected = model_sleep.selectors(env.ctx, tasks=["other-root"])
-    with pytest.raises(ValueError, match="retains the project lane"):
+    with pytest.raises(ValueError, match="keeps the lane of your folder"):
         model_sleep.request_sleep(env.ctx, selected, "cold")
     custody.emit(tmp_path, custody.SETTLED, {"run_id": "run-one", "task_id": "sleeper", "state": "succeeded"})
     assert model_sleep.request_sleep(env.ctx, selected, "cold")["reason"] == "sleep_armed"
@@ -436,12 +447,13 @@ def test_open_custody_keeps_the_tree_lane_whatever_its_runs_may_write(tmp_path, 
     env = _setup(tmp_path, monkeypatch, access="readonly")
     row = _park(env, tmp_path, monkeypatch)
     assert row["external_custody"]["state"] == "accepted" and row["external_custody"]["retains_project_lane"]
-    foreign = {"id": "foreign", "project_id": "project"}
+    folder = env.task["workspace_root"]
+    foreign = {"id": "foreign", "project_id": "project", "workspace_root": folder, "workspace_mode": "external"}
     holders = lane_holders(env.workers.RUNNING.values(), env.workers.PENDING)
-    assert holders == {"project": {"sleeper"}} and not candidate_is_leasable(foreign, set(), holders=holders)
+    assert holders == {("folder", folder): {"sleeper"}} and not candidate_is_leasable(foreign, holders)
     env.workers.PENDING[0]["_budget_pause"].pop("external_custody")  # no open custody, no live member: released
     holders = lane_holders(env.workers.RUNNING.values(), env.workers.PENDING)
-    assert holders == {} and candidate_is_leasable(foreign, set(), holders=holders)
+    assert holders == {} and candidate_is_leasable(foreign, holders)
 
 
 def test_accepted_owner_projection_is_passive_and_does_not_protect_all_pending(tmp_path, monkeypatch):

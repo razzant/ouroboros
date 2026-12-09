@@ -873,8 +873,20 @@ def test_a_shorter_form_is_compared_with_its_whole_source(main_call, monkeypatch
     told = re.findall(r"path='([^']*host-review_continuity-[^']*)'", row)
     assert bool(told) is moved is ("One repository." in row)
     for address in told:
+        from ouroboros import task_source_store as tss
+        from tests._source_store_helpers import read_retained_source_bytes
+
         assert address not in start
-        assert "no finding" in next(work.world.env.drive_root.rglob(address.rsplit("/", 1)[-1])).read_text()
+        art_root = work.world.env.drive_root / "task_results" / "artifacts"
+        text = next(
+            (read_retained_source_bytes(work.world.env.drive_root, entry.name, address).decode("utf-8")
+             for entry in (art_root.iterdir() if art_root.is_dir() else ())
+             if entry.is_dir() and tss.get_source_info(work.world.env.drive_root, entry.name, address) is not None),
+            None,
+        )
+        if text is None:
+            text = next(work.world.env.drive_root.rglob(address.rsplit("/", 1)[-1])).read_text()
+        assert "no finding" in text
 
 
 def test_an_entry_of_several_lines_is_told_whole(main_call, monkeypatch, tmp_path):

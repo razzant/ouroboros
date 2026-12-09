@@ -1177,7 +1177,7 @@ class _RouterRejection(Exception):
 
 
 def test_is_pre_routing_rejection_classification():
-    from ouroboros.usage_accounting import _is_pre_routing_rejection
+    from ouroboros._usage_settlement import _is_pre_routing_rejection
 
     assert _is_pre_routing_rejection(_RouterRejection())
     assert not _is_pre_routing_rejection(Exception("520 Provider returned error"))
@@ -1228,7 +1228,7 @@ class _TosRejection(Exception):
 
 
 def test_is_tos_rejection_classification():
-    from ouroboros.usage_accounting import _is_tos_rejection
+    from ouroboros._usage_settlement import _is_tos_rejection
 
     assert _is_tos_rejection(_TosRejection())
 

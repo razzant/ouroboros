@@ -746,7 +746,7 @@ def _remember_main_fit(ctx: _RoundModelCallContext, disposition: Any) -> None:
     usage["_context_target_miss"] = disposition.action == "send_target_miss"
     usage["_context_automatic_pass_used"] = disposition.automatic_pass_used
     usage["_context_predicted_capacity_miss"] = disposition.predicted_capacity_miss
-    for name in ("anchor_input_tokens", "anchor_round", "anchor_rewritten", "accepted_input_tokens", "window_reading_tokens", "window", "required_book_tokens"):
+    for name in ("anchor_input_tokens", "anchor_round", "anchor_rewritten", "accepted_input_tokens", "window_reading_tokens", "window", "required_book_tokens", "target_input_tokens"):
         usage[f"_context_{name}"] = getattr(measurement, name)  # the estimate's provenance and the window floor
     remember_attempt_prefix(ctx)  # what this candidate does to its route's cached start, for its ledger row
 
@@ -1239,7 +1239,7 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, mo
                  and request.physical_context.round_id == failed.physical_context.round_id)
             and request.candidate_raw_sha256 != failed.candidate_raw_sha256
             and request.candidate_context_size_bytes is not None
-            and (retry_smaller(failed, request, exact=moved or exact)  # size recovery (``context_anchor.retry_smaller``)
+            and (retry_smaller(failed, request, exact=moved or exact, one_notice=same_round)  # ``context_anchor``
                  or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
         )
 
@@ -1409,10 +1409,12 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     rebound = ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)
     from ouroboros.context_input_selection import exact_start_unread, project_start_input
     from ouroboros.context_sections import refresh_runtime_for_overflow
+    from ouroboros.local_request_pages import ONE_NOTICE_STEP, paged_capture  # a paged copy: the one notice first
     prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else  # Astra r26: refresh, then move
                 REFRESHED_INPUT_STEP if exact_start_unread(ctx) and refresh_runtime_for_overflow(ctx, only_if_smaller=False) else
                 INPUT_POINTER_STEP if project_start_input(ctx) else REBOUND_VIEW_STEP if rebound else
-                RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else "")
+                RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else
+                ONE_NOTICE_STEP if paged_capture(failed_capture) else "")
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
 
 

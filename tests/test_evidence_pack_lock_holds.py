@@ -109,7 +109,9 @@ def _loose(refs):
 
 
 def _present(root, task_id, handles):
-    return [handle for handle in handles if _handle_path(root, task_id, handle).exists()]
+    from ouroboros import task_source_store as tss
+
+    return [handle for handle in handles if _handle_path(root, task_id, handle).exists() or tss.get_source_info(root, task_id, handle["path"]) is not None]
 
 
 def test_a_call_manifest_takes_no_install_wide_lock_and_waits_for_no_holder(root):
@@ -176,6 +178,15 @@ def test_each_handle_unlinks_inside_its_barrier_and_the_pass_then_yields_as_long
             inside.append(_zero_wait_write(root))
             clock.now += next(holds)  # this handle's unlink holds its barrier that long
 
+    from ouroboros import task_source_store as tss
+    real_delete = tss.delete_source
+
+    def hooked_delete(*args, **kwargs):
+        inside.append(_zero_wait_write(root))
+        clock.now += next(holds)
+        return real_delete(*args, **kwargs)
+
+    monkeypatch.setattr(tss, "delete_source", hooked_delete)
     monkeypatch.setattr(packs, "os", _HookedUnlinks(unlink))
     monkeypatch.setattr(packs, "time", clock)
     report = packer.run_pass(root)

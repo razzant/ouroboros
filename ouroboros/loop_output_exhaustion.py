@@ -396,9 +396,10 @@ def latch_final_marker(ctx: Any, msg: dict) -> None:
         _loop()._latch_final_answer_marker(ctx.llm_trace, _visible_round_text(shown, strip=False))
 
 
-def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
+def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> Any:
     """Keep a reply that neither answers nor runs anything as written, save it, show it as the round's update and
-    let the caller continue the ordinary loop; ``False`` otherwise. Healthy intermediate progress (completed
+    let the caller continue the ordinary loop (True; the result of a terminal rail that ended the wait of its update's
+    repair instead, ``show_round``); ``False`` otherwise. Healthy intermediate progress (completed
     commentary, no call) is one, kept as a held reply is (``kept_assistant_fields``); a reply its provider cut at
     its output limit with a whole typed call (``admit_calls``) is the other: its whole calls stay, each answered
     NOT STARTED with host ``not_started`` provenance in the same saved state, and any omitted fragments plus raw
@@ -410,7 +411,7 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
     non-gating one of any ordinary round."""
     from ouroboros.llm_messages import DISPLAY_KEY
     from ouroboros.loop_completion_schema import append_ordinary_tool_reply
-    from ouroboros.loop_messages import _emit_round_progress, _visible_round_text
+    from ouroboros.loop_messages import _visible_round_text, show_round
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_not_started_tool_result_record
     from ouroboros.working_checkpoint import save_before_effects, save_or_log
     finish, update = _cut_call_finish(ctx.tools._ctx, msg), msg
@@ -446,8 +447,19 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> bool:
         save_before_effects(ctx, "post_batch")
     else:
         save_or_log(ctx, "post_batch")  # the kept words outlive a crash; the next round sends them
-    _emit_round_progress(update.get("content"), update, emit_progress, ctx.llm_trace)  # an interim update
-    return True
+    # A pause, or a money or authority refusal the loop parks, met while it is shown resumes at the next round
+    # (``pause_round``); the flag stays with this spent round until the loop's own handler has saved that park.
+    ctx.spent_round = True
+    ended = show_round(ctx, update.get("content"), update, emit_progress)  # an interim update, checked when first shown
+    ctx.spent_round = False
+    return ended or True
+
+
+def pause_round(limit_ctx: Any) -> int:
+    """The round a pause resumes at: the next one once this round's call is spent on an interim update
+    (``spent_round``, ``intermediate_reply``: saved at ``post_batch`` for the next round) and its showing meets the
+    pause or the rail that saves one, else this one."""
+    return int(limit_ctx.round_idx) + int(bool(getattr(limit_ctx, "spent_round", False)))
 
 
 def ready_for_fallback(usage: dict) -> bool:

@@ -93,7 +93,7 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
         else:
             ref = store_actor_source_bytes(
                 root, task_id, category="context_checkpoints", source_id=f"plan-dialogue-{chat}",
-                data=source["text"].encode("utf-8"), extension="jsonl",
+                data=source["text"].encode("utf-8"), extension="jsonl", loose=True,
             ) if persist else None
             own = _source_view(root, task_id, source, ref)
         pointers = related_rooms(ctx, root, chat)

@@ -191,6 +191,36 @@ def test_an_unreadable_receipt_denies_now_and_the_same_actor_reads_it_again(host
     assert write.startswith("⚠️") and report.read_text() == "ORIGIN_DRIVE\n"
 
 
+def test_a_folderless_start_refuses_while_the_origin_receipt_is_unreadable(host, origin, monkeypatch):  # noqa: F811
+    """The automatic lineage copy cannot tell an origin it failed to read from no origin at all: a receipt unreadable
+    now refuses the start (``InputUnavailable``), naming the nonempty ``input_files`` selection that replaces the
+    walk, and remembers nothing; the next start reads the receipt and stages the origin's files."""
+    import json
+    import sys
+
+    from ouroboros import task_results
+    from ouroboros.delegate_readonly_inputs import InputUnavailable, prepare_readonly_inputs
+
+    task = _fire(host, origin, "independent")
+    _registry, ctx = _started_registry(host, task, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}  # folderless: no workspace
+    real, faults = task_results.load_task_result, []
+
+    def flaky(root, task_id, *args, **kwargs):  # only the origin receipt's read, only once
+        if sys._getframe(1).f_code.co_name == "scheduled_origin" and not faults:
+            faults.append(task_id)
+            raise OSError("receipt temporarily unreadable")
+        return real(root, task_id, *args, **kwargs)
+
+    monkeypatch.setattr(task_results, "load_task_result", flaky)
+    with pytest.raises(InputUnavailable, match="a nonempty input_files selection replaces"):
+        prepare_readonly_inputs(ctx, "inv-unknown")
+    assert faults and getattr(ctx, "_scheduled_origin", None) is None
+    staged, _note = prepare_readonly_inputs(ctx, "inv-known")[:2]
+    manifest = json.loads((pathlib.Path(staged) / "inputs.json").read_text(encoding="utf-8"))
+    assert {pathlib.Path(row["source"]).name for row in manifest} == {"report.md", "report.txt"}, manifest
+
+
 def test_its_admitted_child_and_its_retry_read_the_same_origin_one_hop(host, origin, monkeypatch):  # noqa: F811
     from ouroboros.tools.control import _schedule_task
     from supervisor import events

@@ -3103,6 +3103,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* The whole name wraps at the reading measure of the line under it (a portal keeps its own two lines). */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button .chat-live-title {
+    font-weight: 600;
     line-height: 1.45;
 }
 
@@ -3156,6 +3157,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--text-secondary);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
 
@@ -3372,9 +3374,19 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: 0 var(--space-1);
     flex: 1 1 auto;
     min-width: 0;
-    color: var(--text-disabled);
+    color: var(--text-secondary);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+
+.chat-live-meta-text.chat-live-meta-error {
+    color: var(--status-error-fg);
+    font-weight: 500;
+}
+.chat-live-meta-text.chat-live-meta-error > .chat-live-meta-sep {
+    color: var(--text-secondary);
+    font-weight: 400;
 }
 
 .chat-live-card:not([data-expanded="1"]) > .chat-live-foot > .chat-live-meta {
@@ -3437,21 +3449,39 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline-start: auto;
 }
 
+/* The work's model fact stands on its own full-width row in the foot, above the telemetry and actions band
+   (card_model.js; DESIGN "A work's model on its card"). Hidden when the card has no live model fact, so
+   finished history cards keep one compact line. */
+.chat-live-model {
+    flex: 0 0 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    min-width: 0;
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+
+.chat-live-model[hidden] {
+    display: none;
+}
+
 /* A Swarm root's receipt stays one line of its own, first in the foot (DESIGN "Composer owner controls"), the band under
    it; with no fact beside it, the empty meta adds no line. */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-swarm-receipt {
     flex: 0 0 100%;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-swarm-receipt ~ .chat-live-meta:empty {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-meta:empty {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .chat-live-meta > *, > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-foot-end > .chat-live-actions > *)) {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
     padding-bottom: var(--space-4);
 }
 
@@ -3459,9 +3489,14 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    area (ui.css .ui-hit-area), which reaches out above and below; rows that wrap on a phone part by that overshoot, so a
    finger's targets never overlap. A root's doors stand in its head, a row away from them. */
 @media (pointer: coarse) {
+    .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot,
     .chat-live-foot-end,
     .chat-live-foot-end > .chat-live-actions {
         row-gap: calc(var(--touch-target-min) - var(--space-5) - var(--space-1));
+    }
+
+    .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+        padding-top: var(--space-2);
     }
 }
 
@@ -6430,66 +6465,78 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 /* A fact line in the shared confirm dialog's content: what an Ultrafast is asked for (processing_choice.js). */
 .chat-model-sheet-fact { margin: 0 0 2px; color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 
-/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): the first fact of the meta line,
-   in a node of its own before the rest of the line, whose parts stay items of the line itself. Where the server
-   offers the control it is a quiet capsule in the line's own ink, stronger for a model of the work's own; the words
-   beside it say why this model. On a narrow card what leads (the source) gives way before the model's name. */
-.card-model-rest { display: contents; }
+/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): its own row in the foot above
+   the telemetry and actions band. Where the server offers the control it uses the shared `.btn.btn-sm.btn-default`
+   capsule (`.btn-warn` while on an amber fallback); without the control it is plain text. On a narrow card what
+   leads (the source, when shown) gives way before the model's name. */
 .chat-live-meta-part.card-model {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px 6px;
+    gap: var(--space-1) var(--space-2);
     max-width: 100%;
+    min-width: 0;
 }
-.card-model-fact-group { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; max-width: 100%; }
-.card-model-fact-group > .chat-live-meta-sep { flex: 0 0 auto; }
 .card-model-fact {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     min-width: 0;
     max-width: 100%;
-    color: var(--text-secondary);
-    font: inherit;
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
     letter-spacing: inherit;
 }
+span.card-model-fact {
+    font-weight: 500;
+}
+span.card-model-fact:not(.model-fallback) {
+    color: var(--text-primary);
+}
 button.card-model-fact {
-    min-height: 22px;
-    margin-block: -3px;
-    padding: 0 7px;
-    border: 0;
-    border-radius: var(--radius-inner);
-    background: rgba(var(--neutral-rgb), 0.08);
-    cursor: pointer;
+    justify-content: flex-start;
     text-align: start;
-    transition: var(--motion-tone);
+    font-weight: 500;
 }
-button.card-model-fact[aria-expanded="true"] { background: rgba(var(--neutral-rgb), 0.16); }
-@media (hover: hover) {
-    button.card-model-fact:hover { background: rgba(var(--neutral-rgb), 0.16); }
+.card-model[data-basis="own"] .card-model-fact,
+.card-model[data-basis="fallback"] .card-model-fact {
+    font-weight: 600;
 }
-button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 1px; }
-.card-model[data-basis="own"] .card-model-fact { color: var(--text-primary); font-weight: 600; }
-.card-model[data-basis="fallback"] .card-model-fact { font-weight: 600; }
+.card-model[data-basis="fallback"] button.card-model-fact {
+    --control-h: auto;
+    --control-pad-y: var(--space-1);
+    --control-radius: var(--radius-inner);
+}
 /* Amber for a work that went to a fallback by itself, until that is resolved (owner 10.11, «4. A»): the card's fact,
    and the same work's word in the Main sheet's list. Its end is the server's fact, never a timer here. */
 .model-fallback { color: var(--status-warn-fg); }
-.card-model-mark { display: inline-flex; flex: 0 0 auto; }
+.card-model-mark { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
+.card-model[data-basis="fallback"] .card-model-mark { color: currentColor; }
 .card-model-mark .model-source-mark { width: 13px; height: 13px; }
-.card-model-name { display: flex; min-width: 0; white-space: nowrap; }
-.card-model-lead { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.card-model-name { display: flex; column-gap: var(--space-1); min-width: 0; white-space: nowrap; }
+.card-model-lead { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); font-weight: 400; }
+.card-model[data-basis="fallback"] .card-model-lead { flex-shrink: 0; color: currentColor; font-weight: inherit; }
 .card-model-id { flex: 0 0 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .card-model-tail { flex: 0 0 auto; }
-/* A fallback's line is read whole: it wraps instead of giving way. */
-.card-model[data-basis="fallback"] .card-model-name { flex-wrap: wrap; }
-.card-model[data-basis="fallback"] .card-model-lead { flex-shrink: 0; }
-.card-model-caret { display: inline-flex; flex: 0 0 auto; color: var(--text-meta); }
+.card-model-pill-tier { flex: 0 0 auto; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
+.card-model-computer { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
+.card-model-computer .computer-mark { min-width: 0; }
+.card-model[data-basis="fallback"] .card-model-computer { color: currentColor; }
+/* A fallback's line is read whole: it wraps instead of giving way, keeping 28px height on 1 line. */
+.card-model[data-basis="fallback"] .card-model-name {
+    flex-wrap: wrap;
+    min-height: calc(var(--control-h-sm) - 2 * var(--space-1) - 2px);
+    align-items: center;
+}
+.card-model[data-basis="fallback"] .card-model-id { white-space: normal; overflow-wrap: anywhere; }
+.card-model-caret { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
+.card-model[data-basis="fallback"] .card-model-caret { color: currentColor; }
+.card-model-why { color: var(--text-secondary); }
 .card-model-pending { color: var(--text-primary); }
 /* Its sheet's head (the Model sheet, model_sheet.js): whose model this is, a refusal said where it was pressed, then
    this work's own acts while it runs on a fallback. */
 .card-model-head { display: flex; flex: 0 0 auto; flex-direction: column; }
-.card-model-tier { color: var(--text-meta); }
+.card-model-tier { color: var(--text-secondary); }
 .card-model-pop-title {
     flex: 0 0 auto;
     margin: 0;
@@ -10532,7 +10579,9 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     background: transparent;
     pointer-events: none;
 }
-.project-panel-bar > * {
+/* Its controls take presses only while the Project is open: a leaving bar slides its Panic under the point where ×
+   was pressed (#4814, owner 2026-12-08, 1A). The file-drop strip below (::after) stays the bar's while it leaves. */
+.project-panel.open > .project-panel-bar > * {
     pointer-events: auto;
 }
 
@@ -10562,13 +10611,13 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     backdrop-filter: var(--scrim-filter);
     -webkit-backdrop-filter: var(--scrim-filter);
     opacity: 0;
-    pointer-events: none;
+    /* It takes presses until it is hidden, also while it fades with a leaving Project: a press where the Project
+       stood reaches nothing of the room it uncovers (#4814, owner 2026-12-08, 1A). */
     transition: opacity 180ms ease;
 }
 
 .project-panel-backdrop.open {
     opacity: 1;
-    pointer-events: auto;
 }
 
 .project-panel-backdrop[hidden] {
@@ -10686,13 +10735,16 @@ html[data-layout="docked"] .project-panel-backdrop.open {
    stays beside it and live (its own handle too), and no width handle of the panel's own: the panel fills the column, so
    a drag would move nothing and would store the column's width as the panel width every device of the install shares.
    Its geometry and its slide from the window's right edge stay the docked ones (owner 20.10, Q2 A); a desk with a mouse
-   keeps the panel beside Main at its own width (owner 18.10, 4A; 06.11). Nothing here writes the stored width. */
+   keeps the panel beside Main at its own width (owner 18.10, 4A; 06.11). Nothing here writes the stored width.
+   Its scrim is away only while the Project is open: once it is closed the scrim stands clear over the column until the
+   panel is hidden, so a Project closed while it was still coming in (Main not yet inert) leaves no press to Main
+   either (#4814, owner 2026-12-08, 1A). */
 html[data-layout="docked"][data-pointer="coarse"] .project-panel {
     width: 100%;
     border-left: none;
     box-shadow: none;
 }
-html[data-layout="docked"][data-pointer="coarse"] .project-panel-backdrop,
+html[data-layout="docked"][data-pointer="coarse"] body.project-panel-open .project-panel-backdrop,
 html[data-layout="docked"][data-pointer="coarse"] .project-panel > .resize-handle {
     display: none;
 }
@@ -12744,6 +12796,11 @@ html[data-layout="stack"] .project-panel {
 .chat-bubble.has-copy .msg-time { margin-inline-end: var(--space-5); }
 .chat-bubble.has-reply .msg-time {
     margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
+        - var(--chat-message-actions-gap));
+}
+/* A question card's row has no Copy (its words are a form): Reply and the registered actions alone. */
+.chat-bubble.has-reply:not(.has-copy) > .chat-quiz-card ~ .msg-time {
+    margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (1 + var(--chat-message-extra-actions, 0))
         - var(--chat-message-actions-gap));
 }
 

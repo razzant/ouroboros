@@ -800,10 +800,10 @@ def review_wave_admission(
     has no API estimate but still checks the root and original-group limits; an empty wave checks nothing.
     Review API seats use the default LLMClient's resolver. A caller using a different client
     supplies its bound resolver. Preflight reads only cached tariffs; the older
-    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: a binding door
-    on its own thread (the assisted update, the commit gate) whose wave the reached global limit refuses on
-    an unknown seat price reads each such seat's tariff once, as that seat's reservation would, and decides
-    again (#5062); a funded wave reads none.
+    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: the commit gate's binding
+    wave, on its own thread, prices fresh rows only (a catalog past its TTL is unknown, never its old price; a passive
+    caller keeps the cached estimate) and, refused by the reached global limit on an unknown seat price, reads each
+    such seat's tariff once, as that seat's reservation would, and decides again (#5062); a funded wave reads none.
     """
     from ouroboros import usage_accounting as ua
 
@@ -859,7 +859,7 @@ def review_wave_admission(
             with ua.usage_scope(seat_scope):
                 request = projected_pricing_request(
                     str(model or ""), str(seat_processing[index] or ""), resolve_target_for_model or resolve_target,
-                    review=True, use_local=seat_local[index],
+                    review=True, use_local=seat_local[index], require_fresh_pricing=fetch_tariffs,
                     prompt_tokens_estimate=max(0, int(chars[index] or 0)) // 4,
                     max_completion_tokens=max(0, int(outputs[index] or 0)), task_id=str(task_id or ""),
                 )
@@ -967,6 +967,24 @@ def global_limit_reached(drive_root: pathlib.Path | str | None = None) -> bool:
     return _limit_may_be_reached(root) is not False and _deciding_read(root, lambda _txn, reached: reached)
 
 
+def _ledger_read(read: Callable[..., Any]) -> Callable[..., Any]:
+    """One of the one question's money reads in the store's error vocabulary. The store's file identity
+    (``store.file_identity``, an ``os.stat``) raises a native ``OSError`` for anything but a missing file, as on a data
+    directory this process can no longer enter; met while the read opens or reads the store, it is an unreadable
+    ledger: the ``UsageAccountingError`` that ``usage_store._typed`` makes of a failure that is neither contention nor
+    damage. So each door keeps its own typed outcome for it, no wait retries it as a lock (``_usage_wait``) and it is
+    never a spent budget."""
+
+    @functools.wraps(read)
+    def typed(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return read(*args, **kwargs)
+        except OSError as exc:
+            raise UsageAccountingError(f"usage store unavailable: {exc}") from exc
+    return typed
+
+
+@_ledger_read
 def _limit_may_be_reached(root: pathlib.Path) -> Optional[bool]:
     """The quick display read of the live GLOBAL limit. It may only admit: False is known spend below the limit, or no
     limit; True a reached limit, left to the deciding read; None no answer within the display wait, which is no reached
@@ -984,6 +1002,7 @@ def _limit_may_be_reached(root: pathlib.Path) -> Optional[bool]:
         return None
 
 
+@_ledger_read
 def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any], wait: Optional[float] = None) -> Any:
     """One exact snapshot decides with the live limit, as the reservation does: ``decide(txn, reached)``. The limit is
     read before the snapshot is pinned and again inside it; a change (an owner's save between the two) pins again
@@ -1003,6 +1022,7 @@ def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any], wait:
     raise UsageLockUnavailable("the total budget changed while the deciding read was pinned", reason="contention")
 
 
+@_ledger_read
 def _display_read(root: pathlib.Path, decide: Callable[[Any, bool], Any]) -> Any:
     """A display's one read of the same facts (the short display wait, then ``UsageLockUnavailable``)."""
     from ouroboros import usage_store

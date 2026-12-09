@@ -15,6 +15,7 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
@@ -308,18 +309,11 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         fact["free_worker_slots"] = None
         fact["free_worker_slots_basis"] = "unknown"
     fact["note"] = (
-        "Last recorded queue counts at ts; freshness and age date from this context's build "
-        "and do not refresh during the task. Stale or unknown observations do not "
-        "establish current load. Legacy free-slot estimates are not measured capacity. "
-        "pending_count counts rows, not runnable demand: paused or held rows and cold sleepers (no process) say so; "
-        "other rows record no wait cause here. acting_worker_count holds a task and acts; parked_worker_count waits on "
-        "its own process (warm sleep, owner wait or in-slot wait), uncounted by the owner's cap, which counts acting "
-        "tasks only (recorded_max_workers; null: no number, the machine's memory limits; "
-        f"max_active_subagents_per_root likewise, within {MAX_ACTIVE_SUBAGENTS_HARD_CAP} children per root). "
-        "free_worker_slots is assignable idle existing capacity, not headroom; booting and reaping overlap for "
-        "fresh slots. memory_admission is the supervisor's last reading of the machine (dated read_at): available, "
-        "reserve, typical worker size, processes still starting, new processes admitted and why a start waits. "
-        "Scheduling owns admission; these observations reserve no slots."
+        "Snapshot at ts (unrefreshed during run; reserves no slots; stale/unknown proves no load). "
+        "Owner caps (recorded_max_workers, max_active_subagents_per_root within "
+        f"{MAX_ACTIVE_SUBAGENTS_HARD_CAP}; null=memory-bounded) count acting tasks only, not parked waiters "
+        "or cold sleepers; pending_count includes held/sleeping rows; free_worker_slots is idle existing workers; "
+        "memory_admission is supervisor's last machine reading."
     )
     return fact
 
@@ -430,31 +424,19 @@ def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dic
         if root_limit is not None:
             budget_info["per_task_root_limit_usd"] = float(root_limit)
         budget_info["per_task_tree_cap_rule"] = (
-            "Effective hard cap for THIS task's WHOLE tree (own model calls + all subagents), read "
-            "from the work's money snapshot: the whole billing GROUP's KNOWN spend (confirmed and "
-            "estimated, other roots' spend included) plus this tree's remaining room on that basis; "
-            "the ROOT's own limit, labelled separately, binds this tree's own spend when tighter. "
-            "The per-task setting only defaulted the start cap; a mid-run amendment "
-            "(set_task_cost_cap) may since have changed it. Enforced by the physical-attempt "
-            "ledger: new dispatches are refused once KNOWN spend reaches a binding axis's own "
-            "limit — the root tree's or the whole group's; the room, when shown, is what this "
-            "tree can still add before that refusal. A task with an exact continuation then "
-            "pauses with its work saved; an actor without one (no continuation owner, task id "
-            "or durable root) ends with a typed budget_exhausted result and no paid recap. Open "
-            "reservations and unresolved charges are not counted as spending, and calls in flight "
-            "or charged late can take the tree past the cap. The facts line of each round "
-            "reports the live tree number."
+            "Effective hard cap for THIS task's WHOLE tree (own calls + subagents): measures the "
+            "whole billing GROUP's KNOWN spend (confirmed + estimated; open holds/late charges "
+            "excluded; root limit binds when tighter; amendable via set_task_cost_cap). "
+            "At a binding cap, continuable work pauses with its work saved; other actors end "
+            "budget_exhausted with no paid recap; [CONTEXT_FACTS] reports live spend."
         )
     elif root_cap > 0:
         budget_info["per_task_tree_cap_default_usd"] = root_cap
         budget_info["per_task_tree_cap_rule"] = (
-            f"The per-task setting (OUROBOROS_PER_TASK_COST_USD, ${root_cap:.2f}) is the DEFAULT "
-            "cap for new works, not this task's measured limit: this work's own effective cap could "
-            "not be read right now, so no number is shown for it. The ledger still enforces the "
-            "work's actual cap on every call; at it, a task with an exact continuation then pauses "
-            "with its work saved, an actor without one (no continuation owner, task id or durable "
-            "root) ends with a typed budget_exhausted result and no paid recap. The facts line of "
-            "each round reports the live tree number."
+            f"OUROBOROS_PER_TASK_COST_USD (${root_cap:.2f}) is the DEFAULT cap for new works, not "
+            "this task's measured limit (could not be read right now). The ledger still enforces the "
+            "actual cap (continuable work pauses with its work saved; others end budget_exhausted "
+            "with no paid recap); [CONTEXT_FACTS] reports live spend."
         )
     if ctx is not None:
         budget_info["in_task_cost_ceiling"] = _in_task_cost_ceiling(ctx, budget_info.get("remaining_usd"))
@@ -541,6 +523,11 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
             fact["growth_flag"] = count["growth_flag"]  # either count had unreadable items: the growth is qualified
     if removers:
         fact["removers"] = removers
+    with contextlib.suppress(Exception):
+        from ouroboros.task_source_store import read_write_amp
+
+        if write_amp := read_write_amp(data_root):
+            fact["write_amplification"] = write_amp
     return fact or None
 
 

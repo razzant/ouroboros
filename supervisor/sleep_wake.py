@@ -71,7 +71,9 @@ def authority_readable(task, row, root):
     return False
 
 
-def _readiness(q: Any, task: Dict[str, Any], row: Dict[str, Any]) -> str:
+def _readiness(q: Any, task: Dict[str, Any], row: Dict[str, Any], *, mailbox_read: Dict[str, bool] | None = None) -> str:
+    """Why this saved sleep is ready now (``model_sleep.wake_reason``); ``mailbox_read`` receives whether the mailbox
+    read was whole, for a reader that must tell an empty mailbox from an unreadable one (``ended_work_helpers``)."""
     from ouroboros.model_sleep import wake_reason
 
     root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
@@ -81,7 +83,7 @@ def _readiness(q: Any, task: Dict[str, Any], row: Dict[str, Any]) -> str:
         budget_drive_root=str(root), task_attempt=int(task.get("_attempt") or 1),
         _loop_mailbox_seen_ids=set(row.get("sleep_seen") or ()), task_metadata=task.get("metadata") or {})
     with acquisition_budget(0):  # the next assignment tick retries a contended read; this one never stalls
-        return wake_reason(ctx, row["sleep"])
+        return wake_reason(ctx, row["sleep"], **({} if mailbox_read is None else {"mailbox_read": mailbox_read}))
 
 
 def _vetoed(q: Any, task: Dict[str, Any]) -> str:

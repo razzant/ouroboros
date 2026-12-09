@@ -1375,6 +1375,7 @@ class CommandRefusal(TypedDict):
 
 class GitRollbackRequest(TypedDict):
     target: str  # a commit or tag
+    label: NotRequired[str]  # what the person chose (a release name), naming the switch while ``target`` is executed
 
 
 class GitRollbackResponse(TypedDict):

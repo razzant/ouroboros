@@ -161,17 +161,19 @@ def _read_catalog(key: str | tuple[str, str], route_model: str, allow_live_fetch
                   force_refresh: bool = False, require_fresh: bool = False) -> PriceRows | PartialEndpointCatalog:
     """One catalog through the shared cache: ``key`` is a provider (its all-model catalog, answered stale unless
     ``require_fresh``) or ``(provider, slug)`` (one model's endpoints, never answered stale). A caller that may read
-    and meets a read of ``key`` in flight waits for it, at most one request's own timeout, and decides on what it
-    stored: never an empty answer for a read it could have joined."""
-    deadline = time.monotonic() + _FETCH_TIMEOUT_SEC
+    and meets a read of ``key`` in flight waits for it, at most one request's own timeout, and decides on what is
+    stored when its wait ends (a row published just as it times out answers too): never an empty answer for a read it
+    could have joined, and past that deadline (by the clock, whatever woke it) no read of its own."""
+    deadline, timed_out = time.monotonic() + _FETCH_TIMEOUT_SEC, False
     with _pricing_lock:
         while True:
             fresh, retry_later = _freshness(key)
             cached, flying = _cached_pricing.get(key, {}), key in _pricing_fetch_in_progress
-            if flying and allow_live_fetch and not (force_refresh or fresh or retry_later) and _pricing_lock.wait(
-                    max(0.0, deadline - time.monotonic())):
-                continue  # a read in flight finished (this key's or another's): look again
-            if not force_refresh and (not allow_live_fetch or fresh or retry_later or flying):
+            if flying and allow_live_fetch and not (force_refresh or fresh or retry_later or timed_out):
+                woken = _pricing_lock.wait(max(0.0, deadline - time.monotonic()))
+                timed_out = not woken or time.monotonic() >= deadline  # a wake-up regained past it is expiry too
+                continue  # woken or timed out: look again at the entry under the reacquired lock
+            if not force_refresh and (not allow_live_fetch or fresh or retry_later or flying or timed_out):
                 return {} if (route_model or require_fresh) and not fresh else cached
             if flying:
                 return cached if fresh else {}
@@ -493,7 +495,8 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
                            provider: Optional[str] = None,
                            processing_mode: str = "",
                            routing_pinned: Optional[bool] = None,
-                           has_nontext_input: bool = False) -> Optional[float]:
+                           has_nontext_input: bool = False,
+                           require_fresh: bool = False) -> Optional[float]:
     """Estimate cost from exact provider/model data, preserving unknown as None.
 
     A received reply passes a text count it did not report as None (``_usage_response.text_token_counts``):
@@ -525,12 +528,13 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
     Empty mode keeps the legacy model-catalog estimate: a reference figure, no bound on the endpoint that serves the
     call, and it adds no per-model read. Provider-reported cost remains the settlement authority.
     ``routing_pinned`` is the priced candidate's own routing fact (``llm_routing.routing_admits_any_endpoint``);
-    None, for a figure with no candidate, reads the settings (``_routing_pinned``).
+    None, for a figure with no candidate, reads the settings (``_routing_pinned``). ``require_fresh`` (a binding
+    decision's quote) prices by no catalog past its TTL, as ``zero_tariff`` reads them: such a price is unknown.
     """
     route = _route(model, provider)
     if route == "local":
         return 0.0
-    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned,
+    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=require_fresh,
                           has_nontext_input=has_nontext_input)
     if billed is None:
         return None

@@ -1,5 +1,6 @@
 """Completion capability and cold migration preserve host authority and exact bytes."""
 import copy
+import dataclasses
 import hashlib
 from types import SimpleNamespace
 
@@ -100,6 +101,34 @@ def test_cold_restore_discards_old_repair_budget_and_retains_exact_selected_sour
         messages, restored._ctx._completion_held_sha256) == (held, '')
     assert selected_completion_text(restored._ctx._completion_request, restored._ctx._delivery_candidate,
         [], restored._ctx._completion_held_sha256)[0] is None
+
+
+def test_an_answer_awaiting_its_diagram_repair_is_saved_as_an_earlier_build_reads_it(tmp_path):
+    """A build before the diagram repair reads a saved answer with its own fields (``repair_attempted`` dropped) and
+    sets every ``delivery`` key aside on its context: the pending repair's row rides only there, so a rollback while
+    it waits resumes the authored answer. A newer build keeps that locator only from the task that wrote it, for
+    those very bytes."""
+    earlier = dataclasses.make_dataclass('EarlierCandidate', [(field.name, field.type, field)
+                                                              for field in dataclasses.fields(DeliveryCandidate)])
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx = registry._ctx
+    ctx.task_id, ctx.task_attempt = 'cold', 1
+    kept = hashlib.sha256(b'kept').hexdigest()
+    ctx._delivery_candidate = DeliveryCandidate('kept', kept, 1, 1, 'e', {})
+    ctx._delivery_repair = {'task_id': 'cold', 'step': 'answer-step', 'sha256': kept}
+    state = continuation_state(ctx, [], {'tool_calls': []}, {}, 2, [], set())
+    assert state['delivery']['_delivery_repair'] == ctx._delivery_repair
+    assert earlier(**{key: value for key, value in state['delivery_candidate'].items()
+                      if key != 'repair_attempted'}).full_text == 'kept'
+    restored = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    restore_continuation_state(restored, state, [], {}, {}, set())
+    assert restored._ctx._delivery_repair == ctx._delivery_repair
+    for foreign in ({**state, 'task_id': 'other'},  # another task's checkpoint names no row of this one
+                    {**state, 'delivery': {**state['delivery'], '_delivery_repair': {
+                        **ctx._delivery_repair, 'sha256': hashlib.sha256(b'other').hexdigest()}}}):
+        restored = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+        restore_continuation_state(restored, foreign, [], {}, {}, set())
+        assert restored._ctx._delivery_repair is None and restored._ctx._delivery_candidate.full_text == 'kept'
 
 
 def test_authored_stop_money_check_uses_real_cap_not_planning_margin(monkeypatch):

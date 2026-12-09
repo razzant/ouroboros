@@ -861,12 +861,11 @@ def _moved_text_pausable(bindings: dict, task_id: Any, *, started: bool, executo
     """A moved text Presence turn takes its Project's lifecycle (#2566): started (its stack is what Pause and Restart
     save), bound to a Project it was not born in, never a live call (its ``inline_call`` carrier or its
     ``execution_transport``). The work's own fact, through a warm Pause too; ``work_status.controls_for`` gates each action."""
-    from ouroboros.task_carrier import EXECUTOR_INLINE_CALL
+    from ouroboros.task_carrier import is_live_call
 
     binding = bindings.get(task_id) if isinstance(bindings.get(task_id), dict) else {}
-    transport = metadata.get("execution_transport") if isinstance(metadata, dict) else None
     return bool(started and binding.get("project_id") and not binding.get("origin_bound")
-                and executor != EXECUTOR_INLINE_CALL and transport is None)
+                and not is_live_call({"execution_owner": {"executor": executor}, "metadata": metadata}))
 
 
 def _mark_carried_presence(drive_root: Any, activities: list, bindings: dict, work_facts: Any, owners_only: bool) -> None:
@@ -884,7 +883,7 @@ def _mark_carried_presence(drive_root: Any, activities: list, bindings: dict, wo
                                 executor=str(activity.get("executor") or "")):
             activity["presence_pause"] = True
         if work_facts is not None and not owners_only:
-            work_facts[task_id] = {"running": True, "cancel_pending": bool(cancel_pending(drive_root, task_id))}
+            work_facts.setdefault(task_id, {}).update({"running": True, "cancel_pending": bool(cancel_pending(drive_root, task_id))})
 
 
 def _panic_recovery(activities, work_facts):
@@ -958,6 +957,27 @@ def _expired_parks(drive_root, activities, parks, park_clock, work_facts) -> Non
             work_facts.setdefault(task_id, {})["deadline_expired"] = True
 
 
+def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_facts: Any, task_id: str) -> None:
+    """Fold RUNNING route/tier facts, executor and queue custody onto an already-listed direct activity row."""
+    if act is not None:
+        from ouroboros.lead_fact import lead_processing_fields
+        from ouroboros.task_carrier import carrier_executor, is_live_call
+
+        if not act.get("executor") and (executor := carrier_executor(row)):
+            act["executor"] = executor
+        if act.get("presence_pause") and is_live_call(row):
+            act.pop("presence_pause", None)
+        if route_facts := lead_processing_fields(row.get("lead"), row):
+            act.update(route_facts)
+    if work_facts is not None:
+        entry = work_facts.setdefault(task_id, {})
+        entry["queue_custodied"] = True
+        if row.get("_presence_turn"):
+            entry["_presence_turn"] = True
+        if row.get("silence_attention"):  # its silence: RUNNING's
+            entry["silence_attention"] = row["silence_attention"]
+
+
 def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_rows, fence_rows,
                               running_rows, late_owners, availability, decision_owners, owners_only,
                               question_details=True, work_facts=None, presence_rows=(), park_clock=None, *, synthesis=None) -> list:
@@ -978,7 +998,12 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
     """
     activities = [dict(row) if owners_only else _direct_activity_pause_projection(drive_root, row, availability)
                   for row in direct_rows]
-    census_ids = {row.get("activity_id") for row in activities}
+    by_id = {str(row.get("activity_id") or ""): row for row in activities if row.get("activity_id")}
+    census_ids = set(by_id)
+    if work_facts is not None and not owners_only:
+        # Affirmative queue custody is stamped below only for rows present in PENDING/RUNNING.
+        for tid in census_ids:
+            work_facts.setdefault(tid, {})["queue_custodied"] = False
     bindings = task_bindings if isinstance(task_bindings, dict) else {}
     _mark_carried_presence(drive_root, activities, bindings, work_facts, owners_only)
     parks: Dict[str, str] = {}  # past the hard deadline (pending, warm) or answered roots (late): the door offers Close
@@ -1074,7 +1099,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                     log.debug("Pending-activity controls unavailable for %s", task_id, exc_info=True)
                     phase, interrupted, view, resume = "unknown", False, None, False
                 if work_facts is not None:
-                    work_facts[task_id] = _raw_work_facts(row, pending=True, view=view)
+                    work_facts[task_id] = {**_raw_work_facts(row, pending=True, view=view), "queue_custodied": True}
                 activities.append(_activity(task_id, row, phase, _epoch_or_zero(row.get("queued_at")), root=root,
                                             can_resume=resume, owner_resumed=interrupted, view=view,
                                             park="pending" if phase == "budget_paused" else ""))
@@ -1082,8 +1107,8 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
         from ouroboros.gateway.work_projection import tree_review_reads
         for task_id, row, started_at in running_rows:
             if task_id in census_ids:  # a conversation turn the lane carries is already its own direct row,
-                if work_facts is not None and not owners_only and row.get("silence_attention"):  # its silence: RUNNING's
-                    work_facts.setdefault(task_id, {})["silence_attention"] = row["silence_attention"]
+                if not owners_only:
+                    _fold_running_direct_row(by_id.get(task_id), row, work_facts, task_id)
                 continue
             if task_id:
                 root = _census_is_root(task_id, row, availability)
@@ -1104,7 +1129,8 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                                             park="warm" if row.get("_owner_pause_warm") else ""))
                 if work_facts is not None:  # whether a settling Pause's member still executes, or waits parked warm
                     warm = {"owner_pause_warm": True} if row.get("_owner_pause_warm") else {}
-                    work_facts[task_id] = {**_raw_work_facts(row, view=control["view"]), "running": not warm, **warm}
+                    work_facts[task_id] = {**_raw_work_facts(row, view=control["view"]), "running": not warm,
+                                           "queue_custodied": True, **warm}
         for task_id, row in presence_rows:
             # A live inline Presence turn is a root no queue map or registry holds: it is listed at its own room
             # (the binding loop below re-homes a moved one) with the one door it has, Stop (``work_status``),
@@ -1121,7 +1147,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                 if work_facts is not None:
                     from ouroboros.cancel_intents import cancel_pending
 
-                    work_facts[task_id] = {**_raw_work_facts(row), "running": True,
+                    work_facts[task_id] = {**_raw_work_facts(row), "running": True, "queue_custodied": False,
                                            "cancel_pending": bool(started and not owners_only
                                                                   and cancel_pending(drive_root, task_id))}
         visible = {row["activity_id"]: row for row in activities}

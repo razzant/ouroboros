@@ -458,9 +458,10 @@ def test_a_long_input_manifest_rides_whole_and_an_unreadable_one_refuses_before_
     """Past the inline preview the declared set lives behind ``attachment_manifest_ref``: the successor copies all of
     it and keeps its own reference. A manifest no store reads is an unknown input set: refused before the claim,
     with nothing written, and the same press is admitted once it reads again."""
-    from ouroboros.artifacts import resolve_attachment_manifest, task_artifact_dir_path
+    from ouroboros.artifacts import resolve_attachment_manifest
     from ouroboros.task_results import load_task_result
     from supervisor.continuation_admission import admit_continuation
+    from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
 
     inputs = tmp_path_factory.mktemp("inputs")
     for index in range(26):
@@ -469,15 +470,15 @@ def test_a_long_input_manifest_rides_whole_and_an_unreadable_one_refuses_before_
                            attachments=[{"path": str(inputs / f"part{index:02d}.txt")} for index in range(26)])
     stored = load_task_result(pool.root, task_id)
     ref = (stored.get("task_contract") or stored["metadata"]["task_contract"])["attachment_manifest_ref"]
-    source = task_artifact_dir_path(_drive(pool, task_id), task_id) / ref["path"]
-    whole = source.read_bytes()
-    source.write_text("{torn", encoding="utf-8")
+    drive = _drive(pool, task_id)
+    whole = read_retained_source_bytes(drive, task_id, ref)
+    corrupt_retained_source(drive, task_id, ref, b"{torn")
 
     ack = admit_continuation(task_id, action_nonce=NONCE)
 
     assert ack == {"ok": False, "error": "continuation_inputs_unavailable"}
     assert "continued_by" not in load_task_result(pool.root, task_id) and pool.workers.PENDING == []
-    source.write_bytes(whole)
+    corrupt_retained_source(drive, task_id, ref, whole)
     row, _binding = _continue(pool, task_id)
     assert row["attachment_manifest_ref"]["count"] == 26 and len(row["attachment_manifest"]) == 25
     own = resolve_attachment_manifest(row["drive_root"], row["id"], row["task_contract"])

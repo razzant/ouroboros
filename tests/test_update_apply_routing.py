@@ -89,7 +89,7 @@ def test_update_has_no_filename_based_protected_route():
 def test_other_owner_repo_mutations_share_the_managed_update_lock():
     for endpoint in (control.api_reset, control.rollback_through_door, control.api_git_promote):
         assert "_acquire_repo_mutation_lock" in inspect.getsource(endpoint)
-    assert "rollback_through_door" in inspect.getsource(control._git_rollback_fenced)
+    assert "rollback_through_door" in inspect.getsource(control.api_git_rollback)
     # Reset must not unlink the directory containing the lock while holding it.
     reset_source = inspect.getsource(control.api_reset)
     assert '"locks"' not in reset_source
@@ -223,9 +223,9 @@ def test_restore_keeps_the_event_loop_responsive(monkeypatch):
     def blocked_restore(*_args, **_kwargs):
         started.set()
         assert release.wait(2)
-        return JSONResponse({"status": "ok"})
+        return 200, {"status": "ok"}
 
-    monkeypatch.setattr(control, "_git_rollback_fenced", blocked_restore)
+    monkeypatch.setattr(control, "rollback_through_door", blocked_restore)
 
     async def exercise():
         task = asyncio.create_task(control.api_git_rollback(_Request({"target": "v1"})))
@@ -407,12 +407,15 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     import ouroboros.usage_admission as usage_admission
     import supervisor.git_ops as git_ops
     import supervisor.state as state
+    from tests._usage_store_testing import fresh_tariff_reads
 
     class ReachedRescue(Exception):
         pass
 
     monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: remaining)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: remaining)  # live, too
+    fresh_tariff_reads(monkeypatch)  # #5062: no catalog prices its actors, so at no room they pay
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     (tmp_path / "logs").mkdir()

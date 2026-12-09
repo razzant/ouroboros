@@ -432,6 +432,7 @@ def test_presence_reentry_projection_reads_loose_and_packed_source(root, monkeyp
     loose = _handle_path(root, "presence", ref)
     assert not loose.exists()
     if placement != "missing":
+        loose.parent.mkdir(parents=True, exist_ok=True)
         loose.write_bytes(raw if placement == "valid" else b"bad" if placement == "corrupt_short" else b"x" * len(raw))
     assert reentry_source_projection(root, "presence", ref["sha256"]) == before
     assert packs.handle_info(root, "presence", ref["path"]) == {
@@ -488,9 +489,11 @@ def test_unpacker_readme_is_in_wheel_package_data():
 @pytest.mark.parametrize("kind", ["task", "archive"])
 @pytest.mark.parametrize("blocked_name", ["unpack_evidence.py", "README.md"])
 def test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose(root, monkeypatch, kind, blocked_name):
+    from ouroboros import task_source_store as tss
+
     if kind == "task":
         refs, handle = _task(root, "manual", blobs=1)
-        loose = {pathlib.Path(refs[0]["path"]), _handle_path(root, "manual", handle)}
+        loose = {pathlib.Path(refs[0]["path"])}
     else:
         source = root / "archive/usage_ledger/segment_ep1.jsonl"
         source.parent.mkdir(parents=True)
@@ -518,6 +521,8 @@ def test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose(root,
         report = packer.run_pass(root)
     assert failure_injected and report["faults"] >= 1
     assert {path: path.read_bytes() for path in loose} == loose_bytes
+    if kind == "task":
+        assert tss.get_source_info(root, "manual", handle["path"]) is not None
 
     checked = set()
 
@@ -542,6 +547,8 @@ def test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose(root,
         assert packer.run_pass(root)["faults"] == 0
     assert checked == loose
     assert not any(path.exists() for path in loose)
+    if kind == "task":
+        assert tss.get_source_info(root, "manual", handle["path"]) is None
 
 
 def test_switch_preflight_refuses_corrupt_sidecar_before_export_or_owner(root, monkeypatch):
@@ -599,7 +606,7 @@ def test_unfinished_pair_fault_keeps_its_receipt_and_neighbours_progress(root, m
 
 @pytest.mark.parametrize("stage", ["temps", "receipt", "pack", "map"])
 def test_directory_confirmation_failure_keeps_loose_sources_until_recovery(root, monkeypatch, stage):
-    from ouroboros import store
+    from ouroboros import store, task_source_store as tss
 
     refs, handle = _task(root, "sample", blobs=1)
     directory = packs.packs_dir(root)
@@ -625,7 +632,7 @@ def test_directory_confirmation_failure_keeps_loose_sources_until_recovery(root,
             patch.setattr(publication, "fsync_folder", seal)
         with pytest.raises(OSError):
             packs.pack_task(root, "sample")
-        assert calls and _handle_path(root, "sample", handle).is_file() and pathlib.Path(refs[0]["path"]).is_file()
+        assert calls and (_handle_path(root, "sample", handle).is_file() or tss.get_source_info(root, "sample", handle["path"]) is not None) and pathlib.Path(refs[0]["path"]).is_file()
     if stage != "temps":
         receipt = publication.Receipt.read(marker)
         assert receipt and len(receipt.sources(directory / "sample.xz", directory / "sample.members.json")) == 2
@@ -636,7 +643,7 @@ def test_directory_confirmation_failure_keeps_loose_sources_until_recovery(root,
             patch.setattr(packer, "fsync_folder", refused)
             with pytest.raises(store.StoreBusy):
                 packs.pack_task(root, "sample")
-            assert marker.is_file() and _handle_path(root, "sample", handle).is_file()
+            assert marker.is_file() and (_handle_path(root, "sample", handle).is_file() or tss.get_source_info(root, "sample", handle["path"]) is not None)
     assert packs.pack_task(root, "sample")["unlinked"] == 2
     assert not marker.exists() and packs.blob_bytes(root, refs[0])
 

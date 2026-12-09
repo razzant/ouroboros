@@ -11,6 +11,7 @@ with nothing saved keeps the honest terminal (holding is no permission to replay
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -521,6 +522,57 @@ def test_a_quick_read_that_cannot_answer_decides_the_money_before_any_tariff(dat
     assert answer == [refused] and len(tariffs.reads) == reads
 
 
+@contextlib.contextmanager
+def _inaccessible_ledger(data_root):
+    """While held, this process cannot enter the ledger's directory (no chmod): the store's file identity
+    (``store.file_identity``, an ``os.stat`` of ``state/usage.sqlite``) meets the native ``PermissionError``."""
+    import errno
+    import os
+
+    ledger, stat = os.fspath(data_root / "state" / "usage.sqlite"), os.stat
+
+    def refused(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == ledger:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), ledger)
+        return stat(path, *args, **kwargs)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "stat", refused)
+        yield
+
+
+@pytest.mark.parametrize("read, late", [("fetch", False), ("fetch", True), ("cache", False)],
+                         ids=["quick-read", "deciding-read", "display-read"])
+def test_a_ledger_this_process_cannot_enter_is_unreadable_typed_at_each_money_read(data_root, monkeypatch, tariffs,
+                                                                                   read, late):
+    """B (#5062, third review): the store's file identity raises a native ``OSError`` for anything but a missing file.
+    Met by any of the one question's money reads (the quick read; the deciding read, the directory turning
+    inaccessible once the quick read answered; a display's read), it is the typed unreadable ledger each door answers
+    as unavailable money authority: an ``UsageAccountingError`` that is neither lock contention to wait out nor a
+    spent budget. The same read on the readable store answers."""
+    from ouroboros import usage_admission
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", PAID_API)  # no catalog prices it: unknown, so it pays, and nothing is read
+    _reach_global_limit(data_root)
+    works = {"main": {"metadata": {}}}
+    assert usage_admission.global_limit_refusals(works, root=data_root, read=read) == {"main": True}
+    shut = contextlib.ExitStack()  # the directory turns inaccessible at once, or once the quick read has answered
+    if late:
+        deciding = usage_admission._deciding_read
+
+        def inaccessible_then_decide(root, decide):
+            shut.enter_context(_inaccessible_ledger(data_root))
+            return deciding(root, decide)
+        monkeypatch.setattr(usage_admission, "_deciding_read", inaccessible_then_decide)
+    else:
+        shut.enter_context(_inaccessible_ledger(data_root))
+    with shut, pytest.raises(ua.UsageAccountingError) as unreadable:
+        usage_admission.global_limit_refusals(works, root=data_root, read=read)
+    assert isinstance(unreadable.value.__cause__, PermissionError)
+    assert not isinstance(unreadable.value, (ua.UsageLockUnavailable, ua.BudgetExceeded))
+    assert tariffs.reads == []
+
+
 def test_a_door_that_may_read_joins_a_read_in_flight_and_a_loop_door_skips_it(data_root, monkeypatch, tariffs):
     """While a background read of a cold tariff is in flight, a loop door answers None (skip this tick, never a
     refusal) and a door that may read waits for that read and decides on its rows: no ``{}`` verdict, one read."""
@@ -916,6 +968,152 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
         assert response.status_code == 409 and said in json.loads(response.body)["error"]
 
 
+def _cloudru_reviewer(monkeypatch, billable):
+    """One API reviewer seat on the public built-in Cloud.ru connection, whose provider-wide catalog the production
+    parser reads from an offline ``/models`` answer billing it as ``billable[0]`` says; returns each read's billing."""
+    import json
+    import requests
+    from unittest.mock import MagicMock
+    from ouroboros import pricing
+
+    for name in ("_cached_pricing", "_pricing_fetched_at", "_pricing_observed_at", "_pricing_retry_after"):
+        monkeypatch.setattr(pricing, name, {})
+    monkeypatch.setattr(pricing, "_pricing_fetch_in_progress", set())
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+    monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "cloudru::reviewer"}}]}))
+    reads = []
+
+    def get(url, **_kwargs):
+        assert url == "https://foundation-models.api.cloud.ru/v1/models", url
+        reads.append(billable[0])
+        response = MagicMock()
+        response.json.return_value = {"data": [{"id": "reviewer", "metadata": {
+            "is_billable": billable[0], "prompt_tokens_cost": 100, "generated_tokens_cost": 200}}]}
+        return response
+    monkeypatch.setattr(requests, "get", get)
+    return reads
+
+
+def _at_the_update_door(data_root, monkeypatch):
+    """The assisted update's money door at the reached $1 limit, its resolver opening on the subscription Main."""
+    import supervisor.state as state
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    _reach_global_limit(data_root)
+    monkeypatch.setattr(state, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 1.0)
+    monkeypatch.setattr(state, "load_state", lambda: {})
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+
+
+@pytest.mark.parametrize("previous, current, expired, pays, reads", [
+    (True, False, True, False, 1),  # an expired catalog whose seat is now free: read once, admitted
+    (False, True, True, True, 1),  # ... whose seat is now paid: read once, refused
+    (True, True, False, True, 0),  # a fresh positive tariff: refused, nothing read
+    (False, False, False, False, 0),  # a fresh zero: admitted, nothing read
+], ids=["expired-now-free", "expired-now-paid", "fresh-paid", "fresh-zero"])
+def test_the_update_door_decides_each_seat_by_its_fresh_size_free_tariff(data_root, monkeypatch, previous, current,
+                                                                        expired, pays, reads):
+    """U + A (#5062): before any packet exists the update door asks each API seat the one question, so a provider-wide
+    catalog past its TTL decides nothing: read once on this request's thread, its current price decides."""
+    from ouroboros import pricing
+    from ouroboros.gateway import control
+
+    _at_the_update_door(data_root, monkeypatch)
+    billable = [previous]
+    catalog_reads = _cloudru_reviewer(monkeypatch, billable)
+    assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
+    if expired:
+        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+    billable[0] = current
+    assert control._assisted_update_pays() is pays
+    assert catalog_reads == [previous] + [current] * reads
+
+
+def test_the_update_door_refuses_a_seat_free_only_below_a_band_its_packet_may_reach(data_root, monkeypatch, tariffs):
+    """U (#5062): a tariff free up to 950,000 prompt tokens and paid past them is paid at the door, whatever the packet
+    will be; the numeric estimate at the wave's sample size still says $0 and only discloses."""
+    import json
+    from ouroboros.gateway import control
+    from ouroboros.pricing import PricingSchedule
+    from ouroboros.tools.review_admission import managed_update_wave_estimate, managed_update_wave_inputs
+
+    _at_the_update_door(data_root, monkeypatch)
+    band = PricingSchedule((0.0, None, None, 0.0), ((950_000, (1.0, None, None, 2.0)),),
+                           source={"endpoint_tag": "vendor", "service_tier": None, "processing": "standard"})
+    tariffs.lists["vendor/banded"] = {"vendor": band}
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True,
+         "route": {"kind": "api_model", "target_id": "vendor/banded"}}]}))
+    assert managed_update_wave_inputs()["prompt_chars"] // 4 < 950_000  # the sample sits in the free band
+    assert control._assisted_update_pays() is True
+    assert managed_update_wave_estimate(0.0)["estimated_wave_usd"] == 0.0 and len(tariffs.reads) == 1
+
+
+@pytest.mark.parametrize("case", ["free", "paid", "unreadable-before-a-tariff", "unreadable-after-a-fetched-zero",
+                                  "inaccessible-before-a-tariff", "inaccessible-after-a-fetched-zero", "roster"])
+def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_apart(data_root, monkeypatch,
+                                                                                      tariffs, case):
+    """B (#5062): at the reached limit the update door keeps three outcomes apart. A seat's ledger read that fails (a
+    real SQLite hold, or a ledger directory this process can no longer enter, whose file identity raises a native
+    PermissionError; before any tariff or after a fetched zero) is the existing 'budget authority is unavailable'
+    409; a paid seat is 'needs model budget'; both unwind the stash. A roster the review pool rejects is no money
+    answer: it leaves the door as its own error, for the update's error path. A free seat goes on."""
+    import contextlib
+    import json
+    import supervisor.git_ops as git_ops
+    from ouroboros import pricing, usage_admission, usage_store
+    from ouroboros.gateway import control
+    from tests.test_usage_projection_contention import _held_exclusive
+
+    class Admitted(Exception):
+        pass
+
+    _at_the_update_door(data_root, monkeypatch)
+    route = ({"kind": "agent_session", "target_id": "off", "credential_profile_id": "p"} if case == "roster" else
+             {"kind": "api_model", "target_id": "vendor/paid-model" if case == "paid" else "vendor/free-model"})
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps({"enabled": True, "items": [
+        {"subagent_id": "critic", "recommended_use": "Reviews diffs.", "review_eligible": True, "route": route}]}))
+    unwound = []
+    monkeypatch.setattr(control, "_unwind_stashed_update", lambda _tx, context: unwound.append(context) or "")
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", data_root)
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    for module in (usage_admission, usage_store):  # every ledger wait this door may meet, scaled
+        monkeypatch.setattr(module, "USAGE_LOCK_TIMEOUT_SEC", 0.3)
+    plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
+    tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
+    with contextlib.ExitStack() as held:
+        holding, decide, fetch = [], usage_admission._deciding_read, pricing._fetch_live_rows
+
+        def hold_once():  # from here on the ledger cannot be read: a real SQLite hold, or its directory shut
+            if not holding:
+                holding.append(held.enter_context(_held_exclusive(data_root) if case.startswith("unreadable")
+                                                  else _inaccessible_ledger(data_root)))
+
+        if case.endswith("-before-a-tariff"):  # from just after Main's deciding read
+            monkeypatch.setattr(usage_admission, "_deciding_read",
+                                lambda root, decision: (decide(root, decision), hold_once())[0])
+        elif case.endswith("-after-a-fetched-zero"):  # from just after the seat's catalog read
+            monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: (fetch(*args), hold_once())[0])
+        if case == "free":
+            with pytest.raises(Admitted):  # past the money door: on to the rescue snapshot
+                control._start_assisted_merge_fenced(plan, tx)
+        elif case == "roster":
+            with pytest.raises(ValueError, match="concrete harness route"):  # not money: the update's own error path
+                control._start_assisted_merge_fenced(plan, tx)
+        else:
+            response = control._start_assisted_merge_fenced(plan, tx)
+            said = "needs model budget" if case == "paid" else "budget authority is unavailable"
+            assert response.status_code == 409 and said in json.loads(response.body)["error"]
+    assert unwound == ([] if case in ("free", "roster") else ["assisted_admission_failed"])
+    assert len(tariffs.reads) == (0 if case == "roster" or case.endswith("-before-a-tariff") else 1)
+
+
 @pytest.mark.parametrize("budget, model, admitted, reads", [
     ("1", "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
     ("1", "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused
@@ -939,6 +1137,43 @@ def test_the_commit_gates_wave_reads_an_unknown_seats_tariff_once_before_refusin
         refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
     assert (refusal is None) is admitted, refusal
     assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)] * reads
+
+
+@pytest.mark.parametrize("budget, previous, current, expired, admitted, reads", [
+    ("1", True, False, True, True, 1),  # reached, an expired catalog whose seat is now free: read once, admitted
+    ("1", False, True, True, False, 1),  # ... whose seat is now paid: read once, refused
+    ("1", True, True, False, False, 0),  # reached, a fresh positive price: refused, nothing read
+    ("1", False, False, False, True, 0),  # reached, a fresh zero: admitted, nothing read
+    ("100", False, True, True, True, 0),  # funded, an expired catalog: admitted, nothing read
+], ids=["reached-expired-now-free", "reached-expired-now-paid", "reached-fresh-paid", "reached-fresh-zero",
+        "funded-expired"])
+def test_the_commit_gates_binding_wave_never_prices_by_an_expired_catalog(data_root, monkeypatch, budget, previous,
+                                                                          current, expired, admitted, reads):
+    """A (#5062): the commit gate's binding wave prices its packets by fresh rows only. A provider-wide catalog past
+    its TTL is unknown there, so at the reached limit its second look reads it once on this thread and the current
+    price decides; a funded wave reads nothing, and a passive estimate keeps the cached price, stale or not."""
+    from ouroboros import pricing
+    from ouroboros.tools import review_admission, review_helpers
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    billable = [previous]
+    catalog_reads = _cloudru_reviewer(monkeypatch, billable)
+    assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
+    if expired:
+        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+    billable[0] = current
+    passive = ua.review_wave_admission(data_root, models=["cloudru::reviewer"], root_task_id="display",
+                                       prompt_chars=400, max_completion_tokens=100, use_local=False)
+    stale = passive["slot_bounds"][0]
+    assert stale is not None and (stale > 0) is previous  # the cached price, stale or not, and nothing read
+    seat = {"surface": "commit_review", "slot_id": "critic", "model": "cloudru::reviewer", "prompt_chars": 400,
+            "max_completion_tokens": 100, "use_local": False, "processing_preference": ""}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="resolver", root_task_id="resolver")):
+        refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
+    assert (refusal is None) is admitted, refusal
+    assert catalog_reads == [previous] + [current] * reads
 
 
 @pytest.mark.parametrize("member_routes, refused", [

@@ -5,6 +5,7 @@ anything missing, unreadable or mismatched keeps the drive, and a restore conver
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import artifacts, headless, owner_mailbox, task_custody
+from ouroboros import artifacts, headless, observability, owner_mailbox, task_custody
 from ouroboros.outcome_receipt_store import read_verification_receipts, verification_receipts_path
 from ouroboros.outcomes import append_verification_receipt
 from ouroboros.task_results import load_task_result, write_task_result
@@ -504,38 +505,44 @@ def test_reassignment_after_preparation_serves_no_prepared_bytes_or_rows(tmp_pat
     assert not artifacts.task_artifact_dir_path(data, TASK).exists() and drive.is_dir()
 
 
-def test_an_unadopted_terminal_child_result_waits_for_copy_back(tmp_path):
+def test_an_unadopted_terminal_child_result_waits_for_copy_back(tmp_path, monkeypatch):
+    from ouroboros import workspace_residual
+
     data = tmp_path / "data"
     drive = _drive(data, "headless")
     record = _capture(tmp_path, drive)
     write_task_result(drive, TASK, "completed", result="child answer", artifacts=[record], artifact_status="ready")
     write_task_result(data, TASK, "failed", result="orphan reconciled", child_drive_root=str(drive))
 
-    assert _settle(data, drive)["reason"] == "child_result_unadopted"
-    report = headless.prepare_terminal_task_files(data, {"id": TASK, "drive_root": str(drive)})
-    assert not report["error"]
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_residual, "try_adopt_unadopted_drive", lambda *_a, **_k: False)
+        assert _settle(data, drive)["reason"] == "child_result_unadopted"
+        assert drive.is_dir()
+
+    # 2A adopt-first: bounded adoption merges the unadopted child result (preserving canonical failure + child_status)
+    # and removes the healthy child drive once refs are safely in canonical custody.
+    report = _settle(data, drive)
+    assert report["status"] == "removed", report
     settled = load_task_result(data, TASK)
-    # A settled canonical row keeps its own outcome; the child's is recorded beside it.
     assert (settled["status"], settled["result"], settled["child_status"]) == ("failed", "orphan reconciled", "completed")
-    assert _settle(data, drive)["reason"] == "child_refs_pending"
-    headless.retry_child_task_refs(data, drive, TASK)
-    assert _settle(data, drive)["status"] == "removed"
 
 
-def test_a_timeout_retry_occupying_the_original_drive_keeps_it_until_its_own_custody(tmp_path):
+def test_a_timeout_retry_occupying_the_original_drive_keeps_it_until_its_own_custody(tmp_path, monkeypatch):
+    from ouroboros import workspace_residual
+
     data, drive, _record = _cancelled_with_capture(tmp_path)
     retry = "settle1r"
     write_task_result(drive, retry, "completed", result="retry answer")
     write_task_result(data, retry, "running", child_drive_root=str(drive))
 
-    # The retry's canonical row is still running: only its DURABLE settlement counts, and then
-    # its finished child result, never copied back, owes custody first.
+    # The retry's canonical row is still running: only its DURABLE settlement counts, and when bounded
+    # adoption fails its finished child result still waits for copy-back.
     assert _settle(data, drive)["reason"] == "canonical_not_settled"
     write_task_result(data, retry, "completed", result="retry answer")
-    assert _settle(data, drive)["reason"] == "child_result_unadopted"
-    headless.copy_child_task_result(data, {"id": retry, "drive_root": str(drive)})
-    assert _settle(data, drive)["reason"] == "child_refs_pending"
-    headless.retry_child_task_refs(data, drive, retry)
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_residual, "try_adopt_unadopted_drive", lambda *_a, **_k: False)
+        assert _settle(data, drive)["reason"] == "child_result_unadopted"
+        assert drive.is_dir()
     assert _settle(data, drive)["status"] == "removed"
 
 
@@ -1132,6 +1139,127 @@ def test_the_view_ranks_identity_apart_from_location_and_refuses_a_conflict(tmp_
     row = next(item for item in load_effective_task_result(data, TASK)["artifacts"] if item["name"] == capture["name"])
     assert row["status"] == "failed" and "conflict" in row["errors"][-1]
     assert (row["sha256"], row["immutable"], row["path"]) == (capture["sha256"], True, str(canonical_copy))
+
+
+def test_a_file_its_copy_back_holds_pending_shows_the_failure_its_canonical_row_notes(tmp_path):
+    """The canonical row of a file its copy-back holds pending in the child's store is the row shown, its failure
+    noted, before the child's own row of the same bytes: Files (``web/modules/result_files.js``) links no copy that
+    has not come home."""
+    from ouroboros.history_retention import DEFERRED_KIND
+    from ouroboros.task_status import load_effective_task_result
+
+    data = tmp_path / "data"
+    artifacts.task_artifact_dir_path(data, TASK, create=True)
+    drive = _drive(data, "headless")
+    notes = artifacts.task_artifact_dir_path(drive, TASK, create=True) / "notes.md"
+    notes.write_bytes(b"# Notes\n\nthe child's own\n")
+    own = artifacts.artifact_record(notes)
+    failed = {**own, "copy_status": "failed", "copy_error": "OSError: kept"}  # the copy-back's row of it
+    write_task_result(drive, TASK, "running", artifacts=[own])
+    write_task_result(data, TASK, "running", artifacts=[failed], child_drive_root=str(drive), child_ref_promotion={
+        "schema_version": 1, "status": "incomplete", "pending_refs": [
+            {"kind": DEFERRED_KIND, "path": str(drive), "reason": "background_history_retention"},
+            {"kind": "task_artifact", "path": own["path"], "reason": "OSError: kept"}]})
+    [shown] = [item for item in load_effective_task_result(data, TASK)["artifacts"] if item.get("name") == "notes.md"]
+    assert (shown["sha256"], shown.get("copy_status"), shown.get("copy_error")) == (
+        own["sha256"], "failed", "OSError: kept") and not shown.get("errors"), shown
+
+
+@pytest.mark.parametrize("spelling", ["resolved", "linked"])
+@pytest.mark.parametrize("held", ["release_pending", "canonical_unreadable"])
+def test_a_copy_back_held_short_names_the_childs_own_file_and_its_retry_settles_that_row(
+        tmp_path, monkeypatch, held, spelling):
+    """A copy-back that cannot finish keeps the child's row, its failure noted, with a pending reference to the
+    child's own file as the copy-back read it, never to a canonical copy found holding the same bytes; the retry
+    selects that row also where the configured data root reaches the resolved one through a link, and settles it:
+    once the owner's decided move of its address is accounted, as the released file (never copied back over the
+    release); once the canonical copy reads again, as that copy."""
+    from ouroboros import payload_release_state as release_state
+    from ouroboros.task_store import patch_document
+
+    real = tmp_path / "real"
+    real.mkdir()
+    if spelling == "linked":
+        (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    data = (tmp_path / "link" if spelling == "linked" else real) / "data"
+    drive = _drive(data, "headless")
+    record = _capture(tmp_path, drive)
+    child_file, canonical = Path(record["path"]), _canonical(data, record["name"])
+    assert (str(child_file) != str(child_file.resolve())) == (spelling == "linked")  # the row keeps its spelling
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_bytes(child_file.read_bytes())  # the canonical store already holds these very bytes
+    write_task_result(drive, TASK, "running", artifacts=[record])
+    write_task_result(data, TASK, "running", child_drive_root=str(drive))
+
+    def releases(operations, released):
+        patch_document(data, TASK, lambda doc: {**(doc or {}), release_state.KEY: {
+            "offers": {}, "operations": operations, "released": released}})
+
+    copy = artifacts.copy_artifact_file
+    if held == "release_pending":  # the owner's decided move of this address is not accounted yet
+        releases({"op-1": {"state": "moving", "staging": "st-1", "files": [{"path": canonical.name, "slot": "0"}]}},
+                 {})
+    else:  # the canonical copy holding these bytes cannot be read back this time
+        def unreadable(source, destination, **kwargs):
+            if Path(destination).resolve() == canonical.resolve():
+                raise OSError(errno.EIO, "Input/output error", str(destination))
+            return copy(source, destination, **kwargs)
+
+        monkeypatch.setattr(artifacts, "copy_artifact_file", unreadable)
+    copied, state = observability.promote_child_task_refs(data, drive, TASK, {"artifacts": [record]})
+    [row] = copied["artifacts"]
+    refs = [ref for ref in state["pending_refs"] if ref.get("kind") == "task_artifact"]
+    assert row.get("copy_status") == "failed" and row["path"] == record["path"], row
+    assert [ref["path"] for ref in refs] == [str(child_file.resolve())], refs  # never the canonical copy
+    write_task_result(data, TASK, "running", artifacts=copied["artifacts"], child_ref_promotion=state)
+    if held == "release_pending":  # the move is accounted: the canonical copy left with it
+        canonical.unlink()
+        releases({"op-1": {"state": "accounted", "staging": "st-1", "files": [{"path": canonical.name, "slot": "0"}],
+                           "not_moved": [], "staging_held": []}},
+                 {canonical.name: {"at": "2026-12-08T00:00:00Z", "operation": "op-1", "bytes": record["size"],
+                                   "sha256": record["sha256"]}})
+    else:
+        monkeypatch.setattr(artifacts, "copy_artifact_file", copy)
+    headless.retry_child_task_refs(data, drive, TASK)
+    result = load_task_result(data, TASK)
+    [settled] = result["artifacts"]
+    assert not {"copy_status", "copy_error"} & set(settled), settled
+    assert Path(settled["path"]).resolve() == canonical.resolve() and settled["sha256"] == record["sha256"], settled
+    assert canonical.exists() == (held == "canonical_unreadable")  # a released file is never copied back
+    assert not [ref for ref in (result.get("child_ref_promotion") or {}).get("pending_refs", [])
+                if ref.get("kind") == "task_artifact"], result.get("child_ref_promotion")
+
+
+def test_a_prunes_own_adoption_brings_a_childs_file_home_beside_a_returned_file_of_its_name(tmp_path):
+    """A settlement that adopts a finished result nobody copied back (``try_adopt_unadopted_drive``) publishes through
+    the same copy-back: a helper's returned file keeps its bytes and registration, the child's own file of that name
+    comes home once, beside it, and the child's source container is merged before its drive goes."""
+    from ouroboros.delegate_folder_results import RESULT_KIND
+
+    data = tmp_path / "data"
+    drive = _drive(data, "headless")
+    returned = artifacts.task_artifact_dir_path(data, TASK, create=True) / "report.md"
+    returned.write_bytes(b"the helper's report\n")
+    artifacts._register_task_artifact_records(returned.parent, [{
+        **artifacts.artifact_record(returned, kind=RESULT_KIND), "immutable": True}])
+    registered = artifacts.registered_task_artifact(data, TASK, "report.md")
+    own = artifacts.task_artifact_dir_path(drive, TASK, create=True) / "report.md"
+    own.write_bytes(b"the child's own draft\n")
+    row = artifacts.artifact_record(own)
+    saved = artifacts.store_actor_source_bytes(drive, TASK, category="context_checkpoints", source_id="state",
+                                               data=b"a saved state", extension="txt")
+    write_task_result(drive, TASK, "completed", result="The child's answer.", artifacts=[row], artifact_status="ready")
+    write_task_result(data, TASK, "completed", result="", child_drive_root=str(drive))
+
+    assert _settle(data, drive)["status"] == "removed" and not drive.exists()
+    result, beside = load_task_result(data, TASK), task_custody._collision(returned, row["sha256"])
+    assert result["result"] == "The child's answer." and returned.read_bytes() == b"the helper's report\n"
+    assert artifacts.registered_task_artifact(data, TASK, "report.md") == registered
+    [home] = [item for item in result["artifacts"] if item.get("sha256") == row["sha256"]]
+    assert (home["name"], Path(home["path"]).resolve(), beside.read_bytes()) == (
+        beside.name, beside.resolve(), b"the child's own draft\n") and "copy_status" not in home, home
+    assert sorted(path.name for path in returned.parent.glob("report*")) == sorted((returned.name, beside.name))
+    assert artifacts.read_actor_source_bytes(data, TASK, saved) == b"a saved state"
 
 
 def test_exact_rows_never_collapse_on_a_shared_msg_id(tmp_path):

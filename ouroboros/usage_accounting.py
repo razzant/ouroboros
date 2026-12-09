@@ -30,7 +30,8 @@ from ouroboros._usage_response import (
     _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence, physical_timing_fields, refusal_failure_payload, provider_cost_value, refusal_conflicts,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
-from ouroboros.transport_custody import ProcessingNotStarted, release_pre_dispatch_attempt, report_attempt_end, single_send_claim
+from ouroboros.transport_custody import (
+    ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _named_lock, _number, _TERMINAL,
@@ -271,6 +272,7 @@ class AttemptRequest:
     alternate_clock_free_sha256: Optional[str] = None
     effort: Optional[Dict[str, Any]] = None
     allow_live_fetch: bool = True
+    require_fresh_pricing: bool = False  # a binding decision's quote: no catalog past its TTL prices it (unknown)
     provider_receipt_binding: Optional[Dict[str, str]] = None
     # The local serving tokenizer's observation of this candidate, never a density forecast.
     prompt_tokens_exact: Optional[int] = None
@@ -601,6 +603,7 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
         provider=request.provider, has_nontext_input=request.has_nontext_input,
         **({"processing_mode": pricing_mode} if pricing_mode else {}),
         **({"routing_pinned": request.provider_routing_pinned} if request.provider_routing_pinned is not None else {}),
+        **({"require_fresh": True} if request.require_fresh_pricing else {}),
     )
 
 
@@ -1277,29 +1280,6 @@ def _observe_token_density(request: AttemptRequest, usage: Optional[Dict[str, An
     observe_token_density(request, usage, drive_root_resolver=_drive_root)
 
 
-def _provider_rejection(exc: BaseException, phrase: str, code: int) -> bool:
-    """Match one existing OpenRouter rejection signature."""
-    text = str(exc or "").lower()
-    if phrase not in text:
-        return False
-    status = getattr(exc, "status_code", None)
-    try:
-        status = int(status) if status is not None else None
-    except (TypeError, ValueError):
-        status = None
-    return status == code or f"error code: {code}" in text or f'"code": {code}' in text or f"'code': {code}" in text
-
-
-def _is_pre_routing_rejection(exc: BaseException) -> bool:
-    """True for the exact free OpenRouter router-side 404 signature."""
-    return _provider_rejection(exc, "no endpoints found", 404)
-
-
-def _is_tos_rejection(exc: BaseException) -> bool:
-    """True for the exact free OpenRouter ToS-policy 403 signature."""
-    return _provider_rejection(exc, "prohibited due to a violation of provider terms of service", 403)
-
-
 def _return_physical_claim(attempt_id: str) -> None:
     """Return exactly this actor's proven-unsent claim; paid stamps are separate."""
     state = _PHYSICAL_LIMIT.get()
@@ -1327,6 +1307,13 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         if row["state"] == "released":
             _return_physical_claim(reservation.attempt_id)
         return row["state"]
+    if isinstance(exc, YieldedToOwnerTurn):  # cut by the host for a turn the owner awaits: known end, request goes again
+        from ouroboros._usage_settlement import log_yielded, yielded_settlement
+
+        _transition(reservation, "settled", **yielded_settlement(reservation, exc))
+        _return_physical_claim(reservation.attempt_id)
+        log_yielded(reservation, exc, request)
+        return "settled"
     if isinstance(exc, ProcessingNotStarted) and refusal_conflicts(exc):
         exc.processing_refusal_conflict = True
     payload = _retain_physical_failure(reservation, exc=exc)
@@ -1353,6 +1340,8 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=exc)
         return "settled"
     if provider == "openrouter" and not reservation.provider_reported_cost_only and not tier_conflict:
+        from ouroboros._usage_settlement import _is_pre_routing_rejection, _is_tos_rejection
+
         for reason, predicate in (("pre_routing_rejection", _is_pre_routing_rejection), ("tos_rejection", _is_tos_rejection)):
             if predicate(exc) and not refusal_conflicts(exc, retained_payload=payload):
                 _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason, **physical_timing_fields(exc, reservation.attempt_id))

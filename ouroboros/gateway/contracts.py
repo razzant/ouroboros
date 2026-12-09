@@ -1171,6 +1171,7 @@ class QuestionRoom(TypedDict, total=False):
     chat_id: int
     project_id: str
     also_project_ids: List[str]  # a private Main question: the Project that shows the same row
+    row_address: str  # its card's one row where it was published (a Reply's address); absent unless exactly one
 
 
 class TaskDetailResponse(CompletionLineFields, total=False):
