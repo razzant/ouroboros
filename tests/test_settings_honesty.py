@@ -609,7 +609,8 @@ def test_child_with_empty_live_projection_leaves_no_stale_cap_markers(monkeypatc
     from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
 
     unrelated = {"OUROBOROS_CONTEXT_MODE": "recorded-by-task"}
-    old = {**unrelated, OWNER_CAP_KEY: "old-first", SUBAGENT_CAP_KEY: "old-second", "_shadowed_cap_inputs": {OWNER_CAP_KEY: "2"}}
+    old = {**unrelated, OWNER_CAP_KEY: "old-first", SUBAGENT_CAP_KEY: "old-second", "TOTAL_BUDGET": "old-third",
+           "_shadowed_cap_inputs": {OWNER_CAP_KEY: "2", "TOTAL_BUDGET": "5"}}
     monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
     with task_settings_scope(task_settings_snapshot({}, {PROJECTED_SETTINGS_ENV: json.dumps(old)})):
         assert json.loads(runtime_environ()[PROJECTED_SETTINGS_ENV]) == unrelated

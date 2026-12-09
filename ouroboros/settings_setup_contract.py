@@ -100,10 +100,10 @@ def resolve_total_budget_usd() -> Optional[float]:
         return run_cap
     raw = _saved_total_budget()
     if not raw:
-        # A verified document without the key ("") leaves it to an operator's own launch variable, never to this
-        # process tree's projection of an earlier save (``settings_integrity.skill_environ``, as the server reads it
-        # after an Undo); with no verified document (None) the environment answers as it is (a launch-only install,
-        # the last verified projection).
+        # A verified document without the key ("") leaves it to an operator's own launch variable, one a save
+        # shadowed included, never to this process tree's projection of an earlier save
+        # (``settings_integrity.skill_environ``, as the server reads it after an Undo); with no verified document
+        # (None) the environment answers as it is (a launch-only install, the last verified projection).
         raw = str((os.environ if raw is None else skill_environ()).get("TOTAL_BUDGET", "") or "").strip()
     default = float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
     if not raw:
