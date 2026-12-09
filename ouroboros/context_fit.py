@@ -327,12 +327,12 @@ class ContextFitPlan:
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,
                                          current_messages=projection.rows_of(current_messages), room_data=data,
-                                         provider=self.provider, base_url=self.route_base_url))
+                                         provider=self.provider, base_url=self.route_base_url, api_surface=self.route_api_surface))
             elif projection is not None and current_messages is not None:
                 projection = replace(projection, continuation_messages_json=tail_json,
                     estimated_tokens=_request_tokens(json.loads(projection.system_content_json),
                         projection.user_content_json or self.user_content_json, current_messages=projection.rows_of(current_messages),
-                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url))
+                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url, api_surface=self.route_api_surface))
             if projection is not None and projection.mode == start and held_cost is not None:
                 projection = replace(projection, memory_facts={**projection.memory_facts,
                                                                "held_note_request_tokens": held_cost})
@@ -1515,7 +1515,7 @@ def build_context_fit_plan(
                                               supplementary_messages_json=core.supplementary_messages_json,
                                               current_messages=current_messages, room_data=data,
                                               provider=str(route.get("provider") or ""),
-                                              base_url=str(route.get("base_url") or ""))
+                                              base_url=str(route.get("base_url") or ""), api_surface=state.api_surface)
         estimated = estimates[form]
         return ContextFitProjection(
             mode=mode,

@@ -625,7 +625,7 @@ def _measured_frame(
                 limiters[i].add("physical_pressure")
             if requests[i] is None and economy_over > 0 and body_tokens > unsolicited_allowance:
                 limiters[i].update(name for name, value in unasked_bounds.items() if value == binding)
-            if not low_input_only and requests[i] is None and _tokens(final) + reserve > boundary:
+            if not low_input_only and requests[i] is None and economy_over > 0 and _tokens(final) + reserve > boundary:
                 limiters[i].add("target_pressure" if target == boundary else "physical_pressure")
         attempt += 1
         if attempt > _MAX_REMEASURES:

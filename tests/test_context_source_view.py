@@ -659,6 +659,46 @@ def test_adjacent_small_units_share_real_capsule_overhead_even_when_singletons_l
     _assert_exact_restore(tmp_path, messages, _request(messages, 32), receipt)
 
 
+def test_short_unprofitable_tool_prefix_never_hides_following_profitable_group(tmp_path):
+    """Five short 120-char tool outputs whose per-member capsule address exceeds their body must not
+    poison four following 500-char tool outputs that together cover a 32-token physical shortfall."""
+    messages = _prefix()
+    for n in range(5):
+        messages += _tool(f"short-{n}", invocation=f"short-occ-{n}", text="s" * 120, facts={"status": "ok"})
+    for n in range(4):
+        messages += _tool(f"body-{n}", invocation=f"body-occ-{n}", text="x" * 500, facts={"status": "ok"})
+    rebuilt, receipt = emergency_address_view(
+        messages, _request(messages, 32), rung="bodies",
+        observation=_observation(messages), drive_root=tmp_path, task_id="source-view",
+    )
+    assert receipt.status == "applied" and receipt.goal_reached and receipt.reclaimed_tokens >= 32
+    assert len(receipt.selected_unit_ids) == 4
+    _assert_exact_restore(tmp_path, messages, _request(messages, 32), receipt)
+
+
+def test_separated_profitable_tool_turns_batch_without_quadratic_remeasurement(tmp_path):
+    """24 profitable tool turns separated by ordinary user rows must share a single measurement batch
+    instead of triggering one whole-transcript measurement per turn."""
+    messages = _prefix()
+    for n in range(24):
+        messages += _tool(f"sep-{n}", invocation=f"sep-occ-{n}", text="b" * 2400, facts={"status": "ok"})
+        messages.append({"role": "user", "content": f"step {n}"})
+    calls = 0
+
+    def counting_measure(rows):
+        nonlocal calls
+        calls += 1
+        return cc._context_tokens_for_messages(rows, 1.0)
+
+    rebuilt, receipt = emergency_address_view(
+        messages, _request(messages, 100_000), rung="bodies",
+        observation=_observation(messages), measure_candidate=counting_measure,
+        drive_root=tmp_path, task_id="source-view",
+    )
+    assert receipt.status == "applied" and len(receipt.selected_unit_ids) == 24 and receipt.reclaimed_tokens > 5_000
+    assert calls <= 4, f"expected O(1) batched measurements across 24 separated runs, got {calls}"
+
+
 def test_failed_checkpoint_does_not_publish_any_emergency_view(tmp_path, monkeypatch):
     messages = [*_prefix(), *_tool(invocation="known", facts={"status": "ok"})]
     original = deepcopy(messages)

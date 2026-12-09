@@ -449,6 +449,24 @@ def test_native_ollama_keeps_reasoning_while_generic_compatible_drops_flat_reaso
     r_tokens = sum(tok for kind, _name, _rows, tok in parts if kind == "reasoning")
     assert r_tokens >= 1800
 
+    # ContextFitPlan stored projection rebind preserves route_api_surface="ollama/chat" in estimated_tokens.
+    from ouroboros.context_fit import _request_tokens
+    from tests._context_fit_fixtures import _plan
+    plan = _plan(preferred="low", window=1_000_000)
+    ollama_plan = type(plan)(**{**plan.__dict__, "provider": "openai-compatible",
+                                "route_base_url": "http://127.0.0.1:11434/v1", "route_api_surface": "ollama/chat"})
+    rebound = ollama_plan.reproject_for_route(
+        window_tokens=1_000_000, known_window=True, output_reserve=65_536, ratio=1.0,
+        tool_schemas=[], current_messages=msgs,
+    )
+    compat_plan = type(plan)(**{**plan.__dict__, "provider": "openai-compatible",
+                                "route_base_url": "http://127.0.0.1:11434/v1", "route_api_surface": ""})
+    compat_rebound = compat_plan.reproject_for_route(
+        window_tokens=1_000_000, known_window=True, output_reserve=65_536, ratio=1.0,
+        tool_schemas=[], current_messages=msgs,
+    )
+    assert rebound.low_projection.estimated_tokens - compat_rebound.low_projection.estimated_tokens >= 1800
+
 
 def test_anthropic_native_custody_and_utf8_json_reasoning_weight_parity():
     from ouroboros.anthropic_native_custody import retain_native_assistant_content

@@ -264,6 +264,9 @@ def test_first_request_ratchet_handles_unicode_windows_paths_and_broken_bases(tm
     )
     (broken_repo / "ouroboros" / "loop_messages.py").write_text("def context_facts_line(): pass\n", encoding="utf-8")
     (broken_repo / "ouroboros" / "context_measurement.py").write_text("def measure_main_fit(): pass\n", encoding="utf-8")
+    (broken_repo / "ouroboros" / "send_clock.py").write_text(
+        "def main_clock_policy(): pass\ndef render_clock_note(): pass\n", encoding="utf-8"
+    )
     with pytest.raises(UnmeasuredText):
         _measure_tree(broken_repo, "broken")
 

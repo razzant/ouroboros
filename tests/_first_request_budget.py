@@ -24,7 +24,7 @@ _OFFLINE_GIT = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
 _PASS_THROUGH_ENV = ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT", "TMP", "TEMP", "TMPDIR", "TERM")
 
 _MEASURE_SCRIPT = r'''
-import json, os, pathlib, re, sys, tempfile
+import datetime, json, os, pathlib, re, sys, tempfile
 from types import SimpleNamespace
 
 repo_dir = pathlib.Path(sys.argv[1]).resolve()
@@ -39,6 +39,7 @@ _REQUIRED_ENTRYPOINTS = (
     ("ouroboros/settings_integrity.py", ("def task_settings_scope", "def task_settings_snapshot")),
     ("ouroboros/loop_messages.py", ("def context_facts_line",)),
     ("ouroboros/context_measurement.py", ("def measure_main_fit",)),
+    ("ouroboros/send_clock.py", ("def main_clock_policy", "def render_clock_note")),
 )
 for _rel, _symbols in _REQUIRED_ENTRYPOINTS:
     _p = repo_dir / _rel
@@ -76,7 +77,7 @@ with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _
     os.environ["OUROBOROS_PYTEST_ACTIVE"] = "1"
     os.environ["TZ"] = "UTC"
 
-    from ouroboros import context, context_fit, loop, loop_messages
+    from ouroboros import context, context_fit, loop, loop_messages, send_clock
     from ouroboros.context_measurement import measure_main_fit
     from ouroboros.memory import Memory
     from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
@@ -181,6 +182,13 @@ with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _
                 now=1767225600.0,
             )
             msgs.append({"role": "user", "content": facts_line})
+            clock_policy = send_clock.main_clock_policy(task.get("task_metadata") or {}, task_type=str(task.get("type") or ""))
+            if clock_policy is not None:
+                clock_note = send_clock.render_clock_note(
+                    clock_policy, datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+                )
+                if clock_note:
+                    msgs.append({"role": "user", "content": clock_note})
             payload = _normalize(json.dumps({"messages": msgs, "tools": schemas}, ensure_ascii=False, sort_keys=True))
             results[key] = len(payload.encode("utf-8"))
         results["first_request_low_max"] = results["first_request_low"]

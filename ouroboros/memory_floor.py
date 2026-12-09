@@ -905,7 +905,7 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
         facts=view_receipt(snapshot, story, room, facts, room_data=data), book_note_chars=len(book_note))
     tokens = _request_tokens(system, shown.user_content_json or plan.user_content_json,
                             current_messages=plan.messages_for(mode), room_data=data,
-                            provider=plan.provider, base_url=plan.route_base_url)
+                            provider=plan.provider, base_url=plan.route_base_url, api_surface=getattr(plan, "route_api_surface", ""))
     projection = dataclasses.replace(shown, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
         estimated_tokens=tokens, calibrated_tokens=int(tokens * shown.calibration_ratio),
         room_data=data, **projection_fields(system, observation))
@@ -1586,7 +1586,8 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
     tail = json.loads(shown.continuation_messages_json) if shown.continuation_messages_json is not None else None
     old, size = (_request_tokens(blocks, shown.user_content_json or plan.user_content_json, current_messages=tail,
                                  supplementary_messages_json=core.supplementary_messages_json,
-                                 room_data=shown.room_data, provider=plan.provider, base_url=plan.route_base_url)
+                                 room_data=shown.room_data, provider=plan.provider, base_url=plan.route_base_url,
+                                 api_surface=getattr(plan, "route_api_surface", ""))
                  for blocks in (system, new))
     if size >= old:
         return None

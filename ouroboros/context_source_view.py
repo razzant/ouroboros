@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import pathlib
 import json
 from collections import Counter, defaultdict, deque
@@ -868,8 +869,12 @@ def emergency_address_view(
         return candidate, c_refs, refs_out
 
     def _unit_raw_saving(u: _AtomicUnit) -> int:
-        fact_tokens = compaction._context_tokens_for_messages([{"role": "user", "content": facts_by_id[u.unit_id]}], density)
-        return int(u.context_size_tokens) - fact_tokens
+        # Price BOTH the unit's fact line and its serialized member address entry inside a merged capsule
+        # so short units whose per-member capsule footprint exceeds their body are never admitted.
+        member = compaction._canonical_json({"unit_id": u.unit_id, "raw_sha256": u.raw_sha256})
+        added_chars = len(compaction._canonical_json(facts_by_id[u.unit_id] + "\n," + member)) - 2
+        member_tokens = math.ceil(((added_chars + 3) // 4) * density)
+        return int(u.context_size_tokens) - member_tokens
 
     # Pre-group eligible units into maximal contiguous runs so the 48-token capsule envelope is
     # amortized across adjacent small units rather than skipping every unit of a profitable run.
@@ -923,7 +928,9 @@ def emergency_address_view(
         est_gain = 0
         while cursor < len(profitable) and (est_gain < needed or not batch):
             u, gain = profitable[cursor]
-            if (pending or batch) and (batch[-1] if batch else pending[-1]).end + 1 != u.start:
+            # Keep accumulating inside one contiguous run while carrying a losing pending prefix;
+            # when no prefix is pending, allow independently profitable separated runs to share one batch.
+            if pending and (batch[-1] if batch else pending[-1]).end + 1 != u.start:
                 break
             cursor += 1
             batch.append(u)
@@ -937,6 +944,18 @@ def emergency_address_view(
             selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
             pending, pending_delta = [], reclaimed
         else:
+            # If an unpending batch spanned multiple runs and failed, isolate its first run cleanly.
+            if not pending and len(batch) > 1:
+                split_at = next((i for i in range(1, len(batch)) if batch[i - 1].end + 1 != batch[i].start), None)
+                if split_at is not None:
+                    cursor -= len(batch) - split_at
+                    batch = batch[:split_at]
+                    trial_selected = [*selected, *batch]
+                    candidate, refs, s_refs = _build_candidate(trial_selected)
+                    delta = before_tokens - measure(candidate)
+                    if delta > reclaimed:
+                        selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
+                        continue
             # Keep accumulating within the same contiguous run so adjacent units share the real capsule envelope.
             pending.extend(batch)
             pending_delta = delta
