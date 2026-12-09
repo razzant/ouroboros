@@ -251,6 +251,36 @@ def test_a_checkpoint_write_opens_its_container_once_and_a_damaged_loose_copy_do
     assert artifacts.read_actor_source_bytes(data, tid, loose_ref) == loose
 
 
+def test_a_refused_checkpoint_write_is_satisfied_only_when_its_exact_bytes_are_already_held(tmp_path):
+    from ouroboros import task_source_views as tsv
+
+    data, tid = tmp_path / "data", "task-refused-save"
+    held = b'{"held":true}'
+    held_ref = artifacts.actor_source_reference(category="context_checkpoints", source_id="h", data=held,
+                                                extension="json")
+    held_path = artifacts.task_artifact_dir_path(data, tid, create=True) / held_ref["path"]
+    held_path.parent.mkdir(parents=True)
+    held_path.write_bytes(held)
+    absent = b'{"held":false}'
+    absent_ref = artifacts.actor_source_reference(category="context_checkpoints", source_id="a", data=absent,
+                                                  extension="json")
+    source_handles = held_path.parent.parent
+    os.chmod(source_handles, 0o500)
+    try:
+        try:
+            (source_handles / ".probe").write_bytes(b"")
+        except OSError:
+            pass
+        else:
+            pytest.skip("this platform or user writes into a 0500 directory")
+        tsv.store_checkpoint_if_absent(data, tid, held_ref["path"], held, source_id="h", fence=lambda: None)
+        with pytest.raises(OSError):
+            tsv.store_checkpoint_if_absent(data, tid, absent_ref["path"], absent, source_id="a", fence=lambda: None)
+    finally:
+        os.chmod(source_handles, 0o700)
+    assert artifacts.read_actor_source_bytes(data, tid, held_ref) == held
+
+
 def test_the_rollback_export_writes_absent_and_damaged_checkpoints_keeps_intact_ones_and_skips_a_damaged_container(
     tmp_path,
 ):
