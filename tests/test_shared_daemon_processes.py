@@ -476,7 +476,7 @@ def test_launcher_forced_stop_passes_retained_subtree(monkeypatch):
     monkeypatch.setattr(launcher, "IS_WINDOWS", False)
     monkeypatch.setattr(launcher, "_agent_proc", Process())
     monkeypatch.setattr(launcher, "_agent_job", None)
-    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda: {9990022})
+    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda bounded=False: {9990022})
     monkeypatch.setattr(launcher, "kill_process_tree", lambda proc, **kw: calls.append((proc.pid, kw)))
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_group_for_pid", lambda *a: None)
     launcher.stop_agent()
@@ -490,7 +490,7 @@ def test_recorded_server_cleanup_preserves_daemon_exclusions(tmp_path, monkeypat
     calls = []
     monkeypatch.setattr(launcher, "_server_process_record_path", lambda: path)
     monkeypatch.setattr(launcher, "_recorded_server_identity", lambda row: "ours")
-    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda: {9990022})
+    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda bounded=False: {9990022})
     monkeypatch.setattr(launcher, "pid_provably_gone", lambda pid: bool(calls))  # gone once its tree was killed
     monkeypatch.setattr(launcher, "kill_pid_tree", lambda pid, **kw: calls.append((pid, kw)))
     assert launcher._cleanup_recorded_server_process() == []

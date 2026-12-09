@@ -341,7 +341,7 @@ def test_a_panic_pending_at_finish_on_a_fresh_root_holds_through_a_second_finish
     supervisor that Finish starts mints the state and receives Panic before the request goes on; Finish answers 200,
     the state is off with Panic's source, and a second Finish with the untouched default lifts nothing."""
     import ouroboros.gateway.settings as gw_settings
-    from ouroboros.installation_stop import PANIC_RECEIPT, panic_input, remove_received_panic
+    from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, panic_input
     from ouroboros.server_control import PANIC_CONTROL_KEYS, _panic_controls
     from supervisor import state
 
@@ -351,14 +351,14 @@ def test_a_panic_pending_at_finish_on_a_fresh_root_holds_through_a_second_finish
         if identity:
             state.update_state(_panic_controls, confirm=PANIC_CONTROL_KEYS)
             state.update_state(lambda st: st.update({PANIC_RECEIPT: identity}))
-            remove_received_panic(tmp_path, identity)
+            extinguish_input(tmp_path, identity)
         return True
 
     monkeypatch.setattr(gw_settings, "_start_supervisor_if_needed_for_request", supervisor_receiving_panic)
     (tmp_path / "state").mkdir(exist_ok=True)
     (tmp_path / "state" / "panic_stop.flag").write_text("panic", encoding="utf-8")
     assert _complete(minted, consciousness=True)["ok"] is True
-    assert not (tmp_path / "state" / "panic_stop.flag").exists(), "the supervisor received Panic during Finish"
+    assert (tmp_path / "state" / "panic_stop.flag").read_bytes() == b"", "the supervisor received Panic during Finish"
     assert _boot_control() == (False, "panic")
     assert _complete(minted, consciousness=True)["ok"] is True  # the same wizard, finished again
     assert _boot_control() == (False, "panic")

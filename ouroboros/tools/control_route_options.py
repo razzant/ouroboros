@@ -386,6 +386,29 @@ def apply_switch_model_route_options(
 
     admitted = admitted_endpoints(catalog, proposed.provider, processing_mode=proc_mode, model=effective_route) if catalog else None
     quant_summary = catalog_quantization_summary(catalog, admitted) if catalog else {"catalog_complete": False}
+    empirical_recent: Optional[Dict[str, Any]] = None
+    if drive_root:
+        try:
+            from ouroboros.route_inspection import _empirical_route_stats
+
+            usage_model = str(target.get("usage_model") or "")
+            resolved_model = str(target.get("resolved_model") or parsed.model or effective_route)
+            cands = ((usage_model or f"openrouter@{parsed.connection}::{resolved_model}",)
+                     if parsed.connection else tuple(dict.fromkeys(m for m in (usage_model, resolved_model, effective_route) if m)))
+            stats = _empirical_route_stats(
+                drive_root, provider="openrouter", model_candidates=cands,
+                period="24h", connection=parsed.connection or "default",
+            )
+            if stats.get("available") and (stats.get("calls") or stats.get("failure_causes")):
+                empirical_recent = {
+                    "period": "24h",
+                    "calls": stats.get("calls", 0),
+                    "accepted_calls": stats.get("accepted_calls", 0),
+                    "failed_calls": stats.get("failed_calls", 0),
+                    "failure_causes": stats.get("failure_causes", [])[:5],
+                }
+        except Exception:
+            empirical_recent = None
 
     receipt: Dict[str, Any] = {
         "ok": True,
@@ -396,6 +419,12 @@ def apply_switch_model_route_options(
         "effective_routing": proposed.provider,
         "provenance": proposed.provenance,
         "quantization": quant_summary,
+        "checked_scope": "public_endpoint_catalog",
+        "scope_note": (
+            "Checked against OpenRouter's public endpoint catalog; account guardrails, "
+            "BYOK balances, and per-key limits appear only in real sends."
+        ),
+        **({"empirical_recent": empirical_recent} if empirical_recent else {}),
         **({"catalog_observed_at": observed_at} if observed_at else {}),
         **({"standing": saved_record} if saved_record is not None else {}),
     }
@@ -429,8 +458,8 @@ def commit_route_options(ctx: Any, **kwargs: Any) -> Tuple[str, str]:
 
 
 def run_cited_switch_with_route_options(ctx: Any, *, cited_switch: Any, refuse: Any, model: str, owner_words: str,
-                                        scope: str, project_id: str, effort: str, model_as_typed: bool,
-                                        ro_kw: Mapping[str, Any]) -> str:
+                                        scope: str, project_id: Any, effort: str, model_as_typed: bool,
+                                        ro_kw: Mapping[str, Any], match_model: str = "") -> str:
     """Handle ``owner_words`` / non-work ``scope`` in ``switch_model`` with pre-flight ``route_options`` validation.
 
     The options are checked against the route the switch will choose, resolved as the switch resolves it
@@ -463,7 +492,7 @@ def run_cited_switch_with_route_options(ctx: Any, *, cited_switch: Any, refuse: 
             target_local=bool(target and target[1]), **ro_kw)):
         return refuse(ctx, ro_err)
     outcome = cited_switch(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
-                           effort=effort, model_as_typed=model_as_typed)
+                           effort=effort, model_as_typed=model_as_typed, match_model=match_model)
     if route_options is None:
         return outcome.text
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, append_published_text

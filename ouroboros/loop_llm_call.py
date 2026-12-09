@@ -551,53 +551,22 @@ def forced_response_cut(response_meta: Optional[Dict[str, Any]]) -> str:
     return finish if meta.get("finish_reason_present") is True and finish in OUTPUT_LIMIT_FINISH_REASONS else ""
 
 
+from ouroboros.llm_probe import BILLING_CREDIT_CODES as _BILLING_CREDIT_CODES
+from ouroboros.route_health import ANTHROPIC_BYOK_LOW_CREDIT_PHRASE as _BYOK_LOW_CREDIT
 _NON_RETRYABLE_PROVIDER_MARKERS = {
     "quota_exhausted": (
-        "insufficient credits",
-        "insufficient_credit",
-        "insufficient_quota",
-        "1113",  # Z.ai "Insufficient balance" (HTTP 429): billing, not a rate limit
-        "quota exceeded",
-        "billing",
-        "payment required",
-        "402",
+        *_BILLING_CREDIT_CODES, _BYOK_LOW_CREDIT, "insufficient credits", "insufficient_credit",
+        "quota exceeded", "billing", "payment required", "402",
     ),
-    "auth_error": (
-        "invalid_api_key",
-        "unauthorized",
-        "forbidden",
-        "401",
-        "403",
-    ),
+    "auth_error": ("invalid_api_key", "unauthorized", "forbidden", "401", "403"),
     "request_too_large": (*OUTPUT_OR_BODY_SIZE_MARKERS, "too many tokens"),
     "bad_request": (
-        "badrequest",
-        "bad request",
-        "conversation must end with a user message",
-        "prefill",
-        "unsupported",
-        "invalid request",
-        "400",
+        "badrequest", "bad request", "conversation must end with a user message",
+        "prefill", "unsupported", "invalid request", "400",
     ),
 }
-_RETRYABLE_PROVIDER_MARKERS = (
-    "rate limit",
-    "rate_limit",
-    "timeout",
-    "temporarily",
-    "server error",
-    "502",
-    "503",
-    "504",
-)
-_RATE_LIMIT_TEXT_MARKERS = (
-    "rate limit",
-    "rate_limit",
-    "tokens per minute",
-    "requests per minute",
-    "token per minute",
-    "request per minute",
-)
+_RETRYABLE_PROVIDER_MARKERS = ("rate limit", "rate_limit", "timeout", "temporarily", "server error", "502", "503", "504")
+_RATE_LIMIT_TEXT_MARKERS = ("rate limit", "rate_limit", "tokens per minute", "requests per minute", "token per minute", "request per minute")
 # Short markers count only as whole tokens, so "1004290 tokens" or "req_1f429ab0" is not a rate limit.
 _RATE_LIMIT_TEXT_PATTERN = re.compile(r"(?<![a-z0-9])(?:429|tpm|rpm)(?![a-z0-9])")
 # The second is OpenRouter's 402 for money held by requests still in flight (``error.metadata.limit_source``, its limits page of 13 Nov 2026): a pause.
@@ -877,11 +846,19 @@ def _record_llm_call_error(
         or getattr(error, "response_provider", "")
         or ""
     ).strip()
+    from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.route_health import observe_connection_unavailable
+    parsed_route = None if ctx.use_local else _resolver_route(ctx.model)
+    err_provider = "local" if ctx.use_local else parsed_route.kind
+    err_connection = "" if ctx.use_local else (parsed_route.connection or ("default" if err_provider in PROVIDER_KINDS else ""))
+    if getattr(error, "code", "") == "connection_unavailable":
+        observe_connection_unavailable(ctx.drive_logs.parent, ctx.model, error, use_local=bool(ctx.use_local))
     error_event = {
         "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": display_error,
         "error_kind": classification.kind, "retry_same_request": will_retry,
         "status_code": classification.status_code, "provider_code": display_code,
-        "provider_message": provider_message, "use_local": ctx.use_local, "provider": "local" if ctx.use_local else _resolver_route(ctx.model).kind,  # where it went
+        "provider_message": provider_message, "use_local": ctx.use_local, "provider": err_provider,  # where it went
+        **({"connection": err_connection} if err_connection else {}),
         **({"response_provider": err_resp_provider} if err_resp_provider else {}),
         "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get("requested_profile", ctx.requested_profile),
         "observed_route": dict(getattr(error, "route", {}) or {}),
@@ -1170,6 +1147,7 @@ def _send_main_candidate(
     predicate = candidate_predicate if candidate_predicate is not None else physical_fit_predicate
     if candidate_predicate is not None and physical_fit_predicate is not None:
         predicate = lambda request: candidate_predicate(request) is not False and physical_fit_predicate(request) is not False
+        predicate.start_room = getattr(physical_fit_predicate, "start_room", None)  # a Max asked back takes no pages
     tool_ctx = getattr(current_model_wait(), "tool_context", None)
     if physical_context is not None:
         from ouroboros.context_assembly_trace import bind_contribution_input

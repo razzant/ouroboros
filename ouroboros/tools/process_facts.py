@@ -518,9 +518,7 @@ def _attach_runtime_selection_header(text: str, provenance) -> str:
         return f"{first}\n{header}" + (f"\n{rest}" if sep else "")
     if text.startswith("verify_and_record "):
         first, sep, rest = text.partition("\n")
-        if ". Host-attested receipt recorded." in first:
-            first = first.replace(". Host-attested receipt recorded.", f" [{header}]. Host-attested receipt recorded.", 1)
-        elif ". Receipt recorded." in first:
+        if ". Receipt recorded." in first:
             first = first.replace(". Receipt recorded.", f" [{header}]. Receipt recorded.", 1)
         else:
             first = f"{first}\n{header}"

@@ -126,11 +126,11 @@ def test_delegate_start_recipes_match_the_fresh_start_schema():
         for recipe in recipes:
             assert re.search(r"\bprompt\s*=", recipe), (relative, recipe)
             if not re.search(r"\bretry_of\s*=", recipe):
-                # continue_from is the schema's third start selector: a NEW run
-                # bound to a finished predecessor.
+                # Every direct start — including continue_from — requires subagent_id
+                # (subagent_runtime refuses fresh/continuation starts without it); only
+                # the empty-prompt configured-session actor-first snapshot omits it.
                 assert "continue_from" in schema["properties"]
-                direct_selector = re.search(
-                    r"\b(?:subagent_id|continue_from)\s*=", recipe)
+                direct_selector = re.search(r"\bsubagent_id\s*=", recipe)
                 actor_first_snapshot = re.fullmatch(
                     r"\s*prompt\s*=\s*(['\"])\1\s*", recipe,
                 )

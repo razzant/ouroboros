@@ -355,9 +355,18 @@ def chooser_words(basis: str, carrier: Any = None) -> str:
 
 
 def model_fact_words(ctx: Any, model: str) -> str:
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.route_health import connection_display_for_route
+
+    local = bool(getattr(ctx, "active_use_local", False)) if ctx is not None else False
+    conn_suffix = ""
+    if not local and parse_model_route(str(model or ""), use_local=False).connection:
+        conn_disp = connection_display_for_route(str(model or ""), use_local=False)
+        if conn_disp:
+            conn_suffix = f" ({conn_disp})"
     if ctx is None or not is_integrating_focus(ctx):
-        return f"model {model}"
+        return f"model {model}{conn_suffix}"
     source = (getattr(ctx, "route_choice", None) or {}).get("source")
     basis = {"switch_model": "mind", "fallback": "fallback"}.get(source, primary_basis(ctx))
     words = chooser_words(basis, (getattr(ctx, "task_metadata", None) or {}).get("lead"))
-    return f"model {model}" + (f" — {words}" if words else "")
+    return f"model {model}{conn_suffix}" + (f" — {words}" if words else "")

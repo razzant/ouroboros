@@ -201,7 +201,7 @@ def hand_over(native_guard, tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap_module, "source_launcher_importable", lambda *a, **kw: True)
 
     def run(argv, *, windows, frozen=False, acquired=True, spawn_error=None, console_clients=0,
-            cancelled=lambda: False, macos=False, windowed=None, on_release=lambda: None):
+            cancelled=lambda: False, macos=False, windowed=None, on_release=lambda: None, carried=None):
         def popen(args, **kwargs):
             if spawn_error:
                 note("refused")
@@ -231,12 +231,13 @@ def hand_over(native_guard, tmp_path, monkeypatch):
         monkeypatch.setattr(bootstrap_module.sys, "frozen", frozen, raising=False)
         ctx = context(tmp_path)
         run.log = ctx.log
-        bootstrap_module.exec_source_launcher(
+        run.standing = bootstrap_module.exec_source_launcher(
             ctx, argv, release_lock=lambda: (note("release"), on_release()),
             acquire_lock=lambda: note("acquire", acquired),
             before_release=lambda: note("remove icon"), on_failure=lambda: note("restore shell"),
             desktop="--no-ui" not in argv, macos=macos, cancelled=cancelled,
-            **({"windowed": windowed} if windowed is not None else {}))
+            **({"windowed": windowed} if windowed is not None else {}),
+            **({"carried": carried} if carried is not None else {}))
         return ctx
 
     run.calls, run.threads, run.tmp_path = calls, threads, tmp_path
@@ -328,6 +329,160 @@ def test_posix_replaces_the_process_image_with_the_marked_environment(hand_over)
     assert release == "release" and kind == "exec" and executable == args[0]
     assert args[2:] == ["--no-ui", "--seed-bundle", "/opt/ouroboros/seed"], "a seed copy's argv, unchanged"
     assert env[MARK] == "1"
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("new_input", [False, True])
+def test_the_handed_mark_is_read_again_after_the_import_probe(hand_over, monkeypatch, windows, new_input):
+    """#5015 W3: the import probe can take ~30 s. The mark is read again after it, right before the icon, the lock,
+    the exec or the spawn: a Panic saved while the probe ran returns ``"panic"`` with the shell untouched (the caller
+    takes the Panic exit); the owner's own input, the mark itself, still hands over."""
+    from ouroboros.installation_stop import panic_input, write_panic_input
+
+    data = context(hand_over.tmp_path).data_dir
+    (data / "state").mkdir(parents=True)
+    write_panic_input(data)  # the owner started over a Panic: the lifecycle carries that input
+    owners = panic_input(data)
+
+    def probe(*_args, **_kwargs):
+        if new_input:
+            write_panic_input(data)  # a new file at the name, saved while the probe ran
+        return True
+
+    monkeypatch.setattr(bootstrap_module, "source_launcher_importable", probe)
+    if new_input:
+        hand_over(["--no-ui"], windows=windows, carried=owners)
+        assert hand_over.standing == "panic" and hand_over.calls == [], "no icon, lock, exec or spawn over it"
+        return
+    with pytest.raises(Exited if windows else Handover):
+        hand_over(["--no-ui"], windows=windows, carried=owners)
+    steps = [call if isinstance(call, str) else call[0] for call in hand_over.calls]
+    assert steps == (["remove icon", "release", "popen", "exit"] if windows else ["remove icon", "release", "exec"])
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_a_panic_saved_during_the_teardown_stops_the_exec_or_the_spawn(hand_over, windows):
+    """#5015 X5: one last look after the icon and the lock, right before the exec or the spawn: a Panic saved while
+    the shell tore down returns ``"panic"`` under the retaken lock (the caller takes the Panic exit), no successor."""
+    from ouroboros.installation_stop import panic_input, write_panic_input
+
+    data = context(hand_over.tmp_path).data_dir
+    (data / "state").mkdir(parents=True)
+    write_panic_input(data)  # the owner started over a Panic: the lifecycle carries that input
+    owners = panic_input(data)
+    hand_over(["--no-ui"], windows=windows, carried=owners, on_release=lambda: write_panic_input(data))
+    steps = [call if isinstance(call, str) else call[0] for call in hand_over.calls]
+    assert hand_over.standing == "panic" and steps == ["remove icon", "release", "acquire", "restore shell"]
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_a_last_look_that_does_not_finish_in_time_hands_nothing_over(hand_over, monkeypatch, windows):
+    """#5015 X5: the last look is bounded (``HANDOFF_PANIC_LOOK_SEC``; on macOS the main thread waits on it): a read
+    that does not finish in time hands nothing over; this shell goes on under its retaken lock."""
+    gate, looks = threading.Event(), []
+
+    def standing(*_args, **_kwargs):
+        looks.append(threading.current_thread().name)
+        if len(looks) > 1:
+            gate.wait(10)  # the last look's read hangs
+        return ""
+
+    monkeypatch.setattr(bootstrap_module, "standing_panic", standing)
+    monkeypatch.setattr(bootstrap_module, "HANDOFF_PANIC_LOOK_SEC", 0.05)
+    try:
+        hand_over(["--no-ui"], windows=windows, carried={})
+    finally:
+        gate.set()
+    steps = [call if isinstance(call, str) else call[0] for call in hand_over.calls]
+    assert hand_over.standing == "" and steps == ["remove icon", "release", "acquire", "restore shell"]
+    assert looks[1:] == ["panic-handoff-look"]
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("accepted", ["quit", "panic"])
+def test_a_quit_or_panic_accepted_during_the_last_look_hands_nothing_over(hand_over, monkeypatch, windows, accepted):
+    """#5015 r4 F5: the last look may read for a second, and its gate answers ``""`` to a stop accepted meanwhile (that
+    stop owns the exit). Admission is asked after the look, right before the exec or the spawn: no successor starts."""
+    from ouroboros import installation_stop
+
+    (context(hand_over.tmp_path).data_dir / "state").mkdir(parents=True)
+    fence, shutdown, read, reads = (bootstrap_module._SourceHandoff(), threading.Event(),
+                                    installation_stop.panic_input, [])
+
+    def panic_input(data):
+        reads.append(threading.current_thread().name)
+        found = read(data)
+        if reads[-1] == "panic-handoff-look":  # the last look is reading now
+            shutdown.set() if accepted == "quit" else fence.claim_stop()
+        return found
+
+    monkeypatch.setattr(bootstrap_module, "source_handoff", fence)
+    monkeypatch.setattr(installation_stop, "panic_input", panic_input)
+    hand_over(["--no-ui"], windows=windows, carried={}, cancelled=shutdown.is_set)
+    steps = [call if isinstance(call, str) else call[0] for call in hand_over.calls]
+    assert reads == [threading.current_thread().name, "panic-handoff-look"], "both looks ran, the last one to its end"
+    assert hand_over.standing == "" and steps == ["remove icon", "release"] + (
+        [] if windows else ["acquire", "restore shell"]), "no exec, no spawn"
+
+
+def test_the_first_look_runs_on_the_callers_thread_and_the_window_waits_only_on_the_last(hand_over, monkeypatch):
+    """#5015 X5: no AppKit main thread waits on a disk read: the look after the probe runs on the calling thread
+    before any window is asked to leave full screen; the barrier's turn runs only the bounded last look."""
+    looks = []
+    monkeypatch.setattr(bootstrap_module, "standing_panic",
+                        lambda *_a, **_kw: looks.append(threading.current_thread().name) or "")
+    with pytest.raises(Handover):
+        hand_over([], windows=False, macos=True, windowed=MainThread(hand_over.calls), carried={})
+    assert looks == [threading.current_thread().name, "panic-handoff-look"]
+
+
+def test_a_mark_counts_only_beside_its_handoff_marker():
+    """#5015 X5: launcher.py's prologue takes the mark off the environment; it counts only with the handoff marker
+    its predecessor sets beside it, never as one an unrelated process inherited."""
+    assert bootstrap_module.handed_panic_input('{"inode": 2}', False) is None
+    assert bootstrap_module.handed_panic_input('{"inode": 2}', True) == {"inode": 2}
+    assert bootstrap_module.handed_panic_input(None, True) is None
+
+
+@pytest.mark.parametrize("marker", [None, "1"])
+def test_launcher_takes_the_mark_off_the_environment_before_its_module_code(tmp_path, marker):
+    """#5015 X5, r4 F5, r5 A-R5-6: the mark leaves the environment in launcher.py's prologue, before the imports and
+    the module code below it, whose helpers may start children before ``main()``; beside its marker it is kept for the
+    package's first import only process-locally, for the successor an armed code switch may replace this process with
+    (``tests/test_body_adoption.py``), never in any environment a child inherits."""
+    probe = ("import multiprocessing, os, runpy, sys\n"
+             "def seen():\n"
+             "    print([os.environ.get(name) for name in ('OUROBOROS_LAUNCHER_HANDOFF', 'OUROBOROS_PANIC_CARRIED')],\n"
+             "          flush=True)\n"
+             "    raise SystemExit(0)\n"
+             "multiprocessing.freeze_support = seen\n"
+             f"sys.argv = [{str(REPO_ROOT / 'launcher.py')!r}, '--no-ui']\n"
+             f"runpy.run_path({str(REPO_ROOT / 'launcher.py')!r}, run_name='__main__')\n")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("OUROBOROS_")}
+    env.update(PYTHONPATH=str(REPO_ROOT), PYTHONDONTWRITEBYTECODE="1", HOME=str(tmp_path / "home"),
+               OUROBOROS_APP_ROOT=str(tmp_path / "app"), OUROBOROS_PANIC_CARRIED="{}",
+               **({MARK: marker} if marker else {}))
+    result = subprocess.run([sys.executable, "-c", probe], cwd=str(tmp_path), env=env, capture_output=True,
+                            text=True, timeout=120)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.strip().splitlines()[-1] == "[None, None]"
+
+
+@pytest.mark.parametrize("carried", [None, {}, {"dev": 1, "inode": 2, "mtime_ns": 3, "ctime_ns": 4, "size": 5}])
+def test_the_successor_is_handed_the_lifecycles_panic_mark_once(hand_over, monkeypatch, carried):
+    """#5015 R1: a source handoff hands its lifecycle's carried Panic mark to the successor, which reads it once (none
+    passes to its own children); a mark it cannot parse carries nothing, so any unreceived input stops it."""
+    name = bootstrap_module.PANIC_CARRIED_ENV
+    monkeypatch.delenv(name, raising=False)
+    with pytest.raises(Handover):
+        hand_over(["--no-ui"], windows=False, carried=carried)
+    env = hand_over.calls[-1][3]
+    assert (name in env) is (carried is not None)
+    if carried is not None:
+        monkeypatch.setenv(name, env[name])
+    assert bootstrap_module.handed_panic_input() == carried and name not in os.environ
+    monkeypatch.setenv(name, "{not json")
+    assert bootstrap_module.handed_panic_input() == {}
 
 
 class MainThread:
@@ -499,7 +654,8 @@ def boot(monkeypatch):
                 launcher._shutdown_event.set()
             return True
 
-        def handover():
+        def handover(carried=None):
+            assert carried is None, "a cold start hands on only a mark it was handed (#5015)"
             events.append(("handover", list(launcher._launch_argv)))
             raise Handover()
 

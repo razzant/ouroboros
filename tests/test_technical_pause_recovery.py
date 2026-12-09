@@ -58,7 +58,7 @@ def test_stop_vs_update(tmp_path, monkeypatch, door):
             from supervisor.worker_chat_lane import auto_resume_after_restart
 
             auto_resume_after_restart()
-            assert not flag.exists()
+            assert flag.read_bytes() == b""
     hold = budget_hold_fact(workers.PENDING[0])
     assert bool(hold) == (door != "update")
     woke = any(x["ok"] for x in wake_ready_sleepers(q))

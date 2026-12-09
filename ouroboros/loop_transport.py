@@ -1571,7 +1571,18 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
         "context_overflow": "The context overflowed the model window; retrying the same request will not help without reducing context or changing model capacity.",
         "model_substituted": "The route answered with a different model than the one requested, so the answer was not accepted. Another account may serve the requested model right away; the engine ranks this one lower for a while after this.",
     }.get(kind):
+        failure = deciding_failure(accumulated_usage)
+        if kind in ("quota_exhausted", "auth_error") and failure.get("model") and not failure.get("use_local"):
+            from ouroboros.route_health import api_connection_recovery_hint
+            return f" {guidance}{api_connection_recovery_hint(failure)}"
         return f" {guidance}"
+    failure = deciding_failure(accumulated_usage)
+    if failure.get("model") and not failure.get("use_local"):
+        from ouroboros.route_health import api_connection_recovery_hint, is_connection_refusal_episode
+        if is_connection_refusal_episode(status_code=failure.get("status_code"), error_kind=kind,
+                                         code=str(failure.get("provider_code") or "")):
+            if hint := api_connection_recovery_hint(failure):
+                return hint
     detail = str(accumulated_usage.get("_last_llm_error") or "").lower()
     if "prefill" in detail or "conversation must end with a user message" in detail:
         return (
