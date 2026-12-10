@@ -134,6 +134,11 @@ def test_bugfix6_compact_context_keep_last_n_zero_and_one(tmp_path):
     assert "TOOL_ARG_ERROR" in out_null or "whole number from 0 to 20" in out_null
     assert ctx._pending_compaction is None
 
+    # A note-only call without any selector states plainly that nothing will be folded and names keep_last_n.
+    out_note_only = _compact_context(ctx, working_note="Only a note, no selector.")
+    assert out_note_only.startswith("Working view requested.") and "no older tool units will be folded" in out_note_only
+    assert "keep_last_n=N" in out_note_only
+
 
 def test_runtime_selection_header_never_splits_verifier_stdout_literal():
     body = (

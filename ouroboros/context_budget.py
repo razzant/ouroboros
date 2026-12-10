@@ -80,13 +80,16 @@ def host_row_intact(row: Any) -> bool:
 
 
 def over_target_cue(*, input_only: bool, compact_callable: bool, window_capped: bool = False) -> str:
-    """Factual 1A meaning clause for crossing a mode's economic target (never coercive, never a gate)."""
-    fold = "compact_context folds finished stages with notes and exact addresses"
+    """Factual 1A meaning clause for crossing a mode's economic target (never coercive, never a gate).
+    Leads with a call that actually folds; constant per state because the latch compares rendered text."""
+    fold = ("compact_context(working_note=..., keep_last_n=N) folds finished stages into a note with exact addresses, "
+            "keeping the newest N tool units raw (inspect=true lists units first); owner words, outward dialogue, new "
+            "arrivals and kept tail stay whole")
     if not input_only:
         return fold if compact_callable else ""
-    base = ("Low's 250K target is capped by this window" if window_capped
-            else "this mode's input target is economy, not a limit — nothing in view is evicted for it")
-    return f"{base}; {fold}" if compact_callable else base
+    base = ("Low's 250K target is capped by this window; the host evicts nothing for it" if window_capped
+            else "this mode's input target is economy, not a limit: the host evicts nothing for it")
+    return f"{fold}. {base[0].upper()}{base[1:]}" if compact_callable else base
 
 
 def delta_segment(parts: list, carried: Dict[str, str], delta_state: Dict[str, Any], key: str, value: str,

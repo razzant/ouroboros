@@ -439,14 +439,15 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     )
     line1, state1 = _build_context_facts(ctx, now=1_700_000_060.0)
     assert "mode " in line1 and "window " in line1 and "over target 15,000 (" in line1
-    assert "compact_context folds" in line1
+    assert "compact_context(working_note=" in line1
+    assert "chosen reads" not in line1
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line1, extra={FACTS_DELTA_KEY: state1}))
 
     # Round 2 with same state: mode/model/window/target/cue stay suppressed even with live clock & multiline citation!
     ctx.round_idx = 2
     line2, state2 = _build_context_facts(ctx, now=1_700_000_120.0)
     assert " | window " not in line2 and " | mode " not in line2 and " | target " not in line2
-    assert "compact_context folds" not in line2
+    assert "compact_context(working_note=" not in line2
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line2, extra={FACTS_DELTA_KEY: state2}))
 
     # Scoped system/tools prefix rebuild stamped on ToolContext (production slot) resets baseline once!
@@ -455,14 +456,14 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     ctx.round_idx = 3
     sanction_rewrite(ctx.tools._ctx, "ceiling_changed", scope="tools")
     line3, state3 = _build_context_facts(ctx, now=1_700_000_180.0)
-    assert " | window " in line3 and "compact_context folds" in line3
+    assert " | window " in line3 and "compact_context(working_note=" in line3
     assert "mode" in state3 and "window" in state3 and state3.get("over_target_cue_shown")
     delattr(ctx.tools._ctx, SCOPED_SANCTION_ATTR)
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line3, extra={FACTS_DELTA_KEY: state3}))
     # Ordinary Round 4 resumes delta suppression once the scoped sanction is consumed.
     ctx.round_idx = 4
     line4, state4 = _build_context_facts(ctx, now=1_700_000_210.0)
-    assert " | window " not in line4 and "compact_context folds" not in line4
+    assert " | window " not in line4 and "compact_context(working_note=" not in line4
     assert "window" not in state4 and "over_target_cue_shown" not in state4
 
     # Retiring earlier visible baseline rows while a sparse follow-up row survives must NOT hide re-emission!
@@ -472,7 +473,7 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     ]
     ctx.round_idx = 5
     line5, state5 = _build_context_facts(ctx, now=1_700_000_225.0)
-    assert " | mode " in line5 and " | window " in line5 and "compact_context folds" in line5
+    assert " | mode " in line5 and " | window " in line5 and "compact_context(working_note=" in line5
     assert state5.get("window") and state5.get("over_target_cue_shown")
 
     # Window-capped Low (W - R < 250K or input-only < 250K) reports window cap accurately without guessing reply reserve.
@@ -489,7 +490,7 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     # Tool-less route (empty sent schemas) omits compact_context suggestion.
     ctx.tool_schemas = []
     line_notools, _ = _build_context_facts(ctx, now=1_700_000_300.0)
-    assert "compact_context folds" not in line_notools
+    assert "compact_context(working_note=" not in line_notools
 
 
 def test_facts_row_with_structured_delta_metadata_stays_foldable_dialogue_unit():
