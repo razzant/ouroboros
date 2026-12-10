@@ -2093,13 +2093,14 @@ when Telegram mirroring is on, and it starts no task or model turn.
 `200 {ok, chat_id, ts, notice_ref}` confirms the committed row. Keep the key and
 identical text across a timeout, lost connection, `429` or `503`, and drop the
 queue entry only after `200`: a retry returns the original `notice_ref` and
-`ts`, also after a host restart or an update of your skill, and writes nothing.
+`ts`, also after a host restart or once an update of your skill holds the grant, and writes nothing.
 The same key with other text in that Project returns `409`; other input `400`.
 A missing grant (the update's own grant included), a disabled skill, a stale
-review or an invalid token returns `403` and writes nothing; the grant is
-checked after the body is read, just before the write, so a request still in
-flight when the skill is switched off or updated is refused. A close ordered
-before the commit refuses the row; a later Off, update or close does not
+review or an invalid token returns `403` and writes nothing. The host checks
+the token, review, enablement and grant after reading the body, just before
+the Project lookup and write, holding no grant lock: a request that passed is
+not retracted by a later Off or update, one checked after them is refused. A
+close ordered before the commit refuses the row; a later close does not
 retract it.
 
 ## Iterative skill development

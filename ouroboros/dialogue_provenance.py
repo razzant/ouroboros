@@ -565,8 +565,7 @@ def run_origin(record: Mapping[str, Any] | None) -> dict[str, Any]:
 def recorded_speaker_name(entry: Mapping[str, Any]) -> str:
     """The name a row records for its speaker: its sender label, username or author, else the actor its transport
     recorded (display name, username, platform id); ``""`` when it records none, never a default."""
-    transport = entry.get("transport") if isinstance(entry.get("transport"), Mapping) else {}
-    actor = transport.get("actor") if isinstance(transport.get("actor"), Mapping) else {}
+    actor = _mapping(_mapping(entry.get("transport")).get("actor"))
     return str(
         entry.get("sender_label")
         or entry.get("username")
@@ -597,16 +596,6 @@ def program_speaker(label: str) -> str:
     return f'Program {json.dumps(" ".join(label.split()), ensure_ascii=False)}' if label.strip() else "Unnamed program"
 
 
-def project_notice_skill(row: Mapping[str, Any]) -> str:
-    """The skill a Project notice row (``gateway/host_project_notice``) is signed for, or ``''``: the host wrote the
-    row, its ``Notice · <skill>`` signature and ``source`` for the skill whose token it checked. ``row_author`` reads
-    the words after the signature as that program's data, never my human's or the host's; no other System row."""
-    if (_direction(row) == "system" and (row.get("type") or row.get("system_type")) == "project_notice"
-            and str(row.get("client_message_id") or "").startswith("project-notice:")):
-        return _text(row.get("source"))
-    return ""
-
-
 def dialogue_speaker(entry: Mapping[str, Any]) -> str:
     name = recorded_speaker_name(entry)
     if place_machine_actor(entry):
@@ -618,8 +607,7 @@ def dialogue_speaker(entry: Mapping[str, Any]) -> str:
 def recorded_speaker(entry: Mapping[str, Any]) -> str:
     """Who a row records as its speaker: its actor's platform id, else a name it carries; ``""`` when it records
     none (a connector event without an actor: ``dialogue_speaker``'s "author not recorded")."""
-    transport = entry.get("transport") if isinstance(entry.get("transport"), Mapping) else {}
-    actor = transport.get("actor") if isinstance(transport.get("actor"), Mapping) else {}
+    actor = _mapping(_mapping(entry.get("transport")).get("actor"))
     return str(actor.get("platform_actor_id") or actor.get("id") or entry.get("sender_label") or entry.get("username")
                or entry.get("author") or actor.get("display_name") or actor.get("username") or "")
 
@@ -1120,9 +1108,9 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
     if direction == "system":
         if row.get("summary_kind") == LEGACY_RETELLING_SUMMARY_KIND:
             return {"kind": "helper", "label": "Light (legacy retelling)"}
-        if skill := project_notice_skill(row):  # its words are data of the skill the host signed it for
-            return {"kind": AGENT_AUTHOR, "label": f"{program_speaker(skill)} (host-signed skill)",
-                    "via": "project_notice"}
+        if ((row.get("type") or row.get("system_type")) == "project_notice"
+                and str(row.get("client_message_id") or "").startswith("project-notice:") and (skill := _text(row.get("source")))):
+            return {"kind": AGENT_AUTHOR, "label": f"{program_speaker(skill)} (host-signed skill)", "via": "project_notice"}
         host: dict[str, Any] = {"kind": "host", "label": _with_transport("host", row)}
         host.update({key: _text(row.get(key)) for key in ("type", "summary_kind") if _text(row.get(key))})
         return host
