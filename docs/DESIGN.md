@@ -1748,12 +1748,11 @@ live work shows its authored focus (`update_focus`: stage · done · left), led 
 quiet, at most two lines. A finished row shows the author’s closing sentence (past its abbreviations, never
 into the next paragraph), once: an unauthored name that is its first sentence shows it in its place; a held cause wins, else
 nothing, never old focus.
-The name opens the work's message, even when finished: its loaded card or
-owner message, else the room reads history around the work's first message and
-lands there with the list open. Until then a row claims nothing
-about where its message is; when the room's history holds none (`No message yet.`,
-or `No message saved in this chat.` once ended), belongs to another room, or cannot
-be checked, its details say so. `View question`,
+The name opens the work's message, even when finished. The visible card or owner
+message needs no read. Otherwise a Project looks up its current episode, then the
+original work only if no message is saved for that episode. Main looks up the original
+work. A landing closes the list; it stays open during the lookup and describes any
+absence, move to another room or failed read in Details. `View question`,
 at its row's end or under its words in a narrow list, goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
 row links one, and each further one, one whose work is unconfirmed, or one no listed work holds, has its own row,
 named by the question's first words (`Question` when its row carries none, as Main's own does) under its card's status word; that row's name goes to the question too. A row offers exactly the
@@ -2101,8 +2100,11 @@ At the end, show the closing sentence unless it repeats the title; a held cause
 wins, else nothing. The chip reads typed final outcome
 or durable detail. An undurable Main receipt keeps
 a dashed border and plain warning; its binding holds. The owner's routing line under his message hides while its portal is in the
-feed; later words passed to the work keep theirs. A Continue is the same card: the
-admitted successor takes the work's place and first name (its subject, if unnamed).
+feed; later words passed to the work keep theirs. After Continue, one card keeps the work's first name
+(its subject, if unnamed). In the Project the card stands at the current attempt's known start without moving other messages,
+and its episode line shows that start even before it speaks. If only a retry's ending is known, older rows cannot move
+its card back or turn that ending into a start.
+In Main it stays at its original place by the request.
 Each episode keeps its name, time, outcome and sentence; only the current one owns chip and controls.
 Expanded ordinary cards disclose earlier Files, timeline, Reviews, children
 in collapsible original-content sections, never duplicate cards.
@@ -2271,7 +2273,8 @@ author ink. Whole-row replies show the host preview. Passages label the sender�
 the source author, including for screen readers. Show all expands the text. Photos lead with a thumbnail. Pressing a quote loads the exact row’s
 bounded page here if present, otherwise in its home. Timelines open and scroll to the focused row
 below the header. A passage also highlights its saved range; if it changed, a notice explains why
-only the row is marked. Cards, portals and retained copies cannot substitute. A failed jump keeps
+only the row is marked. Cards, portals and retained copies cannot substitute for a row. A work-card quote
+lands on that work’s shown card in this room, including its portal in Main. A failed jump keeps
 the view and newest-following intent; its toast offers Try again only for retryable failures.
 New gestures or navigation cancel the read. Only the quoted stream loads: its sibling stays
 unloaded down that chain until `Scroll to latest message`. Reading an old source reads no newer

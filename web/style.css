@@ -2306,9 +2306,10 @@ html[data-layout="stack"] .chat-find {
 .chat-load-older-btn:not(:disabled):active { filter: var(--press); }
 .chat-load-older-btn:disabled { opacity: 0.6; cursor: default; box-shadow: none; }
 
-/* A completed Continue is a persistent reference, still readable when inert. */
+/* Continued is a record, still readable when inert. */
 .btn[data-continue-successor]:disabled {
     opacity: 1;
+    background: transparent;
     color: var(--text-secondary);
     cursor: default;
 }
