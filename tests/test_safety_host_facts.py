@@ -242,8 +242,8 @@ def _named(ctx):
 
 
 def test_a_check_tells_the_checker_where_ouroboros_own_repository_is(supervisor, tmp_path):
-    """Rule 4 of prompts/SAFETY.md does not protect a name the call places outside ``work.ouroboros_repository``,
-    so the rendered request must carry that fact: the system repo, never the folder the work runs in."""
+    """Rule 4 of prompts/SAFETY.md protects its names only under ``work.ouroboros_repository``, so the rendered
+    request must carry that fact: the system repo, never the folder the work runs in."""
     h = supervisor
     body, project = _folders(tmp_path, "install/repo", "install/projects/ouroboros-clone")
     h.ctx.system_repo_dir, h.ctx.repo_dir, h.ctx.workspace_root = body, project, project

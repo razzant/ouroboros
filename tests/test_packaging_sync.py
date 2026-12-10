@@ -302,11 +302,11 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     LLM supervisor is the only gate for MCP/extension tools, so it needs the
     exact names). It must equal ``PROTECTED_RUNTIME_PATHS`` plus the
     ``ouroboros/contracts/`` prefix — a drifted list silently stops protecting
-    whatever was added to the policy module. The sentence after the list is the
-    rule's scope: a name the call places outside the folders the host states
-    as Ouroboros's own repository (``safety_evidence.OWN_REPOSITORY``) is not
-    protected. Without it the Supervisor read a project's
-    ``.github/workflows/ci.yml`` as protected."""
+    whatever was added to the policy module. The marker is the rule's scope:
+    the names are protected only under the folders the host states as
+    Ouroboros's own repository (``safety_evidence.OWN_REPOSITORY``). Without
+    that scope the Supervisor read a project's ``.github/workflows/ci.yml`` as
+    protected."""
     from ouroboros.runtime_mode_policy import (
         PROTECTED_RUNTIME_PATH_PREFIXES,
         PROTECTED_RUNTIME_PATHS,
@@ -314,11 +314,10 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     from ouroboros.safety_evidence import OWN_REPOSITORY
 
     safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
-    marker = "modifying a protected path:"
+    marker = f"modifying a protected path under `work.{OWN_REPOSITORY}`:"
     start = safety_md.find(marker)
     assert start != -1, "SAFETY.md lost its protected-path mirror sentence"
-    sentence, _, scope = safety_md[start + len(marker):].split("\n", 1)[0].partition("`. ")  # the list ends its sentence
-    assert scope.startswith(f"A name the call places outside `work.{OWN_REPOSITORY}` is not one. "), scope[:120]
+    sentence = safety_md[start + len(marker):].split("\n", 1)[0].split("`. ", 1)[0]  # the list ends its sentence
     listed = set(re.findall(r"`([^`]+)`", sentence + "`"))
     expected = set(PROTECTED_RUNTIME_PATHS) | set(PROTECTED_RUNTIME_PATH_PREFIXES)
     assert listed == expected, listed ^ expected
