@@ -1,0 +1,197 @@
+# Temporary qualification branch only. The checkout under test is the product commit,
+# without this job. All case names come from that repository's synthetic test suite.
+name: Task map · focused browser qualification
+on:
+  push:
+    branches: ['qa/loupe-task-map-7a3940a9']
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 145
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'e3a9f486d6c5489edf69ff3142a61f0515ce0270'
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify checkout
+        run: test "$(git rev-parse HEAD)" = 'e3a9f486d6c5489edf69ff3142a61f0515ce0270'
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install the lane's browsers and Node
+        timeout-minutes: 65
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Test the named browser cases
+        id: check
+        timeout-minutes: 75
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(
+            'tests/test_card_counters_browser.py::test_selected_counter_in_chat[chromium]'
+            'tests/test_card_counters_browser.py::test_selected_counter_in_chat[webkit]'
+            'tests/test_card_details_keyboard_browser.py::test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_card[320-chromium]'
+            'tests/test_card_details_keyboard_browser.py::test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_card[320-webkit]'
+            'tests/test_card_details_keyboard_browser.py::test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_card[390-chromium]'
+            'tests/test_card_details_keyboard_browser.py::test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_card[390-webkit]'
+            'tests/test_card_model_browser.py::test_a_works_model_on_its_card_the_fallback_and_a_changed_main[chromium]'
+            'tests/test_card_model_browser.py::test_a_works_model_on_its_card_the_fallback_and_a_changed_main[webkit]'
+            'tests/test_chat_history_paging_browser.py::test_delivered_attempt_survives_older_pages_and_reload[1240-False]'
+            'tests/test_chat_history_paging_browser.py::test_delivered_attempt_survives_older_pages_and_reload[390-True]'
+            'tests/test_chat_history_paging_browser.py::test_history_details_selection_replay_and_project_reopen[chromium]'
+            'tests/test_chat_history_paging_browser.py::test_history_details_selection_replay_and_project_reopen[webkit]'
+            'tests/test_chat_row_gestures_browser.py::test_a_line_inside_a_work_card_answers_for_the_target_the_reader_meant[dark]'
+            'tests/test_chat_row_gestures_browser.py::test_a_line_inside_a_work_card_answers_for_the_target_the_reader_meant[light]'
+            'tests/test_completion_browser.py::test_unfinished_project_parent_preserves_running_child_and_full_output[chromium-1440]'
+            'tests/test_completion_browser.py::test_unfinished_project_parent_preserves_running_child_and_full_output[webkit-390]'
+            'tests/test_delegated_activity_browser.py::test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap[chromium]'
+            'tests/test_delegated_activity_browser.py::test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap[webkit]'
+            'tests/test_emoji_free_controls_browser.py::test_child_progress_uses_actual_producer_live_and_history[False-chromium]'
+            'tests/test_emoji_free_controls_browser.py::test_child_progress_uses_actual_producer_live_and_history[False-webkit]'
+            'tests/test_emoji_free_controls_browser.py::test_child_progress_uses_actual_producer_live_and_history[True-chromium]'
+            'tests/test_emoji_free_controls_browser.py::test_child_progress_uses_actual_producer_live_and_history[True-webkit]'
+            'tests/test_executor_card_browser.py::test_failed_child_retry_keeps_addressed_report[chromium]'
+            'tests/test_executor_card_browser.py::test_failed_child_retry_keeps_addressed_report[webkit]'
+            'tests/test_executor_card_browser.py::test_observed_executor_role_activity_and_project_pointer_live_replay[linux-metrics-1440]'
+            'tests/test_executor_card_browser.py::test_observed_executor_role_activity_and_project_pointer_live_replay[linux-metrics-390]'
+            'tests/test_executor_card_browser.py::test_observed_executor_role_activity_and_project_pointer_live_replay[native-font-1440]'
+            'tests/test_executor_card_browser.py::test_observed_executor_role_activity_and_project_pointer_live_replay[native-font-390]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[chromium-dark-desktop]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[chromium-dark-narrow]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[chromium-light-desktop]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[chromium-light-narrow]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[webkit-dark-desktop]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[webkit-dark-narrow]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[webkit-light-desktop]'
+            'tests/test_executor_card_browser.py::test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch[webkit-light-narrow]'
+            'tests/test_executor_card_browser.py::test_selected_model_from_queued_through_done_reload_and_missed_terminal_detail[chromium-dark]'
+            'tests/test_executor_card_browser.py::test_selected_model_from_queued_through_done_reload_and_missed_terminal_detail[chromium-light]'
+            'tests/test_executor_card_browser.py::test_selected_model_from_queued_through_done_reload_and_missed_terminal_detail[webkit-dark]'
+            'tests/test_executor_card_browser.py::test_selected_model_from_queued_through_done_reload_and_missed_terminal_detail[webkit-light]'
+            'tests/test_expired_close_browser.py::test_chat_card_uses_authoritative_controls_and_describes_each_helper_close[dark]'
+            'tests/test_expired_close_browser.py::test_chat_card_uses_authoritative_controls_and_describes_each_helper_close[light]'
+            'tests/test_history_bookmark_browser.py::test_a_live_line_keeps_its_node_through_history_adoption_and_reopens_from_its_saved_row[full-result-chromium]'
+            'tests/test_history_bookmark_browser.py::test_a_live_line_keeps_its_node_through_history_adoption_and_reopens_from_its_saved_row[full-result-webkit]'
+            'tests/test_history_bookmark_browser.py::test_a_live_line_keeps_its_node_through_history_adoption_and_reopens_from_its_saved_row[narration-chromium]'
+            'tests/test_history_bookmark_browser.py::test_a_live_line_keeps_its_node_through_history_adoption_and_reopens_from_its_saved_row[narration-webkit]'
+            'tests/test_history_bookmark_browser.py::test_a_wheel_inside_a_box_supersedes_a_landing_still_reading_and_its_late_answer_moves_no_one[chromium]'
+            'tests/test_history_bookmark_browser.py::test_a_wheel_inside_a_box_supersedes_a_landing_still_reading_and_its_late_answer_moves_no_one[webkit]'
+            'tests/test_history_continuity_browser.py::test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_it[chromium]'
+            'tests/test_history_continuity_browser.py::test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_it[webkit]'
+            'tests/test_history_continuity_browser.py::test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge[chromium]'
+            'tests/test_history_continuity_browser.py::test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge[webkit]'
+            'tests/test_history_reply_browser.py::test_a_quoted_system_line_of_a_collapsed_child_card_opens_exactly_after_reload[chromium]'
+            'tests/test_history_reply_browser.py::test_exact_nested_line_and_post_quote_conversion[sender-chromium]'
+            'tests/test_history_reply_browser.py::test_exact_nested_line_and_post_quote_conversion[sender-webkit]'
+            'tests/test_history_reply_browser.py::test_exact_nested_line_and_post_quote_conversion[wide-chromium]'
+            'tests/test_history_reply_browser.py::test_exact_nested_line_and_post_quote_conversion[wide-webkit]'
+            'tests/test_history_reply_browser.py::test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps_ordinary_feed_coalesced[chromium]'
+            'tests/test_history_reply_browser.py::test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps_ordinary_feed_coalesced[webkit]'
+            tests/test_history_reply_browser.py::test_reply_to_child_narration_and_final_report_live_and_reloaded
+            'tests/test_model_handover_details_browser.py::test_folded_settled_child_reads_detail_only_when_revealed[chromium]'
+            'tests/test_model_handover_details_browser.py::test_folded_settled_child_reads_detail_only_when_revealed[webkit]'
+            'tests/test_project_child_hold_browser.py::test_held_tree_header_updates_on_child_reply_without_detail_polling[chromium-header-recovery]'
+            'tests/test_project_child_hold_browser.py::test_nested_child_wait_and_same_id_recovery[chromium-cancel]'
+            'tests/test_project_child_hold_browser.py::test_nested_child_wait_and_same_id_recovery[chromium-recovery]'
+            'tests/test_project_child_hold_browser.py::test_nested_child_wait_and_same_id_recovery[webkit-recovery]'
+            'tests/test_project_child_words_browser.py::test_a_childs_words_said_again_are_another_line_of_its_card_live_and_after_a_reload[chromium]'
+            'tests/test_project_child_words_browser.py::test_a_childs_words_said_again_are_another_line_of_its_card_live_and_after_a_reload[webkit]'
+            'tests/test_project_child_words_browser.py::test_running_child_occurrences_survive_history_live_ordering[history-first-chromium]'
+            'tests/test_project_child_words_browser.py::test_running_child_occurrences_survive_history_live_ordering[history-first-webkit]'
+            'tests/test_project_child_words_browser.py::test_running_child_occurrences_survive_history_live_ordering[live-history-redelivery-chromium]'
+            'tests/test_project_child_words_browser.py::test_running_child_occurrences_survive_history_live_ordering[live-history-redelivery-webkit]'
+            'tests/test_result_review_cards_browser.py::test_a_late_outcome_keeps_its_microsecond_order_on_root_and_child_cards[chromium]'
+            'tests/test_result_review_cards_browser.py::test_a_late_outcome_keeps_its_microsecond_order_on_root_and_child_cards[webkit]'
+            'tests/test_result_review_cards_browser.py::test_a_late_pass_repaints_a_finished_child_card_through_its_own_terminal_path[chromium]'
+            'tests/test_result_review_cards_browser.py::test_a_late_pass_repaints_a_finished_child_card_through_its_own_terminal_path[webkit]'
+            'tests/test_room_work_browser.py::test_nested_cards_show_their_own_current_work[1240-warm]'
+            'tests/test_room_work_browser.py::test_nested_cards_show_their_own_current_work[390-cold]'
+            tests/test_room_work_browser.py::test_only_the_nested_waiter_shows_that_its_selected_helper_needs_owner_resume
+            tests/test_subagent_final_lineage_ui.py::test_ui_smoke_final_only_child_stays_inside_child_card
+            'tests/test_task_card_b_browser.py::test_a_dictionary_that_arrives_later_resays_the_mounted_cards_words[chromium]'
+            'tests/test_task_card_b_browser.py::test_a_dictionary_that_arrives_later_resays_the_mounted_cards_words[webkit]'
+            'tests/test_task_card_b_browser.py::test_a_line_closed_while_its_report_is_read_says_details_once_read[chromium]'
+            'tests/test_task_card_b_browser.py::test_a_line_closed_while_its_report_is_read_says_details_once_read[webkit]'
+            'tests/test_task_card_b_browser.py::test_each_door_chevron_says_its_own_door_in_every_state[chromium]'
+            'tests/test_task_card_b_browser.py::test_each_door_chevron_says_its_own_door_in_every_state[webkit]'
+            'tests/test_task_card_b_browser.py::test_long_root_title_and_line_are_whole_live_and_after_reload[chromium]'
+            'tests/test_task_card_b_browser.py::test_long_root_title_and_line_are_whole_live_and_after_reload[webkit]'
+            'tests/test_task_card_b_browser.py::test_root_card_live_terminal_and_reload_keep_one_composition[chromium]'
+            'tests/test_task_card_b_browser.py::test_root_card_live_terminal_and_reload_keep_one_composition[webkit]'
+            'tests/test_task_card_b_browser.py::test_root_cards_compose_head_whole_text_and_one_foot_band[chromium-dark-1100]'
+            'tests/test_task_card_b_browser.py::test_root_cards_compose_head_whole_text_and_one_foot_band[chromium-light-390]'
+            'tests/test_task_card_b_browser.py::test_root_cards_compose_head_whole_text_and_one_foot_band[webkit-dark-1100]'
+            'tests/test_task_card_b_browser.py::test_root_cards_compose_head_whole_text_and_one_foot_band[webkit-dark-390]'
+            'tests/test_task_card_b_browser.py::test_root_cards_compose_head_whole_text_and_one_foot_band[webkit-light-1100-next-day]'
+            'tests/test_task_card_b_browser.py::test_root_cards_compose_head_whole_text_and_one_foot_band[webkit-light-1100]'
+            'tests/test_task_card_b_browser.py::test_root_cards_compose_head_whole_text_and_one_foot_band[webkit-light-390]'
+            'tests/test_task_map_browser.py::test_a_depth_ten_member_read_on_a_phone_keeps_its_roots_reading_width[chromium-320-700]'
+            'tests/test_task_map_browser.py::test_a_depth_ten_member_read_on_a_phone_keeps_its_roots_reading_width[webkit-390-844]'
+            tests/test_task_map_browser.py::test_a_finger_on_a_member_never_answers_for_its_root
+            'tests/test_task_map_browser.py::test_a_flight_runs_its_frames_and_newcomers_above_the_reader_keep_the_map[chromium]'
+            'tests/test_task_map_browser.py::test_a_flight_runs_its_frames_and_newcomers_above_the_reader_keep_the_map[webkit]'
+            'tests/test_task_map_browser.py::test_a_late_parent_keeps_the_keyboard_and_selection_inside_the_cards_it_takes_in[root-new-chromium]'
+            'tests/test_task_map_browser.py::test_a_late_parent_keeps_the_keyboard_and_selection_inside_the_cards_it_takes_in[root-new-webkit]'
+            'tests/test_task_map_browser.py::test_a_late_parent_keeps_the_keyboard_and_selection_inside_the_cards_it_takes_in[root-shown-chromium]'
+            'tests/test_task_map_browser.py::test_a_late_parent_keeps_the_keyboard_and_selection_inside_the_cards_it_takes_in[root-shown-webkit]'
+            'tests/test_task_map_browser.py::test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map[chromium-composer]'
+            'tests/test_task_map_browser.py::test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map[chromium-door]'
+            'tests/test_task_map_browser.py::test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map[chromium-moving]'
+            'tests/test_task_map_browser.py::test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map[chromium-words]'
+            'tests/test_task_map_browser.py::test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map[webkit-door]'
+            'tests/test_task_map_browser.py::test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map[webkit-moving]'
+            'tests/test_task_map_browser.py::test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map[webkit-words]'
+            tests/test_task_map_browser.py::test_a_late_parent_takes_in_the_read_grandchild_and_its_map_keeps_it
+            'tests/test_task_map_browser.py::test_a_members_token_only_picks_and_the_pick_holds_the_reading_place[chromium-1100-750-False]'
+            'tests/test_task_map_browser.py::test_a_members_token_only_picks_and_the_pick_holds_the_reading_place[webkit-390-844-True]'
+            tests/test_task_map_browser.py::test_a_press_or_a_key_goes_on_from_the_pick_and_arrivals_name_their_token
+            'tests/test_task_map_browser.py::test_a_quote_into_an_earlier_episode_selects_the_member_it_names[chromium-1100-750]'
+            'tests/test_task_map_browser.py::test_a_quote_into_an_earlier_episode_selects_the_member_it_names[webkit-390-844]'
+            'tests/test_task_map_browser.py::test_a_settled_team_folds_behind_its_capsule_unless_its_reader_holds_it[chromium-dark-1100-750-False]'
+            'tests/test_task_map_browser.py::test_a_settled_team_folds_behind_its_capsule_unless_its_reader_holds_it[webkit-light-390-844-True]'
+            tests/test_task_map_browser.py::test_a_token_says_what_its_card_says
+            tests/test_task_map_browser.py::test_an_earlier_episodes_member_lands_from_a_read_and_its_container_stays
+            tests/test_task_map_browser.py::test_an_open_team_list_holds_its_settling_tree_and_a_coordinators_door_is_no_row_of_the_root
+            tests/test_task_map_browser.py::test_back_to_reading_shows_again_the_line_its_reader_left
+            tests/test_task_map_browser.py::test_each_member_keeps_its_own_details_through_other_picks_and_a_late_setting
+            tests/test_task_map_browser.py::test_every_mark_is_its_cards_and_a_lists_own_button_closes_it
+            tests/test_task_map_browser.py::test_focus_follows_a_keyboard_pick_when_its_old_token_becomes_a_bead
+            tests/test_task_map_browser.py::test_the_maps_words_follow_the_language_and_a_hidden_change_is_drawn_once_shown
+            'tests/test_task_map_browser.py::test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_a_quote[chromium-light-1100-750-False]'
+            'tests/test_task_map_browser.py::test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_a_quote[webkit-dark-390-844-True]'
+            'tests/test_task_map_browser.py::test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back[chromium-dark-1100-900-False]'
+            'tests/test_task_map_browser.py::test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back[webkit-light-390-844-True]'
+            'tests/test_ui_smoke_nested_cards.py::test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects[chromium]'
+            'tests/test_ui_smoke_nested_cards.py::test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects[webkit]'
+            tests/test_ui_smoke_playwright.py::test_ui_smoke_direct_mode_nests_subagent_child_cards
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport[chromium]'
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport[webkit]'
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel[chromium]'
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel[webkit]'
+            'tests/test_ui_smoke_status_attention.py::test_task_status_stays_factual_in_main_and_project_chat[desktop]'
+            'tests/test_ui_smoke_status_attention.py::test_task_status_stays_factual_in_main_and_project_chat[narrow]'
+            'tests/test_verification_check_row_browser.py::test_compound_card_child_check_late_frames_thresholds_and_replay[chromium]'
+            'tests/test_verification_check_row_browser.py::test_compound_card_child_check_late_frames_thresholds_and_replay[webkit]'
+            'tests/test_verification_check_row_browser.py::test_failed_check_row_live_expanded_finished_and_replayed[chromium]'
+            'tests/test_verification_check_row_browser.py::test_failed_check_row_live_expanded_finished_and_replayed[webkit]'
+          )
+          test "${#targets[@]}" -eq 146
+          python -I -S scripts/safe_test.py --timeout 4230 --evidence-dir "$RUNNER_TEMP/loupe-raw" -- python -m pytest -o addopts= -q -rfEs --tb=short --timeout=240 --ci-evidence-dir "$RUNNER_TEMP/ci-evidence/loupe" "${targets[@]}"
+          python -I -c 'import json,sys;r=json.load(open(sys.argv[1]))["reports"]; wanted=set(sys.argv[2:]); got={x["nodeid"] for x in r if x["phase"]=="call" and x["outcome"]=="passed"}; assert got==wanted and not any(x["outcome"]!="passed" for x in r); print(f"All {len(got)} named browser cases passed")' "$RUNNER_TEMP/ci-evidence/loupe/results.json" "${targets[@]}"
+      - name: Retain case-level final outcomes
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-evidence
+        with:
+          name: task-map-browser
+          passes: loupe=${{ steps.check.outcome }}
