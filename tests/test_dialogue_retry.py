@@ -197,6 +197,24 @@ def test_document_labels_keep_distinct_identities_across_dialogue_retry(tmp_path
     assert [row for row in chat_rows(tmp_path) if row.get("type") == "document"] == rows
 
 
+@pytest.mark.parametrize("numbered_first", [True, False], ids=["numbered, then unnumbered", "unnumbered, then numbered"])
+def test_an_idempotent_append_is_one_row_with_or_without_the_attempt_a_reply_recorded(tmp_path, monkeypatch,
+                                                                                        numbered_first):
+    """The attempt a reply recorded (``reply_attempt``) is not its content: one outgoing row written once with it and
+    once without (a debt frozen before its endpoint named the attempt, a row an older body appended and this one
+    replays) is one row, kept as first written. Two rows differing in anything else are still two."""
+    seed(tmp_path, monkeypatch)
+    row = {"chat_id": 1, "ts": "2026-12-01T10:00:00+00:00", "direction": "out", "task_id": "t", "text": "One answer."}
+    first, again = ({**row, "reply_attempt": 1}, row) if numbered_first else (row, {**row, "reply_attempt": 1})
+    receipt = ds.append(tmp_path, "chat", first, idempotent=True)
+    replayed = ds.append(tmp_path, "chat", again, idempotent=True)
+    assert replayed.duplicate and replayed.seq == receipt.seq
+    assert [r for r in chat_rows(tmp_path) if r.get("task_id") == "t"] == [first]
+    for other in ({**again, "text": "Another answer."}, {**again, "direction": "system"}):
+        assert not ds.append(tmp_path, "chat", other, idempotent=True).duplicate
+    assert len([r for r in chat_rows(tmp_path) if r.get("task_id") == "t"]) == 3
+
+
 def test_retry_probe_uses_room_time_index(tmp_path, monkeypatch):
     seed(tmp_path, monkeypatch)
     statements = []

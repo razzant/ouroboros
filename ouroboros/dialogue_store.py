@@ -499,10 +499,10 @@ APPEARANCES_COVERED = "room_appearances_covered"
 ROW_SHA_KEY = "$row_sha256"
 
 
-def _unstamped(row: Dict[str, Any]) -> Dict[str, Any]:
-    """A row's content identity without its in-transaction revision stamp (``room_revisions``) and without a
-    stored row's own identity (``ROW_SHA_KEY``)."""
-    return {key: value for key, value in row.items() if key not in ("room_revisions", ROW_SHA_KEY)}
+def _unstamped(row: Dict[str, Any], *also: str) -> Dict[str, Any]:
+    """A row's content identity without its in-transaction revision stamp (``room_revisions``), a stored row's
+    own identity (``ROW_SHA_KEY``) and the keys ``also`` names (the idempotent append: ``reply_attempt``)."""
+    return {key: value for key, value in row.items() if key not in ("room_revisions", ROW_SHA_KEY, *also)}
 
 
 # --- provider threads held once ----------------------------------------------------------------
@@ -659,7 +659,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
     every fed room, so one read can be recorded wherever it counted. ``appearances`` are
     its derived index keys (``None``: unknown, left to the job); a message dates its room and
     the other rooms that show it (``shown_in``, ``room_messages``). Optional idempotence
-    compares content identity, stamp aside, under the existing room/time index. A provider
+    compares content identity under the room/time index, stamps and a reply's attempt aside. A provider
     thread in ``transport.conversation`` is stored once (``_by_reference``); ``length``, the
     identity and the receipt's row stay the whole row's.
     Store failures propagate; append_quietly owns best-effort retry and live fallback.
@@ -689,12 +689,12 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
         if idempotent:
             from ouroboros.chat_chain import source_row_id
 
-            digest = source_row_id(row)
+            digest = source_row_id(_unstamped(row, "reply_attempt"))  # one row, written with it or without it
             candidates = conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
                 (stream, columns["chat_id"], columns["ts"])).fetchall()
             for existing in candidates:
-                if source_row_id(_unstamped(whole_body(conn, existing["body"]))) == digest:
+                if source_row_id(_unstamped(whole_body(conn, existing["body"]), "reply_attempt")) == digest:
                     return _receipt(conn, existing)
         if named:
             existing = _existing_named(conn, columns["chat_id"], columns["client_message_id"])
