@@ -1,0 +1,705 @@
+"""Bounded, revision-bound API connection health projection and wire refusal extraction.
+
+Tracks non-transient API access/billing/route refusal episodes per
+``(connection_id, connection_revision)`` in ``<drive_root>/state/route_health.json``
+(``[bounded]``, capped at 64 entries, stat-gated O(1) reads) so ``GET /api/settings``,
+``inspect_route``, and ``capability_breakage`` stay O(1) without scanning multi-GB
+attempt ledgers.
+
+Episodes clear immediately on any accepted send on that connection or on any
+connection revision change — zero wall-clock timers. Transient rate limits (429
+without billing codes), 5xx outages, timeouts, content-policy refusals, and local
+``ConnectionError``s never open a connection refusal episode.
+"""
+from __future__ import annotations
+
+import logging
+import pathlib
+import threading
+import uuid
+from typing import Any, Dict, List, Mapping, Optional
+
+from ouroboros.llm_probe import BILLING_CREDIT_CODES
+from ouroboros.provider_connections import (
+    CONNECTIONS_KEY,
+    PROVIDER_KINDS,
+    api_connection_for_model,
+    connection_display,
+    connection_id,
+    connection_rows,
+    live_connection_account,
+    settings_snapshot,
+)
+from ouroboros.provider_models import parse_model_route
+from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
+
+log = logging.getLogger(__name__)
+
+ROUTE_HEALTH_FILENAME = "route_health.json"
+MAX_TRACKED_CONNECTIONS = 64
+_WORDS_LIMIT = 240
+_UPSTREAM_LIMIT = 8
+_PROCESS_BOOT_ID = uuid.uuid4().hex[:12]
+
+_LOCK = threading.Lock()
+_CACHE: Dict[str, tuple[tuple, Dict[str, Any]]] = {}
+
+# Anthropic-via-OpenRouter BYOK returns HTTP 400 with no structured billing code.
+ANTHROPIC_BYOK_LOW_CREDIT_PHRASE = "credit balance is too low"
+_CONTENT_POLICY_CODES = frozenset({
+    "content_filter",
+    "content_policy_violation",
+    "codex_content_policy_denied",
+    "provider_policy_refusal",
+})
+
+
+def _health_path(drive_root: Any) -> pathlib.Path:
+    return pathlib.Path(drive_root) / "state" / ROUTE_HEALTH_FILENAME
+
+
+def _session_boot_id() -> str:
+    """Shared server-generation boot id across server and spawned workers (fresh on restart)."""
+    try:
+        from ouroboros.process_custody import current_custody_session_id
+
+        sid = str(current_custody_session_id() or "").strip()
+        if sid:
+            return sid[:12]
+    except Exception:
+        pass
+    return _PROCESS_BOOT_ID
+
+
+def connection_revision_key(
+    model: str,
+    *,
+    dispatch_account: str = "",
+    connection_document: str = "",
+    use_local: bool = False,
+) -> str:
+    """Stable non-secret revision identity for an API connection.
+
+    Saved UI/settings connections carry ``api:<conn>#<rev>`` from
+    ``provider_connections``. When credentials come from environment variables or a
+    hand-edited document (``dispatch_account == ""``), falls back to a server-session-scoped
+    token ``proc:<boot_id>:<conn>:<doc_or_env>`` shared by server and spawned workers via
+    ``process_custody.current_custody_session_id()`` without ever conflating rotated env
+    credentials across restarts. Unproven/racy reads return ``""``.
+    """
+    if use_local:
+        return ""
+    account = str(dispatch_account or "").strip()
+    if account:
+        return account
+    conn_id = api_connection_for_model(str(model or ""), False)
+    if not conn_id:
+        return ""
+    doc = str(connection_document or "").strip()
+    if doc.startswith("unproven:"):
+        return ""
+    return f"proc:{_session_boot_id()}:{conn_id}:{doc or 'env'}"
+
+
+def live_connection_revision_key(model: str, *, use_local: bool = False) -> str:
+    """Current non-secret revision identity for ``model`` from live settings/document state."""
+    if use_local:
+        return ""
+    account = ""
+    try:
+        account = live_connection_account(str(model or ""))
+    except Exception:
+        account = ""
+    doc = ""
+    if not account:
+        snap = settings_snapshot()
+        if snap:
+            doc = "document:" + ":".join(str(part) for part in snap[1:])
+    return connection_revision_key(
+        str(model or ""),
+        dispatch_account=account,
+        connection_document=doc,
+        use_local=False,
+    )
+
+
+def connection_display_for_route(
+    model: str,
+    *,
+    use_local: bool = False,
+    settings: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Owner-facing connection label for any API route (never raw ``"default"``)."""
+    if use_local:
+        return ""
+    route = parse_model_route(str(model or ""), use_local=False)
+    if not route.valid or route.kind not in PROVIDER_KINDS:
+        return ""
+    return connection_display_for_id(route.kind, route.connection, settings=settings)
+
+
+def connection_display_for_id(
+    provider: str,
+    connection: str = "",
+    *,
+    settings: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Owner-facing connection label from ``(provider, connection)``."""
+    kind = str(provider or "").strip().lower()
+    if kind not in PROVIDER_KINDS:
+        return ""
+    conn = "" if str(connection or "").strip() in ("", "default") else str(connection).strip()
+    try:
+        if settings is not None:
+            raw_rows = settings.get(CONNECTIONS_KEY)
+        else:
+            from ouroboros.config import runtime_setting
+
+            raw_rows = runtime_setting(CONNECTIONS_KEY, None)
+        rows = connection_rows(raw_rows)
+    except Exception:
+        rows = []
+    return connection_display(kind, conn, rows)
+
+
+def extract_provider_words(
+    exc: Any = None,
+    payload: Any = None,
+    *,
+    limit: int = _WORDS_LIMIT,
+) -> str:
+    """Bounded, redacted single-line verbatim sentence from the provider's refusal."""
+    from ouroboros._usage_response import provider_answer
+    from ouroboros.observability import redact_projection
+
+    text = ""
+    source = exc if exc is not None else (payload if isinstance(payload, Mapping) else None)
+    if source is not None:
+        try:
+            answer = provider_answer(source)
+            text = str(answer.innermost()[1] or "").strip()
+        except Exception:
+            text = ""
+    if not text and isinstance(payload, Mapping):
+        err = payload.get("error")
+        if isinstance(err, Mapping):
+            text = str(err.get("message") or "").strip()
+        elif isinstance(err, str):
+            text = err.strip()
+    if not text and exc is not None:
+        raw = str(exc or "").strip()
+        if raw:
+            text = raw
+    if not text:
+        return ""
+    try:
+        text = str(redact_projection(text).value or "")
+    except Exception:
+        return ""
+    folded = " ".join(text.split()).strip()
+    if not folded:
+        return ""
+    return folded if len(folded) <= limit else folded[: max(1, limit - 1)].rstrip() + "…"
+
+
+def extract_openrouter_attempts(
+    exc: Any = None,
+    payload: Any = None,
+    *,
+    limit: int = _UPSTREAM_LIMIT,
+) -> List[List[Any]]:
+    """Extract bounded ``[provider, status]`` pairs from OpenRouter failure metadata."""
+    from ouroboros._usage_response import provider_failure_payload
+
+    body = payload if isinstance(payload, Mapping) else None
+    if body is None and exc is not None:
+        try:
+            candidate = provider_failure_payload(exc)
+            body = candidate if isinstance(candidate, Mapping) else None
+        except Exception:
+            body = None
+    if not isinstance(body, Mapping):
+        return []
+    attempts = None
+    or_meta = body.get("openrouter_metadata")
+    if isinstance(or_meta, Mapping) and isinstance(or_meta.get("attempts"), list):
+        attempts = or_meta["attempts"]
+    else:
+        err = body.get("error")
+        err_meta = err.get("metadata") if isinstance(err, Mapping) else None
+        if isinstance(err_meta, Mapping) and isinstance(err_meta.get("attempts"), list):
+            attempts = err_meta["attempts"]
+        elif isinstance(body.get("metadata"), Mapping) and isinstance(body["metadata"].get("attempts"), list):
+            attempts = body["metadata"]["attempts"]
+    if not attempts:
+        return []
+    pairs: List[List[Any]] = []
+    for item in attempts[:limit]:
+        if isinstance(item, Mapping):
+            name = str(item.get("provider_name") or item.get("provider") or item.get("tag") or "").strip()[:64]
+            status = item.get("status_code") if item.get("status_code") is not None else item.get("status")
+            if isinstance(status, bool):
+                status = None
+            elif isinstance(status, str) and status.isdigit():
+                status = int(status)
+            elif not isinstance(status, int):
+                status = str(status)[:16] if status is not None else None
+            if name or status is not None:
+                pairs.append([name or "unknown", status])
+    return pairs
+
+
+def _is_tos_or_content_refusal(exc: Any, words: str, code: str) -> bool:
+    low_code = str(code or "").strip().lower()
+    if low_code in _CONTENT_POLICY_CODES:
+        return True
+    if exc is not None:
+        from ouroboros._usage_settlement import _is_tos_rejection
+
+        if _is_tos_rejection(exc):
+            return True
+    low = str(words or "").lower()
+    return ("prohibited due to a violation of provider terms of service" in low
+            or "content moderation" in low or "flagged by" in low)
+
+
+def is_connection_refusal_episode(
+    *,
+    status_code: Optional[int] = None,
+    error_kind: str = "",
+    code: str = "",
+    provider_code: str = "",
+    codes: Optional[List[str]] = None,
+    words: str = "",
+    is_policy_refusal: bool = False,
+    is_in_flight_budget: bool = False,
+    exc: Any = None,
+) -> bool:
+    """Whether a failure opens/updates a connection-level refusal episode.
+
+    Strictly excludes transient rate limits (429 without billing codes), 5xx,
+    timeouts, content/ToS refusals, local ConnectionErrors, and subscription
+    windows so only genuine access/billing/route refusals surface.
+    """
+    low_kind = str(error_kind or "").strip().lower()
+    low_code = str(code or "").strip().lower()
+    low_pcode = str(provider_code or "").strip().lower()
+    all_codes = {c.strip().lower() for c in (codes or []) if str(c or "").strip()}
+    if low_code:
+        all_codes.add(low_code)
+    if low_pcode:
+        all_codes.add(low_pcode)
+    if is_policy_refusal or is_in_flight_budget:
+        return False
+    if "openrouter_in_flight_budget" in all_codes:
+        return False
+    if low_kind in ("subscription_window_exhausted", "context_overflow", "request_too_large",
+                    "provider_transient", "transport_unavailable", "provider_outcome_unknown"):
+        return False
+    if (all_codes & _CONTENT_POLICY_CODES) or _is_tos_or_content_refusal(exc, words, low_code or low_pcode):
+        return False
+    if "connection_unavailable" in all_codes:
+        return True
+    if status_code in (401, 402, 404):
+        return True
+    if status_code == 403:
+        return True
+    billing_hit = (
+        bool(all_codes & BILLING_CREDIT_CODES)
+        or ANTHROPIC_BYOK_LOW_CREDIT_PHRASE in str(words or "").lower()
+        or low_kind == "quota_exhausted"
+    )
+    if status_code in (400, 429) and billing_hit:
+        return True
+    return low_kind in ("auth_error", "quota_exhausted")
+
+
+def _read_store(drive_root: Any, *, bypass_memo: bool = False) -> Dict[str, Any]:
+    path = _health_path(drive_root)
+    key = str(path.resolve(strict=False))
+    try:
+        st = path.stat()
+    except OSError:
+        _CACHE.pop(key, None)
+        return {"version": 1, "connections": {}}
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if not bypass_memo:
+        cached = _CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    raw = read_json_dict(path)
+    conns = raw.get("connections") if isinstance(raw, dict) and isinstance(raw.get("connections"), dict) else {}
+    data = {"version": 1, "connections": {str(k): dict(v) for k, v in conns.items() if isinstance(v, dict)}}
+    _CACHE[key] = (sig, data)
+    return data
+
+
+def _write_store(drive_root: Any, data: Dict[str, Any]) -> None:
+    path = _health_path(drive_root)
+    conns = data.get("connections") or {}
+    if len(conns) > MAX_TRACKED_CONNECTIONS:
+        ordered = sorted(conns.items(), key=lambda kv: str(kv[1].get("last_seen") or ""), reverse=True)
+        conns = dict(ordered[:MAX_TRACKED_CONNECTIONS])
+    payload = {"version": 1, "connections": conns}
+    atomic_write_json(path, payload)
+    key = str(path.resolve(strict=False))
+    try:
+        st = path.stat()
+        _CACHE[key] = ((st.st_ino, st.st_mtime_ns, st.st_size), payload)
+    except OSError:
+        _CACHE.pop(key, None)
+
+
+def _norm_connection(connection: str) -> str:
+    clean = str(connection or "").strip()
+    return "" if clean == "default" else clean
+
+
+def _revision_is_current(stored_rev: str, current_rev: str) -> bool:
+    stored = str(stored_rev or "").strip()
+    current = str(current_rev or "").strip()
+    if not stored or not current:
+        return False
+    if stored.startswith("proc:") and not stored.startswith(f"proc:{_session_boot_id()}:"):
+        return False
+    return stored == current
+
+
+def _current_revision_for_id(provider: str, connection: str) -> str:
+    kind = str(provider or "").strip().lower()
+    if kind not in PROVIDER_KINDS:
+        return ""
+    conn = _norm_connection(connection)
+    probe_model = f"{kind}@{conn}::probe" if conn else f"{kind}::probe"
+    return live_connection_revision_key(probe_model, use_local=False)
+
+
+def record_connection_accepted(
+    drive_root: Any,
+    *,
+    provider: str,
+    connection: str = "",
+) -> bool:
+    """Clear any open refusal episode for ``(provider, connection)``. O(1) no-op if clean."""
+    kind = str(provider or "").strip().lower()
+    if kind not in PROVIDER_KINDS or not drive_root:
+        return False
+    cid = connection_id(kind, _norm_connection(connection))
+    if cid not in _read_store(drive_root)["connections"]:
+        return False
+    path = _health_path(drive_root)
+    with _LOCK, json_update_lock(path):
+        store = _read_store(drive_root, bypass_memo=True)
+        if cid not in store["connections"]:
+            return False
+        conns = dict(store["connections"])
+        conns.pop(cid, None)
+        try:
+            _write_store(drive_root, {"version": 1, "connections": conns})
+            return True
+        except Exception:
+            log.debug("Failed to clear route_health entry %s", cid, exc_info=True)
+            return False
+
+
+def record_connection_refusal(
+    drive_root: Any,
+    *,
+    provider: str,
+    connection: str = "",
+    connection_revision: str = "",
+    status_code: Optional[int] = None,
+    code: str = "",
+    words: str = "",
+    upstream: Optional[List[List[Any]]] = None,
+    model: str = "",
+    now: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Open or update a revision-bound refusal episode for an API connection."""
+    kind = str(provider or "").strip().lower()
+    if kind not in PROVIDER_KINDS or not drive_root:
+        return None
+    conn = _norm_connection(connection)
+    cid = connection_id(kind, conn)
+    rev = str(connection_revision or "").strip()
+    if not rev:
+        probe_model = str(model or "").strip() or (f"{kind}@{conn}::probe" if conn else f"{kind}::probe")
+        rev = live_connection_revision_key(probe_model, use_local=False)
+    if not rev:
+        return None
+    ts = str(now or utc_now_iso())
+    path = _health_path(drive_root)
+    with _LOCK, json_update_lock(path):
+        store = _read_store(drive_root, bypass_memo=True)
+        conns = dict(store["connections"])
+        prev = conns.get(cid)
+        same_episode = isinstance(prev, dict) and prev.get("connection_revision") == rev
+        episode = {
+            "connection_id": cid,
+            "provider": kind,
+            "connection": conn,
+            "connection_revision": rev,
+            "status_code": status_code if isinstance(status_code, int) else None,
+            "code": str(code or "")[:80],
+            "words": str(words or "")[:_WORDS_LIMIT],
+            "upstream": list(upstream[:_UPSTREAM_LIMIT]) if upstream else [],
+            "model": str(model or "")[:160],
+            "failing_since": str(prev.get("failing_since") or ts) if same_episode else ts,
+            "last_seen": ts,
+            "count": int(prev.get("count") or 0) + 1 if same_episode else 1,
+        }
+        conns[cid] = episode
+        try:
+            _write_store(drive_root, {"version": 1, "connections": conns})
+        except Exception:
+            log.debug("Failed to persist route_health entry %s", cid, exc_info=True)
+            return None
+        return dict(episode)
+
+
+def active_connection_refusal(
+    drive_root: Any,
+    provider: str,
+    connection: str = "",
+    *,
+    current_revision: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Return active refusal episode for ``(provider, connection)``, or None if clean/stale."""
+    kind = str(provider or "").strip().lower()
+    if kind not in PROVIDER_KINDS or not drive_root:
+        return None
+    conn = _norm_connection(connection)
+    cid = connection_id(kind, conn)
+    store = _read_store(drive_root)
+    entry = store["connections"].get(cid)
+    if not isinstance(entry, dict):
+        return None
+    cur_rev = str(current_revision or "").strip() or _current_revision_for_id(kind, conn)
+    if not _revision_is_current(str(entry.get("connection_revision") or ""), cur_rev):
+        return None
+    return dict(entry)
+
+
+def active_refusal_episodes(
+    drive_root: Any,
+    *,
+    live_revisions: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Return ``{connection_id: episode}`` for all currently active refusal episodes."""
+    if not drive_root:
+        return {}
+    store = _read_store(drive_root)
+    active: Dict[str, Dict[str, Any]] = {}
+    for cid, entry in store["connections"].items():
+        if not isinstance(entry, dict):
+            continue
+        provider = str(entry.get("provider") or "")
+        conn = str(entry.get("connection") or "")
+        cur_rev = (
+            str(live_revisions.get(cid) or "")
+            if live_revisions is not None
+            else _current_revision_for_id(provider, conn)
+        )
+        if _revision_is_current(str(entry.get("connection_revision") or ""), cur_rev):
+            active[cid] = dict(entry)
+    return active
+
+
+def observe_attempt_outcome(
+    reservation: Any,
+    *,
+    accepted: bool,
+    exc: Any = None,
+    payload: Any = None,
+    facts: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Best-effort hook from physical attempt settlement to ``route_health.json``."""
+    try:
+        provider = str(getattr(reservation, "provider", "") or "").strip().lower()
+        if provider not in PROVIDER_KINDS:
+            return
+        drive_root = getattr(reservation, "drive_root", None)
+        connection = str(getattr(reservation, "connection", "") or "")
+        rev = str(getattr(reservation, "connection_revision", "") or "")
+        if not rev:
+            return
+        if accepted:
+            record_connection_accepted(drive_root, provider=provider, connection=connection)
+            return
+        from ouroboros._usage_response import provider_answer, typed_values
+
+        status = (facts or {}).get("provider_status_code") if isinstance(facts, Mapping) else None
+        if status is None and exc is not None:
+            raw_status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+            if isinstance(raw_status, int):
+                status = raw_status
+        if status is None and isinstance(payload, Mapping):
+            err = payload.get("error")
+            if isinstance(err, Mapping) and isinstance(err.get("code"), int):
+                status = err["code"]
+        words = str((facts or {}).get("words") or "") or extract_provider_words(exc=exc, payload=payload)
+        upstream = (facts or {}).get("upstream")
+        if upstream is None:
+            upstream = extract_openrouter_attempts(exc=exc, payload=payload)
+        codes: List[str] = []
+        if exc is not None:
+            try:
+                codes = typed_values(exc, provider_answer(exc))
+            except Exception:
+                codes = []
+        elif isinstance(payload, Mapping) and isinstance(payload.get("error"), Mapping):
+            err = payload["error"]
+            codes = [str(v) for v in (err.get("code"), err.get("type")) if v is not None and str(v).strip()]
+        first_code = codes[0] if codes else str((facts or {}).get("provider_code") or "")
+        in_flight = any(c.lower() == "openrouter_in_flight_budget" for c in codes)
+        matched_code = next((c for c in codes if c.lower() in BILLING_CREDIT_CODES), first_code)
+        if not is_connection_refusal_episode(
+            status_code=status if isinstance(status, int) else None,
+            code=matched_code,
+            provider_code=first_code,
+            codes=codes,
+            words=words,
+            is_in_flight_budget=in_flight,
+            exc=exc,
+        ):
+            return
+        record_connection_refusal(
+            drive_root,
+            provider=provider,
+            connection=connection,
+            connection_revision=rev,
+            status_code=status if isinstance(status, int) else None,
+            code=matched_code,
+            words=words,
+            upstream=list(upstream) if isinstance(upstream, list) else [],
+            model=str(getattr(reservation, "model", "") or ""),
+        )
+    except Exception:
+        log.debug("route_health observation skipped", exc_info=True)
+
+
+def is_org_fixed_connection(conn_id: str) -> bool:
+    """Whether ``conn_id`` is managed by deployment policy's fixed Safety Supervisor checker."""
+    cid = str(conn_id or "").strip()
+    if not cid:
+        return False
+    try:
+        from ouroboros.deployment_policy import policy_state
+
+        state = policy_state()
+        checker = ((state or {}).get("deployment") or {}).get("checker") if isinstance(state, Mapping) else None
+        fixed = checker.get("connections") if isinstance(checker, Mapping) else None
+        return isinstance(fixed, list) and cid in fixed
+    except Exception:
+        return False
+
+
+def attach_connection_refusals(connections: List[Dict[str, Any]], drive_root: Any) -> List[Dict[str, Any]]:
+    """Attach active ``refusal_episode`` facts onto ``GET /api/settings`` ``_meta.connections`` rows."""
+    if not drive_root or not isinstance(connections, list):
+        return connections
+    try:
+        episodes = active_refusal_episodes(drive_root)
+    except Exception:
+        return connections
+    if not episodes:
+        return connections
+    out: List[Dict[str, Any]] = []
+    for row in connections:
+        if not isinstance(row, Mapping):
+            out.append(row)
+            continue
+        cid = str(row.get("id") or "")
+        ep = episodes.get(cid)
+        if ep and row.get("enabled", True) is not False and row.get("configured", True) is not False:
+            out.append({**row, "refusal_episode": ep})
+        else:
+            out.append(dict(row))
+    return out
+
+
+def api_connection_recovery_hint(failure: Mapping[str, Any]) -> str:
+    """Owner-facing connection suffix for ``provider_recovery_hint`` when an API key refused."""
+    model = str((failure or {}).get("model") or "").strip()
+    if not model or (failure or {}).get("use_local"):
+        return ""
+    cid = api_connection_for_model(model, False)
+    if not cid:
+        return ""
+    disp = connection_display_for_route(model, use_local=False) or cid
+    where = "managed by your organization (contact your administrator)" if is_org_fixed_connection(cid) else "Settings → Accounts and keys"
+    return f" Connection: {disp} ({where})."
+
+
+def terminal_connection_refusal_fact(
+    drive_root: Any,
+    model: str,
+    failure: Optional[Mapping[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Compact non-secret refusal fact for a failed task card's ``completion_notice``."""
+    if not model:
+        return None
+    fail = dict(failure or {})
+    if fail.get("use_local") is True:
+        return None
+    parsed = parse_model_route(str(model or ""), use_local=False)
+    if not parsed.valid or parsed.kind not in PROVIDER_KINDS:
+        return None
+    cid = connection_id(parsed.kind, parsed.connection)
+    ep = active_connection_refusal(drive_root, parsed.kind, parsed.connection) if drive_root else None
+    status = ep.get("status_code") if isinstance(ep, dict) else fail.get("status_code")
+    code = str((ep or {}).get("code") or fail.get("provider_code") or "").strip()
+    err_kind = str(fail.get("failure_code") or "").strip()
+    words = str((ep or {}).get("words") or "").strip()
+    if not words:
+        raw_disp = fail.get("provider_display")
+        if isinstance(raw_disp, Mapping):
+            words = str(raw_disp.get("_last_llm_provider_message") or "").strip()
+        if not words:
+            words = extract_provider_words(payload={"error": {"message": str(fail.get("error") or "")}}, limit=200)
+    if ep is None and not is_connection_refusal_episode(
+        status_code=status if isinstance(status, int) else None,
+        error_kind=err_kind,
+        code=code,
+        provider_code=code,
+        words=words,
+        is_in_flight_budget=(code.lower() == "openrouter_in_flight_budget"),
+    ):
+        return None
+    return {
+        "connection_id": cid,
+        "connection_display": connection_display_for_id(parsed.kind, parsed.connection) or cid,
+        "status_code": status if isinstance(status, int) else None,
+        "words": " ".join(words.split()).strip()[:200],
+        "org_fixed": is_org_fixed_connection(cid),
+    }
+
+
+def observe_connection_unavailable(
+    drive_root: Any,
+    model: str,
+    exc: Any,
+    *,
+    use_local: bool = False,
+) -> None:
+    """Record a ``connection_unavailable`` episode for a named API route."""
+    try:
+        if use_local or not drive_root:
+            return
+        route = parse_model_route(str(model or ""), use_local=False)
+        if not route.valid or route.kind not in PROVIDER_KINDS:
+            return
+        rev = live_connection_revision_key(str(model or ""), use_local=False)
+        if not rev:
+            return
+        record_connection_refusal(
+            drive_root,
+            provider=route.kind,
+            connection=route.connection,
+            connection_revision=rev,
+            code="connection_unavailable",
+            words=extract_provider_words(exc=exc),
+            model=str(model or ""),
+        )
+    except Exception:
+        log.debug("route_health connection_unavailable observation skipped", exc_info=True)

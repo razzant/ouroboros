@@ -953,7 +953,12 @@ async def api_settings_get(request: Request) -> JSONResponse:
         ),
         "automatic": automatic_catalog(document),
     }
-    meta["connections"] = connection_revisions(connections_meta(settings, document), document)  # each with its revision
+    from ouroboros.route_health import attach_connection_refusals
+
+    meta["connections"] = attach_connection_refusals(
+        connection_revisions(connections_meta(settings, document), document),
+        os.environ.get("OUROBOROS_DATA_DIR") or DATA_DIR,
+    )  # each with its revision and active refusal episode if any
     meta["main_connection_choice"] = main_connection_choice(settings, document)  # Main waits for the owner's pick
     try:  # what the limits cannot count, said under them on Dashboard › Costs
         from ouroboros.pricing import spend_coverage

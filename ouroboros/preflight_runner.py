@@ -19,7 +19,7 @@ from ouroboros.preflight_diagnosis import (
     _PYTEST_EXIT_NO_TESTS as _PYTEST_EXIT_NO_TESTS,
     _TIMEOUT_CALLBACK_LINE, _WORKER_CRASH_PATTERNS, _classify_pass_result as _render_pass_result,
     _containment_failed, _diagnosis as _diagnosis, _plugin_missing_remediation, _prepend_reading,
-    _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt,
+    _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt, gate_command_timeout,
 )
 from ouroboros.preflight_probe import (  # the gate's plugin in the candidate run and the admission beside it: its public contract
     MIN_PREFLIGHT_WORKERS, WORKER_PROBE_MODULE, allocated_worker_count, install_worker_probe, observed_worker_ids,
@@ -1427,7 +1427,7 @@ def _run_hermetic_pytest(
         return None
     except subprocess.TimeoutExpired as exc:  # a command of the gate's own; the lanes report their budget themselves
         evidence["block_cause"] = "gate_command_timeout"
-        failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest timed out after {exc.timeout:g} seconds"
+        failure = gate_command_timeout(exc)
     except FileNotFoundError:
         evidence["block_cause"] = "unavailable_file"
         failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest not available via interpreter: {agent_python}"

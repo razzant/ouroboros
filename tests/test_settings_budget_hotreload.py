@@ -495,53 +495,68 @@ def test_no_process_holds_a_copy_of_the_budget_limit():
     assert "resolve_total_budget_usd" in inspect.getsource(state.budget_remaining)
 
 
-@pytest.mark.parametrize("launch", ["", "50"], ids=["undone_save", "launch_value"])
-def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row_client, monkeypatch, launch):
+@pytest.mark.parametrize(("launch", "saved"), [(None, 1), ("50", None), ("5", 30), ("0", 30), ("", 30)],
+                         ids=["undone_save", "launch_value", "undone_save_over_launch_value",
+                              "undone_save_over_unbounded_launch", "undone_save_over_blank_launch"])
+def test_a_worker_reads_no_copy_of_an_undone_budget_and_keeps_a_launch_value(row_client, monkeypatch, launch, saved):
     """B4 (#5062): a worker gets the owner's saved ``TOTAL_BUDGET`` as a settings projection in its environment, and that
     projection is no launch value of its own. Once the save is undone (the verified document has no key) the worker,
     after its next task's settings reload, reads what the server reads -- the product default -- never the undone
     save's number. An operator's own launch value (an environment-only Docker or headless install) still answers,
-    in the worker as in the server, through a real save of another setting."""
+    in the worker as in the server, through a real save of another setting, and comes back when a saved budget over it
+    is undone (#5212): the server, a worker born before the save and one born during it, before and after its next
+    task's reload, all resolve the launch value again, a non-positive one keeping its meaning (no limit) and a blank one
+    (``TOTAL_BUDGET=`` as a Compose file passes an unset variable) naming none: the default."""
     import json
     import os
 
     from ouroboros import config
     from ouroboros.gateway import settings
-    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, projected_settings
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from ouroboros.subagent_runtime import apply_task_start_settings
 
     client, path, _app = row_client
     for key in (PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV, "TOTAL_BUDGET"):
         monkeypatch.delenv(key, raising=False)
-    if launch:
+    if launch is not None:
         monkeypatch.setenv("TOTAL_BUDGET", launch)  # the operator's own variable at launch
     document = json.loads(path.read_text(encoding="utf-8"))
     del document["TOTAL_BUDGET"]
     path.write_text(json.dumps(document), encoding="utf-8")
     config.apply_settings_to_env(config.load_settings())  # the server's boot projection
     monkeypatch.setattr(settings, "_apply_settings_to_env", config.apply_settings_to_env)  # and every save's
-    expected = float(launch) if launch else 200.0  # the product default
+    shown = float(launch) if launch else 200.0  # the product default
+    expected = shown if shown > 0 else None  # a non-positive budget is no limit
     assert resolve_total_budget_usd() == expected
-    if launch:
+    # The launch value, respelled 5.0 by the projection, stays the operator's, never our mirror an older body handed
+    # this environment (a rollback keeps it) would drop; the default projected without one, or over a blank, is ours.
+    assert ("TOTAL_BUDGET" in projected_settings(os.environ)) is not bool(launch)
+    workers = [dict(os.environ)]  # a worker started at boot inherits this projection
+    if saved is None:
         assert client.post("/api/settings", json={"OUROBOROS_PER_TASK_COST_USD": 7.5}).status_code == 200
+        workers.append(dict(os.environ))
     else:
-        save = client.post("/api/settings", json={"TOTAL_BUDGET": 1})
-        assert save.status_code == 200 and resolve_total_budget_usd() == 1.0
-    worker = dict(os.environ)  # a worker started now inherits this projection
-    if not launch:
+        save = client.post("/api/settings", json={"TOTAL_BUDGET": saved})
+        assert save.status_code == 200 and resolve_total_budget_usd() == float(saved)
+        workers.append(dict(os.environ))  # and one started while the save is in force
         token = save.json()["changes"]["TOTAL_BUDGET"]["token"]
         undo = client.post("/api/settings", json={"unset": ["TOTAL_BUDGET"], "if_unchanged": {"TOTAL_BUDGET": token}})
         assert undo.status_code == 200 and "TOTAL_BUDGET" not in json.loads(path.read_text(encoding="utf-8"))
-        assert float(worker["TOTAL_BUDGET"]) == 1.0, "the worker's environment holds the undone save's projection"
-    server = resolve_total_budget_usd()
+        assert float(workers[-1]["TOTAL_BUDGET"]) == float(saved), "that worker's environment holds the undone save"
+        assert undo.json()["changes"]["TOTAL_BUDGET"]["new"] == shown  # the receipt names the value in force again
+        assert ("TOTAL_BUDGET" in projected_settings(os.environ)) is not bool(launch)  # the launch value is theirs again
+    assert client.get("/api/settings").json()["TOTAL_BUDGET"] == shown
+    resolved = [resolve_total_budget_usd()]  # the server
     before = dict(os.environ)
-    try:  # that worker's own environment, then its next task's settings reload
-        os.environ.clear()
-        os.environ.update(worker)
-        apply_task_start_settings()
-        reloaded = resolve_total_budget_usd()
+    try:  # each worker in its own environment, then after its next task's settings reload
+        for worker in workers:
+            os.environ.clear()
+            os.environ.update(worker)
+            resolved.append(resolve_total_budget_usd())
+            apply_task_start_settings()
+            resolved.append(resolve_total_budget_usd())
     finally:
         os.environ.clear()
         os.environ.update(before)
-    assert reloaded == server == expected
+    assert resolved == [expected] * len(resolved)

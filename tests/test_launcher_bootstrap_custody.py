@@ -52,9 +52,15 @@ bg.indicator_class = lambda: None
 # Persistence of controls is tested separately; do not open a runtime database.
 sc._persist_panic_controls = lambda root: None
 real_exit = os._exit
+written = threading.Event()
 class Log:
     def critical(self, message, *args):
         pathlib.Path({str(receipt)!r}).write_text(json.dumps(args[0]))
+        written.set()
+def exit_after_receipt(code):  # the stop bounds its log (0.5 s): only this test's receipt waits, never its stop
+    written.wait(10)
+    real_exit(code)
+os._exit = exit_after_receipt
 sc.log = Log()
 original = sc.execute_panic_stop
 def panic(*args, **kwargs):

@@ -26,7 +26,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from ouroboros._usage_response import (
     _reported_token_count, cache_write_split, cache_write_total, chat_usage_receipt, nontext_counts, observed_processing_mode,
-    physical_timing_fields, processing_receipt, provider_cost_value, provider_token_counts, text_token_counts,
+    physical_timing_fields, processing_receipt, provider_cost_value, provider_failure_payload, provider_token_counts, text_token_counts,
 )
 
 
@@ -205,9 +205,30 @@ def _provider_rejection(exc: BaseException, phrase: str, code: int) -> bool:
     return status == code or f"error code: {code}" in text or f'"code": {code}' in text or f"'code': {code}" in text
 
 
-def _is_pre_routing_rejection(exc: BaseException) -> bool:
-    """True for the exact free OpenRouter router-side 404 signature."""
-    return _provider_rejection(exc, "no endpoints found", 404)
+def _is_pre_routing_rejection(exc: BaseException, *, payload: Any = None) -> bool:
+    """True for free OpenRouter router-side 404 rejections (zero upstream attempts)."""
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    body = payload if isinstance(payload, Mapping) else provider_failure_payload(exc)
+    if status is None and isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
+        raw_code = body["error"].get("code")
+        status = raw_code if isinstance(raw_code, int) else None
+    if status != 404 and not _provider_rejection(exc, "no endpoints found", 404):
+        return False
+    err_meta = (body.get("error") or {}).get("metadata") if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping) else None
+    if isinstance(err_meta, Mapping) and err_meta.get("provider_name"):
+        return False  # upstream provider answered 404, not OpenRouter's router
+    or_meta = body.get("openrouter_metadata") if isinstance(body, Mapping) else None
+    if isinstance(or_meta, Mapping):
+        attempts = or_meta.get("attempts")
+        if (isinstance(attempts, list) and len(attempts) > 0) or or_meta.get("attempt"):
+            return False
+        if attempts == [] or "ineligibility_reasons" in or_meta:
+            return True
+    return _provider_rejection(exc, "no endpoints found", 404) or _provider_rejection(exc, "no endpoints available", 404)
 
 
 def _is_tos_rejection(exc: BaseException) -> bool:

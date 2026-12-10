@@ -1322,15 +1322,35 @@ def _remote_after_panic(root) -> None:
     threading.Thread(target=run, name="remote-after-panic", daemon=True).start()
 
 
+def _unemptied_input(root, received: dict, *, receiving: bool = False):
+    """What the input's name holds when ``extinguish_input`` did not leave it empty of the received input
+    ``received`` (#5015): ``{}`` when it is still that very file (another link, no file identity, not writable: one
+    error names it to remove) or no input at all, so this start goes on; a different input, a new Panic, to hold by;
+    ``None`` when it cannot be read, so nothing resumes. ``receiving``: the start that took the receipt, which holds
+    its work whatever the name holds."""
+    from ouroboros.installation_stop import panic_input, panic_input_path
+
+    try:
+        named = panic_input(root)
+    except OSError:
+        log.error("Panic input unreadable after its receipt; it is kept and nothing resumes.", exc_info=True)
+        return None
+    if named == received:
+        log.error("Received Panic input %s cannot be emptied, so it stays: remove it.%s", panic_input_path(root),
+                  "" if receiving else " This start goes on.")
+    elif named:
+        log.error("Panic input %s changed after its receipt: a new Panic stands.", panic_input_path(root))
+    return {} if named == received else named
+
+
 def auto_resume_after_restart() -> None:
     """Consume boot doors only after their work stops and controls are durable."""
     try:
         from ouroboros.delegate_recovery import import_legacy_restart, pending_owner_restart, consume_owner_restart
-        from ouroboros.installation_stop import (PANIC_RECEIPT, panic_input, panic_received,
-                                                remove_received_panic)
+        from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
-        import_legacy_restart(root)
+        unread = import_legacy_restart(root)
         restart = pending_owner_restart(root)
         if restart:
             if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
@@ -1340,10 +1360,22 @@ def auto_resume_after_restart() -> None:
             with restart_schedule_transaction(root):
                 record_restart(root)
                 consume_owner_restart(root, restart)
-        identity = panic_input(root)
+        try:
+            identity = panic_input(root)
+        except OSError:  # never a receipt, an emptying or an automatic resume over an input it cannot read (#5015)
+            log.error("Panic input unreadable at this start; it is kept and nothing resumes.", exc_info=True)
+            return
+        if identity and panic_received(root, identity):  # the start that took the receipt made its holds durable
+            # Received: this start goes on as with none, its restart and recovery steps included; an input that took
+            # the name since, or one it cannot read, still holds it (#5015).
+            identity = {} if extinguish_input(root, identity) else _unemptied_input(root, identity)
+            if identity is None:
+                return
         if identity:
-            if panic_received(root, identity):
-                remove_received_panic(root, identity)
+            from ouroboros.server_control import panic_termination_requested
+
+            if panic_termination_requested():  # this process's own Panic: its stop saves its controls (#5015)
+                log.warning("Panic arrived during this start; the next start receives it.")
                 return
             if publish_queue_snapshot(reason="panic_holds") is not True:  # barrier (LB)
                 log.error("Panic holds are not durable; its input is kept.")
@@ -1363,12 +1395,23 @@ def auto_resume_after_restart() -> None:
                 except Exception:
                     log.error("Panic's owed remote stops are not durable; its input is kept.", exc_info=True)
                     return
+            if (held := held_input(root)) != identity:
+                # The receipt names only the input this start's queue restore held work by. One written after
+                # that restore, or met by none that held work (it failed, its snapshot was unreadable, or work was
+                # already pending), waits for the next start's restore (#5015). Both identities: a network or FUSE
+                # mount that changes a file's times shows here.
+                log.warning("Panic input %s was not held by this start's restore (held: %s); the next start "
+                            "receives it.", identity, held)
+                return
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
             if remote:
                 _remote_after_panic(root)
-            remove_received_panic(root, identity)
+            if not extinguish_input(root, identity):
+                _unemptied_input(root, identity, receiving=True)  # named once; a newer input holds the next start
             return
-        if restart:
+        if unread:  # it may hold an owner's restart without resuming (#5015)
+            log.error("An old %s input was unreadable at this start; nothing resumes.", unread)
+        if restart or unread:
             return
 
         from supervisor.state import control_value
