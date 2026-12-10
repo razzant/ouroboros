@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -741,8 +742,11 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None):
     if isinstance(default, (int, float)):
         cast = int if isinstance(default, int) else float
         try:
-            return max(60, cast(value)) if key in {"OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX"} else cast(value)
-        except (TypeError, ValueError):
+            parsed = cast(value)
+            if isinstance(parsed, float) and not math.isfinite(parsed):
+                return default if fallback is None else fallback
+            return max(60, parsed) if key in {"OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX"} else parsed
+        except (TypeError, ValueError, OverflowError):
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
         return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
