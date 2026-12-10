@@ -294,26 +294,26 @@ _UPDATE_WORLD_DESCRIPTION = (
 
 def _finish_task_entry() -> ToolEntry:
     return ToolEntry("finish_task", {"name": "finish_task",
-        "description": GIST_RULE + "\n\n" + (
-            "Ordinary replies finish as plain text without calling this tool. "
-            "Use finish when nothing of this work is left for you; use stop when a step is still yours (a deadline, "
-            "a budget or a round limit) and explain what remains and why. A full window is not such a limit: after a "
-            "real size refusal the host can renew this same task's view from its exact record, keeping its custody "
-            "and budget; an irreducible or non-shrinking view, or an excess a directly required handbook alone "
-            "causes, can still refuse. A root's stop records unfinished work for explicit Continue under the same "
-            "limits (a reached deadline or money limit refuses it): your human's Continue or a later focus's "
-            "continue_task starts a new root that reads this one, with a root's work room, also when this is a "
-            "chat turn; continue_in_background keeps this same turn and its work room. Continue does not reopen "
-            "an ordinary finish or a final reply without this tool, even when its text calls it partial. Ending "
-            "closes this task's browser, task-session connections and services not kept alive, and any link they "
-            "serve; when your work can go on only after your human's act or choice, a live root asks with "
-            "escalate(wait_for_answer=true) before ending. Select exactly one of answer or a host-offered "
-            "answer_sha256. Successful page, note, mark and addressed-message writes may ride with the finish; "
-            "read other results first. Where this finish owes no one words (a wake, a schedule-born root without "
-            "a place, a turn answering its place or a program's note, a letter's own root, a root whose live "
-            "message already answered its human), silent=true sends no message (any answer stays your internal "
-            "note). No answer is needed; a host notice may still be owed. Silence is refused while your human "
-            "awaits a reply and changes no result, review or control."
+        "description": (
+            "An ordinary reply finishes as plain text without this tool. A visible finish gives exactly one of answer "
+            "(complete reply) or a host-offered answer_sha256; a stop gives its rationale. Neither summary nor prose "
+            "beside the call is the answer; a permitted silent finish needs neither."
+        ) + "\n\n" + GIST_RULE + "\n\n" + (
+            "Use finish when nothing of this work is left for you; use stop when a step is still yours (deadline, "
+            "budget or round limit). A full window is not such a limit: after a real size refusal the host can renew "
+            "this task's view from its exact record with custody and budget kept; an irreducible or non-shrinking "
+            "view, or a required handbook's own excess, can still refuse. A root's stop records unfinished work for "
+            "explicit Continue under the same limits (a reached deadline or money limit refuses it): your human's "
+            "Continue or a later focus's continue_task starts a new root that reads this one, with a root's work "
+            "room, also from a chat turn; continue_in_background keeps this turn and its work room. Continue never "
+            "reopens an ordinary finish or tool-less reply, even one calling itself partial. Ending closes this "
+            "task's browser, task-session connections and unkept services, and any link they serve; when work waits "
+            "on your human's act or choice, a live root asks with escalate(wait_for_answer=true) first. Successful "
+            "page, note, mark and addressed-message writes may ride with the finish; read other results first. Where "
+            "this finish owes no one words (a wake, schedule-born root without a place, turn answering its place or a "
+            "program's note, letter's own root, or root whose live message already answered its human), silent=true "
+            "sends no message (any answer stays your internal note); a host notice may still be owed. Silence is "
+            "refused while your human awaits a reply and changes no result, review or control."
         ),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["finish", "stop"]}, "answer": {"type": "string", "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words."},
