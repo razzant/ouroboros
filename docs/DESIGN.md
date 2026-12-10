@@ -1315,7 +1315,8 @@ signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's r
 quote, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
 `agent "<label>" (declared, not verified)` — an author the host recorded but never verified,
-never the owner's or Ouroboros's name (`agent_note_received`).
+never the owner's or Ouroboros's name (`agent_note_received`). The mind's own window keeps the
+same time axis (ARCHITECTURE §10 invariant 33).
 
 Formatting is asymmetric: assistant text always uses the sanitized chat markdown
 renderer regardless of `markdown`; ordinary System text is escaped unless

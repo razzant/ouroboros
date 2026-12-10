@@ -16,7 +16,7 @@ from __future__ import annotations
 import copy
 import json
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
@@ -521,8 +521,22 @@ def project_local_system_prefix(
 TURN_SEPARATOR = "\n\n---\n\n"
 TURN_BRIDGE: Dict[str, Any] = {"role": "assistant", "content": " "}
 ALTERNATING_TURNS_KEY = "alternating_turns"  # ``wire_layout``'s fact of that copy: its merges and where its bridges stand
+NOTE_ROWS_KEY = "note_rows"  # ``wire_layout``'s rows of a local copy that each stand for a note (``note_rows``)
 # The fields an answer keeps the reasoning it retained in, by route: Chat's string, a native Ollama row's, a gateway's.
 _REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
+
+
+def note_row(message: Any) -> bool:
+    """Whether ``message`` is a capsule row (a note, a source view: ``context_compaction``), by its block's marker,
+    which a send copy strips once it has turned blocks into the strings a local server is sent."""
+    content = message.get("content") if isinstance(message, dict) else None
+    return isinstance(content, list) and any(isinstance(part, dict) and "_context_capsule" in part for part in content)
+
+
+def note_rows(messages: List[Any]) -> List[int]:
+    """The rows of a send copy that stand for capsules (``note_row``), counted from its end (-1 the last), so they hold
+    for the forms of that copy whose head differs (a paged copy's one notice) and for its clock-free twin."""
+    return [index - len(messages) for index, message in enumerate(messages) if note_row(message)]
 
 
 def _turn(message: Any) -> str:
@@ -568,7 +582,7 @@ def _joined(earlier: Dict[str, Any], later: Dict[str, Any]) -> Optional[Dict[str
                                               if key in later}, **thought}
 
 
-def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
+def alternating_turns(messages: List[Any], apart: Sequence[int] = ()) -> Tuple[List[Any], Dict[str, Any]]:
     """The send copy of ``messages`` whose turns alternate as a strict chat template requires; ``(messages, fact)``.
 
     Strict templates (old Mistral GGUF copies, Ministral 3, Devstral 2, Mistral Nemo) count user turns and answers
@@ -580,14 +594,20 @@ def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
     has, or after a native row with images, is bridged instead of merged. Roles, order and every text stay; no user
     turn is invented. Pure, idempotent, and unchanged input comes back as the same list: the canonical transcript is
     never touched. ``fact``: ``user_merges``, ``assistant_merges``, and the indices in the copy of the turns it joined
-    (``joined``) and of its ``bridges``: places the copy made, where no row of the transcript stands whole."""
+    (``joined``) and of its ``bridges``: places the copy made, where no row of the transcript stands whole.
+
+    ``apart``: the positions in ``messages`` (as ``note_rows`` counts them) of user turns that each stand for a note
+    the mind can name, a string on this copy: joined to a neighbour, the exposure counter could not prove it shown nor
+    the next fold name it, so a bridge stands on either side instead, and ``fact["apart"]`` says where each stands in
+    the copy, for the clock line's place (``send_clock``)."""
     out: List[Any] = []
     fact: Dict[str, Any] = {"user_merges": 0, "assistant_merges": 0, "joined": [], "bridges": []}
-    last = ""
-    for message in messages:
+    whole, kept, last = {index % len(messages) for index in apart if -len(messages) <= index < len(messages)}, [], ""
+    for index, message in enumerate(messages):
         turn = _turn(message)
         if turn and turn == last:
-            joined = _joined(out[-1], message) if _turn(out[-1]) == turn else None
+            alone = turn == "user" and (index in whole or len(out) - 1 in kept)
+            joined = _joined(out[-1], message) if _turn(out[-1]) == turn and not alone else None
             if joined is not None:
                 out[-1] = joined
                 fact[f"{turn}_merges"] += 1
@@ -596,8 +616,10 @@ def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
             if turn == "user":
                 fact["bridges"].append(len(out))
                 out.append(dict(TURN_BRIDGE))
+        kept += [len(out)] if index in whole and turn == "user" else []
         out.append(message)
         last = turn or last
+    fact.update({"apart": kept} if kept else {})
     changed = fact["user_merges"] or fact["assistant_merges"] or fact["bridges"]
     return (out if changed else messages), fact
 

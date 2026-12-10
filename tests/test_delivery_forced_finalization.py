@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import queue
@@ -996,6 +997,61 @@ def test_forced_model_call_rebinds_latest_child_result_and_suffix(tmp_path, monk
     assert candidate.evidence_fingerprint == evidence_fingerprint
     assert loop._current_delivery_candidate(ctx, trace) is candidate
     assert returned_trace["delivery_candidate"]["content_sha256"] == candidate.content_sha256
+
+
+@pytest.mark.parametrize("arm", ["wrap-up", "admitted wrap-up", "owed resume send"])
+def test_a_resumed_works_note_reaches_its_forced_final_as_input(tmp_path, monkeypatch, arm):
+    """ARCHITECTURE §10 invariant 33 on the forced rail: a work saved while notes returned as turns of mine resumes,
+    and its first send is a forced final (the owner's wrap-up, a deadline inside the finalization reserve, a budget
+    soft-land), which never passes a round's head (``context_renewal.notes_as_input`` there:
+    ``tests/test_main_authored_context.py``). The note goes to that send as the host's input, role alone changed; an
+    admitted wrap-up priced on the view that still held it as my turn is built anew from the view it sends
+    (``task_pacing.prepared_wrapup_candidate``, as a soft landing builds it). The row and the checkpoint the work saved
+    stay as saved, and a rail that sends nothing (a Resume's owed send: no recap) leaves its view as it found it."""
+    from ouroboros import task_pacing
+    from ouroboros.transport_custody import LEGACY_RESUME_SEND_KEY
+    from tests._working_notes import _note, _undated
+
+    loop, registry, ctx, _trace = _forced_test_context(tmp_path)
+    saved = tmp_path / "saved"
+    legacy = _undated(_note(saved, "The sample holds; nothing else is open."))
+    as_saved, stored = copy.deepcopy(legacy), {path: path.read_bytes() for path in saved.rglob("*") if path.is_file()}
+    ctx.messages.append(legacy)
+    registry._ctx.messages = ctx.messages
+    sent, built = [], []
+
+    def forced_model(_llm, messages, *_args, initial_messages=None, **_kwargs):
+        sent.append(copy.deepcopy(messages if initial_messages is None else initial_messages))
+        return {"role": "assistant", "content": "The sample holds."}, 0.0
+
+    def prepared(_ctx, messages, **_kwargs):  # the admitted copy is the view it is built from
+        built.append(copy.deepcopy(messages))
+        return SimpleNamespace(model=ctx.active_model, provider="fixture"), copy.deepcopy(messages)
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
+    monkeypatch.setattr(task_pacing, "prepared_wrapup_candidate", prepared)
+    options = dict(prompt="[OWNER_STOP] Summarize and stop now.", fallback_text="fallback",
+                   reason_code="owner_requested_finalization", single_semantic_turn=True)
+    if arm == "admitted wrap-up":
+        prospective = [dict(row) for row in ctx.messages]
+        loop._append_or_merge_user_message(prospective, "[BUDGET LIMIT] Budget exhausted.")
+        request, priced = task_pacing.prepared_wrapup_candidate(ctx, prospective, allow_server_web_search=False)
+        options = dict(prompt="[BUDGET LIMIT] Budget exhausted.", fallback_text="fallback", reason_code="budget_exhausted",
+                       _prompt_prepared=True, _initial_messages=priced, _admitted_request=request)
+    elif arm == "owed resume send":
+        ctx.accumulated_usage[LEGACY_RESUME_SEND_KEY] = {"round_idx": ctx.round_idx}
+    loop._forced_final_answer(ctx, **options)
+
+    assert legacy == as_saved and stored == {path: path.read_bytes() for path in saved.rglob("*") if path.is_file()}
+    if arm == "owed resume send":
+        assert not sent and legacy in ctx.messages
+        return
+    [request] = sent
+    [note] = [row for row in request if isinstance(row.get("content"), list) and row["content"]
+              and isinstance(row["content"][0], dict) and "_context_capsule" in row["content"][0]]
+    assert note["role"] == "user" and note["content"] == as_saved["content"]  # the same block, byte for byte
+    # priced first on the view that held the note as my turn, then built anew from the view that sends it
+    assert [note in rows for rows in built] == ([False, True] if arm == "admitted wrap-up" else [])
 
 
 def test_production_budget_wrapup_routes_through_delivery_candidate(tmp_path, monkeypatch):

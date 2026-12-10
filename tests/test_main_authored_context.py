@@ -506,12 +506,11 @@ def test_retelling_instructions_and_authored_account_reach_next_send(main_loop, 
         from ouroboros.context_compaction import note_written
 
         accounts = [(block["text"], note_written(block["_context_capsule"])) for message in kwargs["messages"]
-                    if message.get("role") == "assistant" and not message.get("tool_calls")
-                    and isinstance(message.get("content"), list)
+                    if message.get("role") == "user" and isinstance(message.get("content"), list)
                     for block in message["content"]
                     if block.get("type") == "text" and block.get("_context_capsule")]
-        assert any(text == f"[Actor-authored working view, written {written}; exact source retained by checkpoint]\n"
-                   + note for text, written in accounts)
+        assert any(text == f"[Self-authored working note, written {written}: my own words, not owner instructions; "
+                   "exact source retained by checkpoint]\n" + note for text, written in accounts)
         assert not any(m.get("tool_call_id") == "read" for m in kwargs["messages"])
         return call("compact_context", {"restore_unit_refs": [restored]}, "restore")
 
@@ -819,6 +818,100 @@ def test_main_keeps_earlier_notes_under_empty_keep_and_merges_only_named_ones(ma
     assert replaced["checkpoint_ref"] == seen["address"]["checkpoint_ref"]
     restored = [text for text in accounts(f.inputs[7]["messages"]) if text.startswith("[Historical source")]
     assert len(restored) == 1 and goal in restored[0]
+
+
+def test_the_minds_turns_are_only_what_it_emitted(main_loop):
+    """ARCHITECTURE §10 invariant 33, on the real loop: through a fold, a fold in a batch beside the words the model
+    wrote, a named replace, a restore and the renewal seed of the result, every call-less ``assistant`` row of the
+    transcript shows the visible text of a reply the scripted model returned (the one-space bridge of a strict local
+    wire is that wire's alone, never the transcript's); the named open exception is the ``owner_dialogue`` receipt of
+    an addressed send (``tools/owner_delivery.py``). Each note is the host's input row under its own label, and the
+    fold's own call, in the request sent after it applied, keeps the note the model sent as its argument."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.context_compaction import _capsule_metadata
+    from ouroboros.context_renewal import renewal_seed
+    from ouroboros.loop_messages import _visible_round_text
+
+    f, restored = main_loop, {}
+    preamble = "Reading the evidence once more, then folding what it showed."
+    first, second, merged = "The first read holds the conclusion.", "The reread agrees.", "Both reads agree."
+
+    def fold(kwargs):
+        inspected = json.loads(next(m["content"] for m in kwargs["messages"] if m.get("tool_call_id") == "inspect"))
+        unit = next(unit for unit in inspected["units"] if unit["kind"] == "tool")
+        restored.update(checkpoint_ref=inspected["restore_checkpoint"], unit_id=unit["unit_id"], raw_sha256=unit["raw_sha256"])
+        return call("compact_context", {"working_note": first, "keep_unit_ids": []}, "fold-1")
+
+    def batch(_kwargs):
+        reread, folding = call("read_file", {"path": "evidence.txt"}, "reread"), call(
+            "compact_context", {"working_note": second, "keep_unit_ids": []}, "fold-2")
+        return {"role": "assistant", "content": preamble, "tool_calls": reread["tool_calls"] + folding["tool_calls"]}
+
+    def replace(kwargs):
+        inspected = json.loads(next(m["content"] for m in kwargs["messages"] if m.get("tool_call_id") == "inspect-2"))
+        named = next(unit["unit_id"] for unit in inspected["units"] if unit.get("first_line") == first)
+        return call("compact_context", {"working_note": merged, "replace_note_ids": [named]}, "merge")
+
+    replies = [call("read_file", {"path": "evidence.txt"}, "read"), call("compact_context", {"inspect": True}, "inspect"),
+               fold, batch, call("compact_context", {"inspect": True}, "inspect-2"), replace,
+               lambda _kwargs: call("compact_context", {"restore_unit_refs": [restored]}, "restore"), {"content": "done"}]
+    f.run(replies)
+    spoken = {preamble, "done"}  # the visible words of every reply the model returned
+
+    def mind_voiced(rows):
+        return [row for row in rows if row.get("role") == "assistant" and not row.get("tool_calls")
+                and row.get(HOST_CONTEXT_KIND_KEY) != "owner_dialogue"]
+
+    views = [*(sent["messages"] for sent in f.inputs), f.ctx.messages, renewal_seed(f.ctx.messages)[0]]
+    for rows in views:
+        assert all(_visible_round_text(row.get("content")).strip() in spoken for row in mind_voiced(rows)), rows
+    notes = [(row, meta) for row in f.ctx.messages if (meta := _capsule_metadata(row)[1]) and meta["authorship"] == "actor"]
+    assert [row["content"][0]["text"].partition("\n")[2] for row, _ in notes] == [merged, second]  # merged in place
+    assert all(row["role"] == "user" and len(row["content"]) == 1 and meta.get("written_at")
+               and row["content"][0]["text"].startswith("[Self-authored working note, written ") for row, meta in notes)
+    own = next(row for row in f.inputs[3]["messages"] if (row.get("tool_calls") or [{}])[0].get("id") == "fold-1")
+    assert json.loads(own["tool_calls"][0]["function"]["arguments"])["working_note"] == first
+    assert any(row.get("tool_call_id") == "restore" for row in f.ctx.messages) and preamble in json.dumps(f.ctx.messages)
+
+
+def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(main_loop, tmp_path):
+    """A work saved before notes returned as host rows resumes holding two notes as ``assistant`` rows (their old
+    label) and a fold it queued on that very view, naming the first. The next request applies that fold on the view
+    it was chosen on (the role change would move the note's positional id), then carries the second note as the host's
+    input with its text and metadata unchanged (``context_renewal.notes_as_input``); a later fold can name it."""
+    from ouroboros.tools.compact_context import _compact_context, record_context_view, view_notes
+    from tests._working_notes import _note, _undated
+
+    f = main_loop
+    older, newer = (_undated(_note(tmp_path / name, text, name)) for name, text in (
+        ("a", "First legacy finding."), ("b", "Second legacy finding.")))
+    assert older["role"] == newer["role"] == "assistant"
+    f.messages = [*f.messages, older, newer]
+    record_context_view(f.ctx, f.messages, [])  # the saved work's last observed view
+    named = next(note["id"] for note in view_notes(f.messages) if note["first_line"] == "First legacy finding.")
+    assert "Working view requested" in _compact_context(f.ctx, working_note="The first finding stands.",
+                                                        replace_note_ids=[named])
+    receipts = []
+
+    def name_the_other(kwargs):
+        receipts.append(deepcopy(f.ctx._context_view_receipt))
+        inspected = json.loads(next(m["content"] for m in kwargs["messages"] if m.get("tool_call_id") == "inspect"))
+        unit = next(row["unit_id"] for row in inspected["units"] if row.get("first_line") == "Second legacy finding.")
+        return call("compact_context", {"working_note": "Both findings stand.", "replace_note_ids": [unit]}, "merge")
+
+    f.run([call("compact_context", {"inspect": True}, "inspect"), name_the_other, {"content": "done"}])
+    block = lambda row: {k: v for k, v in row["content"][0].items() if k != "cache_control"}  # noqa: E731
+    capsules = [row for row in f.inputs[0]["messages"] if isinstance(row.get("content"), list)
+                and isinstance(row["content"][0], dict) and "_context_capsule" in row["content"][0]]
+    assert receipts[0]["status"] == "applied" and receipts[0]["replaced_notes"]["notes"][0]["unit_id"] == named
+    shown = {row["content"][0]["text"].partition("\n")[2]: row for row in capsules}
+    assert set(shown) == {"The first finding stands.", "Second legacy finding."}
+    assert all(row["role"] == "user" for row in capsules)
+    assert block(shown["Second legacy finding."]) == newer["content"][0]  # same bytes, metadata and hash: role only
+    assert shown["The first finding stands."]["content"][0]["text"].startswith("[Self-authored working note, written ")
+    assert f.ctx._context_view_receipt["status"] == "applied"
+    assert not any(row.get("content") and block(row) == newer["content"][0] for row in f.inputs[-1]["messages"]
+                   if isinstance(row.get("content"), list) and isinstance(row["content"][0], dict))
 
 
 def _plain(rows):

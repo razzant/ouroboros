@@ -5,7 +5,7 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 
 from __future__ import annotations
 
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, QUOTE_HANDLES_KIND, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY, size_refusal
 from ouroboros.config import runtime_setting
 
@@ -137,9 +137,9 @@ def _append_or_merge_user_content(
     merge is decided as for untyped content; a row of its own is typed and bound to its text (``bound_host_row``),
     and later text merges into it as into an untyped tail, which it then is again.
     """
-    from ouroboros.context_budget import QUOTE_HANDLES_KIND
+    from ouroboros.context_compaction import _capsule_metadata
 
-    tail = messages[-1] if messages else {}
+    tail = messages[-1] if messages and not _capsule_metadata(messages[-1])[0] else {}  # a capsule is one block
     plain = set(tail) <= {"role", "content"} or (  # the one bound kind that merges (``loop_round_limits``)
         tail.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND and set(tail) <= {"role", "content", *_BINDING})
     from ouroboros.transcript_prefix import sanction_rewrite, unsent_in_previous_send
@@ -150,7 +150,7 @@ def _append_or_merge_user_content(
         if _evict_stale_image_blocks([*messages, {"content": content}], owner_mode=owner_mode) and (stamp or slot) is not None:
             sanction_rewrite(stamp or slot, "image_eviction")
     if kind or not (messages and tail.get("role") == "user" and unsent_in_previous_send(slot, tail) and plain):
-        # Typed words, unknown or sent content and any typed tail stay intact (slot-less producers too).
+        # Typed words, unknown or sent content, any typed tail and a capsule stay intact (slot-less producers too).
         messages.append(bound_host_row(bound, content) if bound and isinstance(content, str) else
                         {"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
         return
