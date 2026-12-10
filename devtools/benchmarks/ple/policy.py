@@ -7,12 +7,12 @@ import base64
 import functools
 import hashlib
 import importlib
-import itertools
 import json
 import mimetypes
 import pkgutil
 import posixpath
 import re
+import secrets
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,7 +135,7 @@ class Relay(taskbridge.Relay):
     One write_file, edit_file or attachment copy runs at a time, held through its last acknowledgement even if
     the caller disconnects. When a task application's tools/call result carries an embedded binary resource (a
     ``resource`` part with a base64 ``blob``), exactly those bytes are written in the task container under a name
-    that holds no file yet, and a text part after the resource names that path. Only that result's message is
+    of this trial's own, and a text part after the resource names that path. Only that result's message is
     re-encoded, its own parts unchanged and in order; every other reply, and every other event of a stream, passes
     through byte for byte. A resource's URI is never fetched.
     """
@@ -143,7 +143,6 @@ class Relay(taskbridge.Relay):
     def __init__(self, session: taskbridge.Session):
         super().__init__(session)
         self._mutation = asyncio.Lock()
-        self._copies = itertools.count(1)
 
     async def _route(self, method, path, query, headers, body):
         if method == "POST" and path == f"/{self.token}/edit_file":
@@ -217,33 +216,33 @@ class Relay(taskbridge.Relay):
         return True
 
     async def _copy(self, app: str, resource: dict) -> str:
-        """Write a blob's exact bytes at a free task-side name; the note says where, or why not."""
+        """Write a blob's exact bytes at a name of this trial's own; the note says where, or why not."""
         what, path = "embedded resource above", ""
+        reason = "invalid base64"
         try:
             data = base64.b64decode("".join(resource["blob"].split()), validate=True)  # as the native projection
             what += f" ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()})"
+            reason = "could not prepare a task-side filename"
             async with self._mutation:
-                path = await self._free(app, resource)
+                path = self._name(app, resource)
+                reason = "task-side write not confirmed"
                 size = await self.session.write_file(path, data)
             if size != len(data):
-                raise taskbridge.TaskError(f"the task container reports {size} bytes written")
+                reason = "task-side size did not match the attachment"
+                raise taskbridge.TaskError(reason)
         except taskbridge.Cancelled:
             raise
-        except Exception as exc:  # noqa: BLE001 - the call already acted: a named gap, never a failure or a resend
+        except Exception:  # The app has already acted. Preserve its result; do not relay raw service diagnostics.
             where = f"; {path} may hold an incomplete copy" if path else ""
-            return (f"[PLE relay] The {what} was not copied into the task container ({type(exc).__name__}: {exc})"
+            return (f"[PLE relay] The {what} was not copied into the task container ({reason})"
                     f"{where}. The call itself completed: do not repeat it to obtain a copy.")
         return f"[PLE relay] The {what} is copied exactly into the task container: {path}"
 
-    async def _free(self, app: str, resource: dict) -> str:
-        """The next name under ATTACHMENTS with no file at it; the caller holds the mutation lock."""
+    def _name(self, app: str, resource: dict) -> str:
+        """Use a fresh random name: a refused read is not evidence that a name is free."""
         slug = re.sub(r"[^a-z0-9]+", "-", app.lower()).strip("-")[:32].rstrip("-") or "app"
-        suffix = _suffix(resource)
-        for _ in range(100):
-            path = posixpath.join(self.session.workdir, ATTACHMENTS, f"{slug}-{next(self._copies)}{suffix}")
-            if not (await self.session.read_result(path)).get("ok"):  # the kit reads regular files only
-                return path
-        raise taskbridge.TaskError(f"no free name under {ATTACHMENTS} after 100 tries")
+        token = secrets.token_hex(16)
+        return posixpath.join(self.session.workdir, ATTACHMENTS, f"{slug}-{token}{_suffix(resource)}")
 
 
 def _rpc_id(value):

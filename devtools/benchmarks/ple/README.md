@@ -53,14 +53,16 @@ deliverables.
 Data and files from a task application belong in the evaluator's task
 container. When a `tools/call` result carries an embedded binary resource (a
 `resource` part with a base64 `blob`), the relay writes exactly those bytes to
-a name that holds no file yet, `<workdir>/mcp-attachments/<app>-<n><ext>`. Once
-the evaluator acknowledges the full size, a text part after the resource names
-that path and the SHA-256. The extension comes from the URI's path or the media
-type; the URI is never fetched. JSON and event-stream replies are read alike.
+a name of its own, `<workdir>/mcp-attachments/<app>-<random><ext>`, with 128
+fresh random bits per copy. This avoids choosing a filename based on a failed
+read; the evaluator does not offer exclusive file creation. Once it acknowledges the full
+size, a text part after the resource names that path and the SHA-256. The
+extension comes from the URI's path or the media type; the URI is never fetched.
+JSON and event-stream replies are read alike.
 Only that result's message is re-encoded, its own parts unchanged and in order,
 so images still reach the model natively; any other reply, or other event of a
-stream, passes through byte for byte. A failed copy becomes a note with its
-reason, never an error or a resent call. The evaluator's 10 MB `http` reply
+stream, passes through byte for byte. If a copy fails, the note names the failed
+step without passing on service diagnostics or repeating the application call. The evaluator's 10 MB `http` reply
 bounds an attachment; the relay answers 502 above it. Text resources, image and
 audio parts and resource links are not copied. The native marker still names
 the serve host's own copy, which the task cannot open.

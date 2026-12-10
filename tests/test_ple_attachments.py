@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 from contextlib import asynccontextmanager, suppress
 
 import httpx
@@ -23,6 +24,7 @@ DATA = bytes(range(256)) * 10  # ordinary synthetic bytes: every byte value, CR 
 BLOB = base64.b64encode(DATA).decode()
 NOTE = f"[PLE relay] The embedded resource above ({len(DATA)} bytes, sha256 {hashlib.sha256(DATA).hexdigest()})"
 WAIT = 20
+NAME = re.compile(r"/app/mcp-attachments/cad-[0-9a-f]{32}\.step")  # a name of the trial's own, never a counted one
 
 
 def application(json_response: bool) -> FastMCP:
@@ -44,8 +46,8 @@ def application(json_response: bool) -> FastMCP:
 class Evaluator:
     """The evaluator's side of a trial: ``root`` is the task folder /app, and ``http`` reaches the application."""
 
-    def __init__(self, root, app, refuse_writes):
-        self.root, self.app, self.refuse_writes = root, app, refuse_writes
+    def __init__(self, root, app, refuse_writes, fail_reads=False):
+        self.root, self.app, self.refuse_writes, self.fail_reads = root, app, refuse_writes, fail_reads
         self.log, self.replies, self.frames, self.pending = [], {}, asyncio.Queue(), set()
 
     def __aiter__(self):
@@ -74,7 +76,9 @@ class Evaluator:
             assert msg["path"].startswith("/app/") and ".." not in msg["path"]
             self.log.append((msg["type"] + ("+" if msg.get("append") else ""), msg["path"]))
             local = self.root / msg["path"][len("/app/"):]
-            if msg["type"] == "read_file":
+            if msg["type"] == "read_file" and self.fail_reads:
+                result = {"ok": False, "error": "the read failed"}  # what an evaluator fault looks like to the relay
+            elif msg["type"] == "read_file":
                 result = ({"ok": True, "content_b64": base64.b64encode(local.read_bytes()).decode(),
                            "size": local.stat().st_size} if local.is_file() else
                           {"ok": False, "error": f"{msg['path']} is not a regular file"})
@@ -102,9 +106,9 @@ class RecordedRelay(policy.Relay):
 
 
 @asynccontextmanager
-async def trial(root, *, json_response=False, refuse_writes=False):
+async def trial(root, *, json_response=False, refuse_writes=False, fail_reads=False):
     app = application(json_response)
-    evaluator = Evaluator(root, app.streamable_http_app(), refuse_writes)
+    evaluator = Evaluator(root, app.streamable_http_app(), refuse_writes, fail_reads)
     session = taskbridge.Session(evaluator, {"instruction": "fixture", "workdir": "/app",
                                              "mcp_servers": [{"name": "cad", "url": APP_URL}]})
     reader = asyncio.create_task(session._read())
@@ -128,8 +132,17 @@ async def call(relay, tool):
             return await client.call_tool(tool, {})
 
 
+def _copied_to(note: str) -> str:
+    """The container path a successful copy note names; it has to be a name of the trial's own."""
+    prefix = f"{NOTE} is copied exactly into the task container: "
+    assert note.startswith(prefix)
+    copy = note[len(prefix):]
+    assert NAME.fullmatch(copy), copy
+    return copy
+
+
 @pytest.mark.parametrize("json_response", [False, True], ids=["event-stream", "json"])
-def test_embedded_blob_is_copied_exactly_to_a_free_task_side_name(tmp_path, monkeypatch, json_response):
+def test_embedded_blob_is_copied_exactly_to_a_name_of_the_trial(tmp_path, monkeypatch, json_response):
     monkeypatch.setattr(taskbridge, "WRITE_CHUNK", 1000)  # the kit's own chunk and acknowledgement loop, small file
     taken = tmp_path / "mcp-attachments" / "cad-1.step"
     taken.parent.mkdir()
@@ -143,12 +156,10 @@ def test_embedded_blob_is_copied_exactly_to_a_free_task_side_name(tmp_path, monk
         resource = result.content[1].resource
         assert (str(resource.uri), resource.mimeType, resource.blob) == ("file:///srv/cad/out/bracket.step",
                                                                           "model/step", BLOB)
-        copy = "/app/mcp-attachments/cad-2.step"
-        assert result.content[2].text == f"{NOTE} is copied exactly into the task container: {copy}"
-        assert (tmp_path / "mcp-attachments" / "cad-2.step").read_bytes() == DATA
+        copy = _copied_to(result.content[2].text)
+        assert (tmp_path / copy[len("/app/"):]).read_bytes() == DATA
         assert taken.read_bytes() == b"the task's own file"
-        assert [row for row in ev.log if row[0] != "http"] == [
-            ("read_file", "/app/mcp-attachments/cad-1.step"), ("read_file", copy),
+        assert [row for row in ev.log if row[0] != "http"] == [  # no read chose the name
             ("write_file", copy), ("write_file+", copy), ("write_file+", copy)]
         assert [method for kind, method in ev.log if kind == "http"].count("tools/call") == 1
         for method in ("initialize", "notifications/initialized", "tools/list"):
@@ -178,11 +189,30 @@ def test_a_refused_copy_is_named_and_the_completed_call_is_not_repeated(tmp_path
         async with trial(tmp_path, refuse_writes=True) as (ev, relay):
             result = await call(relay, "export")
         assert not result.isError and [part.type for part in result.content] == ["text", "resource", "text"]
-        assert result.content[2].text == (
-            f"{NOTE} was not copied into the task container (TaskError: read-only file system); "
-            "/app/mcp-attachments/cad-1.step may hold an incomplete copy. "
-            "The call itself completed: do not repeat it to obtain a copy.")
+        note = result.content[2].text
+        head = f"{NOTE} was not copied into the task container (task-side write not confirmed); "
+        tail = " may hold an incomplete copy. The call itself completed: do not repeat it to obtain a copy."
+        assert note.startswith(head) and note.endswith(tail) and NAME.fullmatch(note[len(head):-len(tail)])
         assert [method for kind, method in ev.log if kind == "http"].count("tools/call") == 1
         assert not any(tmp_path.iterdir())
+
+    asyncio.run(asyncio.wait_for(run(), WAIT))
+
+
+def test_a_failed_read_cannot_choose_a_name_that_holds_a_file(tmp_path, monkeypatch):
+    """An evaluator that fails every read must not lead the relay to write over the task's own file."""
+    monkeypatch.setattr(taskbridge, "WRITE_CHUNK", 1000)
+    taken = tmp_path / "mcp-attachments" / "cad-1.step"
+    taken.parent.mkdir()
+    taken.write_bytes(b"the task's own file")
+
+    async def run():
+        async with trial(tmp_path, fail_reads=True) as (ev, relay):
+            result = await call(relay, "export")
+        assert not result.isError and [part.type for part in result.content] == ["text", "resource", "text"]
+        assert taken.read_bytes() == b"the task's own file"  # the failed read must not have selected it
+        copy = _copied_to(result.content[2].text)
+        assert (tmp_path / copy[len("/app/"):]).read_bytes() == DATA
+        assert [kind for kind, _ in ev.log if kind != "http"] == ["write_file", "write_file+", "write_file+"]
 
     asyncio.run(asyncio.wait_for(run(), WAIT))
