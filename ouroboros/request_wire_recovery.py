@@ -568,7 +568,7 @@ def _prepare_durable_candidate(
     )
 
 
-def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: bool = False,
+def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: Any = False,
                        joined: bool = False) -> Dict[str, Any]:
     """Refresh a NEW physical candidate without losing its canonical recovery source.
 
