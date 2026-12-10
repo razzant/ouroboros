@@ -12,6 +12,8 @@ Host Service (`gateway/host_service.py::create_host_service_app`, `OUROBOROS_HOS
 
 ### Operation correlation
 
+`host_project_notice.py` rechecks the token and Project grant on the dialogue write lease. The host grant receipt stays locked through commit. The System row owns its retry reference and the local-only bridge publishes the first write (CREATING_SKILLS "Posting a private Project notice").
+
 Named injection returns `operation_ref=<chat_id>:<client_message_id>` across 202/200/504/disconnect. `accept_local_message` resolves Reply and writes the canonical row before enqueue; identical input rejoins, changed content/source/Reply 409s. `chat_uploads.same_message` compares ordered `[sha256,name]` or native Telegram download refusals, not storage names. Refusals stay host context. `chat_uploads` parks inline photos once in `data/uploads` (pre-decode `_INLINE_IMAGE_MAX`) and stages them; originals supply pixels. Other bytes stage as files regardless of transport label (CREATING_SKILLS `inject_chat`). The in-memory queue reports crash loss as `lost`, not permission to re-enqueue; same-id retry takes only still-owed dispatch.
 
 Reads/cancel use `dialogue_store.accepted_row` and the skill's complete top-level `origin_message_ref` in queue, `task_store.origin_documents` (legacy NULLs scan bodies until `hot_facts`), `DirectActivityRegistry`, conversation-lane RUNNING and origin-indexed dialogue. No room history or annotations. Unknown reads `pending`; waits poll retry-aware effective results. Durable cancel (§5) needs the installation root (`cancel_unsupported` before writes); unresolved custody is not `cancelled`.

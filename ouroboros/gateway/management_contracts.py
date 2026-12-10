@@ -172,7 +172,20 @@ class SkillGrantRequest(TypedDict, total=False):
     keys: List[Any]
     granted_keys: List[Any]
     expected_content_hash: str
+    project_notice: Dict[str, Any]  # {project_id, allowed}; a separate exact-revision owner decision
     enable_after_grant: bool  # explicit Enable intent stays in this same lifecycle job
+
+
+def valid_project_notice_grant(body: dict) -> bool:
+    from ouroboros.project_facts import sanitize_project_id
+
+    choice, digest = body.get("project_notice"), body.get("expected_content_hash")
+    if (set(body) != {"project_notice", "expected_content_hash"} or not isinstance(digest, str) or not digest
+            or not isinstance(choice, dict) or set(choice) != {"project_id", "allowed"}):
+        return False
+    project_id = choice["project_id"]
+    return (isinstance(project_id, str) and bool(project_id) and project_id == sanitize_project_id(project_id)
+            and type(choice["allowed"]) is bool)
 
 
 class SkillDeleteRequest(TypedDict, total=False):

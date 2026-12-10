@@ -133,12 +133,10 @@ def _review_fields(
         "author_disposition": dict(loaded.review.author_disposition),
         "reviewed_content_hash": gate["reviewed_content_hash"],
         "executable_review": gate["executable_review"],
-        # Surfaced so the UI can mark an owner-attested skill (LLM review skipped) distinctly
-        # from a normal LLM-clean verdict, and hide the "Skip review" action once attested.
+        # The UI distinguishes owner attestation from a clean review.
         "review_profile": getattr(loaded.review, "review_profile", ""),
         # UI hint only: the owner-attestation endpoint repeats the authoritative checks.
         "owner_attestable": owner_attestable,
-        # FR1: SSOT publish-eligibility verdict {visible, disabled, reason}.
         "submit_hub": submit_hub,
     }
 
@@ -780,14 +778,13 @@ class _ApiReviewCtx:
 async def _run_owner_skill_action(request: Request, skill_name: str, action: str, body: dict) -> dict:
     from ouroboros.config import get_skills_repo_path
     from ouroboros.skill_lifecycle_actions import run_skill_action
-
     from ouroboros.skill_lifecycle_queue import answer_or_job
 
     ctx = _ApiReviewCtx(_request_drive_root(request), _request_repo_dir(request))
     ctx.task_id = ""  # A UI lifecycle action is not a managed task.
     ctx._skill_owner_client_host = str(getattr(getattr(request, "client", None), "host", "") or "")
 
-    def work(handle):  # one job, one progress target: the request's own handle
+    def work(handle):
         return run_skill_action(
             ctx, skill_name, action, expected_content_hash=str(body.get("expected_content_hash") or ""),
             items=_grant_items_from_body(body) if action == "grant" else None,
@@ -795,14 +792,14 @@ async def _run_owner_skill_action(request: Request, skill_name: str, action: str
             _owner_actor="owner_ui", _progress=handle,
             _enable_after_grant=action == "grant" and body.get("enable_after_grant") is True,
             settings_digest=str(body.get("settings_digest") or ""),
-            confirm_other_servers=body.get("confirm_other_servers") is True)
+            confirm_other_servers=body.get("confirm_other_servers") is True,
+            **({"project_notice": body["project_notice"]} if action == "project_notice" else {}))
 
     def after(payload):
         if not payload.get("error"):
             _broadcast_extension_lifecycle(request, skill_name, payload.get("extension_action") or action,
                                            payload.get("extension_reason"))
 
-    # Preserve the upstream success-only broadcast, even when the request has answered pending.
     preferences = {value.strip().lower() for value in getattr(request, "headers", {}).get("prefer", "").split(",")}
     return await answer_or_job(work, log_label=f"skill {action} lifecycle operation", after=after,
                                allow_pending="respond-async" in preferences)
@@ -905,16 +902,19 @@ async def api_skill_review_history_detail(request: Request) -> JSONResponse:
 
 
 async def api_skill_grants(request: Request) -> JSONResponse:
-    """Grant only current manifest items through the shared lifecycle owner."""
+    from ouroboros.gateway.management_contracts import valid_project_notice_grant
     skill_name = str(request.path_params.get("skill") or "").strip()
     if not skill_name:
         return json_error("missing skill name", 400)
     body = await request_json_or(request, {})
     if not isinstance(body, dict):
         return json_error("request body must be a JSON object", 400)
+    action = "project_notice" if "project_notice" in body else "grant"
+    if action == "project_notice" and not valid_project_notice_grant(body):
+        return json_error("Project notice access requires a Project ID, an allow or revoke choice, and the selected skill revision.", 400)
     if "enable_after_grant" in body and not isinstance(body["enable_after_grant"], bool):
         return json_error("'enable_after_grant' must be a boolean", 400)
-    payload = await _run_owner_skill_action(request, skill_name, "grant", body)
+    payload = await _run_owner_skill_action(request, skill_name, action, body)
     return JSONResponse(payload, status_code=int(payload.get("status_code") or 200))
 
 

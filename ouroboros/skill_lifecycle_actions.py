@@ -637,6 +637,7 @@ def run_skill_action(
     _progress: Any = None, _enable_after_grant: bool = False, _reconcile_grant: Any = None,
     settings_digest: str = "", confirm_other_servers: bool = False, _keep_off_since: str | None = None,
     _expected_installation: dict[str, str] | None = None, _while_auto_grant: bool = False,
+    project_notice: dict | None = None,
 ) -> dict[str, Any]:
     """Apply one selected action through the existing lifecycle lane; ``_progress`` is the
     caller's job handle (one job binds one progress target), relayed into the job.
@@ -654,8 +655,10 @@ def run_skill_action(
     from ouroboros.config import get_skills_repo_path
     from ouroboros.tool_access import build_resolved_resource_binding
 
-    if action not in {"grant", "enable", "disable", "attest", "delete", "connect_mcp"}:
+    if action not in {"grant", "enable", "disable", "attest", "delete", "connect_mcp", "project_notice"}:
         return _refusal("unknown skill action", 400)
+    if action == "project_notice" and (_owner_actor != "owner_ui" or not expected_content_hash):
+        return _refusal("Select the current skill revision in the owner API.", 403)
     if items is not None and (not isinstance(items, list) or any(not isinstance(item, str) for item in items)):
         return _refusal("grant items must be a list of strings", 400)
     error, source = _caller_action_error(ctx, action, _owner_actor, owner_source)
@@ -725,6 +728,7 @@ def run_skill_action(
                 "review_status": result.get("review_status"), "review_stale": result.get("review_stale"),
                 "review_gate_reason": (result.get("review_gate") or {}).get("blocking_reason"),
                 "requested_items": list(items or []), "ok": bool(result.get("ok")),
+                **({"project_notice": project_notice} if action == "project_notice" else {}),
                 "enable_after_grant": _enable_after_grant,
                 "granted_key_count": len(result.get("granted_keys") or []),
                 "granted_permission_count": len(result.get("granted_permissions") or []),
@@ -763,6 +767,15 @@ def run_skill_action(
         loaded, refusal = selected()
         if refusal:
             return refusal
+        if action == "project_notice":
+            from ouroboros.skill_grant_follow import set_project_notice_grant
+
+            try:
+                set_project_notice_grant(drive, loaded, project_notice["project_id"], project_notice["allowed"])
+            except ValueError as exc:
+                return _refusal(str(exc), 409)
+            return {"ok": True, "skill": loaded.name, "content_hash": loaded.content_hash,
+                    "project_notice": project_notice}
         if action == "grant":
             # Explicit: the Skills button (UI or CLI) for the revision it showed, or a verified owner source.
             via = (_owner_actor if _owner_actor in {"owner_ui", "owner_cli"} else "owner_source" if source else "")

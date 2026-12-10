@@ -771,6 +771,11 @@ test('a reminder and a skill notice ring under the messages toggle, titled by th
     assert.equal(notice.title, 'Notice from calendar');
     assert.equal(notice.body, 'Meeting with Ivan in 15 min');
     assert.equal(noticeTitle('skill_notice', ''), 'Notice from a skill');
+    const projectNotice = { ...reminder, system_type: 'project_notice', source: 'synthetic-mailbox',
+        project_thread: true, chat_id: 2000000042, content: 'Notice · synthetic-mailbox\nA parcel is ready.' };
+    for (const isMain of [true, false]) {
+        assert.equal(classifyLiveFrame(projectNotice, { kind: 'chat', isMain }), null);
+    }
     const safety = classifyLiveFrame({ ...reminder, system_type: 'safety_notice',
         content: "Safety Supervisor · not Ouroboros's words\nOuroboros re-issued this after the flag" },
     { kind: 'chat', isMain: true });

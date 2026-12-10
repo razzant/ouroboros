@@ -491,6 +491,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/host_service.py" = "D11"
 "ouroboros/gateway/host_late_result.py" = "D11"
 "ouroboros/gateway/host_notify.py" = "D11"
+"ouroboros/gateway/host_project_notice.py" = "D11"
 "ouroboros/gateway/logs.py" = "D11"
 "ouroboros/gateway/marketplace.py" = "D11"
 "ouroboros/gateway/mcp.py" = "D11"

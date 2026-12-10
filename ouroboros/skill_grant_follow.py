@@ -36,6 +36,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import stat
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.contracts.plugin_api import FORBIDDEN_SKILL_SETTINGS
@@ -44,7 +45,7 @@ from ouroboros.contracts.skill_payload_policy import (
     SKILL_GRANT_RECEIPTS_FILENAME as RECEIPTS_FILENAME, skill_grant_receipts_path, skill_state_dir_path,
 )
 from ouroboros.contracts.skill_manifest import canonical_skill_name
-from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
+from ouroboros.utils import json_update_lock, read_json_dict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
 GRANTS_FILENAME = "grants.json"
@@ -212,6 +213,59 @@ def _grant_decision(data, digest, keys, requested, permissions, requested_permis
     }, SKILL_OWNER_STATE_SCHEMA_VERSION)
 
 
+def _project_notice_binding(drive_root, skill, project):
+    installation = allow_installation(drive_root, skill)
+    incarnation = project.get("routing_incarnation") or project.get("created_at")
+    if not installation or not incarnation or "project_notice" not in skill.manifest.permissions:
+        return None
+    return {"installation": installation, "digest": skill.content_hash, "project_incarnation": incarnation}
+
+
+def set_project_notice_grant(drive_root, skill, project_id, allowed):
+    """Apply an explicit decision in the host's grant receipts, outside skill state."""
+    from ouroboros.projects_registry import PROJECT_ACTIVE, get_reserved_project
+
+    binding = None
+    if allowed:
+        project = get_reserved_project(drive_root, project_id, strict=True)
+        if not project or project["lifecycle"] != PROJECT_ACTIVE or "closed" in project:
+            raise ValueError("The Project is unavailable.")
+        binding = _project_notice_binding(drive_root, skill, project)
+        if not binding or not files_accepted(skill.review, skill.content_hash):
+            raise ValueError("The current reviewed skill must declare Project notices.")
+    path = skill_grant_receipts_path(drive_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def decide(data):
+        if data and data.get("schema_version") != RECEIPTS_SCHEMA_VERSION:
+            raise ValueError("skill grant receipts of another schema")
+        all_grants = dict(data.get("project_notices") or {})
+        grants = dict(all_grants.get(skill.name) or {})
+        if binding:
+            grants[project_id] = binding
+        else:
+            grants.pop(project_id, None)
+        if grants:
+            all_grants[skill.name] = grants
+        else:
+            all_grants.pop(skill.name, None)
+        return {**data, "schema_version": RECEIPTS_SCHEMA_VERSION, "project_notices": all_grants}
+
+    update_json_locked(path, decide, strict_existing_dict=True)
+
+
+@contextmanager
+def project_notice_grant(drive_root, skill, project):
+    """Hold the current decision through the dialogue commit. The owner writer takes only this lock."""
+    binding = _project_notice_binding(drive_root, skill, project)
+    path = skill_grant_receipts_path(drive_root)
+    with json_update_lock(path):
+        data = read_json_dict(path) or {}
+        all_grants = data.get("project_notices") if data.get("schema_version") == RECEIPTS_SCHEMA_VERSION else None
+        grants = all_grants.get(skill.name) if isinstance(all_grants, dict) else None
+        yield binding is not None and isinstance(grants, dict) and grants.get(project["id"]) == binding
+
+
 def installation_of(drive_root: pathlib.Path, name: str, payload_dir: pathlib.Path) -> Dict[str, Any] | None:
     """The installation a receipt names: a local or Hub payload's canonical folder, by bucket and folder identity
     (in-place edits and Keep keep it). ``None`` for another bucket, a link or an unreadable folder."""
@@ -259,7 +313,7 @@ def load_receipt(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
 def _change_document(
     drive_root: pathlib.Path, key: str,
     change: Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], bool],
-    *, unchanged_ok: bool = False,
+    *, unchanged_ok: bool = False, end_project_notices: bool = False,
 ) -> bool:
     """Change receipts, consents and results under one lock; unchanged_ok also acknowledges a read-only no-op."""
     changed: List[str] = []
@@ -271,10 +325,13 @@ def _change_document(
             dict(data[field]) if isinstance(data.get(field), dict) else {}
             for field in ("skills", "consents", "settlements")
         )
-        if not change(skills, consents, settlements):
+        project_notices = dict(data["project_notices"]) if isinstance(data.get("project_notices"), dict) else {}
+        ended = end_project_notices and project_notices.pop(key, None) is not None
+        if not change(skills, consents, settlements) and not ended:
             return None
         changed.append(key)
         return {"schema_version": RECEIPTS_SCHEMA_VERSION, "skills": skills,
+                **({"project_notices": project_notices} if project_notices else {}),
                 **({"consents": consents} if consents else {}),
                 **({"settlements": settlements} if settlements else {})}
 
@@ -371,7 +428,7 @@ def end_receipt(drive_root: pathlib.Path, name: str, *, reason: str = "installat
         owed = bool(settlements.get(key))
         return had_receipt or bool(consent)
 
-    recorded = _change_document(drive_root, key, end, unchanged_ok=True)
+    recorded = _change_document(drive_root, key, end, unchanged_ok=True, end_project_notices=not restored)
     if recorded and owed:
         publish_consent_outcomes(drive_root, key)
     return recorded

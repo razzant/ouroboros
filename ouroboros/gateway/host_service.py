@@ -315,13 +315,22 @@ class HostServiceContext:
                 return skill_dir.name, payload
         raise HostServiceAuthError("invalid skill token")
 
-    def _assert_active_token(self, skill_name: str, token_payload: Dict[str, Any]) -> None:
+    def _assert_active_token(self, skill_name: str, token_payload: Dict[str, Any]) -> Any:
         loaded = find_skill(self.data_dir, skill_name)
         refusal = admission_refusal(loaded)  # one answer with a service sign-in's start and return
         if refusal:
             raise HostServiceAuthError(_ADMISSION_WORDS[refusal].format(name=skill_name))
         if str(token_payload.get("content_hash") or "") != str(loaded.content_hash or ""):
             raise HostServiceAuthError(f"skill {skill_name!r} token is stale")
+        return loaded
+
+    def recheck_token(self, skill_name: str, token_payload: Dict[str, Any]) -> Any:
+        """Revalidate a known token without scanning other skills' state."""
+        current = read_json_dict(self.skills_state_dir / skill_name / AUTH_TOKEN_FILENAME)
+        expected = str(token_payload.get("token") or "")
+        if not expected or not current or not hmac.compare_digest(str(current.get("token") or ""), expected):
+            raise HostServiceAuthError("skill token changed")
+        return self._assert_active_token(skill_name, current)
 
     def require_permission(self, skill_name: str, token_payload: Dict[str, Any], permission: str) -> None:
         loaded = find_skill(self.data_dir, skill_name)
@@ -473,7 +482,7 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_attention_version": ATTENTION_VERSION,
                          "late_result_version": LATE_RESULT_VERSION,
                          "presence_place_binding_version": PLACE_BINDING_VERSION,
-                         "notify_version": NOTIFY_VERSION, "sign_in_version": SIGN_IN_VERSION,
+                         "notify_version": NOTIFY_VERSION, "project_notice_version": 1, "sign_in_version": SIGN_IN_VERSION,
                          "sign_in_handover_version": SIGN_IN_HANDOVER_VERSION,
                          "telegram_group_feed": TELEGRAM_GROUP_FEED_VERSION,
                          "telegram_group_poll_claim": TELEGRAM_GROUP_POLL_CLAIM_VERSION})
@@ -1503,6 +1512,7 @@ def create_host_service_app(
 ) -> Starlette:
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
+    from ouroboros.gateway.host_project_notice import api_project_notice
     from ouroboros.gateway.host_call import host_call_routes
     from ouroboros.gateway.host_sign_in import host_sign_in_routes
     from ouroboros.gateway.host_late_result import api_late_result
@@ -1529,6 +1539,7 @@ def create_host_service_app(
             Route("/late_result", api_late_result, methods=["POST"]),
             Route("/ui/ws-message", _api_ws_message, methods=["POST"]),
             Route("/notify", _api_notify, methods=["POST"]),
+            Route("/project-notice", api_project_notice, methods=["POST"]),
             WebSocketRoute("/events", _ws_events),
         ]
     )

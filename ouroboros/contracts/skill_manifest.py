@@ -46,6 +46,7 @@ VALID_SKILL_PERMISSIONS = frozenset(
         # sentence shown in the owner's chat as a System row signed with the
         # skill's name; never a model turn. Narrower than inject_chat, granted separately.
         "notify_owner",
+        "project_notice",  # Requires a separate owner decision for each Project.
         "page_module",  # Trusted same-origin JavaScript in the owner's page.
         "context_snapshot",
         "realtime_provider",

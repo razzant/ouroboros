@@ -2066,6 +2066,41 @@ at the moment you chose (a calendar keeps its own clock).
 Prefer `inject_chat` when the event needs Ouroboros to think or act (it starts a
 turn); `notify_owner` is for facts the owner should simply see.
 
+## Posting a private Project notice (`POST /project-notice`)
+
+A reviewed, enabled skill declares `project_notice` and waits for the owner's
+grant for the destination Project. The owner uses `POST /api/skills/{skill}/grants`
+on the owner API with
+`{"expected_content_hash":"<current skill digest>","project_notice":{"project_id":"mail","allowed":true}}`.
+Send `allowed: false` to revoke that Project's access. This choice is available
+through the API. It binds the Project, skill installation and exact reviewed
+bytes. Automatic grants and Repair carry do not give this access.
+
+For example, a synthetic mailbox classifies a delivery as worth mentioning,
+chooses the `mail` Project, and keeps this request in its own queue. It sends it
+with its skill token to a Host Service advertising `project_notice_version: 1`
+in `GET /identity`.
+
+```json
+{"project_id":"mail","delivery_key":"mailbox:42","text":"A parcel is ready for pickup."}
+```
+
+Use one line of plain text up to 400 characters and a stable delivery key of
+1–128 ASCII letters, digits, or `_.:-`. The three fields form the complete
+request. The host writes a System row signed with the skill's name in that
+Project alone. The live frame stays local, including when Telegram mirroring
+is on. Delivery starts no task or model turn.
+
+A `200 {ok, chat_id, ts, notice_ref}` confirms the committed row. The mailbox
+keeps its key and identical text across a timeout, lost connection, `429` or
+`503`, and removes the queue entry only after confirmation. An authorized
+retry returns the original reference and timestamp, including after host
+restart. The same key with different text for that skill and Project returns
+`409`. Invalid input returns `400`. A missing or revoked grant, invalid skill
+token, or unavailable Project returns `403` without a row. The skill owns
+routing, retry timing and its queued records. A close or revocation ordered
+before the dialogue commit prevents delivery; neither retracts a committed row.
+
 ## Iterative skill development
 
 The recommended closed-loop workflow is:

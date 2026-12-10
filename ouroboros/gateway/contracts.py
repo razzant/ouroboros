@@ -963,6 +963,7 @@ class SkillGrantResponse(TypedDict, total=False):
     content_hash: str
     granted_keys: list[str]
     granted_permissions: list[str]
+    project_notice: Dict[str, Any]  # {project_id, allowed}
     turn_on_when_ready: str
     setup_error: str  # grants succeeded; the requested setup did not
     setup_code: str  # that setup's typed refusal code (as SkillActionRefusal.code), else "error"

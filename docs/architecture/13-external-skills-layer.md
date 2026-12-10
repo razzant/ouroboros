@@ -6,6 +6,8 @@ I adopt connected-source skills (`skill_search`, `skill_install`) or author skil
 
 Paths: §1. Install → preflight → digest-bound acceptance → grants → dependencies → enablement → execution/registration (§10.8). `skill_lifecycle_queue.py` serializes mutations (`answer_or_job` waits unless early replies are requested): same-job grants keep enablement, grant/setup outcomes stay separate (CLIENT_CONTRACT §11), panels lend the lane and persist only for installed bytes, reviews stay private, lists flag late heartbeats until exit or expiry, without writes, and lock ordinals explain retries without authorizing review.
 
+The owner API grants Project notices for a named Project and exact skill release. `skill_grant_follow.py` keeps the decision in host grant receipts and matches the installation, release and Project incarnation at delivery (§12).
+
 `skill_peer_inventory.py` hashes only the selected payload and required peers while `skill_discovery_reuse.py` reuses inventory, loads and release digests while all change keys hold (racy, Windows and non-local reads keep nothing). Live unique well-formed ON peers conflict symmetrically under the registry lock (`skill_conflicts.py`, unreadable payloads keeping valid conflicts, verdicts shared per request); `skill_loader._native_platform_visible` hides foreign built-ins except retained Windows Unix-remote copies (§2). Disable/revoke/restored-mtime edits apply at next lifecycle/dispatch check; OFF keeps provenance without execution authority, required packages read ON over saved Off only, and `execution` loads trusted bytes only (DEPLOYMENT).
 
 ### Skill review authority
