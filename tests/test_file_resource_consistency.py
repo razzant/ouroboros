@@ -641,8 +641,13 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
     shell-disabled contracts, children, jailed installs and runtime data/repo stay closed."""
     from ouroboros import safety
     from ouroboros.contracts.task_constraint import TaskConstraint
-    from ouroboros.presence_authority import PresenceCapabilityCeiling
+    from ouroboros.presence_authority import presence_ceiling_payload
     from ouroboros.tools.registry import ToolRegistry
+    from tests.frozen_presence_authority import build_presence_capability_ceiling
+    from tests.frozen_presence_capabilities import (
+        PresenceProfileResolution, PresenceResourceTarget, PresenceSelection, PresenceToolTarget,
+        ResolvedPresenceRuntime,
+    )
 
     home, outside, repo, data = (tmp_path / n for n in ("home", "outside", "repo", "data"))
     for folder in (home, outside / "a", outside / "b", repo, data / "logs"):
@@ -671,15 +676,15 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
     registry.execute("write_file", {"path": str(outside / "made.txt"), "content": "made\n"})
     assert (outside / "made.txt").read_text(encoding="utf-8") == "made\n"
     edit_res = registry.execute("edit_batch", {"edits": [
-        {"path": str(outside / "a" / "x.py"), "old_text": "alpha_token = 1", "new_text": "alpha_token = 10"},
-        {"path": str(outside / "b" / "x.py"), "old_text": "beta_token = 2", "new_text": "beta_token = 20"},
+        {"path": str(outside / "a" / "x.py"), "old_str": "alpha_token = 1", "new_str": "alpha_token = 10"},
+        {"path": str(outside / "b" / "x.py"), "old_str": "beta_token = 2", "new_str": "beta_token = 20"},
     ]})
-    assert "ERROR" not in edit_res
+    assert "ERROR" not in edit_res, edit_res
     assert (outside / "a" / "x.py").read_text(encoding="utf-8") == "alpha_token = 10\n"
     assert (outside / "b" / "x.py").read_text(encoding="utf-8") == "beta_token = 20\n"
     patch_text = (f"*** Begin Patch\n*** Update File: {outside / 'made.txt'}\n@@\n-made\n+patched\n*** End Patch\n")
     patch_res = registry.execute("apply_patch", {"patch": patch_text})
-    assert "ERROR" not in patch_res and (outside / "made.txt").read_text(encoding="utf-8") == "patched\n"
+    assert "ERROR" not in patch_res and (outside / "made.txt").read_text(encoding="utf-8") == "patched\n", patch_res
     cwd_res = registry.execute_result("run_command", {"cmd": ["pwd"], "cwd": str(outside)})
     assert cwd_res.status == "ok", cwd_res.text
 
@@ -690,11 +695,24 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
     # Negative controls: disabled_tools=["run_command"], Presence ceiling, read-only child, and jail all refuse!
     registry._ctx.task_contract = {"disabled_tools": ["run_command"]}
     assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
-    registry._ctx.task_contract = None
-    registry._ctx.task_metadata = {"presence_ceiling": PresenceCapabilityCeiling(
-        allowed_roots=frozenset({"active_workspace"})).to_metadata()}
+    ceiling = build_presence_capability_ceiling(
+        skill_name="host-reach-negative-test",
+        skill_content_hash="c" * 64,
+        state_fingerprint="d" * 64,
+        resolution=PresenceProfileResolution(
+            active=(
+                PresenceSelection("1" * 64, PresenceToolTarget("builtin", "read_file")),
+                PresenceSelection("2" * 64, PresenceResourceTarget("active_workspace", ("read",), ".")),
+            ),
+            missing_required=(), missing_optional=(), orphaned=(),
+            runtime=ResolvedPresenceRuntime("main", 10, 10, False),
+            profile_fingerprint="a" * 64, selection_fingerprint="b" * 64,
+            required_selections_present=True,
+        ),
+    )
+    registry._ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(ceiling)}
     assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
-    registry._ctx.task_metadata = {}
+    registry._ctx.task_contract = None
     registry._ctx.task_constraint = TaskConstraint(mode="local_readonly_subagent")
     assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
     registry._ctx.task_constraint = None

@@ -1053,16 +1053,16 @@ def get_tools() -> List[ToolEntry]:
                 "name": "compact_context",
                 "description": (
                     (
-                        'Fold older units with compact_context(working_note=..., keep_last_n=N) (or keep_unit_ids; no selector '
-                        'folds nothing; inspect=true lists units); no helper summarizes for you. Inspect needs no note; native '
-                        'restore takes an empty one. Core, assignment, owner words, owner-directed dialogue and kept tail stay '
-                        'whole. Older call/result pairs are atomic; exact bytes checkpoint before replacement for retrieval. '
+                        'Fold older units via compact_context(working_note=..., keep_last_n=N) (or keep_unit_ids; omit selectors -> '
+                        'no fold; inspect=true lists units); no helper summarizes for you. Inspect needs no note; native restore '
+                        'allows empty. Core, assignment, owner words, owner-directed dialogue and kept tail stay whole. Older '
+                        'call/result pairs are atomic; exact bytes checkpoint before replacement so raw evidence remains retrievable. '
                         'Notes stay unless replace_note_ids names them; restored sources and emergency records follow selection. A '
                         'rewrite loses signed reasoning from the earliest change. Through Main folds stand first-request host '
                         "rows and each clean fold's call, result, receipt, facts and clock unless a handed-over account or roster "
-                        'note arrived; a typed mark-change ends what stands where it lands; later clean folds can still stand. '
+                        'note arrived; a typed mark-change ends standing where it lands; later clean folds still stand. '
                         'Replaced notes release their rows. Native review keeps no fold rows, ignores '
-                        'schema_names/review_notes/review_transfers, and reports window evidence, serialized chars and previous '
+                        'schema_names/review_notes/review_transfers, reports window evidence, serialized chars and prior '
                         'input, never free tokens.'
                     )
                 ),

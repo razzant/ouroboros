@@ -658,12 +658,13 @@ def test_deliverables_outside_home_are_reachable_while_their_siblings_and_jail_s
     assert user_files_path_block_reason(ctx, deliverables / ".git" / "config", operation="write_file")
     (deliverables / "sub").mkdir(parents=True)
     (layout.app / "projects").mkdir()
-    for cwd in ("user_files", str(deliverables), str(deliverables / "sub"), str(layout.app), str(layout.app / "projects")):
+    for cwd in ("user_files", str(deliverables), str(deliverables / "sub"), str(layout.app / "projects")):
         assert resolve_shell_cwd(ctx, cwd)[0] == (deliverables if cwd == "user_files" else pathlib.Path(cwd)).resolve()
     ran = _run_shell(ctx, [sys.executable, "-c", "print('ran in deliverables')"], cwd=str(deliverables))
     assert "ran in deliverables" in str(ran) and "CWD_BLOCKED" not in str(ran)
-    with pytest.raises(ValueError):
-        resolve_shell_cwd(ctx, str(data))
+    for blocked_runtime in (data, layout.app):  # data itself and its containing parent stay closed
+        with pytest.raises(ValueError):
+            resolve_shell_cwd(ctx, str(blocked_runtime))
     assert filesystem_affordance_map(ctx)["allowed_shell_cwd_roots"].count("user_files") == 1
     (deliverables / "escape").symlink_to(data, target_is_directory=True)
     assert user_files_path_block_reason(ctx, deliverables / "escape" / "settings.json", operation="write_file")

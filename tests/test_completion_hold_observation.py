@@ -1068,7 +1068,9 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     # 6) Scheduled run: renders schedule text beside owner words.
     monkeypatch.setattr(owner_words, "schedule_items",
-                        lambda ctx: [{"text": "Nightly check", "supplier": "owner", "ref": "sched:1", "ts": "t0"}])
+                        lambda ctx: [{"source": owner_words.SCHEDULE_TEXT, "content": "Nightly check",
+                                      "supplier": "schedule_api", "schedule_id": "s1",
+                                      "field": "objective", "supplied_at": "2026-12-10T00:00:00Z"}])
     tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Earlier note"}]
     sched_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "Scheduled assignment text" in sched_notice and "Nightly check" in sched_notice

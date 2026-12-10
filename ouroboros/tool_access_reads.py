@@ -158,10 +158,12 @@ def host_reach(ctx: Any) -> bool:
 
     access = _access()
     profile = access.active_tool_profile(ctx)
-    if profile in {"local_readonly_subagent", "acting_subagent"} or presence_ceiling_from_context(ctx) is not None:
+    if profile in {"local_readonly_subagent", "acting_subagent"}:
         return False
     if access.is_external_workspace(ctx):
         return True
+    if presence_ceiling_from_context(ctx) is not None:
+        return False
     if (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip():
         return False
     return _actor_holds_shell(ctx, profile) and shell_on_this_host(ctx)
@@ -169,6 +171,10 @@ def host_reach(ctx: Any) -> bool:
 
 def host_file_reach(ctx: Any, operation: str) -> bool:
     """Whether an absolute path unclaimed by any finite root can open directly as ``user_files`` on this host."""
+    from ouroboros.presence_authority import presence_ceiling_from_context
+
+    if presence_ceiling_from_context(ctx) is not None:
+        return False
     access = _access()
     return (host_reach(ctx) and shell_on_this_host(ctx)
             and access.decide_tool_access(profile=access.active_tool_profile(ctx),
