@@ -597,6 +597,16 @@ def program_speaker(label: str) -> str:
     return f'Program {json.dumps(" ".join(label.split()), ensure_ascii=False)}' if label.strip() else "Unnamed program"
 
 
+def project_notice_skill(row: Mapping[str, Any]) -> str:
+    """The skill a Project notice row (``gateway/host_project_notice``) is signed for, or ``''``: the host wrote the
+    row, its ``Notice · <skill>`` signature and ``source`` for the skill whose token it checked. ``row_author`` reads
+    the words after the signature as that program's data, never my human's or the host's; no other System row."""
+    if (_direction(row) == "system" and (row.get("type") or row.get("system_type")) == "project_notice"
+            and str(row.get("client_message_id") or "").startswith("project-notice:")):
+        return _text(row.get("source"))
+    return ""
+
+
 def dialogue_speaker(entry: Mapping[str, Any]) -> str:
     name = recorded_speaker_name(entry)
     if place_machine_actor(entry):
@@ -1052,8 +1062,8 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
                lineage_lookup: Any = None, owner_accounts: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Who wrote one canonical chat row, as ``{"kind", "label", ...}``, read from its fields alone.
 
-    ``kind`` is ``human`` (ordinary inbound rows and an owner's quiz answer), ``agent`` (a program's note or
-    an incoming Place actor with recorded machine origin), ``child`` (an
+    ``kind`` is ``human`` (ordinary inbound rows and an owner's quiz answer), ``agent`` (a program's note,
+    an incoming Place actor with recorded machine origin or a skill's host-signed Project notice), ``child`` (an
     outgoing row with a delegated child's lineage), ``helper`` (the retired Light
     retelling), ``host`` (every other ``system`` row), ``ouroboros``, ``place_fact``
     (a wordless typed reaction or confirmed reaction receipt, ``actor_kind`` naming who acted) or
@@ -1110,6 +1120,9 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
     if direction == "system":
         if row.get("summary_kind") == LEGACY_RETELLING_SUMMARY_KIND:
             return {"kind": "helper", "label": "Light (legacy retelling)"}
+        if skill := project_notice_skill(row):  # its words are data of the skill the host signed it for
+            return {"kind": AGENT_AUTHOR, "label": f"{program_speaker(skill)} (host-signed skill)",
+                    "via": "project_notice"}
         host: dict[str, Any] = {"kind": "host", "label": _with_transport("host", row)}
         host.update({key: _text(row.get(key)) for key in ("type", "summary_kind") if _text(row.get(key))})
         return host

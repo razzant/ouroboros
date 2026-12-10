@@ -257,7 +257,7 @@ def _miss(key: str, tag: str, context: Dict[str, Any], drive_root: Optional[path
 # --- standalone System rows & lossless machine-repeat coalescing ------------------------------
 
 # Signed/authored System rows whose words belong to their author/signer and never coalesce.
-SIGNED_HOST_TYPES = frozenset({"reminder", "safety_notice", "skill_notice"})
+SIGNED_HOST_TYPES = frozenset({"reminder", "safety_notice", "skill_notice", "project_notice"})
 
 # System/host row types that already have a dedicated task, card, portal, quiz or transport carrier.
 _NON_STANDALONE_HOST_TYPES = frozenset({

@@ -47,8 +47,9 @@ _json_error = lambda message, status=500: JSONResponse({"ok": False, "error": me
 DEFAULT_HOST_SERVICE_HOST = "127.0.0.1"
 DEFAULT_HOST_SERVICE_PORT = 8767
 AUTH_TOKEN_FILENAME = "auth_token.json"
-# /identity advertises POST /notify for side-effect-free compatibility checks.
+# /identity advertises POST /notify and POST /project-notice for side-effect-free compatibility checks.
 NOTIFY_VERSION = 1
+PROJECT_NOTICE_VERSION = 1
 
 # Owner decision 2026-09-06: a burst must not silence a widget. WS relay alone
 # uses a 60-message token bucket refilling at 1/s; other lanes keep sliding windows.
@@ -324,16 +325,11 @@ class HostServiceContext:
             raise HostServiceAuthError(f"skill {skill_name!r} token is stale")
         return loaded
 
-    def recheck_token(self, skill_name: str, token_payload: Dict[str, Any]) -> Any:
-        """Revalidate a known token without scanning other skills' state."""
-        current = read_json_dict(self.skills_state_dir / skill_name / AUTH_TOKEN_FILENAME)
-        expected = str(token_payload.get("token") or "")
-        if not expected or not current or not hmac.compare_digest(str(current.get("token") or ""), expected):
-            raise HostServiceAuthError("skill token changed")
-        return self._assert_active_token(skill_name, current)
-
-    def require_permission(self, skill_name: str, token_payload: Dict[str, Any], permission: str) -> None:
-        loaded = find_skill(self.data_dir, skill_name)
+    def require_permission(
+        self, skill_name: str, token_payload: Dict[str, Any], permission: str, loaded: Any = None,
+    ) -> None:
+        """``loaded``: the skill an admission check just read, so both answer for one content hash."""
+        loaded = loaded if loaded is not None else find_skill(self.data_dir, skill_name)
         if loaded is not None:
             status = grant_status_for_skill(self.data_dir, loaded)
             granted = set(status.get("granted_permissions") or [])
@@ -482,7 +478,8 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_attention_version": ATTENTION_VERSION,
                          "late_result_version": LATE_RESULT_VERSION,
                          "presence_place_binding_version": PLACE_BINDING_VERSION,
-                         "notify_version": NOTIFY_VERSION, "project_notice_version": 1, "sign_in_version": SIGN_IN_VERSION,
+                         "notify_version": NOTIFY_VERSION, "project_notice_version": PROJECT_NOTICE_VERSION,
+                         "sign_in_version": SIGN_IN_VERSION,
                          "sign_in_handover_version": SIGN_IN_HANDOVER_VERSION,
                          "telegram_group_feed": TELEGRAM_GROUP_FEED_VERSION,
                          "telegram_group_poll_claim": TELEGRAM_GROUP_POLL_CLAIM_VERSION})

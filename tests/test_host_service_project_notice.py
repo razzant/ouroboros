@@ -1,4 +1,4 @@
-"""A synthetic mailbox delivers queued notices through the real Host Service."""
+"""A synthetic mailbox leaves notes in Projects through the real Host Service under one ordinary grant."""
 
 import asyncio
 import json
@@ -6,17 +6,16 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import httpx
 from starlette.applications import Starlette
 
-from ouroboros import dialogue_store
+from ouroboros import task_store, usage_store
 from ouroboros.gateway.extensions import skill_setup_routes
-from ouroboros.gateway.history import _assemble_history_response
 from ouroboros.gateway.host_service import create_host_service_app
+from ouroboros.gateway.router import _room_reading_routes
 from ouroboros.projects_registry import create_project, update_project
 from ouroboros.skill_loader import find_skill
 from supervisor import message_bus
@@ -27,12 +26,16 @@ class LostReply(Exception):
     pass
 
 
-def _post(app, path, **kwargs):
+def _request(app, method, path, **kwargs):
     async def request():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            return await client.post(path, **kwargs)
+            return await client.request(method, path, **kwargs)
 
     return asyncio.run(request())
+
+
+def _post(app, path, **kwargs):
+    return _request(app, "POST", path, **kwargs)
 
 
 class SyntheticMailbox:
@@ -41,8 +44,8 @@ class SyntheticMailbox:
     def __init__(self, project_id):
         self.pending = {"project_id": project_id, "delivery_key": "mailbox:42", "text": "A parcel is ready for pickup."}
 
-    def deliver(self, app, *, acknowledge=True):
-        response = _post(app, "/project-notice", headers={"X-Skill-Token": "mailbox-token"}, json=self.pending)
+    def deliver(self, app, *, acknowledge=True, token="mailbox-token"):
+        response = _post(app, "/project-notice", headers={"X-Skill-Token": token}, json=self.pending)
         if acknowledge and response.status_code == 200:
             self.pending = None
         return response
@@ -59,6 +62,7 @@ def mailbox(tmp_path, monkeypatch):
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
     monkeypatch.setattr(message_bus, "publish_event", lambda topic, data: published.append((topic, data)))
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 7})
 
     def unexpected(*args, **kwargs):
         pytest.fail("A Project notice started conversation work")
@@ -74,26 +78,34 @@ def mailbox(tmp_path, monkeypatch):
                            owner=owner_app, frames=frames, published=published, replies=replies)
 
 
-def _grant(mailbox, allowed=True):
+def _grant(mailbox, token=None):
+    """The owner's ordinary Grant access for the skill's current files (the card's button)."""
     skill = find_skill(mailbox.root, "synthetic-mailbox")
     response = _post(mailbox.owner, "/api/skills/synthetic-mailbox/grants",
-                                  json={"expected_content_hash": skill.content_hash,
-                                        "project_notice": {"project_id": "mail", "allowed": allowed}})
+                     json={"expected_content_hash": skill.content_hash, "items": ["project_notice"]})
     assert response.status_code == 200, response.text
-    assert response.json()["project_notice"]["allowed"] is allowed
+    assert "project_notice" in response.json()["granted_permissions"]
     # Owner-side lifecycle updates are outside the skill delivery under test.
     mailbox.frames.clear()
     mailbox.published.clear()
 
 
+def _read_history(root, chat_id):
+    app = Starlette(routes=_room_reading_routes(root))
+    response = _request(app, "GET", "/api/chat/history", params={"chat_id": chat_id, "reason": "open"})
+    assert response.status_code == 200, response.text
+    return response.json()["messages"]
+
+
 def _history(mailbox, chat_id):
-    return json.loads(_assemble_history_response(mailbox.root, chat_id, 50, 50))["messages"]
+    return _read_history(mailbox.root, chat_id)
 
 
 def test_mailbox_replays_committed_reply_in_a_fresh_host_process(mailbox):
     _grant(mailbox)
     skill = SyntheticMailbox("mail")
     sent = {}
+    assert task_store.task_ids(mailbox.root) == usage_store.read_usage_records(mailbox.root) == []
 
     async def lose_reply(scope, receive, send):
         async def drop(message):
@@ -109,7 +121,7 @@ def test_mailbox_replays_committed_reply_in_a_fresh_host_process(mailbox):
 import json, pathlib, sys
 from ouroboros.gateway.host_service import create_host_service_app
 from supervisor import message_bus
-from tests.test_host_service_project_notice import _post
+from tests.test_host_service_project_notice import _post, _read_history
 
 root = pathlib.Path(sys.argv[1])
 message_bus.DATA_DIR = root
@@ -117,21 +129,26 @@ message_bus._BRIDGE = message_bus.LocalChatBridge({})
 body = json.loads(sys.argv[2])
 headers = {"X-Skill-Token": "mailbox-token"}
 app = create_host_service_app(root)
+cold_history = _read_history(root, int(sys.argv[3]))
 replay = _post(app, "/project-notice", headers=headers, json=body)
 conflict = _post(app, "/project-notice", headers=headers, json={**body, "text": "Different text."})
-print(json.dumps([replay.status_code, replay.json(), conflict.status_code]))
-""", str(mailbox.root), json.dumps(skill.pending)], check=True, capture_output=True, text=True, timeout=20)
-    assert json.loads(run.stdout) == [200, sent, 409]
+print(json.dumps([replay.status_code, replay.json(), conflict.status_code, cold_history]))
+""", str(mailbox.root), json.dumps(skill.pending), str(mailbox.project["chat_id"])],
+        check=True, capture_output=True, text=True, timeout=20)
+    status, replay, conflict, cold_history = json.loads(run.stdout)
+    assert (status, replay, conflict) == (200, sent, 409)
 
-    [row] = _history(mailbox, mailbox.project["chat_id"])
+    [row] = cold_history
     assert (row["source"], row["system_type"], row["role"], row["text"]) == (
         "synthetic-mailbox", "project_notice", "system", "Notice · synthetic-mailbox\nA parcel is ready for pickup.")
     assert row["ts"] == sent["ts"]
     assert not row.get("task_id") and not row.get("attachments") and not row.get("reply_to")
+    assert _history(mailbox, mailbox.project["chat_id"]) == cold_history
     assert _history(mailbox, 1) == _history(mailbox, mailbox.other["chat_id"]) == []
     [frame] = [f for f in mailbox.frames if f.get("system_type") == "project_notice"]
     assert frame["chat_id"] == mailbox.project["chat_id"] and frame["project_thread"] is True
     assert not mailbox.published and not mailbox.replies
+    assert task_store.task_ids(mailbox.root) == usage_store.read_usage_records(mailbox.root) == []
     update_project(mailbox.root, "mail", closed={"at": row["ts"], "by": "owner", "note": "Mailbox closed."})
     assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 403
     update_project(mailbox.root, "mail", closed=None)
@@ -142,11 +159,155 @@ print(json.dumps([replay.status_code, replay.json(), conflict.status_code]))
 def test_scope_and_text_only(mailbox):
     assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 403
     _grant(mailbox)
-    assert SyntheticMailbox("other").deliver(mailbox.host).status_code == 403
     skill = SyntheticMailbox("mail")
     skill.pending["attachments"] = []
     assert skill.deliver(mailbox.host).status_code == 400
+    for text in ("Two\nlines", "", "x" * 401):
+        assert _post(mailbox.host, "/project-notice", headers={"X-Skill-Token": "mailbox-token"},
+                     json={"project_id": "mail", "delivery_key": "mailbox:9", "text": text}).status_code == 400
     assert _history(mailbox, mailbox.project["chat_id"]) == []
+
+
+def test_old_notify_grant_or_enabling_gives_no_project_notice(mailbox):
+    from ouroboros.skill_loader import grant_status_for_skill
+
+    skill = find_skill(mailbox.root, "synthetic-mailbox")
+    status = grant_status_for_skill(mailbox.root, skill)
+    assert skill.enabled and status["granted_permissions"] == ["notify_owner"]
+    assert status["missing_permissions"] == ["project_notice"]
+    refused = SyntheticMailbox("mail").deliver(mailbox.host)
+    assert refused.status_code == 403 and "project_notice" in refused.json()["error"]
+    assert _history(mailbox, mailbox.project["chat_id"]) == []
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_reviewed_auto_grant_or_the_grant_access_button(mailbox, monkeypatch, auto):
+    from ouroboros.skill_loader import auto_grant_if_enabled
+
+    monkeypatch.setattr("ouroboros.config.get_auto_grant_enabled", lambda: auto)
+    outcome = auto_grant_if_enabled(mailbox.root, find_skill(mailbox.root, "synthetic-mailbox"))
+    assert ("project_notice" in outcome.granted_permissions) is auto
+    response = SyntheticMailbox("mail").deliver(mailbox.host)
+    assert response.status_code == (200 if auto else 403), response.text
+    if not auto:
+        _grant(mailbox)
+        assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 200
+    assert len(_history(mailbox, mailbox.project["chat_id"])) == 1
+
+
+def test_one_grant_covers_every_open_project_including_a_later_one(mailbox):
+    _grant(mailbox)
+    rows = {}
+    later = create_project(mailbox.root, "later")
+    for project in (mailbox.project, mailbox.other, later):
+        response = SyntheticMailbox(project["id"]).deliver(mailbox.host)  # the same key in each Project
+        assert response.status_code == 200, response.text
+        assert response.json()["chat_id"] == project["chat_id"]
+        [rows[project["id"]]] = _history(mailbox, project["chat_id"])
+    assert {row["text"] for row in rows.values()} == {"Notice · synthetic-mailbox\nA parcel is ready for pickup."}
+    assert _history(mailbox, 1) == []
+
+
+def test_no_open_project_is_never_main(mailbox):
+    _grant(mailbox)
+    update_project(mailbox.root, "other", closed={"at": "2026-01-01T00:00:00+00:00", "by": "owner", "note": "Closed."})
+    for address in ("main", "missing", "other"):
+        refused = SyntheticMailbox(address).deliver(mailbox.host)
+        assert refused.status_code == 403 and "open Project" in refused.json()["error"], address
+    for address in ("1", "Mail", "../mail"):
+        assert SyntheticMailbox(address).deliver(mailbox.host).status_code in {400, 403}, address
+    assert _history(mailbox, 1) == _history(mailbox, mailbox.other["chat_id"]) == []
+    assert _history(mailbox, mailbox.project["chat_id"]) == []
+    assert not mailbox.frames and not mailbox.published
+
+
+def test_a_skill_without_the_permission_or_switched_off_is_refused(mailbox):
+    from ouroboros.skill_loader import save_enabled
+
+    _seed_token(mailbox.root, skill="plain-notifier", token="plain-token",
+                manifest_permissions=["notify_owner"], permissions=["notify_owner"])
+    plain = SyntheticMailbox("mail").deliver(mailbox.host, token="plain-token")
+    assert plain.status_code == 403 and "project_notice" in plain.json()["error"]
+    _grant(mailbox)
+    save_enabled(mailbox.root, "synthetic-mailbox", False)
+    off = SyntheticMailbox("mail").deliver(mailbox.host)
+    assert off.status_code == 403 and "disabled" in off.json()["error"]
+    assert _history(mailbox, mailbox.project["chat_id"]) == []
+
+
+@pytest.mark.parametrize("change", ["off", "new_bytes"])
+def test_a_change_while_the_body_is_read_refuses_the_write(mailbox, monkeypatch, change):
+    """The deciding admission sits after the body, beside the write: a request begun before Off or new bytes fails."""
+    from ouroboros.gateway import host_project_notice
+    from ouroboros.skill_loader import save_enabled
+
+    _grant(mailbox)
+    real = host_project_notice.sanitize_project_id
+
+    def change_mid_request(value):
+        if change == "off":
+            save_enabled(mailbox.root, "synthetic-mailbox", False)
+        else:
+            plugin = mailbox.root / "skills" / "external" / "synthetic-mailbox" / "plugin.py"
+            plugin.write_text(plugin.read_text(encoding="utf-8") + "# in flight\n", encoding="utf-8")
+        return real(value)
+
+    monkeypatch.setattr(host_project_notice, "sanitize_project_id", change_mid_request)
+    response = SyntheticMailbox("mail").deliver(mailbox.host)
+    assert response.status_code == 403, response.text
+    assert _history(mailbox, mailbox.project["chat_id"]) == [] and not mailbox.frames
+
+
+def test_new_bytes_need_their_own_grant_and_old_keys_replay(mailbox):
+    from ouroboros.extension_plugin_api import mint_skill_token
+    from ouroboros.skill_loader import SkillReviewState, save_review_state
+
+    _grant(mailbox)
+    first = SyntheticMailbox("mail")
+    original_text = first.pending["text"]
+    sent = first.deliver(mailbox.host)
+    assert sent.status_code == 200, sent.text
+    original = find_skill(mailbox.root, "synthetic-mailbox")
+    payload_dir = mailbox.root / "skills" / "external" / original.name
+    plugin = payload_dir / "plugin.py"
+    plugin.write_text(plugin.read_text(encoding="utf-8") + "# new routing\n", encoding="utf-8")  # version unchanged
+    updated = find_skill(mailbox.root, original.name)
+    assert updated.content_hash != original.content_hash and updated.manifest.version == original.manifest.version
+    # Seed the fixture's new review verdict; token rotation and the owner's grant call are real.
+    save_review_state(mailbox.root, updated.name, SkillReviewState(status="pass", content_hash=updated.content_hash))
+    token = mint_skill_token(mailbox.root / "state" / "skills" / updated.name, updated.name, payload_dir)
+    assert token != "mailbox-token"
+    assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 403  # the old token is stale
+    identity = _request(mailbox.host, "GET", "/identity", headers={"X-Skill-Token": token})
+    assert identity.status_code == 200 and identity.json()["project_notice_version"] == 1
+    retry = SyntheticMailbox("mail")
+    refused = retry.deliver(mailbox.host, token=token)
+    assert refused.status_code == 403 and "project_notice" in refused.json()["error"]
+    _grant(mailbox)
+    replay = retry.deliver(mailbox.host, token=token)
+    assert (replay.status_code, replay.json()) == (200, sent.json())
+    conflict = SyntheticMailbox("mail")
+    conflict.pending["text"] = "Pickup moved to Friday."
+    assert conflict.deliver(mailbox.host, token=token).status_code == 409
+    fresh = SyntheticMailbox("mail")
+    fresh.pending.update(delivery_key="mailbox:43", text="Pickup moved to Friday.")
+    accepted = fresh.deliver(mailbox.host, token=token)
+    assert accepted.status_code == 200, accepted.text
+    first_row, second_row = _history(mailbox, mailbox.project["chat_id"])
+    assert first_row["text"].endswith(original_text) and second_row["text"].endswith("Pickup moved to Friday.")
+    assert len([frame for frame in mailbox.frames if frame.get("system_type") == "project_notice"]) == 1
+
+
+def test_notify_owner_is_unchanged_beside_project_notices(mailbox):
+    _grant(mailbox)
+    response = _post(mailbox.host, "/notify", headers={"X-Skill-Token": "mailbox-token"},
+                     json={"text": "A parcel is ready for pickup."})
+    assert response.status_code == 200, response.text
+    [main] = _history(mailbox, response.json()["chat_id"])
+    assert (main["system_type"], main["source"]) == ("skill_notice", "synthetic-mailbox")
+    assert _history(mailbox, mailbox.project["chat_id"]) == []
+    assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 200
+    assert len(_history(mailbox, response.json()["chat_id"])) == 1
 
 
 def test_concurrent_retries_publish_once(mailbox):
@@ -163,47 +324,19 @@ def test_concurrent_retries_publish_once(mailbox):
     assert len([frame for frame in mailbox.frames if frame.get("system_type") == "project_notice"]) == 1
 
 
-def test_revocation_while_delivery_queued(mailbox, monkeypatch):
-    from ouroboros.gateway import host_project_notice
-
-    _grant(mailbox)
-    reached, resume = threading.Event(), threading.Event()
-    original = dialogue_store.append
-
-    def append(*args, **kwargs):
-        if kwargs.get("project_notice_guard") is not None:
-            reached.set()
-            assert resume.wait(5)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(host_project_notice.dialogue_store, "append", append)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        delivery = pool.submit(SyntheticMailbox("mail").deliver, mailbox.host)
-        try:
-            assert reached.wait(5)
-            _grant(mailbox, False)
-        finally:
-            resume.set()
-        assert delivery.result(timeout=5).status_code == 403
-    assert _history(mailbox, mailbox.project["chat_id"]) == []
-    assert not mailbox.published and not mailbox.replies
-
-
 def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):
     from ouroboros.gateway import host_project_notice
 
     _grant(mailbox)
     checked, resume = threading.Event(), threading.Event()
-    original = host_project_notice.project_notice_grant
+    original = host_project_notice.dialogue_store.append
 
-    @contextmanager
     def hold_after_project_check(*args, **kwargs):
-        with original(*args, **kwargs) as granted:
-            checked.set()
-            assert resume.wait(5)
-            yield granted
+        checked.set()
+        assert resume.wait(5)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(host_project_notice, "project_notice_grant", hold_after_project_check)
+    monkeypatch.setattr(host_project_notice.dialogue_store, "append", hold_after_project_check)
     close = {"at": "2026-01-01T00:00:00+00:00", "by": "owner", "note": "Close synthetic Project"}
     with ThreadPoolExecutor(max_workers=1) as pool:
         delivery = pool.submit(SyntheticMailbox("mail").deliver, mailbox.host)
@@ -214,43 +347,26 @@ def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):
         finally:
             resume.set()
         assert delivery.result(timeout=5).status_code == 200
+    monkeypatch.setattr(host_project_notice.dialogue_store, "append", original)
     assert update_project(mailbox.root, "mail", closed=close)["closed"] == close
     assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 403
     assert len(_history(mailbox, mailbox.project["chat_id"])) == 1
 
 
-def test_sync_delivery_uses_current_grant_and_original_row(mailbox):
-    from ouroboros.dialogue_store import ProjectNoticeConflict
-    from ouroboros.gateway.host_project_notice import _deliver
-    from ouroboros.gateway.host_service import HostServiceAuthError
-    from ouroboros.skill_grant_follow import set_project_notice_grant
+def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_data(mailbox):
+    from ouroboros.chat_chain import resolve_row
+    from tests._memory_view_context import room_text
 
-    ctx = mailbox.host.state.host_service_context
-    name, token = ctx.authenticate_token_payload("mailbox-token")
-    skill = find_skill(mailbox.root, name)
-    set_project_notice_grant(mailbox.root, skill, "mail", True)
-
-    def deliver(project="mail", text="A parcel is ready for pickup."):
-        return _deliver(ctx, name, token, project, "mailbox:42", text)
-
-    with pytest.raises(HostServiceAuthError):
-        deliver("other")
-    barrier = threading.Barrier(2)
-
-    def simultaneous_delivery():
-        barrier.wait(timeout=5)
-        return deliver()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        one = pool.submit(simultaneous_delivery)
-        two = pool.submit(simultaneous_delivery)
-        assert one.result(timeout=10) == two.result(timeout=10)
-    with pytest.raises(ProjectNoticeConflict):
-        deliver(text="Different text.")
-    set_project_notice_grant(mailbox.root, skill, "mail", False)
-    with pytest.raises(HostServiceAuthError):
-        deliver()
-    assert len(_history(mailbox, mailbox.project["chat_id"])) == 1
-    assert _history(mailbox, 1) == []
-    assert len([frame for frame in mailbox.frames if frame.get("system_type") == "project_notice"]) == 1
-    assert not mailbox.published and not mailbox.replies
+    _grant(mailbox)
+    response = SyntheticMailbox("mail").deliver(mailbox.host)
+    assert response.status_code == 200, response.text
+    chat_id = mailbox.project["chat_id"]
+    rendered = room_text(mailbox.root, {"id": "next-project-turn", "type": "task", "chat_id": chat_id})
+    [line] = [line for line in rendered.splitlines() if "Notice · synthetic-mailbox" in line]
+    header, _ = line.split("] ", 1)
+    label = '[Program "synthetic-mailbox" (host-signed skill); '  # the skill's words, under the host's signature
+    assert header.startswith(f"{label}row:{chat_id}@")
+    row, _ = resolve_row(mailbox.root, header.removeprefix(label))
+    assert row is not None and (row["direction"], row["type"], row["source"], row["ts"]) == (
+        "system", "project_notice", "synthetic-mailbox", response.json()["ts"])
+    assert "A parcel is ready for pickup." in rendered

@@ -71,7 +71,8 @@ _PERMISSION_WORDS = {
     "widget": "Shows a widget", "subprocess": "Runs programs on this computer",
     "companion_process": "Keeps a helper program running", "supervised_task": "Runs a background task",
     "inject_chat": "Writes into the chat", "presence": "Can act as a presence", "notify_owner": "Can notify you",
-    "subscribe_event": "Follows chat events", "read_settings": "Reads its settings",
+    "project_notice": "Can leave notes in Projects", "subscribe_event": "Follows chat events",
+    "read_settings": "Reads its settings",
 }
 
 

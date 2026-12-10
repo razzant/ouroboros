@@ -649,11 +649,10 @@ def release_shared_version(root: Any) -> int:
 def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Dict[str, Any]] = None,
            feed: bool = False, wait_sec: float = WAIT_SEC, idempotent: bool = False,
            emit_live: bool = True, also_feed: Iterable[int] = (), room_revisions: bool = False,
-           appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = (),
-           project_notice_guard: Optional[Callable] = None) -> Receipt:
+           appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = ()) -> Receipt:
     """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt;
-    dispatch JSON marks them pending. A Project notice holds its grant through commit and replays only
-    identical text. Other idempotent writes compare content by room/time, excluding the revision stamp.
+    dispatch JSON marks them pending. A named Project notice replays only identical text, else
+    ``ProjectNoticeConflict``. Other idempotent writes compare content by room/time, excluding the revision stamp.
     Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
     ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
     Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
@@ -664,6 +663,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
     body = encode(row)
     columns = facts(row)
     named = columns["direction"] == "in" and bool(columns["client_message_id"])
+    notice = columns["kind"] == "project_notice" and bool(columns["client_message_id"])
     state = None if not named else ("pending" if dispatch is not None else "none")
     root = pathlib.Path(root)
     length = len(body.encode("utf-8")) + 1
@@ -679,9 +679,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
         except Exception:
             message = None  # the append survives; the message job still owes this row's classification
             log.debug("Message lineage left to maintenance", exc_info=True)
-    with contextlib.ExitStack() as guard, transaction(root, write=True, wait_sec=wait_sec) as conn:
-        if project_notice_guard is not None:
-            guard.enter_context(project_notice_guard())
+    with transaction(root, write=True, wait_sec=wait_sec) as conn:
         if idempotent:
             from ouroboros.chat_chain import source_row_id
 
@@ -692,8 +690,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
             for existing in candidates:
                 if source_row_id(_unstamped(whole_body(conn, existing["body"]))) == digest:
                     return _receipt(conn, existing)
-        if named or project_notice_guard is not None:
-            notice_scope = () if project_notice_guard is None else (columns["direction"], "project_notice")
+        if named or notice:
+            notice_scope = (columns["direction"], "project_notice") if notice else ()
             existing = _existing_named(conn, columns["chat_id"], columns["client_message_id"], *notice_scope)
             if existing is not None:
                 receipt = _receipt(conn, existing)

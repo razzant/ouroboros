@@ -222,6 +222,7 @@ export const PERMISSION_WORDS = Object.freeze({
     inject_chat: 'Writes into your chat — with your permission',
     presence: 'Lives in a place for you: hears, speaks and acts there, with your permission',
     notify_owner: 'Sends you short notices — with your permission',
+    project_notice: 'Leaves notes in your Projects — with your permission',
 });
 
 export function permissionWords(permissions = []) {
@@ -254,6 +255,7 @@ const GRANT_PHRASES = Object.freeze({
     presence: 'live in a place for you: hear, speak and act there',
     inject_chat: 'write into your chat',
     notify_owner: 'send you short notices',
+    project_notice: 'leave notes in your Projects',
     subscribe_event: 'see chat events',
 });
 
