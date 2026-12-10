@@ -914,10 +914,10 @@ def lend_source_drive(canonical_root: Any, key: str, duties: Any) -> None:
 
 
 def _loan_owed(txn: Any, loan: "Dict[str, Any] | None") -> bool:
-    """Whether ``loan`` still names an owed after-end duty (``late_review_marks.OWED_SET``): a spent loan holds nothing."""
+    """Whether ``loan`` still names an owed duty that collects from the drive (a ``left_review`` row): a frozen publication reads nothing there."""
     from ouroboros.late_review_marks import OWED_SET
 
-    return loan is not None and any(txn.get_row(OWED_SET, d) is not None for d in loan.get("duties") or ())
+    return loan is not None and any("left_review" in (txn.get_row(OWED_SET, d) or {}) for d in loan.get("duties") or ())
 
 
 def source_loan_probe(canonical_root: Any) -> Callable[[Any], str]:

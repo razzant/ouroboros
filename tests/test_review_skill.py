@@ -1863,7 +1863,7 @@ def test_the_tool_author_hears_mail_while_the_wave_runs_and_a_left_wave_is_reiss
     [kwargs] = watched
     assert kwargs["surface"] == "skill" and kwargs["record_id"] == reference["record_id"]
     assert kwargs["reissue"] == "skill_review"
-    assert review_pause._LEFT_TOOLS["skill"] == "review_skill" and review_pause._LEFT_SURFACES["skill"] == "skill"
+    assert "review_skill" in review_pause._LEFT_TOOLS["skill"] and review_pause._LEFT_SURFACES["skill"] == "skill"
     assert review_pause.receptive_binding(SimpleNamespace(drive_root=h.drive, task_id="task-skill")) is None
 
 

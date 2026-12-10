@@ -280,34 +280,51 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # prompt caching sections left chapter 6.1 for a chapter 6.6 of their own, text unchanged, which gives every body
 # packet one more chapter row in the Body Map (title, path and opening). The whole design bible now holds through 263
 # (was 264), the last reviewed size is 572 (was 573), the last whole source 269 (was 270).
+# Re-measured again 9 Dec 2026 on the working-note change over af0af6411f, beside that branch: invariant 33 of chapter
+# 10 (the mind's turns are only what it emitted; 699 characters, plus its line break, in every body packet). The base
+# with that chapter alone swapped in gave exactly that change's boundaries, the base itself the earlier ones. Every
+# boundary moved eight lines back: the whole design bible now holds through 256 (was 264), the last reviewed size is
+# 565 (was 573), the last whole source 262 (was 270).
+# Re-measured again 11 Dec 2026 with the target at a3f1f86e0f merged into the storage branch (development title): a
+# dump of this packet against the target's documents differs, beyond DESIGN.md's Storage section (outside the design
+# bible these rows carry), only in chapter 6.6's row with the opening and headings it took from 6.1 (+99 characters),
+# invariant 32's refinement (+121: a review seat without a primary receipt needs a successful capture, a failed sole
+# capture holds the copy, and only a receipted terminal seat's second capture is best effort) and three sentences
+# whose facts the packet and the Body Map carry elsewhere: the docs/ARCHITECTURE.md introduction's ``domains.toml``
+# clause (-53; chapter 10's closed roads, the Map's Reference Atlas row), chapter 6.3's vendor maintenance sentence
+# (-45; its title) and chapter 10's consult-first sentence (-76; the introduction and BIBLE P6), +46 characters in all.
+# The whole design bible now holds through 255 (was 256), the last whole source 261 (was 262); the last reviewed size
+# stays 565. With this tree's code the target's documents give exactly its own boundaries.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 262, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
+    (150, 254, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
                                      # ca7009c149c1: 280; d94d2b0788: 281; 1e8e05a7d8: 277; 998836bfc2: 276;
                                      # 87c17e8df8: 274; 121f4a75bf before row 26's paragraph: 272; 9cb38a83a7: 264;
-                                     # a7eaf8d6a1: 238)
-    (150, 263, 100_000, "diff"),     # the last size that does: one line more than 262, still the whole design section
-    (150, 264, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
-                                     # The pair 263/264 moves with any inlined text (the 06-1 preamble lost 3
+                                     # a7eaf8d6a1: 238; af0af6411f: 263; storage step 2: 262; a3f1f86e0f: 255)
+    (150, 255, 100_000, "diff"),     # the last size that does: one line more than 254, still the whole design section
+    (150, 256, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+                                     # The pair 255/256 moves with any inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
                                      # were measured on both the development and the release title, as were 582/583,
                                      # 279/280 and the history windows below; the re-measures of 8 and 9 Dec 2026 are
                                      # on the development title only.
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 572, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+    (150, 565, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
                                      # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
                                      # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8; 582 at
-                                     # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1)
-    (150, 573, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
-    (269, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
+                                     # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1;
+                                     # 573 at af0af6411f; 572 on storage step 2)
+    (150, 566, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (261, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
                                      # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282;
                                      # 87c17e8df8: 280; 121f4a75bf before row 26's paragraph: 279; 9cb38a83a7: 272;
-                                     # a7eaf8d6a1: 245; 270 gives the diff)
+                                     # a7eaf8d6a1: 245; af0af6411f: 270; storage step 2: 269; a3f1f86e0f: 262;
+                                     # 262 gives the diff)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -315,14 +332,14 @@ _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
-    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 263): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 264): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 254): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 255): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
-    (150, 572): _RULES,
+    (150, 565): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 262): None, (150, 400): None, (150, 572): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 254): None, (150, 400): None, (150, 565): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -598,7 +615,14 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 # and from 101,950 to 102,150, neither unit from 101,750 to 101,900, its contracts without the rows from 102,200 to
 # 102,250, and both from 102,300; the second carries the rows alone up to 103,200, its contracts without them from
 # 103,250 to 103,350, and both from 103,400; at 100,000 its rows still ride (the settle step leaves them out from
-# 99,850 to 99,950).
+# 99,850 to 99,950). Re-scanned 11 Dec 2026 with the target at a3f1f86e0f merged in (``MEASURED_DELIVERY``'s comment):
+# neither these windows nor the thirteen-module step below had been scanned on a tree with BIBLE.md's static-prefix
+# tightening (8e9e5917f5 re-measured only ``MEASURED_DELIVERY``; the storage branch's scan, a419855ac5, does not descend
+# from it), which left both parents' windows above the smallest step. The first change carries the rows alone at
+# 100,900, from 101,150 to 101,300 and at 101,450, neither unit from 100,950 to 101,100, its contracts without the rows
+# at 101,350 and 101,400, and both from 101,500 (through 103,400); the second carries the rows alone at 102,000 and from
+# 102,200 to 102,400, neither unit from 102,050 to 102,150, its contracts without them from 102,450 to 102,550, and both
+# from 102,600 (through 104,500). With this tree's code the target's documents give both from 101,500 and 102,550.
 UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
 DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
 CI_TOPOLOGY = "docs/architecture/08-git-branching-ci-and-build.md#CI topology"
@@ -613,9 +637,9 @@ CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/c
              "tests/test_context_start_bound.py": (1, 1, 32_393), "tests/test_nano_connections.py": (0, 383, 24_504),
              "tests/test_tool_connections.py": (4, 6, 42_846)}
 HISTORY = [
-    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 102_300, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
+    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 101_500, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 103_400, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 102_600, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
     # the same change at 100,000, where no rendering holds all the share selected: its units return in its order, each
     # against the packet's measured size, so the directory's rows (108 tokens) ride; a sum of standalone prices had
@@ -1150,7 +1174,7 @@ def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(mon
 
 
 def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path, monkeypatch):
-    """Thirteen synthetic web modules with one trailing comment each: at 265,250, the smallest 250-token step where
+    """Thirteen synthetic web modules with one trailing comment each: at 264,500, the smallest 250-token step where
     this packet fits them (``MEASURED_DELIVERY``'s comment; the target before #4325 and at ca7009c149c1: 262,750),
     it sends all thirteen full bodies, each under its own heading, its changed-files list pointing at the file
     headings it already carries instead of repeating thirteen paths. Re-measured 6 Dec 2026 at 9a94dd9346: at the
@@ -1162,7 +1186,9 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     Re-measured 9 Dec 2026 at a7eaf8d6a1: razzant/ouroboros#5160's invariant 32 moved it to 264,500 (2519f93897) and
     razzant/ouroboros#5172's archive disclosure and Closed roads line to 265,000 (b8685c4295). Re-measured 9 Dec 2026
     on the storage step 2 branch: chapter 6.6, split out of 6.1 (one more chapter in the Body Map and the navigation),
-    moved it to 265,250; 265,000 omits the snapshots."""
+    moved it to 265,250; 265,000 omits the snapshots. Re-scanned 11 Dec 2026 with the target at a3f1f86e0f merged in:
+    264,500, 264,250 omitting the snapshots, as the target's own documents give with this tree's code; the steps
+    above were scanned without BIBLE.md's static-prefix tightening (``HISTORY``'s comment)."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.review_admission import CHANGED_FILES_ARE_HEADINGS
     from ouroboros.tools.registry import ToolContext
@@ -1184,7 +1210,7 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     ctx._review_iteration_count = 0
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
-    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 265_250)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 264_500)
     text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
     assert "Full post-change snapshots were omitted" not in text and CHANGED_FILES_ARE_HEADINGS in text
     bodies = {path: (subject / path).read_text(encoding="utf-8").rstrip("\n") for path in paths}

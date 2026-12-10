@@ -120,6 +120,13 @@ def test_module_scope_includes_devtools_and_leaves_test_modules_out(tmp_path: Pa
     assert collect_size_ratchet_inventory(tmp_path).giant_paths == frozenset({"devtools/helper.py"})
 
 
+def test_python_vendor_modules_remain_in_size_inventory(tmp_path: Path) -> None:
+    paths = ["devtools/benchmarks/example/vendor/upstream.py", "ouroboros/vendor/local.py", "vendor/local.py"]
+    for path in paths:
+        _write_lines(tmp_path / path, MAX_MODULE_LINES + 1)
+    assert collect_size_ratchet_inventory(tmp_path).giant_paths == frozenset(paths)
+
+
 def test_default_inventory_sees_untracked_but_injected_inventory_does_not(tmp_path: Path) -> None:
     _write_lines(tmp_path / "tracked.py", 1)
     _write_lines(tmp_path / "new.py", 1)

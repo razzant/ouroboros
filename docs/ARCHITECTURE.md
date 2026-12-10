@@ -1,6 +1,6 @@
 # Ouroboros v7.13.4-alpha.0 — Architecture & Reference
 
-I use my body map (BIBLE P6) to find each part's capability, address and choice-changing limits in its chapter opening. Before changing a part, read its chapter and §10 (invariants and closed roads); `ouroboros/domains.toml` maps domains to manuals and the Reference Atlas lists other books and specs.
+I use my body map (BIBLE P6) to find each part's capability, address and choice-changing limits in its chapter opening. Before changing a part, read its chapter and §10 (invariants and closed roads); the Reference Atlas lists other books and specs.
 
 Keep three layers current: **Structural** components, modules, endpoints, flows and boundaries, **Operational** complete registry of logs, state, configs, paths, environment variables and tools with locations and use, and **Rationale** for non-trivial decisions. Replace affected descriptions so guards, review and lifecycles need no historical search. Mechanisms live in docstrings. History lives in README.md, tags and Git.
 

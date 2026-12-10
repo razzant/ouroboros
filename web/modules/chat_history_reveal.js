@@ -27,37 +27,68 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         return wanted() ? result : null;
     }
 
-    // Where a landing for a task goes: its card, else its own row of the conversation, else the exact
-    // row the read named; null when the page holds nothing of it to show.
+    // A folded episode's shell names the currently represented card, even if a later episode is not loaded yet.
+    const episodeCard = (shell) => records.get(shell?.dataset?.episodeOf)?.root;
+
+    const visible = (node) => node?.isConnected && !node.closest?.('[hidden]')
+        && (node.getClientRects?.().length !== 0 || node.closest?.('[data-deck-tucked="1"]'));
+
+    // After a history read: the card, else its own row, else the row the read named. Only task references may
+    // substitute a visible work card for a hidden episode; an exact row reference still has to show its own row.
     function landing(taskId, anchor) {
-        const card = records.get(taskId)?.root;
-        if (card?.isConnected) return surface(card) || card;
-        const own = [...feed.querySelectorAll('[data-task-id]')].find((node) => node.dataset.taskId === taskId);
-        if (own) return surface(own) || own;
+        const root = records.get(taskId)?.root;
+        const card = root?.hidden ? episodeCard(root) : root;
+        if (card?.isConnected) return reveal(card);
+        const own = [...feed.querySelectorAll('[data-task-id]')]
+            .find((node) => node.dataset.taskId === taskId && !node.closest?.('[hidden]'));
+        if (own) return reveal(own);
         const id = anchor?.history_id;
         const row = id ? [...feed.querySelectorAll('[data-history-id], [data-source-history-id]')]
             .find((node) => node.dataset.historyId === id || node.dataset.sourceHistoryId === id) || null : null;
-        return row ? (surface(row) || row) : null;
+        const shell = row?.closest?.('[data-task-id][data-episode-of]');
+        return reveal(shell ? episodeCard(shell) : row);
     }
 
-    // Exact references may name a line in a collapsed child card. Expand through the same card owner
-    // that handles its disclosure, then require the actual addressed node. A portal, retained context,
-    // or a folded repeat with no original line is not an exact landing.
+    function disclose(record, opened) {
+        if (opened.has(record)) return;
+        opened.set(record, record.root?.dataset.expanded === '1');
+        expand(record);
+    }
+
+    function reveal(target, opened = new Map()) {
+        if (!target?.isConnected || target.closest?.('[hidden]')) return null;
+        for (let node = target.parentElement; node && node !== feed; node = node.parentElement) {
+            if (node.matches?.('details')) node.open = true;
+            const record = records.get(node.dataset.taskId);
+            if (node.matches?.('.chat-live-card') && record && node.dataset.portal !== '1') disclose(record, opened);
+        }
+        if (!visible(target)) return null;
+        // Earlier episodes have their own native toggle reader; portals have no Details here.
+        for (const [record, wasOpen] of opened) {
+            if (!record.episodeDisclosure && record.root?.dataset.portal !== '1') hydrate(record, wasOpen);
+        }
+        return surface(target) || target;
+    }
+
+    // A task quote names this room's card, including a Main portal; a folded predecessor names its shown
+    // representative, while a child keeps its own card. An exact row must instead land on the line itself.
     function exact(address, id = '') {
+        if (address.startsWith('task:')) {
+            const record = records.get(address.slice(5));
+            const root = record?.root;
+            const card = root?.hidden ? episodeCard(root)
+                : record?.isSubagent || root?.dataset.rowAddress === address ? root : null;
+            return reveal(card);
+        }
         // A row is drawn under its address's first 12 hex. A longer digest names it only through the host's read, which
         // matches all of it (chat_chain.resolve_row) and brings back that row's id (`id`, from its caller's anchor):
         // before that read nothing here answers to it.
         const hash = address.startsWith('row:') ? address.lastIndexOf('#') : -1;
         const drawnAs = hash < 0 || address.length <= hash + 13 ? address : id ? address.slice(0, hash + 13) : '';
         const opened = new Map();
-        const disclose = record => {
-            if (opened.has(record)) return;
-            opened.set(record, record.root?.dataset.expanded === '1');
-            expand(record);
-        };
         function find() {
             const nodes = [...feed.querySelectorAll('[data-row-address], [data-history-id]')].filter(node =>
-                node.dataset.originProjected !== '1' && (!address.startsWith('row:') || !node.closest?.('[data-portal="1"]')));
+                node.dataset.originProjected !== '1' && !node.closest?.('[data-portal="1"]'));
             // A gallery tile owns both identities and includes its filename and caption; its wrapper may hold other rows.
             const matches = drawnAs ? nodes.filter(node => node.dataset.rowAddress === drawnAs) : [];
             return matches.find(node => node.matches?.('.chat-gallery-item, .chat-file-item')) || matches[0]
@@ -73,24 +104,12 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const record = [...records.values()].find(record => record.root?.dataset.portal !== '1' && record.items?.some(names));
             for (let owner = record; owner && !opened.has(owner); owner = records.get(owner.parentGroupId)) {
                 if (owner.root?.dataset.portal === '1') return null;
-                disclose(owner);
+                disclose(owner, opened);
                 if (owner.episodeDisclosure) owner.episodeDisclosure.open = true;
             }
             target = find();
         }
-        for (let node = target?.parentElement; node && node !== feed; node = node.parentElement) {
-            if (node.matches?.('details')) node.open = true;
-            const record = records.get(node.dataset.taskId);
-            if (node.matches?.('.chat-live-card') && record) disclose(record);
-        }
-        // A deck owns this row's visibility (including nested lines inside a tucked card): open it before landing.
-        if (!target || target.closest?.('[hidden]')
-                || (target.getClientRects?.().length === 0 && !target.closest?.('[data-deck-tucked="1"]'))) return null;
-        // Earlier episodes have their own native toggle reader; portals have no Details here.
-        for (const [record, wasOpen] of opened) {
-            if (!record.episodeDisclosure && record.root?.dataset.portal !== '1') hydrate(record, wasOpen);
-        }
-        return surface(target) || target;
+        return reveal(target, opened);
     }
 
     return {

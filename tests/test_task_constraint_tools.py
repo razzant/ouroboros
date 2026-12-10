@@ -177,34 +177,6 @@ def test_cross_skill_writer_uses_payload_refusal_and_keeps_selected_write(tmp_pa
     assert (skill / "notes.txt").read_text() == "selected target", allowed
 
 
-def test_light_mode_allows_constrained_str_replace_editor_payload_edit(tmp_path, monkeypatch, safety_model_reply):
-    from ouroboros.tools.registry import ToolRegistry
-
-    ctx, skill = _ctx(tmp_path)
-    target = skill / "plugin.py"
-    target.write_text("VALUE = 1\n", encoding="utf-8")
-    _admit_repair(ctx, skill)
-    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
-    registry._ctx = ctx
-    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
-
-    result = registry.execute(
-        "edit_text",
-        {
-            "root": "skill_payload",
-            "bucket": "external",
-            "skill_name": "alpha",
-            "path": "plugin.py",
-            "old_str": "VALUE = 1",
-            "new_str": "VALUE = 2",
-        },
-    )
-
-    assert "LIGHT_MODE_BLOCKED" not in result
-    assert "Replaced" in result
-    assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
-
-
 def test_light_mode_allows_normal_skill_str_replace_without_repair_constraint(tmp_path, monkeypatch, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 

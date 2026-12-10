@@ -7,7 +7,7 @@ import { appendDelegatedItem, reconcileDelegatedItems } from './delegated_activi
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
-import { compareTimelineOrder } from './chat_timeline_order.js';
+import { timelineSlot } from './chat_timeline_order.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 
 // A feed holding only chrome has no conversation: the history control, the typing
@@ -276,19 +276,9 @@ function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoi
     }
 }
 
-export function insertTimelineNode(messages, node, typing = null, kept = null) {
-    let before = null;
-    if (node?.dataset?.ts) {
-        const children = messages?.children || [];
-        for (let index = 0; index < children.length; index += 1) {
-            const child = children[index];
-            if (child === node || child === typing) continue;
-            if (compareTimelineOrder(child.dataset, node.dataset) > 0) {
-                before = child;
-                break;
-            }
-        }
-    }
+export function insertTimelineNode(messages, node, typing = null, kept = null, predecessor = null) {
+    const before = timelineSlot(messages, node, typing, predecessor);
+    if (before === undefined) return { before: node.nextElementSibling };
     const target = before || (typing?.parentNode === messages ? typing : null);
     if (node.parentNode === messages && node.nextElementSibling === target) return { before };
     const doc = messages.ownerDocument;

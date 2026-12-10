@@ -23,7 +23,7 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, DISPLAY_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    ALTERNATING_TURNS_KEY, DISPLAY_KEY, NOTE_ROWS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, note_rows,
     normalize_replayed_tool_call_arguments, project_local_system_prefix, strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.local_role_order import (
@@ -329,6 +329,7 @@ class _LocalLaneMixin:
             head = projected[0].get("content") if projected and isinstance(projected[0], dict) else None
             whole = isinstance(head, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in head)
             spans = system_spans(projected[0], _PART_JOIN) if whole else []
+            notes = note_rows(projected)  # before the copy strips a capsule's marker
             clean = normalize_replayed_tool_call_arguments(self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     projected, allow_message_cache_control=False, flatten_tool_content_blocks=True)))
@@ -347,14 +348,14 @@ class _LocalLaneMixin:
                             and len(texts[0]) == notice["chars"] + 2):
                         texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
                     msg["content"] = _PART_JOIN.join(texts)
-            return clean, moved, notice, spans
+            return clean, moved, notice, spans, notes
 
         normalized = self._normalize_system_message_placement(messages)
         declared = (normalized[0] if normalized and isinstance(normalized[0], dict) else {}).get(STABLE_PREFIX_BLOCKS_KEY)
-        clean_messages, moved, notice, spans = projected(paged and pages_allowed(strict))
+        clean_messages, moved, notice, spans, notes = projected(paged and pages_allowed(strict))
         if "pieces" in (notice or {}) and not pages_fit(  # the whole ceiling beside it: its exact count has no slack
                 target, {"messages": clean_messages, "tools": clean_tools or [], "max_tokens": local_max}, whole=True):
-            clean_messages, moved, notice, spans = projected(False)
+            clean_messages, moved, notice, spans, notes = projected(False)
         kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
         if clean_tools:
             kwargs["tools"] = clean_tools
@@ -368,8 +369,10 @@ class _LocalLaneMixin:
             layout["system_spans"] = spans
             if notice is not None:
                 notice["stable_blocks"] = int(declared)
+        if notes:  # each a string of its own on any copy of these rows (``alternating_turns``)
+            layout[NOTE_ROWS_KEY] = notes
         if strict:
-            kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
+            kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages, notes)
         if layout:
             target["wire_layout"] = layout
         return target, kwargs
@@ -496,8 +499,8 @@ class _LocalLaneMixin:
             if (admitted and str(target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed")
                     and alternating_turns(candidate["messages"])[0] is not candidate["messages"]):
                 strict_target, strict = prepared(alternating=True)
-                strict = self._finalize_local_candidate(strict_target, stamp_clock_note(strict, alternating=True,
-                                                                                         fresh_source=True))
+                strict = self._finalize_local_candidate(strict_target, stamp_clock_note(
+                    strict, alternating=alternating_layout(strict_target), fresh_source=True))
                 if counted_by(strict_target) != counted_by(target):
                     # Another process answered the second count: both counts and the record bind to one
                     # instance, so its own ordinary copy is counted before the choice.

@@ -1,13 +1,14 @@
 """One work, one card in Main, over static gateway data in real engines (no runtime): a Project row binds the work's
 own card as its portal (never a second entry), Turn into project keeps the card, the row menu opens by pointer,
 keyboard and touch, and a reply sends only the quoted row's address."""
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -502,7 +503,7 @@ def _room_continue(chat):
     state["active_chat_activities"] = [row for row in state["active_chat_activities"] if row["activity_id"] != "creation"]
     state["active_chat_activities"].append({
         "activity_id": SUCCESSOR, "project_id": "alpha", "project_name": "Project Alpha", "chat_id": 7,
-        "kind": "managed_task", "phase": "working", "started_at": 1791468000, "last_line": "Continuing the audit",
+        "kind": "managed_task", "phase": "working", "carrier": "worker", "started_at": 1791468000, "last_line": "Continuing the audit",
         "last_line_at": "2026-10-08T14:12:00Z", "tool_calls": 3, "cancelable": True})
     return state
 
@@ -572,11 +573,46 @@ def _room_line(task_id, text, ts, **extra):
             "ts": ts, "history_id": f"r-{task_id}-{ts}", **extra}
 
 
+def test_main_work_quotes_land_on_the_portal_but_exact_rows_stay_exact(project_chat):
+    page, expect = project_chat["page"], project_chat["expect"]
+    page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(_room_continue(project_chat)))
+    portal = _card(page, SUCCESSOR)
+    expect(portal).to_have_attribute("data-portal", "1")
+    expect(portal).to_have_attribute("data-row-address", f"task:{SUCCESSOR}")
+    expect(_card(page, "creation")).to_be_hidden()
+    reads = []
+
+    def reject_lookup(route):
+        around = parse_qs(urlparse(route.request.url).query).get("around")
+        if not around:
+            return route.fallback()
+        reads.extend(around)
+        route.fulfill(status=503, json={"error": "history temporarily unavailable"})
+
+    page.route("**/api/chat/history*", reject_lookup)
+    opening_address = project_chat["rows"][0]["row_address"]
+    opening = page.locator(f'[data-row-address="{opening_address}"]')
+    for address, target in [("task:creation", portal), (f"task:{SUCCESSOR}", portal), (opening_address, opening)]:
+        page.evaluate("""address => emit('chat', {chat_id: 1, role: 'user', source: 'web',
+            content: `Quote ${address}`, client_message_id: `cm-${address}`, ts: '2026-10-08T14:20:00Z',
+            reply_to: {address, chat_id: 1, role: 'assistant',
+                kind: address.startsWith('task:') ? 'work_card' : 'message', snippet: 'Saved reference'}})""", address)
+        expect(page.locator(f'.chat-bubble.user[data-client-message-id="cm-{address}"] .chat-quote-main')).to_be_visible()
+        page.locator(f'.chat-bubble.user[data-client-message-id="cm-{address}"] .chat-quote-main').press("Enter")
+        expect(target).to_be_focused()
+        expect(target).to_be_in_viewport()
+    assert page.evaluate("ids => ids.every(id => chat.drawsSource(id))", ["task:creation", f"task:{SUCCESSOR}"])
+    assert reads == [] and page.evaluate("() => !window.openedProject && sentFrames.length === 0")
+    portal.locator(DOOR).press("Enter")
+    assert page.evaluate("[openedProject.project.id, openedProject.task_id, Boolean(openedProject.answer)]") == ["alpha", SUCCESSOR, False]
+
+
 @pytest.mark.parametrize("chat_id", [7], ids=["room"])
 def test_room_card_follows_a_continue_pressed_in_the_room(project_chat, chat_id, tmp_path):
     """Owner QB = A in the Project room itself: Continue pressed on the room's card is the next episode of the SAME
-    card there, live (the successor takes the work's place, first name, chip and controls; the ended episode is one
-    line) and after a reload of the room."""
+    card there, live (the successor takes the work's first name, chip and controls; the ended episode is one line under
+    Details) and after a reload of the room. The room shows that one card where its current episode
+    began, below the owner's words said meanwhile, and a reader of the older passage is not scrolled."""
     page, expect, state = project_chat["page"], project_chat["expect"], project_chat["state"]
     owner = {"role": "user", "text": "Audit the review runner here", "chat_id": 7, "source": "web",
              "ts": "2026-10-08T13:57:00Z", "history_id": "r-0", "row_address": "row:7@2026-10-08T13:57:00Z#cccccccccccc"}
@@ -595,27 +631,48 @@ def test_room_card_follows_a_continue_pressed_in_the_room(project_chat, chat_id,
     state["active_chat_activities"] = [row for row in state["active_chat_activities"] if row["activity_id"] != "creation"]
     page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
     expect(creation.locator('.chat-live-phase').first).to_have_text("Failed", timeout=15000)
-    expect(creation.locator('[data-continue-task]')).to_have_text("Continue")
+    offer = creation.locator('[data-continue-task]')
+    expect(offer).to_have_text("Continue")
+    expect(offer).to_have_class(re.compile(r"\bbtn-primary\b"))
+    expect(offer).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    # The owner speaks meanwhile, enough to push the ended card out of view; then reads back up to it.
+    for minute in range(10, 12):
+        for second in range(0, 60, 5):
+            page.evaluate("""ts => emit('chat', {chat_id: 7, role: 'user', source: 'web', content: `Meanwhile note ${ts}`,
+                client_message_id: `cm-${ts}`, ts})""", f"2026-10-08T14:{minute:02d}:{second:02d}Z")
+    expect(page.locator('#chat-messages > .chat-bubble.user', has_text="Meanwhile note 2026-10-08T14:11:55Z")).to_be_attached()
+    creation.scroll_into_view_if_needed()
     # The owner presses Continue in the room; the host admits the successor and its first line reaches the room.
     project_chat["continues"]["creation"] = {"ok": True, "successor_task_id": SUCCESSOR, "status": "scheduled"}
     project_chat["details"]["creation"] = _continued()
     creation.locator('[data-continue-task]').click()
-    expect(creation.locator('[data-continue-task]')).to_have_text("Continued")
+    continued = creation.locator('[data-continue-task]')
+    expect(continued).to_have_text("Continued")
+    expect(continued).to_be_disabled()
+    expect(continued).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    expect(continued).to_have_css("opacity", "1")
+    creation.screenshot(path=_evidence(tmp_path, project_chat, "room-continue-standalone"), animations="disabled")
+    reading = page.evaluate("""() => { const owner = document.querySelector('#chat-messages > .chat-bubble.user');
+        const feed = document.getElementById('chat-messages');
+        return {scroll: feed.scrollTop, top: owner.getBoundingClientRect().top}; }""")
     page.evaluate("""id => emit('chat', {chat_id: 7, role: 'assistant', is_progress: true, narration: true, task_id: id,
         content: 'Continuing the audit', ts: '2026-10-08T14:12:00Z', cancelable: true})""", SUCCESSOR)
     state["active_chat_activities"].append({"activity_id": SUCCESSOR, "chat_id": 7, "project_id": "alpha",
-                                            "kind": "managed_task", "phase": "working", "started_at": 1791468720,
+                                            "kind": "managed_task", "phase": "working", "carrier": "worker", "started_at": 1791468720,
                                             "cancelable": True})
     page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
 
     def assert_one_card(label):
         card = _card(page, SUCCESSOR)
-        expect(card).to_be_visible(timeout=15000)
+        expect(card).to_be_attached(timeout=15000)
         expect(_card(page, "creation")).to_be_hidden()
         assert _visible_cards(page) == [SUCCESSOR], f"{label}: one card for the work"
-        assert page.evaluate("""id => { const cards = [...document.querySelectorAll('#chat-messages > *')];
-            const at = cards.findIndex((node) => node.dataset.taskId === id);
-            return cards[at - 1]?.dataset.taskId === 'creation'; }""", SUCCESSOR), f"{label}: at the work's first place"
+        assert page.evaluate("""id => { const rows = [...document.querySelectorAll('#chat-messages > *')]
+                .filter((node) => node.getClientRects().length);
+            const at = rows.findIndex((node) => node.dataset.taskId === id);
+            return at > 0 && rows[at - 1].textContent.includes('Meanwhile note 2026-10-08T14:11:55Z'); }""", SUCCESSOR), \
+            f"{label}: where its current episode began, below the owner's words said meanwhile"
+        card.scroll_into_view_if_needed()
         expect(card.locator('[data-live-title]')).to_have_text("Review runner › integration")
         expect(card.locator('.chat-live-phase').first).to_have_text("Working")
         expect(card.locator('[data-live-activity]')).to_have_text("Continuing the audit")
@@ -628,6 +685,9 @@ def test_room_card_follows_a_continue_pressed_in_the_room(project_chat, chat_id,
         assert page.locator('#chat-messages [data-continue-task]:visible').count() == 0, "no Continued stands as its action"
         card.screenshot(path=_evidence(tmp_path, project_chat, f"room-continue-{label}"), animations="disabled")
 
+    after = page.evaluate("""() => { const owner = document.querySelector('#chat-messages > .chat-bubble.user');
+        return {scroll: document.getElementById('chat-messages').scrollTop, top: owner.getBoundingClientRect().top}; }""")
+    assert abs(after["top"] - reading["top"]) <= 2, ("the reader of the older passage is not scrolled", reading, after)
     assert_one_card("live")
     # The room reloads: its history holds the ended episode's summary (with the admitted offer the host merges into
     # it) and the successor's line.
@@ -637,12 +697,101 @@ def test_room_card_follows_a_continue_pressed_in_the_room(project_chat, chat_id,
                "outcome_axes": {"lifecycle": {"status": "failed"}}, "outcome_final": True,
                "terminal_time": _interrupted()["terminal_time"],
                "continuation_offer": _continued()["continuation_offer"]}
-    _room_history(project_chat, [owner, {**first_line, "task_terminal_status": "failed"}, summary,
+    said = [{"role": "user", "text": f"Meanwhile note {ts}", "chat_id": 7, "source": "web", "ts": ts, "history_id": f"r-m-{ts}",
+             "client_message_id": f"cm-{ts}", "row_address": f"row:7@{ts}#dddddddddddd"}
+            for ts in (f"2026-10-08T14:{minute:02d}:{second:02d}Z" for minute in range(10, 12) for second in range(0, 60, 5))]
+    _room_history(project_chat, [owner, {**first_line, "task_terminal_status": "failed"}, summary, *said,
                                  _room_line(SUCCESSOR, "Continuing the audit", "2026-10-08T14:12:00Z", cancelable=True)])
     page.reload()
     expect(_card(page, SUCCESSOR)).to_be_attached(timeout=15000)
     page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
     assert_one_card("reload")
+
+
+@pytest.mark.parametrize("chat_id", [7], ids=["room"])
+def test_continued_work_navigation_keeps_exact_nested_destinations(project_chat, chat_id, tmp_path):
+    page, expect = project_chat["page"], project_chat["expect"]
+    child_id = "check-saved-logs"
+    line = "The Linux runner retained all three verdicts."
+    child_address = "row:7@2026-10-08T14:03:00Z#0123456789ab"
+    state = _room_continue(project_chat)
+    state["active_chat_activities"][-1]["started_at"] = 1791468720
+    prior = _room_line("creation", "Compare the reviewer verdicts", "2026-10-08T13:57:33Z",
+                       suggested_name="Audit the review runner", task_terminal_status="failed")
+    summary = {**project_chat["details"]["creation"], "role": "system", "system_type": "task_summary",
+               "text": "The provider failed before the audit finished.", "ts": "2026-10-08T14:09:00Z",
+               "history_id": "r-summary", "chat_id": 7, "task_terminal_status": "failed", "outcome_final": True}
+    child = _room_line(child_id, line, "2026-10-08T14:03:00Z", row_address=child_address,
+                       parent_task_id="creation", root_task_id="creation", subagent_task_id=child_id,
+                       delegation_role="subagent", subagent_event="progress", subagent_role="Reviewer")
+    successor = _room_line(SUCCESSOR, "Continuing the review audit", "2026-10-08T14:12:00Z", cancelable=True)
+    quotes = [{"role": "user", "chat_id": 7, "source": "web", "text": text, "history_id": f"r-quote-{minute}",
+               "ts": f"2026-10-08T14:{minute}:00Z",
+               "reply_to": {"address": address, "chat_id": 7, "role": "assistant", "kind": kind, "snippet": snippet}}
+              for minute, text, address, kind, snippet in (
+                  (13, "Pick up the interrupted audit", "task:creation", "work_card", prior["text"]),
+                  (14, "Show me the helper's task", f"task:{child_id}", "work_card", "Check the saved runner logs"),
+                  (15, "Show me the helper's exact words", child_address, "row", line),
+                  (16, "Show me the current attempt", f"task:{SUCCESSOR}", "work_card", successor["text"]))]
+    _room_history(project_chat, [prior, child, summary, successor, *quotes])
+    reads = []
+
+    def history_answer(route):
+        around = parse_qs(urlparse(route.request.url).query).get("around", [])
+        if not around:
+            return route.fallback()
+        reads.extend(around)
+        route.fulfill(status=503, json={"error": "history temporarily unavailable"})
+
+    page.route("**/api/chat/history*", history_answer)
+    page.reload()
+    page.wait_for_function("() => window.chat")
+    page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+    shown = _card(page, SUCCESSOR)
+    shell = _card(page, "creation")
+    old_details = shown.locator('details[data-episode-task="creation"]')
+    child_card = shown.locator(f'.chat-live-card[data-task-id="{child_id}"]')
+    expect(shown).to_be_visible()
+    expect(shell).to_be_hidden()
+    expect(child_card).to_have_count(1)
+    expect(child_card).to_be_hidden()
+    page.evaluate("() => connection(false)")
+
+    def press_quote(text):
+        page.locator(".chat-bubble.user", has_text=text).locator(".chat-quote-main").press("Enter")
+
+    press_quote(quotes[0]["text"])
+    expect(shown).to_have_class(re.compile("is-quote-target"))
+    expect(child_card).to_be_hidden()
+    press_quote(quotes[3]["text"])
+    expect(shown).to_be_focused()
+    expect(child_card).to_be_hidden()
+    press_quote(quotes[1]["text"])
+    expect(child_card).to_have_class(re.compile("is-quote-target"))
+    child_facts = child_card.evaluate("""el => ({card: el.dataset.taskId, drawn: el.getClientRects().length > 0,
+        episode_open: el.closest('details[data-episode-task]').open,
+        focus: document.activeElement?.closest('.chat-live-card')?.dataset.taskId ?? null})""")
+    frame = _evidence(tmp_path, project_chat, "continue-child-quote")
+    page.screenshot(path=frame, animations="disabled")
+    Path(frame).with_suffix(".json").write_text(json.dumps({**child_facts, "around_gets": len(reads)}, indent=2), encoding="utf-8")
+    expect(child_card).to_be_visible()
+    expect(child_card).to_be_in_viewport()
+    assert old_details.evaluate("el => el.open")
+    assert child_facts["focus"] == child_id, child_facts
+
+    press_quote(quotes[2]["text"])
+    target = page.locator("#chat-messages .is-quote-target")
+    expect(target).to_have_attribute("data-row-address", child_address)
+    expect(target).to_contain_text(line)
+    assert reads == [], reads
+    facts = target.evaluate("""el => ({address: el.dataset.rowAddress,
+        card: el.closest('.chat-live-card').dataset.taskId,
+        focus: document.activeElement?.dataset.rowAddress})""")
+    assert facts == {"address": child_address, "card": child_id, "focus": child_address}, facts
+    facts["around_gets"] = len(reads)
+    frame = _evidence(tmp_path, project_chat, "continue-row-quote")
+    page.screenshot(path=frame, animations="disabled")
+    Path(frame).with_suffix(".json").write_text(json.dumps(facts, indent=2), encoding="utf-8")
 
 
 # The reference as painted: its one fill, the glyph's own fill (none), and the glyph's and the name's ink against it.

@@ -172,7 +172,7 @@ def main_send_scope(policy: Optional[SendClockPolicy],
         canonical.append(bound_host_row(CLOCK_ROW_NAME, note))  # typed host state; the wire copy drops the keys
 
 
-def _tail_note(messages: List[Any], notes: List[str], alternating: bool = False,
+def _tail_note(messages: List[Any], notes: List[str], alternating: Any = False,
                joined: bool = False) -> Tuple[Optional[str], List[Any]]:
     """``(this call's line at the tail or None, a copy of messages without it)``; ``alternating``: the copy a strict
     template accepts (``_joined_tail_note``); ``joined``: the paged form's last message, whose text the line ends
@@ -182,7 +182,7 @@ def _tail_note(messages: List[Any], notes: List[str], alternating: bool = False,
     if not isinstance(last, dict) or str(last.get("role") or "") != "user":
         return None, rest
     if alternating:
-        return _joined_tail_note(rest, notes)
+        return _joined_tail_note(rest, notes, _apart(alternating))
     content = last.get("content")
     if isinstance(content, str) and content in notes:
         return content, rest[:-1]
@@ -231,10 +231,16 @@ def _unglued(last: Dict[str, Any], notes: List[str]) -> Optional[Tuple[str, Dict
     return None
 
 
-def _joined_tail_note(rest: List[Any], notes: List[str]) -> Tuple[Optional[str], List[Any]]:
+def _apart(alternating: Any) -> Any:
+    """The rows an alternating copy keeps apart (``llm_messages.alternating_turns``), ``alternating`` being its fact."""
+    return alternating.get("apart", ()) if isinstance(alternating, dict) else ()
+
+
+def _joined_tail_note(rest: List[Any], notes: List[str], apart: Any = ()) -> Tuple[Optional[str], List[Any]]:
     """The line in an alternating copy, where ``stamp_clock_note`` joined it to the last user turn: that turn's whole
     content (with the bridge before it when the line alone needed one), or its suffix after the separator (a string's
-    end, a list's last two parts). The copy without it is the one whose stamping gives these rows back exactly."""
+    end, a list's last two parts). The copy without it is the one whose stamping gives these rows back exactly, the
+    turns it keeps ``apart`` kept so again."""
     from ouroboros.llm_messages import TURN_BRIDGE, TURN_SEPARATOR, alternating_turns
 
     last = rest[-1]
@@ -250,7 +256,7 @@ def _joined_tail_note(rest: List[Any], notes: List[str]) -> Tuple[Optional[str],
         else:
             continue
         for twin in twins:
-            if alternating_turns([*twin, {"role": "user", "content": note}])[0] == rest:
+            if alternating_turns([*twin, {"role": "user", "content": note}], apart)[0] == rest:
                 return note, twin
     return None, rest
 
@@ -264,13 +270,15 @@ def joined_tail_layout(target: Any) -> bool:
     return isinstance(notice, dict) and notice.get("joined_tail") is True and not alternating_layout(target)
 
 
-def alternating_layout(target: Any) -> bool:
-    """Whether the per-call ``target``'s copy is the one whose turns alternate (its ``wire_layout`` fact,
-    ``llm_messages.alternating_turns``): this call's line then takes its place there (``stamp_clock_note``)."""
+def alternating_layout(target: Any) -> Any:
+    """The per-call ``target``'s fact when its copy is the one whose turns alternate (its ``wire_layout`` fact,
+    ``llm_messages.alternating_turns``; True for a fact that names nothing), else False: this call's line then takes its
+    place there, never joined to a turn the fact keeps apart (``stamp_clock_note``)."""
     from ouroboros.llm_messages import ALTERNATING_TURNS_KEY
 
     layout = target.get("wire_layout") if isinstance(target, dict) else None
-    return isinstance(layout, dict) and isinstance(layout.get(ALTERNATING_TURNS_KEY), dict)
+    fact = layout.get(ALTERNATING_TURNS_KEY) if isinstance(layout, dict) else None
+    return (fact or True) if isinstance(fact, dict) else False
 
 
 def _rows_key(payload: Any) -> str:
@@ -280,7 +288,7 @@ def _rows_key(payload: Any) -> str:
     return "messages"
 
 
-def split_clock_note(payload: Any, *, alternating: bool = False, joined: bool = False) -> Tuple[Optional[str], Any]:
+def split_clock_note(payload: Any, *, alternating: Any = False, joined: bool = False) -> Tuple[Optional[str], Any]:
     """``(line, payload without it)`` for a line this call stamped, else ``(None, payload)``; ``alternating`` and
     ``joined`` as ``stamp_clock_note`` takes them."""
     scope = _SCOPE.get()
@@ -317,15 +325,15 @@ def alternating_form(payload: Any, target: Any) -> Any:
     (or when they already alternate) ``payload`` itself: there the ordinary copy and the alternating one
     (``local_role_order``) are one source's two exact forms, both admitted by the forced final
     (``AttemptRequest.alternate_clock_free_sha256``). A paged copy's other form is its one notice's
-    (``one_notice_form``), as a strict template's copy is made."""
-    from ouroboros.llm_messages import alternating_turns
+    (``one_notice_form``), as a strict template's copy is made, its notes kept apart as there (``NOTE_ROWS_KEY``)."""
+    from ouroboros.llm_messages import NOTE_ROWS_KEY, alternating_turns
     from ouroboros.llm_openai_compatible import local_server_route
 
     if not isinstance(payload, dict) or not isinstance(target, dict) or not local_server_route(target):
         return payload
     payload = one_notice_form(payload, target)
-    rows = payload.get("messages")
-    turns = alternating_turns(rows)[0] if isinstance(rows, list) else rows
+    rows, notes = payload.get("messages"), (target.get("wire_layout") or {}).get(NOTE_ROWS_KEY) or ()
+    turns = alternating_turns(rows, notes)[0] if isinstance(rows, list) else rows
     return payload if turns is rows else {**payload, "messages": turns}
 
 
@@ -336,17 +344,17 @@ def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
         scope.by_candidate[str(raw_sha256)] = note
 
 
-def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternating: bool = False, joined: bool = False,
+def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternating: Any = False, joined: bool = False,
                      fresh_source: bool = False, same_line_as: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return ``payload`` ending with a fresh clock line; no policy, no change.
 
     ``blocks`` is the Anthropic Messages shape: the line joins a trailing user
     turn as a text block, exactly as that provider's builder coalesces the
     canonical line on the next request. ``alternating`` is the copy a strict chat
-    template accepts (``llm_messages.alternating_turns``, the per-call layout fact):
+    template accepts (``llm_messages.alternating_turns``; True or the per-call layout fact):
     the copy of these rows with the line as a user turn of its own, so it joins a
-    last user turn after the separator, or follows a tool round after a bridge, as
-    the next request's projection of its canonical row puts it; ``joined``: the paged form's last message ends the
+    last user turn after the separator, or follows a tool round or a turn the fact keeps apart (a note) after a bridge,
+    as the next request's projection of its canonical row puts it; ``joined``: the paged form's last message ends the
     copy (``joined_tail_layout``), and the line ends its text (``_glued``), as the next request glues the kept row
     there; a copy with any other last row takes the line as a row of its own. A pending line is
     replaced, never stacked; previously consumed lines belong to earlier scopes and
@@ -373,7 +381,7 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
     if alternating:
         from ouroboros.llm_messages import alternating_turns
 
-        rest = alternating_turns([*rest, {"role": "user", "content": note}])[0]
+        rest = alternating_turns([*rest, {"role": "user", "content": note}], _apart(alternating))[0]
     elif (joined and isinstance(last, dict) and str(last.get("role") or "") == "user"
           and (glued := _glued(last, note)) is not None):
         rest[-1] = glued

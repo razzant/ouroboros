@@ -309,8 +309,12 @@ def test_the_text_refusal_never_publishes_a_result_without_its_native_call(tmp_p
 def test_an_arrival_nobody_has_acted_on_stays_until_the_first_act(tmp_path):
     """Before the mind's first act nothing after my human's newest turn has been seen: a child's report delivered
     there stays (the mailbox already gave it up, so no later drain brings it back). Once the mind has acted after it,
-    the report is older work like any other and may leave, after the clock that request consumed."""
+    the report is older work like any other and may leave, after the clock that request consumed. A note the mind
+    wrote at its own fold is such an act, though the host returns it as its own row (ARCHITECTURE §10 invariant 33);
+    the memory floor's account of owner commitments, built the same way (``memory_floor.owner_note_capsule``), is not."""
+    from ouroboros import context_compaction as cc
     from ouroboros.send_clock import CLOCK_ROW_NAME
+    from tests._working_notes import _note, _request
     price = estimate_context_prompt_tokens
     rows = [{'role': 'system', 'content': 'Core.'}, {'role': 'user', 'content': 'Assignment.'},
             bound_host_row('owner_words', 'Review the measurements the child is sending.'),
@@ -328,6 +332,17 @@ def test_an_arrival_nobody_has_acted_on_stays_until_the_first_act(tmp_path):
     kept, receipt = physical_window_cut(acted, drive_root=tmp_path, task_id='seen', measure=price,
                                        usable=price(acted) // 2)
     assert receipt['positions'] == [3, 4] and kept[-1] == acted[-1]
+    note = _note(tmp_path / 'fold', 'The measurements in the report agree.')
+    told = [{'role': 'user', 'content': 'Keep the staging database.'}]
+    unit = cc._unit_from_slice(told, 0, 0, trace_refs_by_tool_call_id={}, measurement_density=1.0)
+    floor = cc._capsule_message(unit, 'My human asked me to keep the staging database.', [cc._part(
+        unit.unit_id, unit.source_text)], {'kind': 'context_checkpoints', 'path': 'owner.json'}, _request(told))[0]
+    assert note['role'] == floor['role'] == 'user' and floor['content'][0]['_context_capsule']['authorship'] == 'actor'
+    for after, act in ((note, True), (floor, False)):
+        later = [*rows, after]
+        kept, receipt = physical_window_cut(later, drive_root=tmp_path, task_id='later', measure=price,
+                                           usable=price(later) // 2)
+        assert (receipt or {}).get('positions') == ([3, 4] if act else None) and kept[-1] == after, act
 
 
 

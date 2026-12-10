@@ -860,7 +860,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         # Settle counted seats s1 & s2 onto a pending record while leaving additional adviser a1 open.
         running_a1 = {**world.attempt.triad_raw_results[-1], "surface": "multi_model_review", "parts": ["change"]}
         with monkeypatch.context() as mp:
-            mp.setattr(review_pause, "_left_seats", lambda _rec: (world.attempt, [_seat("s1"), _seat("s2"), running_a1], ""))
+            mp.setattr(review_pause, "_left_seats", lambda _rec, **_: (world.attempt, [_seat("s1"), _seat("s2"), running_a1], ""))
             assert review_pause._settled_aggregate(world.left) == ""
         a1_policy = {"parts": ["change"], "output_shape": "array", "additional": True}
         terminal_text = FAIL_TEXT
@@ -1202,7 +1202,7 @@ def test_foreign_attempt_update_does_not_lose_saved_answer(tmp_path, monkeypatch
     ctx, ledger, source, record, attempt, ref = _retained_mixed_commit(tmp_path)
     calls = []
 
-    def collect_then_change_source(_coordinates):
+    def collect_then_change_source(_coordinates, **_):
         calls.append("attach-only read")
         if condition == "retired":
             source.rename(source.with_name("retired-source"))
@@ -1226,7 +1226,7 @@ def test_compacted_mixed_commit_returns_counted_evidence_without_a_live_adviser_
     from ouroboros.tools.review_collection import collect_commit_reference
 
     ctx, _ledger, _source, record, _attempt, ref = _retained_mixed_commit(tmp_path, compacted=True)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _record: pytest.fail("compacted row has no roster to collect"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: pytest.fail("compacted row has no roster to collect"))
     text = collect_commit_reference(ctx, ref)
     payload = _handback(text)
     assert payload["aggregate"] == "PASS" and payload["rows"] == record["rows"]

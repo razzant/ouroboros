@@ -8,6 +8,7 @@ binding, and leave an older or changed row whole for the mind instead of guessin
 
 from __future__ import annotations
 
+import copy
 import queue
 from types import SimpleNamespace
 
@@ -42,7 +43,14 @@ def test_owner_words_arrive_as_their_own_typed_rows_and_never_merge_into_host_st
     assert [row["source"] for row in ctx._owner_directives] == ["initial_user", "direct_incoming", "owner_mailbox"]
 
 
-def test_plain_host_notices_still_merge_but_typed_rows_take_nothing():
+def test_plain_host_notices_still_merge_but_typed_rows_and_notes_take_nothing(tmp_path):
+    from ouroboros.context_compaction import _capsule_metadata
+    from tests._working_notes import _note
+
+    note = _note(tmp_path, "A finding the next fold must still be able to name.")
+    rows = [{"role": "user", "content": "go"}, copy.deepcopy(note)]
+    _append_or_merge_user_content(rows, "a host notice", slot=_unsent_slot())  # a note is one block: never extended
+    assert rows[1] == note and _capsule_metadata(rows[1])[1] and rows[2] == {"role": "user", "content": "a host notice"}
     plain = [{"role": "user", "content": "first notice"}]
     _append_or_merge_user_content(plain, "second notice", slot=_unsent_slot())
     assert plain == [{"role": "user", "content": "first notice\n\n---\n\nsecond notice"}]  # unchanged cache economy

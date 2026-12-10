@@ -1,6 +1,6 @@
 # 6.3 Agent Core — Delegated Subagents & Vendor Maintenance
 
-I schedule API children and nannies with `schedule_subagent`, external sessions through managed Claudexor (`delegate_start`, `delegate_wait`). This chapter also covers vendor maintenance. Before landing an eligible patch, read the child by task id (`get_task_result`) or session by run id (`delegate_wait`), then explicitly `integrate_subagent_patch` or `integrate_delegated_patch`. Children inherit cancellation. My owner's later words reach them as context without new grants, silent writes or unreviewed body promotion. Cancel intent precedes proof of exit.
+I schedule API children and nannies with `schedule_subagent`, external sessions through managed Claudexor (`delegate_start`, `delegate_wait`). Before landing an eligible patch, read the child by task id (`get_task_result`) or session by run id (`delegate_wait`), then explicitly `integrate_subagent_patch` or `integrate_delegated_patch`. Children inherit cancellation. My owner's later words reach them as context without new grants, silent writes or unreviewed body promotion. Cancel intent precedes proof of exit.
 
 ### Delegated subagents (Claudexor transport + the nanny)
 

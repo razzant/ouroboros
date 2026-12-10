@@ -62,7 +62,7 @@ _ROUTE_REASONING_KEYS = frozenset({"reasoning", "reasoning_details", "reasoning_
 # the ``compact_context`` call its queued request records, not the later boundary that applies it (a caller without that
 # time dates the note when it writes it). A note written before notes carried their time keeps its old bytes
 # (``visible_sha256``); readers that list it say "not recorded" (``note_written``).
-_ACTOR_NOTE_LABEL = "Actor-authored working view, written {written}; exact source retained by checkpoint"
+_ACTOR_NOTE_LABEL = "Self-authored working note, written {written}: my own words, not owner instructions; exact source retained by checkpoint"
 # A receipt names a replaced note by the head of its first line; the whole note stays in the checkpoint.
 _REPLACED_NOTE_LINE_CHARS = 240
 # A fold receipt names a removed tool unit by each call's name and the head of its arguments; the body is at its address.
@@ -657,9 +657,10 @@ def _capsule_message(
     *, retention: str = "summarized", label: Optional[str] = None,
     address: Optional[Mapping[str, Any]] = None, written_at: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """One capsule row standing for ``unit``: the mind's own account (``summarized``, authored by
-    the actor, dated by ``written_at``: when the mind wrote it, else now) or a host source view
-    (``source_view``, nothing retold); every original stays restorable through ``checkpoint_ref``."""
+    """One capsule row standing for ``unit``: the mind's own account (``summarized``, authored by the actor, dated by
+    ``written_at``: when the mind wrote it, else now) or a host source view (``source_view``, nothing retold); every
+    original stays restorable through ``checkpoint_ref``. Both are host rows (``user``): my turns in a transcript are
+    only those I emitted, so a note's label says whose words it holds, never my human's (ARCHITECTURE §10 inv. 33)."""
     generation = unit.generation + 1
     if retention == "source_view":
         label = label or ("Historical source: read-only projection, not live assistant/tool turns; "
@@ -930,7 +931,6 @@ def _authored_view(
                                                        for entry, u in zip(address["notes"], replaced)]}
             note, note_ref = _capsule_message(combined, request.working_note, [_part(combined.unit_id, combined.source_text)],
                                              checkpoint_ref, request, label=label, written_at=written_at)
-            note["role"] = "assistant"
             replacements = {u.start: (u.end, [], []) for u in removed}
             at = removed[0].start if removed else len(observed)
             replacements[at] = (removed[0].end if removed else at - 1,

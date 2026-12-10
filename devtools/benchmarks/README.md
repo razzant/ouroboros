@@ -22,6 +22,8 @@ runtime core and are not packaged as app runtime code.
 - `programbench/` — ProgramBench cleanroom runner (`run_programbench_e2e.py`
   for end-to-end Ouroboros harness runs; `run_programbench.py`
   prepare/package-only).
+- `ple/` — [Physical Engineering's Last Exam competition entry](ple/README.md).
+  Runs the isolated server and native agents on the kit's injected model.
 - `continual_learning/` — launcher wrapper for the EXTERNAL CL-Bench
   (continual-learning-bench.com) runner: strictly sequential memory /
   continual-learning runs against a live Ouroboros agent (evolution off).
