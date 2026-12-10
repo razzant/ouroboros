@@ -423,8 +423,11 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     unexamined = (not told and result_unexamined(llm_trace) and not required_root_wave(tools._ctx)
                   and not _zero_run_closed(tools._ctx, receipt_rows)
                   and review_deadline_reserve_exhausted(tools._ctx) is None)
-    from ouroboros.delivery_facts import ask_as_given_lines
-    ask = ask_as_given_lines(tools._ctx, already_shown=ask_already_shown) if (unexamined or red_due) else []
+    from ouroboros.delivery_facts import ask_as_given_with_digest
+    ask, ask_sha = (ask_as_given_with_digest(tools._ctx, prev_ask_sha256=ask_already_shown if isinstance(ask_already_shown, str) else "")
+                    if (unexamined or red_due) else ([], ""))
+    if ask_sha:
+        tools._ctx._pre_delivery_ask_digest = ask_sha
     if unexamined:
         mode = get_task_review_mode()  # Off refuses a result review; Required reviews only a root at delivery
         can_review = mode != "off" and (callable_tools is None or "review_change" in callable_tools)
@@ -500,13 +503,12 @@ def _claim_pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: st
         from ouroboros.outcomes import read_context_verification_receipts
 
         receipt_rows = read_context_verification_receipts(ctx, task_id, fallback_root=drive_root)
-    ask_shown = bool(getattr(ctx, "_pre_delivery_ask_shown", False))
-    notice, facts, red = _pre_delivery_facts(
-        tools, drive_root, task_id, llm_trace, receipt_rows, told, red_told, ask_already_shown=ask_shown)
+    notice, facts, red = _pre_delivery_facts(tools, drive_root, task_id, llm_trace, receipt_rows, told, red_told,
+                                             ask_already_shown=v if isinstance(v := getattr(ctx, "_pre_delivery_ask_shown", ""), str) else "")
     if notice:
         ctx._pre_delivery_noticed, ctx._red_check_noticed = told or facts, red_told or red
         if "The ask this answer must meet, as given:" in notice:
-            ctx._pre_delivery_ask_shown = True
+            ctx._pre_delivery_ask_shown = str(getattr(ctx, "_pre_delivery_ask_digest", "") or "")
         ctx._completion_hold_cause = "pre_delivery_notice" if facts else RED_CHECK_NOTICE
     return notice
 

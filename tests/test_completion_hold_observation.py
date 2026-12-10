@@ -1028,19 +1028,24 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
                         lambda ctx, *, audience="reviewer": f"## My human's words ({audience})\n[t1] keep the CLI flags")
     monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
 
-    # 1) Headless unstamped initial_text (+ separate expected_output): shown verbatim before owner words, ways unranked.
-    assignment = "Fix the parser.\n\n[HEADLESS_WORKSPACE]\nworkspace: /w\n[END_HEADLESS_WORKSPACE]"
+    # 1) Headless unstamped initial_text (+ separate expected_output, even as substring or over >15K opening).
+    assignment = "Fix the CSV parser.\n\n[HEADLESS_WORKSPACE]\nworkspace: /w\n[END_HEADLESS_WORKSPACE]"
     tools._ctx.task_id = "task-h"
-    tools._ctx.task_contract = {"expected_output": "CSV summary"}
+    tools._ctx.task_contract = {"expected_output": "CSV"}
     tools._ctx._owner_directives = [{"source": "initial_text", "content": assignment}]
     notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     lines = notice.split("\n")
     assert lines[1] == "The ask this answer must meet, as given:" and assignment in notice
-    assert "Expected output: CSV summary" in notice
+    assert "Expected output:\nCSV" in notice
     assert notice.index(assignment) < notice.index("keep the CLI flags") < notice.index("Changed:")
     ways = next(line for line in lines if line.startswith("Ways forward"))
     assert ways.startswith("Ways forward, in no order: deliver your complete answer now citing")
     assert "run a discriminating check (verify_and_record)" in ways
+    # Over-page opening still keeps separate Expected output visible!
+    tools._ctx.task_contract = {"expected_output": "CSV summary"}
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": "x" * (DEFAULT_TOOL_RESULT_LIMIT + 50)}]
+    over_out = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Expected output:\nCSV summary" in over_out
 
     # 2) Stamped own owner Main chat: no duplicate opening block, owner words shown once.
     tools._ctx.task_contract = None
@@ -1063,15 +1068,19 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     drafted = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "This work's stated assignment" in drafted and "Drafted project objective" in drafted and "Design memo" in drafted
 
-    # 5) Presence turn with BOTH place_confirmed AND long initial_text keeps true confirmed-owner provenance!
+    # 5) Presence turn with BOTH place_confirmed AND >15K host frame containing it keeps confirmed-owner provenance!
     tools._ctx.task_contract = None
+    confirmed_msg = "Ouroboros, send me the nightly report by nine"
     tools._ctx._owner_directives = [
-        {"source": "place_confirmed", "content": "Ouroboros, send me the nightly report by nine"},
-        {"source": "initial_text", "content": "Host place wrapper " + ("h" * 200)},
+        {"source": "place_confirmed", "content": confirmed_msg},
+        {"source": "initial_text", "content": f"Host place frame: {confirmed_msg}\n" + ("h" * 16_000)},
     ]
     place_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
-    assert "Words from my human's confirmed account in a place" in place_notice
-    assert "Ouroboros, send me the nightly report by nine" in place_notice and "(not my human's words)" not in place_notice.split("Host place wrapper")[0]
+    assert "Words from my human's confirmed account in a place" in place_notice and confirmed_msg in place_notice
+    # Long carried place_confirmed (>15K) truncates honestly to its own metadata without pointing at an unrelated opening.
+    tools._ctx._owner_directives = [{"source": "place_confirmed", "content": "P" * (DEFAULT_TOOL_RESULT_LIMIT + 100)}]
+    long_place = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "confirmed place event" in long_place and "opening of this conversation" not in long_place
 
     # 6) Scheduled run: renders schedule text beside owner words.
     monkeypatch.setattr(owner_words, "schedule_items",
@@ -1098,7 +1107,6 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     m = re.search(r"memory_read\(owner_words=true, start=(\d+)\)", long_notice)
     assert m is not None, long_notice
     next_start = int(m.group(1))
-    # Verify exact seam: notice page ends at real_words[:next_start] and memory_read resumes at real_words[next_start:]
     assert real_words[next_start - 40:next_start] in long_notice
     assert real_words[next_start:next_start + 40] not in long_notice
 
@@ -1109,18 +1117,24 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     degraded = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "Keep this assignment" in degraded and "My human's words could not be re-read here (OSError)" in degraded
 
-    # 9) Second return in same execution deduplicates; new turn reset clears _pre_delivery_ask_shown (Astra #6).
+    # 9) Same-turn unchanged ask deduplicates; new same-turn steering changes digest and re-shows; turn reset clears!
     from ouroboros.loop import _reset_turn_state
     tools._ctx._pre_delivery_noticed = False
     tools._ctx._red_check_noticed = False
-    tools._ctx._pre_delivery_ask_shown = False
+    tools._ctx._pre_delivery_ask_shown = ""
     first_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=[])
-    assert "Keep this assignment" in first_claim and tools._ctx._pre_delivery_ask_shown is True
+    assert "Keep this assignment" in first_claim and len(tools._ctx._pre_delivery_ask_shown) == 64
     red_receipt = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest", "summary": "1 failed"}]
     second_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
     assert "earlier pre-delivery notice above" in second_claim and "Keep this assignment" not in second_claim
+    # Now new same-turn owner steering arrives before a red check -> digest changes -> fresh ask is shown!
+    tools._ctx._red_check_noticed = False
+    monkeypatch.setattr(owner_words, "work_words_text",
+                        lambda ctx, *, audience="reviewer": "## My human's words\nAlso include row totals.")
+    steered_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
+    assert "Also include row totals." in steered_claim
     _reset_turn_state(tools._ctx)
-    assert tools._ctx._pre_delivery_ask_shown is False
+    assert tools._ctx._pre_delivery_ask_shown == ""
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])

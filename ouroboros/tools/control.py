@@ -311,8 +311,8 @@ def _finish_task_entry() -> ToolEntry:
             "root calls escalate(wait_for_answer=true) first. Successful page, note, mark and addressed-message writes "
             "may ride with finish; read other results first. Where finish owes no words (wake, schedule-born root "
             "without a place, turn answering its place or a program's note, letter's root, or root whose live message "
-            "answered its human), silent=true sends no message (any answer stays internal); a host notice may still be "
-            "owed. Silence is refused while your human awaits a reply and changes no result, review or control."
+            "answered its human), silent=true sends no message (any answer stays your internal note); a host notice may "
+            "still be owed. Silence is refused while your human awaits a reply and changes no result, review or control."
         ),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["finish", "stop"]}, "answer": {"type": "string", "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words."},
