@@ -601,13 +601,13 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
         # Metadata carries no cognitive in-flight lease. Reuse the ordinary
         # connection allowance for every HEAD phase, not the LLM read window.
         timeout = min(float(timeout), float(llm._no_proxy_timeout(timeout).connect))
-        from ouroboros.net_transport import model_proxy_required, proxy_may_answer, reaches_directly, verify_kwargs
+        from ouroboros.net_transport import model_read_client_options, proxy_may_answer
         from ouroboros.opencode_go import go_client_headers
-        # Probe the send's route, including loopback aliases absent from NO_PROXY.
-        use_proxy_env = model_proxy_required() and not reaches_directly(target)
-        with httpx.Client(trust_env=use_proxy_env, timeout=timeout,
-                          follow_redirects=False, **verify_kwargs()) as client:
-            if use_proxy_env and proxy_may_answer(client, url):
+        # The send's route and trust, a loopback alias absent from NO_PROXY included; without the flag the probe's
+        # former options, which mount no proxy. The client's own mount decides whether a plaintext proxy answers.
+        options = model_read_client_options(target)
+        with httpx.Client(timeout=timeout, follow_redirects=False, **options) as client:
+            if options["trust_env"] and proxy_may_answer(client, url):
                 return {}
             from ouroboros.llm_ollama import _gate
             known_ollama = _gate(target, before_send=False) is True

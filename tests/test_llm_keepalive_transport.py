@@ -5,6 +5,7 @@ installs keep env-proxy mounts. No assertions on private httpx internals."""
 
 from __future__ import annotations
 
+import contextlib
 import socket
 import sys
 import types
@@ -989,3 +990,119 @@ def test_required_proxy_agrees_with_the_clients_mount_for_this_server(monkeypatc
         assert (client._transport_for_url(url) is client._transport) == direct
         if direct:
             assert isinstance(client._transport._pool._network_backend, net_transport._RecordingBackend)
+
+
+@pytest.mark.parametrize("async_client", [False, True], ids=["sync", "async"])
+def test_a_direct_transport_trusts_the_environments_certificate_paths_only_under_the_required_proxy(
+        monkeypatch, tmp_path, async_client):
+    """A launcher that requires its proxy also has the environment's certificate paths trusted on a direct route,
+    as the proxied route and the Ollama client trust them: ``SSL_CERT_FILE`` naming no file stops that transport's
+    construction. Without the flag the direct transport reads no environment, as before the flag existed."""
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "absent.pem"))
+    target = _target() | {"provider": "openai-compatible", "base_url": "https://192.168.1.50:11434/v1"}
+
+    monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
+    direct = net_transport._one_shot_model_transport(target, async_client=async_client)
+    assert direct["trust_env"] is False and direct["mounts"] == {} and direct["transport"] is not None
+
+    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
+    with pytest.raises(FileNotFoundError):
+        net_transport._one_shot_model_transport(target, async_client=async_client)
+
+
+@contextlib.contextmanager
+def _model_server(routes, seen, tls=None):
+    """A local server answering ``routes`` (path to JSON body) and recording each request's target: an origin, over
+    TLS with ``tls=(cert, key)``, or, addressed by absolute URI, a plain forward proxy. Only the exchange is local."""
+    import json
+    import ssl
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            seen.append(self.path)
+            body = routes.get(urlsplit(self.path).path)
+            reply = json.dumps(body).encode()
+            self.send_response(404 if body is None else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+    class Quiet(ThreadingHTTPServer):
+        def handle_error(self, *_args):  # a refused handshake is the expected negative case
+            pass
+
+    with Quiet(("127.0.0.1", 0), Handler) as server:
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*map(str, tls))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("route", ["direct-private-ca", "proxied"])
+def test_required_proxy_metadata_reads_return_the_window_on_the_sends_route(monkeypatch, tmp_path, route):
+    """``OUROBOROS_MODEL_PROXY_REQUIRED=1``: the model listing and its fallback root reader
+    (``server_window.read_metadata_window``, ``read_root_window``) answer with the server's window on the send's own
+    route. A loopback server absent from ``NO_PROXY`` is read directly over TLS verified against the launcher's
+    ``SSL_CERT_FILE`` (another CA there refuses it); a remote one through the environment's proxy."""
+    import json
+    import pathlib
+    import urllib.request
+
+    from ouroboros import config
+    from ouroboros import server_window as sw
+    from tests._throwaway_ca import throwaway_ca
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.delenv("OUROBOROS_EXTRA_CA_BUNDLE", raising=False)
+    monkeypatch.setattr(net_transport, "_merged_bundle_cache", {})
+    monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input", lambda *_a, **_k: None)
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setattr("urllib.request.getproxies", urllib.request.getproxies_environment)
+    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
+    props = json.loads((pathlib.Path(__file__).parent / "fixtures" / "server_windows" / "llama-b12421-props.json")
+                       .read_text(encoding="utf-8"))
+    routes = {"/v1/models": {"data": [{"id": "listed", "max_model_len": 64000}, {"id": "qwen-stand"}]},
+              "/props": props}
+    seen = []
+
+    def window(base_url, model):
+        return sw.read_metadata_window(f"openai-compatible::{model}", base_url, "synthetic",
+                                       provider="openai-compatible", evidence_root=tmp_path / "evidence")
+
+    if route == "proxied":
+        with _model_server(routes, seen) as port:
+            monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{port}")
+            monkeypatch.setenv("NO_PROXY", "localhost")
+            base_url = "http://model.internal/v1"
+            assert window(base_url, "listed") == (64000, sw.SOURCE_SERVER_METADATA)
+            assert window(base_url, "qwen-stand") == (80_000, sw.SOURCE_SERVER_METADATA)
+        assert seen == ["http://model.internal/v1/models", "http://model.internal/v1/models",
+                        "http://model.internal/props"]
+        return
+
+    ca, cert, key = throwaway_ca(tmp_path / "ca")
+    other, _cert, _key = throwaway_ca(tmp_path / "other", "ouroboros other test ca")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")  # never taken: a loopback server is read directly
+    with _model_server(routes, seen, tls=(cert, key)) as port:
+        base_url = f"https://127.0.0.1:{port}/v1"
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+        assert window(base_url, "listed") == (64000, sw.SOURCE_SERVER_METADATA)
+        assert window(base_url, "qwen-stand") == (80_000, sw.SOURCE_SERVER_METADATA)
+        monkeypatch.setenv("SSL_CERT_FILE", str(other))
+        assert window(base_url, "listed") == (0, "")
+    assert seen == ["/v1/models", "/v1/models", "/props"]

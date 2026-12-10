@@ -827,12 +827,28 @@ def _one_shot_model_transport(target: Mapping[str, Any], *, async_client: bool =
         # Explicit transports disable httpx's environment proxy mounts.
         return {"trust_env": True, **verify_kwargs()}
 
+    # With the flag, trust the launcher's certificate paths even when the destination is direct.
     return {
         "trust_env": False,
         "mounts": {},
         "transport": (cuttable_transport if local_server_route(target) else remote_httpx_transport)(
-            async_client, trust_env=False),
+            async_client, trust_env=model_proxy_required()),
     }
+
+
+def model_read_client_options(target: Mapping[str, Any]) -> dict[str, Any]:
+    """Share the send's route and trust under the flag. Otherwise keep the recovery probe direct."""
+    return _one_shot_model_transport(target) if model_proxy_required() else {"trust_env": False, **verify_kwargs()}
+
+
+def model_read_get(url: str, **request: Any) -> Any:
+    """Read model metadata. Only an opted-in launch supplies its own HTTP client transport."""
+    import httpx
+
+    if not model_proxy_required():
+        return httpx.get(url, **request, **verify_kwargs())
+    with httpx.Client(**model_read_client_options({"base_url": url})) as client:
+        return client.get(url, **request)
 
 
 def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
