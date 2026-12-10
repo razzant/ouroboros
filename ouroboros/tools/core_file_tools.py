@@ -428,8 +428,9 @@ def _list_user_files_dir(ctx: ToolContext, root: pathlib.Path, target: pathlib.P
         # home-relative form — render the absolute path instead of crashing
         # the whole listing on relative_to (v6.54.3: the TB2.1
         # "'/app/…' is not in the subpath of '/root'" class).
+        is_anchor = bool(root.anchor) and root == pathlib.Path(root.anchor)
         try:
-            rendered = entry.relative_to(root).as_posix()
+            rendered = str(entry) if is_anchor else entry.relative_to(root).as_posix()
         except ValueError:
             rendered = str(entry)
         items.append(rendered + suffix)
@@ -460,8 +461,10 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     base, target, user_files = binding.base_path, binding.target_path, binding.root == "user_files"
     work = work_domain.is_work(target)  # each folder listed from held descriptors: a link named, never followed
 
-    def shown(entry: pathlib.Path) -> str:  # an external user_files workspace has no home-relative form
-        return entry.relative_to(base).as_posix() if entry.is_relative_to(base) else str(entry)
+    anchor_base = user_files and bool(base.anchor) and base == pathlib.Path(base.anchor)
+
+    def shown(entry: pathlib.Path) -> str:  # an outside-home user_files tree has no home-relative form
+        return str(entry) if (anchor_base or not entry.is_relative_to(base)) else entry.relative_to(base).as_posix()
 
     from ouroboros.task_source_views import logical_virtual_path, merge_virtual_tree_entries, tree_virtual_dir_entries
 

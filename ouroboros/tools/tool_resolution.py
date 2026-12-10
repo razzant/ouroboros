@@ -209,16 +209,21 @@ def _root_containing_absolute_path(ctx: Any, name: str, text: str) -> str:
     return max(holders, key=lambda item: len(str(item[1])), default=("", None))[0]
 
 
+_MIXED_ROOTS_ERROR = "⚠️ TOOL_ARG_ERROR: paths infer different roots; pass an explicit common root or use separate calls."
+
+
 def inferred_file_root(ctx: Any, name: str, root: str | None, paths: list[str]) -> tuple[str, str]:
     """Use the existing physical root selector for an omitted file root."""
     if root:
         return root, ""
+    from ouroboros.tool_access_reads import inferred_outside_root
+    op = _TARGET_BINDING_OPERATIONS[name]
     selected = {
-        _root_containing_absolute_path(ctx, name, path) or "active_workspace"
+        _root_containing_absolute_path(ctx, name, path) or inferred_outside_root(ctx, path, op) or "active_workspace"
         for path in paths
     }
     if len(selected) > 1:
-        return "", "⚠️ TOOL_ARG_ERROR: paths infer different roots; pass an explicit common root or use separate calls."
+        return "", _MIXED_ROOTS_ERROR
     return next(iter(selected), "active_workspace"), ""
 
 
@@ -264,17 +269,12 @@ def _normalize_dispatch_paths(
     if name not in _PATH_NORMALIZED_TOOLS:
         return _DispatchPathNormalization()
     root_arg = str(args.get("root") or "")
+    explicit_root = bool(root_arg)
     if not root_arg and name in _ROOT_ARG_REPO_WRITE_TOOLS:
         paths = _payload_write_paths(name, args)
-        selected = {
-            _root_containing_absolute_path(ctx, name, path) or "active_workspace"
-            for path in paths
-        }
+        selected = {_root_containing_absolute_path(ctx, name, path) or "active_workspace" for path in paths}
         if len(selected) > 1:
-            return _DispatchPathNormalization(
-                text="⚠️ TOOL_ARG_ERROR: paths infer different roots; pass an explicit common root or use separate calls.",
-                required_root="mixed",
-            )
+            return _DispatchPathNormalization(text=_MIXED_ROOTS_ERROR, required_root="mixed")
         if selected and next(iter(selected)) != "active_workspace":
             args["root"] = root_arg = next(iter(selected))
     if not root_arg and name in _ROOT_SELECTED_READ_TOOLS:
@@ -315,6 +315,14 @@ def _normalize_dispatch_paths(
                 args["patch"] = normalize_patch_paths(args["patch"], _normalize)
         except Exception:
             pass
+        if not explicit_root and root_arg == "active_workspace":
+            from ouroboros.tool_access_reads import omitted_root_outside_fallback
+            fb = omitted_root_outside_fallback(ctx, name, args, operation=_TARGET_BINDING_OPERATIONS[name],
+                                               is_abs_fn=_registry().is_absolute_path_text)
+            if fb == "mixed":
+                return _DispatchPathNormalization(text=_MIXED_ROOTS_ERROR, required_root="mixed")
+            if fb == "user_files":
+                args["root"] = "user_files"
         return _DispatchPathNormalization(checked_entries=frozenset(checked_entries))
     if root_arg != "user_files" or name == "query_code":
         return _DispatchPathNormalization()
@@ -332,18 +340,8 @@ def _normalize_dispatch_paths(
         except (ValueError, OSError, RuntimeError):
             return False
 
-    candidates: list[str] = []
-    for _key in ("path", "dir"):
-        if isinstance(args.get(_key), str) and args[_key]:
-            candidates.append(args[_key])
-    for entries in (args.get("files"), args.get("edits")):
-        for _f in entries if isinstance(entries, list) else []:
-            if isinstance(_f, dict) and isinstance(_f.get("path"), str) and _f["path"]:
-                candidates.append(_f["path"])
-    if name == "apply_patch" and isinstance(args.get("patch"), str):
-        from ouroboros.tools.edit_ops import patch_target_paths
-
-        candidates.extend(patch_target_paths(args["patch"]))
+    candidates = (_payload_write_paths(name, args) if name in _ROOT_ARG_REPO_WRITE_TOOLS
+                  else [v for k in ("path", "dir") if isinstance(v := args.get(k), str) and v])
     hits = [text for text in candidates if _under_workspace(text)]
     if not hits:
         return _DispatchPathNormalization()

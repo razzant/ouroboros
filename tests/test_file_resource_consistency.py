@@ -630,3 +630,75 @@ def test_query_code_user_files_child_matches_parent_read_scope(tmp_path, monkeyp
             assert "parent_visible" in result
         refused = _query_code(ctx, "symbols", root="user_files", path=str(outside))
         assert "outside the user_files home" in refused and "outside_source" not in refused
+
+
+def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path, monkeypatch):
+    """Owner 10.12 (4B / 1B): an unjailed top-level principal (including Light) whose shell runs on
+    this host reads, lists, searches, writes and edits absolute paths outside every task root on the
+    FIRST call without naming root='user_files', and runs commands with cwd there. Distinct folders
+    with identical basenames stay distinct in edit_batch; an explicit root='active_workspace' still
+    refuses with a hint; self-mod serving aliases still bind the candidate; Presence ceilings,
+    shell-disabled contracts, children, jailed installs and runtime data/repo stay closed."""
+    from ouroboros import safety
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.presence_authority import PresenceCapabilityCeiling
+    from ouroboros.tools.registry import ToolRegistry
+
+    home, outside, repo, data = (tmp_path / n for n in ("home", "outside", "repo", "data"))
+    for folder in (home, outside / "a", outside / "b", repo, data / "logs"):
+        folder.mkdir(parents=True)
+    (outside / "a" / "x.py").write_text("alpha_token = 1\n", encoding="utf-8")
+    (outside / "b" / "x.py").write_text("beta_token = 2\n", encoding="utf-8")
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_kw: (True, ""))
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+
+    for mode in ("advanced", "light"):
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+        # First-call read, list, search (and reopening matched path), write, edit_text, edit_batch, apply_patch, cwd
+        assert "alpha_token = 1" in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+        listed = registry.execute("list_files", {"path": str(outside / "a")})
+        assert str(outside / "a" / "x.py") in listed
+        searched = registry.execute("search_code", {"query": "alpha_token", "path": str(outside)})
+        assert str(outside / "a" / "x.py") in searched and "escapes_root" not in searched
+        # Re-open the path search_code displayed:
+        assert "alpha_token = 1" in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    registry.execute("write_file", {"path": str(outside / "made.txt"), "content": "made\n"})
+    assert (outside / "made.txt").read_text(encoding="utf-8") == "made\n"
+    edit_res = registry.execute("edit_batch", {"edits": [
+        {"path": str(outside / "a" / "x.py"), "old_text": "alpha_token = 1", "new_text": "alpha_token = 10"},
+        {"path": str(outside / "b" / "x.py"), "old_text": "beta_token = 2", "new_text": "beta_token = 20"},
+    ]})
+    assert "ERROR" not in edit_res
+    assert (outside / "a" / "x.py").read_text(encoding="utf-8") == "alpha_token = 10\n"
+    assert (outside / "b" / "x.py").read_text(encoding="utf-8") == "beta_token = 20\n"
+    patch_text = (f"*** Begin Patch\n*** Update File: {outside / 'made.txt'}\n@@\n-made\n+patched\n*** End Patch\n")
+    patch_res = registry.execute("apply_patch", {"patch": patch_text})
+    assert "ERROR" not in patch_res and (outside / "made.txt").read_text(encoding="utf-8") == "patched\n"
+    cwd_res = registry.execute_result("run_command", {"cmd": ["pwd"], "cwd": str(outside)})
+    assert cwd_res.status == "ok", cwd_res.text
+
+    # Explicit wrong root still refuses, with the actionable hint.
+    explicit_refused = registry.execute("read_file", {"root": "active_workspace", "path": str(outside / "a" / "x.py")})
+    assert "so does this call with root='user_files'" in explicit_refused
+
+    # Negative controls: disabled_tools=["run_command"], Presence ceiling, read-only child, and jail all refuse!
+    registry._ctx.task_contract = {"disabled_tools": ["run_command"]}
+    assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+    registry._ctx.task_contract = None
+    registry._ctx.task_metadata = {"presence_ceiling": PresenceCapabilityCeiling(
+        allowed_roots=frozenset({"active_workspace"})).to_metadata()}
+    assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+    registry._ctx.task_metadata = {}
+    registry._ctx.task_constraint = TaskConstraint(mode="local_readonly_subagent")
+    assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+    registry._ctx.task_constraint = None
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(home))
+    assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+    registry.execute("write_file", {"path": str(outside / "jailed.txt"), "content": "no\n"})
+    assert not (outside / "jailed.txt").exists()

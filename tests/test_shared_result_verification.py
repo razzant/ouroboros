@@ -197,6 +197,7 @@ def test_read_admission_precedes_source_checks(env, monkeypatch, restriction):
         parent.workspace_root = None
         parent.workspace_mode = ""
         monkeypatch.setattr("ouroboros.tool_access._user_files_root", lambda: b.parent / "other-home")
+        monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(b.parent / "other-home"))  # jailed: no host reach (4B/1B)
     elif restriction == "presence":
         ceiling(parent, "active_workspace", ".")
     else:

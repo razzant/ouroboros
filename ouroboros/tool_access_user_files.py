@@ -199,9 +199,9 @@ def user_files_path_block_reason(
     # confinement is lifted. The safe Deliverables container is an intended output
     # root wherever APP_ROOT put it (#1239) — only that subtree, and never past a
     # user-files jail, whose own Deliverables default lives inside it.
-    from ouroboros.tool_access_reads import read_allows_outside_home
+    from ouroboros.tool_access_reads import host_reach, read_allows_outside_home
     if outside_home and not (in_deliverables and not (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip()):
-        outside_home_allowed = read_allows_outside_home(ctx) if read_only else _tool_access().is_external_workspace(ctx)
+        outside_home_allowed = read_allows_outside_home(ctx) if read_only else host_reach(ctx)
         if not outside_home_allowed:
             return f"path is outside user home {home}"
     if not in_deliverables:
@@ -270,6 +270,23 @@ class UserFilesPathBlockedError(ValueError):
     ``tool_failure``."""
 
 
+def user_files_container_base(target: pathlib.Path, home_base: pathlib.Path) -> pathlib.Path | None:
+    """Physical container base for an admitted user_files target outside home: Deliverables when inside it,
+    else the target's filesystem anchor (``/`` or ``D:\\``) so relative_to works across drives and distinct
+    directories keep distinct canonical identities in batch edits."""
+    access = _tool_access()
+    try:
+        deliverables = access._deliverables_root()
+        if access.path_is_relative_to(target, deliverables) or access._path_is_relative_to_casefold(target, deliverables):
+            return deliverables
+    except (OSError, TypeError, ValueError, RuntimeError):
+        pass
+    if target.is_absolute() and not (
+            access.path_is_relative_to(target, home_base) or access._path_is_relative_to_casefold(target, home_base)):
+        return pathlib.Path(target.anchor) if target.anchor else None
+    return None
+
+
 def resolve_user_file_path(
     ctx: Any,
     path: str,
@@ -315,7 +332,7 @@ def resolve_user_file_path(
 
         read_only = operation in _tool_access()._READ_OPS
         cyber = mode_has_unrestricted_agency(get_runtime_mode()) and (read_only or active_tool_profile(ctx) != "local_readonly_subagent")
-        from ouroboros.tool_access_reads import read_allows_outside_home
+        from ouroboros.tool_access_reads import host_reach, read_allows_outside_home
         if not allow_outside_home and not cyber:
             home_resolved = home.resolve(strict=False)
             # Case-insensitive-platform parity with the user_files_path_block_reason
@@ -335,7 +352,7 @@ def resolve_user_file_path(
                     inside_deliverables = False
             outside_home_allowed = True
             if not inside_home and not inside_deliverables:
-                outside_home_allowed = read_allows_outside_home(ctx) if read_only else _tool_access().is_external_workspace(ctx)
+                outside_home_allowed = read_allows_outside_home(ctx) if read_only else host_reach(ctx)
             if not outside_home_allowed:
                 raise UserFilesPathBlockedError(
                     "user_files path blocked: absolute path "
