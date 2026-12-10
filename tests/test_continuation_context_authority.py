@@ -304,6 +304,32 @@ def test_main_projection_shows_the_brief_once_and_the_objective_once():
     assert kept["task_contract"]["objective"] == "A shorter title", "only the assignment itself is referenced"
 
 
+def test_main_projection_references_an_admitted_description_only_before_host_blocks():
+    """An admitted task's text is its description plus the host's appended workspace and attachment blocks: the
+    contract objective equal to that description is referenced by its span. A folded-in workspace block, a shorter
+    objective, or any authored text after the host blocks keeps the objective whole."""
+    from ouroboros.main_context_authority import project_main_task_authority
+
+    description = "Repair the recovery order so acknowledgements wait for the durable prefix."
+    hosted = "\n\n[HEADLESS_WORKSPACE]\nworkspace: /work\n[END_HEADLESS_WORKSPACE]\n\n[ATTACHMENTS]\n- a.txt\n[END_ATTACHMENTS]"
+    task = {"id": "t", "description": description, "text": description + hosted,
+            "task_contract": {"objective": description}}
+    shown = project_main_task_authority(task)["task_contract"]["objective"]
+    assert shown["representation"] == "assignment_lead" and shown["chars"] == len(description)
+    assert "precedes the host's workspace or attachment blocks" in shown["rule"]
+    assert description not in json.dumps(project_main_task_authority(task))
+    for text, objective in (
+            (description + hosted + "\nmore authored words", description),
+            (description + hosted, "Repair the recovery order"),
+    ):
+        kept = project_main_task_authority({**task, "text": text, "task_contract": {"objective": objective}})
+        assert kept["task_contract"]["objective"] == objective
+    folded = "Do it.\n\n[HEADLESS_WORKSPACE]\nmine\n[END_HEADLESS_WORKSPACE]"
+    kept = project_main_task_authority({"id": "t", "description": folded, "text": folded + hosted,
+                                        "task_contract": {"objective": folded}})
+    assert kept["task_contract"]["objective"] == folded
+
+
 def test_main_projection_shows_a_line_broken_assignment_once():
     """The contract strips its objective; a task text ending in a line break (a wake's rendered
     template does) is still the one assignment, so the Runtime view references it instead of
