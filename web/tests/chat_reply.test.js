@@ -109,7 +109,7 @@ test('a quote landing clears the bar and its frosted edge; without an edge it cl
     assert.equal(await land('0px'), 600 - (80 + 12));
 });
 
-test('a drawn row is a destination app needs no read for; a portal or a row not drawn is not', async t => {
+test('a drawn card, including a quoted portal, is a destination app needs no read for', async t => {
     const env = installDomDouble();
     t.after(() => env.restore());
     const feed = env.el('div'), input = env.el('textarea');
@@ -122,7 +122,7 @@ test('a drawn row is a destination app needs no read for; a portal or a row not 
         history: () => ({ exact: (address) => drawn.get(address) || null, pin: (address, node) => pinned.push([address, node]) }) });
     t.after(() => replies.destroy());
     assert.equal(replies.draws('task:c0ffee42'), true);
-    assert.equal(replies.draws('task:d3adb33f'), false, 'its work lives in another room, which the read names');
+    assert.equal(replies.draws('task:d3adb33f'), true, 'a quote of the Main portal returns to the portal');
     assert.equal(replies.draws('task:0badf00d'), false);
     assert.deepEqual(pinned, [], 'draws() inspection never sets an explicit pin');
     assert.deepEqual(await replies.reveal('task:c0ffee42', () => false), null);

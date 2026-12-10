@@ -207,12 +207,8 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     }
 
     const drawn = (address) => history()?.exact(address) || (!history() && rowOf(address));
-    /** Whether a reveal of `address` lands here without a read: its row is drawn and is not a portal, whose work
-     * lives in another room. */
-    const draws = (address) => {
-        const node = drawn(address);
-        return Boolean(node) && node.dataset.portal !== '1';
-    };
+    /** Whether a reveal of `address` lands here without a read, on the exact row or its named task card. */
+    const draws = (address) => Boolean(drawn(address));
 
     /** A search's first matching words, when what the reader sees left them out: first each scrolling box between them
      * and the feed (a wide code line, table or formula) brings them inside its own clip on the axis it scrolls, then

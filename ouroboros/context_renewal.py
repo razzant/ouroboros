@@ -50,12 +50,14 @@ RENEWAL_RECORD_NAME = "ouroboros_view_renewal"
 log = logging.getLogger(__name__)
 
 
-def _is_note(row: Dict[str, Any]) -> bool:
-    """An actor capsule: a note the mind authored and kept."""
+def _is_note(row: Dict[str, Any], *, folded: bool = False) -> bool:
+    """An actor capsule: a note the mind authored and kept; ``folded``: one it wrote at its own fold (a ``view:`` id),
+    never the memory floor's account of owner commitments (a ``unit:`` id, ``memory_floor.owner_note_capsule``)."""
     from ouroboros.context_compaction import _capsule_metadata
 
     capsule, meta = _capsule_metadata(row)
-    return bool(capsule and meta and meta.get("authorship") == "actor")
+    return bool(capsule and meta and meta.get("authorship") == "actor"
+                and (not folded or str(meta.get("unit_id") or "").startswith("view:")))
 
 
 def _newest_note(messages: Sequence[Dict[str, Any]]) -> int:
@@ -222,6 +224,21 @@ def publish_reclaimed_transcript(ctx: Any, rebuilt: list, *, by: str = "compacti
     ctx.tools._ctx.messages = ctx.messages
     loop.seal_task_transcript(ctx.messages)
     prune_reclaim_trace_refs(ctx.tools._ctx, ctx.messages)
+
+
+def notes_as_input(ctx: Any) -> int:
+    """Return each verified note of mine that still stands as an ``assistant`` row as the host's input, as every note
+    now returns (``context_compaction._capsule_message``); how many rows changed. A work saved before notes returned
+    so can resume at any time, and a note shown as a turn of mine teaches a model to say it aloud or answer with it.
+    Called at a fresh request's head (a round's, after its queued fold settled on the view it was chosen on; a forced
+    final's, which a resumed work may send first) before it is fitted, sealed and observed: only the working copy's
+    role changes (text, metadata, ``view:`` id and visible hash stay; the positional ``unit:`` id moves as it must),
+    published as any rewrite is, so the next send's prefix record names it; no stored checkpoint, artifact or chat row
+    is rewritten."""
+    rows = [{**row, "role": "user"} if row.get("role") == "assistant" and _is_note(row) else row for row in ctx.messages]
+    if moved := sum(new is not old for new, old in zip(rows, ctx.messages)):
+        publish_reclaimed_transcript(ctx, rows, by="notes_as_input")
+    return moved
 
 
 def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
@@ -647,7 +664,10 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     # The newest exchange: the span of the mind's last reply or call when it acted after the newest owner turn (else
     # the owner turn is the newest thing to act on), and every row that arrived after that act. Nobody has seen what
     # arrived before a first act.
-    acts = [i for i, row in enumerate(messages) if i > first and row.get('role') in ('assistant', 'tool')]
+    # A note I wrote at my own fold marks where I acted as surely as a reply, though the host returns it as its own
+    # row; the memory floor's account of owner commitments is no act, as it never was.
+    acts = [i for i, row in enumerate(messages)
+            if i > first and (row.get('role') in ('assistant', 'tool') or _is_note(row, folded=True))]
     if acts:
         since = next((start for start, end in spans.items() if start <= acts[-1] <= end), acts[-1])
         unanswered = messages[acts[-1]].get('role') == 'tool'  # no reply of the mind after its batch's results yet

@@ -540,7 +540,7 @@ def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot
     deliver it by a source (``loop_model_call._project_wake_input``, ``project_start_input``). A response consumed
     it when a reply read it (``transcript_prefix.note_prefix_answer``, an empty or output-limited one included), the
     work came back cold (``slot``), or an assistant row follows it beyond the start's own rows
-    (``plan.core.supplementary_messages_json``: a review history's applied capsules, never a reply)."""
+    (``plan.core.supplementary_messages_json``, never a reply; a review history's applied capsules are host rows)."""
     from ouroboros.loop_round_limits import COLD_RETURN_ATTR
     from ouroboros.transcript_prefix import _answer
 

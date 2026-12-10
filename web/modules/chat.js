@@ -12,7 +12,7 @@ import { roomCovered, roomNotice, watchRoomCover } from './room_notice.js';
 import { anchorCard, bindLiveChildAnswer, childCardRow, childLineKey, createCardEvidence, createChildBubbles, isChildAnswer, lineReplyFields, childRowPlacement, placedCardRow, createPlacedCardAnchors, replayConcludesTask, takeChildAnswer } from './chat_row_placement.js';
 import { appendProjectRow, openAnswerAt, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
 import { createWorkPortals, isPortal, reconcilePortalNotes } from './work_portal.js';
-import { createTaskEpisodes, episodeHead, namedFacts, workTitle } from './task_episodes.js';
+import { createTaskEpisodes, episodeHead, hasCardReadingContent, namedFacts, workTitle } from './task_episodes.js';
 import { syncSwarmReceipt } from './swarm_presentation.js';
 import { syncCostBreakdown } from './cost_breakdown_presentation.js';
 import { createChatMedia, showTaskIncidentToast } from './chat_media.js';
@@ -345,7 +345,7 @@ export function createChatInstance({
     // A card let go for good: its node and per-card facts beside it (a reusable slot keeps them: disposeLiveCard).
     function forgetLiveCard(id) {
         disposeLiveCard(id);
-        for (const facts of [subagentChildParents, subagentTerminalChildren, explicitCardExpansion, reviewDisclosureByTask]) facts.delete(id);
+        for (const facts of [subagentChildParents, subagentTerminalChildren, explicitCardExpansion, reviewDisclosureByTask, historicalTerminals]) facts.delete(id);
     }
     function disposeLiveCard(id, preserveWaits = false) {
         if (!preserveWaits) modelWaits.forget(id);
@@ -354,12 +354,13 @@ export function createChatInstance({
         if (record) releaseTimeline(record);
         record?.reviewController?.destroy();
         record?.regions?.forEach((dispose) => dispose());
-        record?.episodeDisclosureDispose?.();
+        const kept = episodes.release(record);
         if (record) disposeCardModel(record);
         if (record?.episodeDisclosure) releaseMessageNode(record.episodeDisclosure);
         if (record?.root) releaseMessageNode(record.root);
         cardRowAnchors.forget(record);
         liveCardRecords.delete(id);
+        if (!destroyed) kept?.();
     }
     // A subscription fact's mark follows the window's catalog (card_model.js): one listener for the room's life,
     // over the room's own live cards, each pass inside the stable-viewport seam. Disposed by destroy().
@@ -495,18 +496,21 @@ export function createChatInstance({
         header?.update(data);
     }
 
-    // Main: a moved work's card is its portal (work_portal.js); Continue episodes share a card (task_episodes.js).
-    const portals = createWorkPortals({ isMain, feed: messagesDiv, records: liveCardRecords, onDomWrite: withStableViewport,
+    // Main portals and Project episodes share this card registry.
+    const portals = createWorkPortals({ isMain, chatId, feed: messagesDiv, records: liveCardRecords, onDomWrite: withStableViewport,
         isConnected: wsUp, onConverted: () => composer?.signalFreed(), remember: rememberMessageKey,
+        predecessorOf: id => episodes.predecessorOf(id),
         append: (msg, text, opts) => appendProjectRow(addMessage, msg, text, opts), actionsOf: ensureLiveActionsEl,
         card: { get: getLiveCardRecord, show: ensureLiveCardVisible, reanchor: reanchorTaskCard, hasWork: blockHasWork,
             restore: (r, hold) => { const changed = restoreCardActivity(r, hold); return markReviewAnchor(r) || changed; },
             meta: renderLiveCardMeta, controls: syncCancelRunButton, finish: finishLiveCardMutation, note: noteTaskDetails,
-            missing: observeMissingManagedTask, summary: appendTaskSummaryToLiveCard,
+            missing: observeMissingManagedTask, summary: appendTaskSummaryToLiveCard, admit: (...a) => episodes.admitted(...a),
             collapse: (record) => (explicitCardExpansion.delete(record.groupId), record.root.dataset.expanded === '1'
                 && setLiveCardExpanded(record, false)) } });
-    const episodes = createTaskEpisodes({ records: liveCardRecords, reanchor: reanchorTaskCard, renamed: (record) => (portals.relabel(record), syncCardHeadline(record)),
-        activity: (record) => currentActivity(record), follow: portals.follow,
+    const currentActivity = (r) => isPortal(r) ? portals.activity(r) : activeDirectActivities.get(r?.groupId);
+    const episodes = createTaskEpisodes({ records: liveCardRecords, isMain, reanchor: reanchorTaskCard, portals,
+        forget: forgetLiveCard, show: ensureLiveCardVisible, expanded: setLiveCardExpanded,
+        renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
         readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow });
@@ -653,7 +657,7 @@ export function createChatInstance({
             // Typing stays last in this room's own column.
             const last = messagesDiv.lastElementChild;
             const typing = last?.classList?.contains('typing-bubble') ? last : messagesDiv.querySelector('.typing-bubble');
-            insertTimelineNode(messagesDiv, node, typing, replaySelection);
+            insertTimelineNode(messagesDiv, node, typing, replaySelection, options.predecessor);
             noteBubbleKeys(node);
             replies.syncDerivedQuotes(node);  // a landing row may repeat, or stop repeating, the quote below it
             return true;
@@ -666,14 +670,14 @@ export function createChatInstance({
     function reanchorTaskCard(
         record,
         rawTs,
-        { suppressDomInsert = false } = {},
+        { suppressDomInsert = false, at, predecessor } = {},
         seen = new Set(),
     ) {
         if (!record || seen.has(record.groupId)) return false;
         seen.add(record.groupId);
         const parent = record.isSubagent && liveCardRecords.get(record.parentGroupId);  // a child alone: its own rows
-        if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert }, seen);
-        if (!anchorCard(record, rawTs, _historyRow?.ts === rawTs && _historyRow.history_position)) return false;
+        if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert, at }, seen);
+        if (!anchorCard(record, rawTs, at ?? (_historyRow?.ts === rawTs && _historyRow.history_position), predecessor)) return false;
         if (suppressDomInsert || _syncPass1Active) {
             record._anchorOrderDirty = true;
             return true;
@@ -696,10 +700,8 @@ export function createChatInstance({
     function blockHasWork(record) {
         const id = record.groupId;
         // Visibility depends on work, never the lane.
-        return record.reviewController?.groups.size > 0
+        return hasCardReadingContent(record) || episodes.represents(record)
             || [...subagentChildParents.values()].some((info) => info.parentId === id)
-            || record.items.some((item) => !item.receipt && (item.fullField === 'schedule_report'
-                || !String(item.dedupeKey || '').startsWith('task_done|')))
             || record.toolErrors > 0;
     }
 
@@ -786,8 +788,6 @@ export function createChatInstance({
         return withStableViewport(() => syncCardControls(record, { read: cardOffer, actionsOf: ensureLiveActionsEl,
             stop: cancelRunFromCard, afterAction: refreshHeaderControlState }));
     }
-
-    const currentActivity = (r) => isPortal(r) ? portals.activity(r) : activeDirectActivities.get(r?.groupId);
 
     // The old Main marker never speaks for a portal. A room row can offer legacy Stop only without a work offer.
     const stopEligible = (record, activity = currentActivity(record), work = undefined) => cancelRunEligibility({
@@ -1392,9 +1392,8 @@ export function createChatInstance({
             return;
         }
         syncBlockChrome(record);
-        episodes.sync(record);
-        if (blockVisible(record)) insertMessageNode(record.root, { reorderExisting });
-        else if (record.root.parentNode === messagesDiv) record.root.remove();
+        episodes.sync(record, () => (blockVisible(record) ? insertMessageNode(record.root, { reorderExisting, predecessor: record.episodeAnchor })
+            : record.root.parentNode === messagesDiv && record.root.remove()));
     }
 
     function discloseLiveCard(record, expanded = true) {
@@ -2147,11 +2146,8 @@ export function createChatInstance({
                 // Pass 2 inserts cards at the first visible task message, then finishes them.
                 const insertedCardTaskIds = new Set();
                 function mountReplayedCard(rec) {
-                    if (rec?._anchorOrderDirty && !liveCardRecords.has(rec.parentGroupId) && rec.root?.isConnected) {
-                        insertMessageNode(rec.root, { reorderExisting: true });
-                        rec._anchorOrderDirty = false;
-                    }
-                    ensureLiveCardVisible(rec);
+                    ensureLiveCardVisible(rec, { reorderExisting: rec?._anchorOrderDirty });
+                    if (rec) rec._anchorOrderDirty = false;
                 }
                 function insertCardIfNeeded(taskId) {
                     if (!taskId || insertedCardTaskIds.has(taskId)) return;
@@ -2669,7 +2665,7 @@ export function createChatInstance({
         return [...liveCardRecords.values()].some(record =>
             [...(record.historyIds || [])].some(id => ids.has(id))
             && (Boolean(record.modelEl?.querySelector?.('[aria-expanded="true"]'))
-                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv))));
+                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl, record.episodeDisclosure].some(node => historyNodeIsProtected(node, messagesDiv))));
     }
 
     // One retirement path per message node: media, decision views and markdown go with it.
@@ -2689,7 +2685,7 @@ export function createChatInstance({
         const kept = keepSelection(document);
         const heldCards = new Set([...liveCardRecords].filter(([, record]) => ([...(record.historyIds || [])].some(key => due.has(key))
             || record.items.some(item => due.has(item.historyId || item.sourceHistoryId)))
-            && historyNodeIsProtected(record.root, messagesDiv)).map(([id]) => id));
+            && [record.root, record.episodeDisclosure].some(node => historyNodeIsProtected(node, messagesDiv))).map(([id]) => id));
         for (const id of ids) {
             if (retained.has(id)) { pendingHistoryEvictions.delete(id); continue; }
             const nodes = byId.get(id) || [];
@@ -2714,25 +2710,22 @@ export function createChatInstance({
         // being read has stayed in place), for every card they left at once: one layout.
         const at = new Map([...liveCardRecords].filter(([, record]) => record.items.some(item => released.has(item.historyId || item.sourceHistoryId)))
             .map(([id, record]) => [id, { scroll: timelineScroll(record), kept }]));
-        for (const [id, record] of [...liveCardRecords].reverse()) {
-            let affected = false;
-            for (const key of record.historyIds || []) {
-                if (released.has(key)) affected = record.historyIds.delete(key) || affected;
-            }
+        const affected = new Set();
+        for (const [id, record] of liveCardRecords) {
+            for (const key of record.historyIds || []) if (released.has(key) && record.historyIds.delete(key)) affected.add(id);
             const items = record.items.filter(item => !released.has(item.historyId || item.sourceHistoryId));
             if (items.length !== record.items.length) {
                 record.items = items;
                 renderLiveCardTimeline(record, at.get(id));
                 updateLiveCardCount(record);
             }
-            if (!affected || record.historyIds?.size || activeDirectActivities.has(id)
-                    || record.episodeDisclosure?.isConnected
-                    || record.subagentsEl?.querySelector('.chat-live-card')
-                    || heldCards.has(id)) continue;
-            if (!record.finished && !record.historicalUnavailable && !record.historicalUnconfirmed) continue;
-            forgetLiveCard(id);
-            historicalTerminals.delete(id);
         }
+        // Judged once every released row has left, newest first; a folded episode goes too, a parent with its last child.
+        const letGo = (id, up = liveCardRecords.get(id)?.parentGroupId) => {
+            if (!heldCards.has(id)) episodes.letGo(id);
+            if (up && !liveCardRecords.has(id)) letGo(up);
+        };
+        [...affected].reverse().forEach((id) => letGo(id));
     }
 
     // A room's news waits until it is the room shown and leaves when it is covered or left (room_notice.js).
@@ -3200,6 +3193,8 @@ export function createChatInstance({
             portals.reflectRecoveredOutcome(msg);
             return;
         }
+        // A Continue admitted anywhere names its predecessor (work_portal.js).
+        if (msg.data.type === 'owner_continue_admitted' && !msg.data._historical) portals.continued(msg.data);
         // A log frame carries its task's canonical Project chat_id: only that panel builds/animates/finalizes its
         // card; a legacy frame without one goes to Main.
         if (!isMyLogThread(msg)) return;

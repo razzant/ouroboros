@@ -1385,6 +1385,8 @@ def _forced_final_answer(
     from ouroboros.loop_output_exhaustion import no_recap, finish
     if no_recap(ctx.accumulated_usage):
         return finish(ctx, reason=reason_code)
+    from ouroboros.context_renewal import notes_as_input  # a resumed work's next request may be this one
+    reprice = bool(tools_ctx is not None and notes_as_input(ctx)) or reprice  # an admitted copy is built anew
     _loop()._retire_main_reasoning(ctx)
     if _admitted_request is None:  # an admitted candidate was priced with them (``loop_budget``)
         _deliver_forced_late_results(ctx, llm_trace)
