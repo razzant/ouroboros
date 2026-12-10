@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 import hashlib
 import importlib
@@ -137,19 +138,57 @@ class Relay(taskbridge.Relay):
     ``resource`` part with a base64 ``blob``), exactly those bytes are written in the task container under a name
     of this trial's own, and a text part after the resource names that path. Only that result's message is
     re-encoded, its own parts unchanged and in order; every other reply, and every other event of a stream, passes
-    through byte for byte. A resource's URI is never fetched.
+    through byte for byte. A resource's URI is never fetched. ``seal`` ends the trial's mutations before ``done``.
     """
 
     def __init__(self, session: taskbridge.Session):
         super().__init__(session)
         self._mutation = asyncio.Lock()
+        self._sealed, self._unconfirmed = False, 0
+
+    async def seal(self, wait: float | None = None) -> tuple[bool, int]:
+        """Refuse new mutations, then wait up to ``wait`` seconds for every accepted one to end.
+
+        Admission and queueing on the FIFO lock happen without an await between them, so taking the lock once
+        after sealing passes every mutation accepted before it. ``ended`` is False while an accepted write is
+        still awaiting its acknowledgement; ``unconfirmed`` counts the accepted writes that never came back
+        confirmed, because the evaluator refused or failed one, its acknowledged size was not the one sent, or
+        the trial was cancelled mid-write. A write that was merely in flight at sealing has ended by the time
+        ``ended`` is True.
+        """
+        self._sealed = True
+        try:
+            return True, await asyncio.wait_for(self._drained(), wait)  # the lock is released even on a timeout
+        except asyncio.TimeoutError:
+            return False, self._unconfirmed
+
+    async def _drained(self) -> int:
+        async with self._mutation:
+            return self._unconfirmed
+
+    @contextlib.asynccontextmanager
+    async def _mutating(self):
+        if self._sealed:
+            raise taskbridge.TaskError("the trial's answer is final; the relay accepts no further task-side writes")
+        async with self._mutation:
+            yield
 
     async def _route(self, method, path, query, headers, body):
         if method == "POST" and path == f"/{self.token}/edit_file":
             return await self._edit(body)
         if method == "POST" and path == f"/{self.token}/write_file":
-            async with self._mutation:
-                return await super()._route(method, path, query, headers, body)
+            try:
+                async with self._mutating():
+                    try:
+                        reply = await super()._route(method, path, query, headers, body)
+                    except BaseException:  # an accepted write that did not come back confirmed
+                        self._unconfirmed += 1
+                        raise
+                    if not _confirmed(reply):
+                        self._unconfirmed += 1
+                    return reply
+            except taskbridge.TaskError as exc:  # only the seal's refusal: the kit's route answers its own
+                return 200, {"Content-Type": "application/json"}, json.dumps({"ok": False, "error": str(exc)}).encode()
         return await super()._route(method, path, query, headers, body)
 
     async def _edit(self, body: bytes):
@@ -169,7 +208,7 @@ class Relay(taskbridge.Relay):
         path, old, new = fields.get("path"), fields.get("old_text"), fields.get("new_text")
         if not all(isinstance(value, str) for value in (path, old, new)):
             raise taskbridge.TaskError("edit_file: path, old_text and new_text are text")
-        async with self._mutation:
+        async with self._mutating():
             raw = await self.session.read_file(path)  # kit checks the evaluator's status and single-read bound
             try:
                 current = raw.decode("utf-8")
@@ -186,8 +225,16 @@ class Relay(taskbridge.Relay):
             size = len(raw) + count * (len(new.encode()) - len(old.encode()))
             if 4 * ((size + 2) // 3) > taskbridge.MAX_BODY:
                 raise taskbridge.TaskError("edited file exceeds the relay write limit")
-            await self.session.write_file(path, current.replace(old, new))
+            await self._write(path, current.replace(old, new))
             return count
+
+    async def _write(self, path: str, data) -> int:
+        """One task-side write of an accepted mutation; a refusal, failure or cancellation leaves it unconfirmed."""
+        try:
+            return await self.session.write_file(path, data)
+        except BaseException:
+            self._unconfirmed += 1
+            raise
 
     async def _mcp(self, method, rest, query, headers, body):
         status, back, payload = await super()._mcp(method, rest, query, headers, body)
@@ -222,14 +269,16 @@ class Relay(taskbridge.Relay):
         try:
             data = base64.b64decode("".join(resource["blob"].split()), validate=True)  # as the native projection
             what += f" ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()})"
-            reason = "could not prepare a task-side filename"
-            async with self._mutation:
+            reason = "the trial's answer was already final"
+            async with self._mutating():
+                reason = "could not prepare a task-side filename"
                 path = self._name(app, resource)
                 reason = "task-side write not confirmed"
-                size = await self.session.write_file(path, data)
-            if size != len(data):
-                reason = "task-side size did not match the attachment"
-                raise taskbridge.TaskError(reason)
+                size = await self._write(path, data)
+                if size != len(data):
+                    self._unconfirmed += 1  # acknowledged, but not the bytes that were sent
+                    reason = "task-side size did not match the attachment"
+                    raise taskbridge.TaskError(reason)
         except taskbridge.Cancelled:
             raise
         except Exception:  # The app has already acted. Preserve its result; do not relay raw service diagnostics.
@@ -248,6 +297,19 @@ class Relay(taskbridge.Relay):
 def _rpc_id(value):
     """A JSON-RPC request id (text or an integer), else None."""
     return value if isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool)) else None
+
+
+def _confirmed(reply) -> bool:
+    """Whether the kit's ``write_file`` route answered a write the evaluator acknowledged.
+
+    The kit answers its own refusals as a 200 body with ``ok`` false, and a 400 before any write was attempted.
+    """
+    status, _headers, payload = reply
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return False
+    return status == 200 and isinstance(body, dict) and body.get("ok") is True
 
 
 def _tool_calls(body: bytes) -> set:

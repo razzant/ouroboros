@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import http.client
 import json
@@ -10,8 +11,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
@@ -363,6 +366,9 @@ def test_completed_task_returns_its_whole_answer_and_measured_usage(tmp_path, mo
     (done(" \n"), "completed without an answer"),
     ({"status": "rejected_duplicate"}, "did not complete: rejected_duplicate"),
     ({"status": "cancelled", "reason_code": "Private fixture-only detail"}, "did not complete: cancelled"),
+    (done("Stopped early: private fixture-only reason", outcome_axes={"execution": {
+        "status": "ok", "task_completion": {"action": "stop", "rationale": "private fixture-only"}}}),
+     "stopped the task without finishing it"),
     (RuntimeError("private-provider-diagnostic fixture-only"), "could not collect task result (RuntimeError)"),
 ])
 def test_unsuccessful_task_ends_with_an_error_frame(tmp_path, monkeypatch, result, message):
@@ -372,6 +378,76 @@ def test_unsuccessful_task_ends_with_an_error_frame(tmp_path, monkeypatch, resul
     assert "private" not in json.dumps(frames).lower() and "fixture-only" not in json.dumps(frames)
     assert [f["input_tokens"] for f in frames if f["type"] == "usage"] == [10]
     assert log[-1] == ("stop", 1)
+
+
+@pytest.mark.parametrize("ending", ["acknowledged", "refused", "silent", "cancelled", "cancelled_after_ack"])
+def test_done_waits_for_a_gone_writers_last_chunk(tmp_path, monkeypatch, ending):
+    """A helper's write is still awaiting its last chunk's acknowledgement when the root finishes. ``done`` waits for
+    it; a write offered after the answer is final is refused. What the answer then says is what that chunk did: an
+    acknowledgement leaves it whole, a refusal or an acknowledgement that never comes adds its own note, and a cancel
+    while it is unacknowledged keeps the note it always carried. A cancel after the acknowledgement adds nothing."""
+    monkeypatch.setattr(taskbridge, "WRITE_CHUNK", 8)
+    if ending == "silent":
+        monkeypatch.setattr(adapter, "SEAL_LIMIT_SEC", 1.0)  # beyond the wait that proves no early done
+    answer, relays, gate = "Wrote /app/notes.txt.", [], threading.Event()
+
+    class Captured(policy.Relay):
+        def __init__(self, session):
+            super().__init__(session)
+            relays.append(self)
+
+    monkeypatch.setattr(policy, "Relay", Captured)
+    server, log = scripted(results=[lambda _n: done(answer) if gate.is_set() else RUNNING])
+
+    async def exercise():
+        monkeypatch.setattr(adapter, "TrialServer", server)
+        harness = adapter.Harness(tmp_path, tmp_path / "node", tmp_path, model())
+        async with evaluator(harness) as url, connect(url, proxy=None) as ws:
+            await ws.send(task_frame())
+            while ("submit", 1, None) not in log:
+                await asyncio.sleep(0.01)
+            relay = relays[0]
+            target = urllib.parse.urlsplit(relay.url)
+            _, writer = await asyncio.open_connection(target.hostname, target.port)
+            body = json.dumps({"path": "/app/notes.txt", "content_b64": base64.b64encode(b"abcdefghEND").decode()})
+            writer.write(f"POST {target.path}/write_file HTTP/1.1\r\nHost: localhost\r\n"
+                         f"Content-Length: {len(body)}\r\n\r\n{body}".encode())
+            await writer.drain()
+            first = json.loads(await asyncio.wait_for(ws.recv(), 8))
+            assert (first["type"], first["append"]) == ("write_file", False)
+            await ws.send(json.dumps({"type": "result", "id": first["id"], "ok": True, "size": 8}))
+            last = json.loads(await asyncio.wait_for(ws.recv(), 8))
+            assert (last["type"], last["append"]) == ("write_file", True)
+            writer.close()  # the helper is gone; its last chunk is accepted but unacknowledged
+            gate.set()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.5)  # no done while that chunk is unacknowledged
+            assert relay._sealed
+            async with httpx.AsyncClient(trust_env=False, timeout=8) as client:
+                for route, fields in (("write_file", {"content_b64": ""}), ("edit_file", {"old_text": "a", "new_text": "b"})):
+                    late = (await client.post(f"{relay.url}/{route}", json={"path": "/app/late.txt", **fields})).json()
+                    assert not late["ok"] and "answer is final" in late["error"]
+            acknowledged = json.dumps({"type": "result", "id": last["id"], "ok": True, "size": 11})
+            if ending == "refused":  # the kit answers a refused write as ok false, never as an exception
+                await ws.send(json.dumps({"type": "result", "id": last["id"], "ok": False, "error": "read-only"}))
+                expected = f"{adapter.REFUSED}\n\n{answer}"
+            elif ending == "silent":  # the socket stays open and that chunk is never answered
+                expected = f"{adapter.UNANSWERED}\n\n{answer}"
+            elif ending == "cancelled_after_ack":
+                await ws.send(acknowledged)
+                await ws.send('{"type":"cancel","reason":"timeout"}')
+                expected = answer
+            elif ending == "acknowledged":
+                await ws.send(acknowledged)
+                expected = answer
+            else:
+                await ws.send('{"type":"cancel","reason":"timeout"}')
+                expected = f"{adapter.UNSETTLED}\n\n{answer}"
+            assert await until_end(ws) == [{"type": "done", "final_message": expected}]
+        await asyncio.wait_for(harness.cleanup, 8)
+        assert log == [("prepare", 1), ("submit", 1, None), ("stop", 1)] and not harness.active
+
+    asyncio.run(exercise())
 
 
 def test_unanswered_reads_fail_once_the_server_is_gone(tmp_path, monkeypatch):

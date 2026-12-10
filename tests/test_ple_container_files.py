@@ -63,12 +63,13 @@ async def trial(data=b"alpha\nbeta\n", hold=None):
     second = asyncio.Event()
 
     class ObservedRelay(policy.Relay):
-        calls = 0
+        paths = []
 
         async def _route(self, *args):
-            self.calls += 1
-            if self.calls == 2:
-                # Observe the second request *after* its handler has run to the first await that blocks.
+            self.paths.append(args[1])
+            if evaluator.arrived.is_set() and not second.is_set():
+                # The first worker is already blocked at its held write, so this request is the next worker's own
+                # entry into the relay. Observe it *after* its handler has run to the first await that blocks.
                 asyncio.get_running_loop().call_soon(second.set)
             return await super()._route(*args)
 
@@ -112,6 +113,8 @@ def test_two_stdio_workers_editing_different_parts_keep_both_edits():
                 assert result == {"isError": False, "content": [{"type": "text", "text": f"replaced 1 occurrence(s) in {PATH}"}]}
             assert ev.log == ["read_file", "write_file", "read_file", "write_file"]
             assert ev.data == b"ALPHA\nBETA\n"
+            # Each worker went through the adapter's own single-request entry point, not a read and a write.
+            assert relay.paths == [f"/{relay.token}/edit_file"] * 2
 
     asyncio.run(asyncio.wait_for(run(), WAIT))
 

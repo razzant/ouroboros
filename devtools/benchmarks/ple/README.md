@@ -6,8 +6,10 @@ Its relay exposes the task container through MCP and proxies any task
 application MCP servers. The adapter limits in-flight protocol requests to
 eight.
 
-On normal completion, `done` carries the full native answer. An unsuccessful
-native result or an empty answer produces a sanitized `error`. If the evaluator
+On normal completion, `done` carries the native answer. The kit cuts a final
+message over 1,000,000 characters and marks the cut (`MAX_FINAL_CHARS`). An
+unsuccessful native result, an explicit author stop (`finish_task` with
+`action="stop"`) or an empty answer produces a sanitized `error`. If the evaluator
 cancels over an open socket, the bridge allows two seconds for `done`: it carries
 the answer if already collected, otherwise a short stop summary. A disconnect
 also starts teardown, but no final frame can reach a closed socket.
@@ -70,7 +72,11 @@ the serve host's own copy, which the task cannot open.
 Within a trial, the relay handles one `write_file`, `edit_file` or attachment
 copy at a time. It waits for the evaluator to acknowledge the last chunk before
 admitting the next edit, even if the original caller disconnects. Plain reads,
-shell commands and writes made by applications do not take this lock.
+shell commands and writes made by applications do not take this lock. Once the
+answer is final, the relay refuses new writes, edits and copies. Before sending
+`done` it waits up to 300 seconds for accepted writes to finish. If a write
+failed, or the evaluator did not acknowledge it before cancellation or timeout,
+the answer begins with a warning. A cancellation after confirmation adds none.
 
 The time left when the task is admitted sets its execution budget. The
 runtime begins finalizing one grace period before that budget ends and stops

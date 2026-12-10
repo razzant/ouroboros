@@ -16,6 +16,8 @@ from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 
+from ouroboros.review_records import recorded_stop_rationale
+
 from . import policy
 from .runtime import (
     INITIAL_FREE_BYTES,
@@ -34,10 +36,17 @@ MAX_IN_FLIGHT = 8
 POLL_SEC = 3
 USAGE_EVERY_SEC = 15
 SILENCE_LIMIT_SEC = 300  # a live server that answers no read for this long has failed the trial
+SEAL_LIMIT_SEC = 300  # an accepted write whose acknowledgement never comes must not hold the answer open
 STOPPED_USAGE_SEC = 1.5  # taskbridge gives the handler 2 s after the evaluator's cancel
+STOPPED_SEAL_SEC = 0.5  # after that cancel every pending write is failed at once; the rest of the 2 s is usage
 FINAL_USAGE_SEC = 10
 NOT_STARTED = "Ouroboros did not start work: the evaluator ended the trial first."
 STOPPED = "Ouroboros was stopped when the evaluator ended the trial. The task container holds the work written so far."
+UNSETTLED = ("[PLE relay] The evaluator ended the trial while a task-side write was still unacknowledged; "
+             "that file may be incomplete.")
+UNANSWERED = ("[PLE relay] A task-side write was still unacknowledged when the trial's answer was sent; "
+              "that file may be incomplete.")
+REFUSED = ("[PLE relay] A task-side write the relay accepted was refused or failed; that file may be incomplete.")
 _ABANDONED = object()
 
 
@@ -79,6 +88,8 @@ def failure(result: dict) -> str:
     status = str(result.get("status") or "")
     execution = str(((result.get("outcome_axes") or {}).get("execution") or {}).get("status") or "")
     if status == "completed" and execution not in UNSUCCESSFUL:
+        if recorded_stop_rationale(result) is not None:  # finish_task(action="stop"): the author's own stop
+            return "Ouroboros stopped the task without finishing it"
         return "" if str(result.get("result") or "").strip() else "Ouroboros completed without an answer"
     # Only documented status labels go to the evaluator; a free-form reason can contain private diagnostics.
     labels = [label for label in (status, execution) if label in TERMINAL or label in UNSUCCESSFUL]
@@ -169,7 +180,7 @@ class Harness:
                         return STOPPED
                     task_id = jobs[-1].result()
                     stage = "collect task result"
-                    return await self.follow(session, server, task_id, (self.model.key, relay.token), meter)
+                    return await self.follow(session, server, task_id, relay, meter)
                 finally:
                     wait = STOPPED_USAGE_SEC if not task_id or session.cancelled.is_set() else FINAL_USAGE_SEC
                     await self.report_usage(session, server, meter, wait=wait)
@@ -187,8 +198,11 @@ class Harness:
             self.running = False
             self.cleanup = asyncio.create_task(self.finish(root, server, *jobs))
 
-    async def follow(self, session, server, task_id, hidden: tuple[str, str], meter: UsageMeter) -> str:
-        """Select the full answer before the last usage read so a cancel during that read can still deliver it."""
+    async def follow(self, session, server, task_id, relay: policy.Relay, meter: UsageMeter) -> str:
+        """Select the full answer before the last usage read so a cancel during that read can still deliver it.
+
+        Seal new writes and drain accepted ones before normal completion. Put any warning first so it survives
+        the kit's final-message limit, including when a cancellation cuts the drain short."""
         result = await self.wait_result(session, server, task_id, meter)
         if result is None:
             return STOPPED
@@ -196,10 +210,22 @@ class Harness:
             session.final_message = ""
             raise taskbridge.TaskError(problem)
         answer = str(result["result"]).strip()
-        for secret, mark in zip(hidden, ("[credential]", "[relay token]")):
+        for secret, mark in zip((self.model.key, relay.token), ("[credential]", "[relay token]")):
             answer = answer.replace(secret, mark)
-        session.final_message = answer
-        return answer
+        session.final_message = f"{UNSETTLED}\n\n{answer}"  # if the evaluator stops the handler mid-seal
+        sealing = asyncio.ensure_future(relay.seal(SEAL_LIMIT_SEC))
+        sealing.add_done_callback(_drop)
+        if await stopped(session, sealing):
+            # The evaluator ended the trial and its reader fails every pending write at once, so the seal settles
+            # now. Ask it instead of reporting a write that was already confirmed as unacknowledged.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(sealing), STOPPED_SEAL_SEC)
+        ended, unconfirmed = sealing.result() if sealing.done() else (False, 0)
+        if ended and not unconfirmed:
+            session.final_message = answer
+        elif not session.cancelled.is_set():
+            session.final_message = f"{UNANSWERED if not ended else REFUSED}\n\n{answer}"
+        return session.final_message
 
     async def wait_result(self, session, server, task_id, meter) -> dict | None:
         """Poll the task until its result is final. Only the evaluator's cancel or a closed socket stops the
