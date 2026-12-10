@@ -44,8 +44,8 @@ owner | web/style.css | .chat-question-nav | background, color
 owner | web/style.css | .nav-project-row:not(.active) .nav-project-says[data-kind="ask"] | color
 owner | web/peer_links.css | .peer-letter-word[data-tone="owner"] | color
 owner | web/style.css | .skills-trust-value.is-suggested | color
-owner | web/style.css | .update-pill:is(.has-local, [data-tone="warn"]):not(:disabled) | background, color
-owner | web/style.css | @media (hover: hover) » .update-pill:is(.has-local, [data-tone="warn"]):not(:disabled):hover | background
+owner | web/style.css | .update-notice[data-tone="warn"] | background, color
+owner | web/style.css | @media (hover: hover) » .update-notice[data-tone="warn"]:has(> .btn:not(:disabled):hover) | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] | background
 owner | web/style.css | .chat-question-nav:hover | background
 owner | web/style.css | @media (hover: hover) » .chat-budget-pill[data-attention="1"]:hover | background

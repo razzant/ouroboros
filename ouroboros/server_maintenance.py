@@ -1193,7 +1193,9 @@ class HostDuty(NamedTuple):
 # child's) are the two other recurring passes of a server process. tests/test_cost_contract.py B7
 # drives each of the three families twice over a scale root and requires the second pass to rest;
 # tests/test_duty_inventory.py fails when the tick starts a pass this table does not name, or a
-# row here names a pass the tick never starts.
+# row here names a pass the tick never starts. The serving lifespan's own 6 h update-check
+# thread (``server_boot.update_check_cadence``) is started outside this tick and carries its
+# checks in ``tests/test_update_check_duty.py``.
 HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("cancel_intent_sweep", _CANCEL_INTENT_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("terminal_delivery_replay", _DELIVERY_SWEEP_LOCK, _run_terminal_duty),

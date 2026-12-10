@@ -408,6 +408,8 @@ An owner intent that has a door is raised by exactly one module (`ouro:open-proj
 | `ouro:skill-lifecycle` | modules/speech_providers.js, modules/utils.js |
 | `ouro:task-continued` | modules/task_continue.js |
 | `ouro:theme-changed` | theme.js |
+| `ouro:toast-held` | modules/toast.js ×2 |
 | `ouro:update-attempt-dismissed` | modules/update_status.js |
 | `ouro:update-local-restart` | modules/update_status.js |
+| `ouro:update-mark` | modules/update_status.js |
 | `ouro:update-status-read` | modules/update_status.js |

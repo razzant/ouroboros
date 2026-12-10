@@ -266,7 +266,7 @@ test('a failed write changes nothing', async () => {
 // places control, paintNavToggles) is now the one place that sums the Projects' unread: it is lit while any row the
 // list counts is unread. The list module's own reads (`paint`, `unreadRows`) are stubbed at their seam; the rest is
 // lifted from app.js and runs against this module state.
-function listHarness({ host = {}, beyond = [], seen = {}, main = [90, 90] } = {}) {
+function listHarness({ host = {}, beyond = [], seen = {}, main = [90, 90], update = undefined } = {}) {
     const answers = [], paints = [];
     const mark = { dataset: { shape: 'none', hue: 'ink' }, hidden: true };
     const toggle = { attrs: {}, querySelector: (selector) => (selector === '.status-mark' ? mark : null),
@@ -277,7 +277,8 @@ function listHarness({ host = {}, beyond = [], seen = {}, main = [90, 90] } = {}
         state: { mainVisibleRevision: main[0], mainSeenRevision: main[1], mainSeenLoaded: true, activePage: 'files',
             projectSeenRevision: seen },
         navProjects: { hidden: true },
-        document: { querySelectorAll: (selector) => (selector === '[data-mobile-nav-toggle]' ? [toggle] : []) },
+        document: { querySelectorAll: (selector) => (selector === '[data-mobile-nav-toggle]' ? [toggle] : []),
+            documentElement: { dataset: { updateMark: update } } },  // update_status.js's word for the ☰
         closeProjectPanel() {}, syncNavigationState() {}, acknowledgeProjectAfterPaint() {}, acknowledgeMainAfterPaint() {},
         updateUnreadBadge() {}, rooms: { forget() {} },  // every read names the projects going away (room_retire.js)
         fetchJson: (url, init = {}) => new Promise((resolve) => {
@@ -339,6 +340,29 @@ test("a Project row is unread by the same count as Main's number: its revision, 
         }
     }
     assert.deepEqual([read.dot(), h.dot()], ['none', 'dot unread']);
+});
+
+// A waiting update (update_status.js's html[data-update-mark], owner 8.12) lights the ☰ only where the shell shows no
+// dot of its own: green for an offer, a caveat or a needed restart, red after a failure; its name says so.
+test("a waiting update takes the ☰'s dot only where neither the owner's move nor new messages hold it", () => {
+    const rows = [{ id: 'b', chat_id: 7312, visible_revision: 4 }];
+    const paint = (options, unread = false) => {
+        const h = listHarness({ seen: { b: unread ? 1 : 4 }, ...options });
+        h.api.renderProjectsNav(rows, [7312]);
+        return h;
+    };
+    const look = (h) => [h.dot(), h.toggle.attrs['aria-label']];
+    assert.deepEqual(look(paint({ update: 'ok' })), ['dot ok', 'Open navigation · an update is waiting']);
+    assert.deepEqual(look(paint({ update: 'warn' })), ['dot ok', 'Open navigation · an update is waiting']);
+    assert.deepEqual(look(paint({ update: 'error' })), ['dot failed', 'Open navigation · the last update failed']);
+    assert.deepEqual(look(paint({})), ['none', 'Open navigation']);
+    assert.deepEqual(look(paint({ update: 'ok' }, true)), ['dot unread', 'Open navigation · new messages'],
+        'new messages keep the one dot');
+    const waits = paint({ update: 'error' });
+    waits.api.projectsWait(true);
+    assert.deepEqual(look(waits), ['dot owner', 'Open navigation · something waits for you'], "the owner's move keeps it");
+    waits.api.projectsWait(false);
+    assert.deepEqual(look(waits), ['dot failed', 'Open navigation · the last update failed']);
 });
 
 test('a message read in full in another room leaves the counts without moving a cursor', () => {

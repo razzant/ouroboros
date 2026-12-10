@@ -64,6 +64,14 @@ RECORD_LOCK_WAIT_SEC = 10.0
 # The Runtime context's pointer while an update is on offer: where the range is, and the one writer.
 DESCRIPTION_SOURCES = ("query_data(op='json', kind='update_material', select='text', max_bytes=<letter.material"
                        ".text_bytes>); vcs_read(root='system_repo'); save with record_update_description")
+# The same fact's plain statement while the update on offer cannot be described yet: no key the
+# save gate would accept and no retained material name the cached check's range — the probe
+# that can set that status records availability only, and a writer sent to an earlier range
+# or to no material at all would be refused (``range_not_offered``). The owner's explicit
+# Updates Check is the one way to record the range; nothing here checks, gathers or writes.
+DESCRIPTION_NEEDS_CHECK = ("not writable yet: the retained material and offered ranges do not name the update on "
+                           "offer; the owner's explicit Updates Check (POST /api/update/check) must record it "
+                           "before record_update_description can accept a description of it")
 # Every status names its basis and the one way to refresh it (a check is the owner's Update panel's own call).
 CHECK_SOURCE = ("as of status_as_of; POST /api/update/check refreshes it; GET /api/update/status reads without "
                 "fetching; operations: GET /api/contract")
@@ -1360,6 +1368,29 @@ def project_letter_for_panel(
     )
 
 
+def _description_fact(record: Optional[Dict[str, Any]], cache: Dict[str, Any], latest: str,
+                      status: str) -> Dict[str, str]:
+    """The explicit Check binds the feed and target; a probe alone cannot offer writing.
+
+    ``checked_key`` binds the writer's range from the running baseline, not checkout HEAD.
+    Retained material can come from an earlier feed for those same commits, which the
+    save gate accepts by SHA pair. Neither this fact nor the probe collects material.
+    """
+    if status != "update_available":
+        return {}
+    record = record or {}
+    checked = _range_key(record.get("checked_key"))
+    if not checked or checked["target_sha"] != latest or any(
+        cache.get(field) and checked[field] != cache[field] for field in ("update_channel", "target_ref")
+    ):
+        return {"description_needs_check": DESCRIPTION_NEEDS_CHECK}
+    material = record.get("material")
+    material_key = _range_key(material.get("key")) if isinstance(material, dict) else None
+    if _same_range(material_key, checked["base_sha"], latest):
+        return {"description_sources": DESCRIPTION_SOURCES}
+    return {"description_needs_check": DESCRIPTION_NEEDS_CHECK}
+
+
 def official_update_projection(
     head_sha: str,
     *,
@@ -1375,7 +1406,9 @@ def official_update_projection(
     availability is the cache's, so an available update may carry a failed letter or none at
     all), ``up_to_date`` also when HEAD is the checked target itself, ``moved_since_check``
     when HEAD matches neither, ``unchecked`` before any fetching check has completed.
-    ``status_as_of`` names the check the fact comes from.
+    ``status_as_of`` names the check the fact comes from. The description pointer is honest
+    the same way: ``description_sources`` only when the explicit check names the offered
+    feed and target and its range has retained material; otherwise ``description_needs_check``.
     ``head_sha`` is the HEAD the caller already resolved for its own repository; a
     child worktree that committed reads ``moved_since_check`` for its own tree, which
     is a true statement about that tree, not about the canonical body.
@@ -1451,9 +1484,8 @@ def official_update_projection(
             if head == str(cache.get("checked_head_sha") or "") else "unknown",
             "letter": letter,
             "post_merge_reds": (record or {}).get("post_merge_reds"),
-            # Where the range and the one writer are, for a mind that decides to describe it.
             "check": CHECK_SOURCE,
-            **({"description_sources": DESCRIPTION_SOURCES} if status == "update_available" else {}),
+            **_description_fact(record, cache, latest, status),
         }
     except Exception as exc:  # noqa: BLE001 — a fact that raises would take the whole context with it
         log.debug("official_update projection failed", exc_info=True)
