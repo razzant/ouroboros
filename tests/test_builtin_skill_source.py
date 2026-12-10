@@ -482,7 +482,9 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
      ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2'),
      # The complete 0.9.3 payload for the keyboard and capture fix (#4035).
-     ('unix_computer_use', 'f94115d0f240fcdca6f945b645dbcfc7a1ac4d38', '0.9.3')])
+     ('unix_computer_use', 'f94115d0f240fcdca6f945b645dbcfc7a1ac4d38', '0.9.3'),
+     # v7.13.3 shipped the exact 0.9.4 payload (local activation must be confirmed before targeted input).
+     ('unix_computer_use', 'c19bb2475d858ce1e279d5f785914d0ac9071f65', '0.9.4')])
 @pytest.mark.parametrize("edited", [False, True])
 def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(env, monkeypatch, name, previous_release,
                                                                                previous_version, edited):
@@ -530,7 +532,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
         version = {'live_conversation': '0.1.57', 'grok_realtime': '0.1.24', 'gemini_live': '0.1.28', 'openai_realtime': '0.1.20',
-                   'unix_computer_use': '0.9.4'}.get(name, '0.1.1')
+                   'unix_computer_use': '0.9.5'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash
@@ -543,7 +545,9 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             paths += ["live.py"]
         elif name == "unix_computer_use":
             # The input program, capture mixin, and the native helpers loaded by path.
-            paths += ["input_events.js", "paste_chord.js", "remote.py", "capture.py", "macos_capture.py", "macos_native.py"]
+            paths += ["input_events.js", "paste_chord.js", "remote.py", "capture.py", "macos_capture.py", "macos_native.py",
+                      "window_session_server.py", "macos_stream.py", "macos_window_input.py", "macos_route.py",
+                      "macos_cursor.py"]
         for path in paths:
             assert (installed / path).read_bytes() == (repo / "skills" / name / path).read_bytes()
     assert all((state / path).read_bytes() == value for path, value in retained.items())

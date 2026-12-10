@@ -208,6 +208,7 @@ def feed(bridge, status="complete", size=(30, 20), **kwargs):
     ({"app": "Editor"}, "window is required"),
     ({"app": "Editor", "window": "  "}, "window is required"),
     ({"app": "Editor", "window": True}, "window must be a window_id or an exact title"),
+    ({"app": "Editor", "window": 7, "input": 1}, "input must be a boolean"),
     ({"app": "Editor", "window": 7, "max_width": 4000}, "unknown argument"),
 ])
 def test_begin_arguments_refuse_before_anything_is_resolved(stream, raw, error):
