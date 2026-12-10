@@ -125,7 +125,7 @@ def _scan(
     return SecretScanResult(
         status=status or ("findings" if findings else "clean"),  # type: ignore[arg-type]
         engine="betterleaks",
-        version="1.8.1",
+        version="1.10.1",
         ruleset_sha256="d" * 64 if contract else "",
         scan_contract_sha256=contract,
         findings=findings,
@@ -147,7 +147,7 @@ def _contract(
     return preflight.ScannerContractResult(
         status=status,  # type: ignore[arg-type]
         engine="betterleaks",
-        version="1.8.1" if status == "ready" else "",
+        version="1.10.1" if status == "ready" else "",
         ruleset_sha256="d" * 64 if status == "ready" else "",
         scan_contract_sha256=contract if status == "ready" else "",
         reason_code=reason_code,

@@ -242,7 +242,7 @@ def test_extra_fields_participate_in_transport_cap_trimming():
         reason_code="",
         skill="demo",
         snapshot_hash="a" * 64,
-        scanner={"engine": "betterleaks", "version": "1.8.1", "ruleset_sha256": "b" * 64},
+        scanner={"engine": "betterleaks", "version": "1.10.1", "ruleset_sha256": "b" * 64},
         completed_stage="pr_opened",
         findings=findings,
         warning_count=60,
