@@ -930,6 +930,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     ctx.working_recovery = None
     plan, mode = rebind_restored_route(tools, state, messages)
     pending = close_unanswered_calls(messages, "interruption")
+    from ouroboros.review_owner_custody import held_review_notice
+    from ouroboros.tool_access_paths import canonical_data_root
     try:
         from ouroboros import delegate_custody as custody
 
@@ -958,7 +960,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
            "re-executed (host rows above); their execution state is unknown." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
         + f"\nDelegated runs of this task:{run_lines}\nAn unknown or merely requested stop is not proof of "
-        "termination: never start a second writer over such a run; the host never continues one by itself.")})
+        "termination: never start a second writer over such a run; the host never continues one by itself."
+        + held_review_notice((canonical_data_root(ctx), ctx.drive_root), str(getattr(ctx, "task_id", "") or "")))})
     # A batch rejoins its tool tail; a no-tool post_batch advances to the next
     # round's no-tool tail; ready state repeats its logical round. A candidate
     # rejoins finalization; a Resume handover rejoins its pause's tail under the

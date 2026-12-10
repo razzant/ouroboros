@@ -121,13 +121,15 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     const node = (data) => ({ isConnected: true, dataset: data });
     const card = node({ taskId: 't-card' }), reply = node({ taskId: 't-reply' }), stamped = node({ historyId: 'chat:7' });
     const feed = { querySelectorAll: (selector) => (selector === '[data-task-id]' ? [reply, card] : [reply, card, stamped]) };
-    const records = new Map([['t-card', { root: card }], ['t-gone', { root: { isConnected: false } }]]);
+    const records = new Map([['t-card', { root: card }], ['t-gone', { root: { isConnected: false, dataset: { taskId: 't-gone' } } }]]);
     let result = { status: 'applied', anchor: { state: 'found', history_id: 'chat:7' } };
     let atNewest = true;
     const reading = { stick: true, nearBottom: () => atNewest, claim: () => () => true };
     const pages = { 'chat:1': 'replay:here', 'progress:100': 'replay:card' };
     const pager = { around: async () => result, revisit: async () => result, pageOf: (id) => pages[id] ?? null };
     const reveal = createHistoryReveal({ pager, reading, feed, records, present: () => true });
+    let reads = 0;
+    pager.around = async () => { reads += 1; return result; };
     assert.deepEqual(reveal.departure({ historyId: 'chat:1' }), { anchor: { historyId: 'chat:1' }, cursor: 'replay:here', present: true });
     // Held to the newest message but moved off it without a gesture (focus, find in page): a passage, not the present.
     atNewest = false;
@@ -147,7 +149,14 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     result = { status: 'error' };
     assert.deepEqual(await reveal.task('t-none', () => true), { state: 'unknown' });
     result = { status: 'anchor', anchor: { state: 'moved' } };
-    assert.deepEqual(await reveal.task('t-card', () => true), { state: 'moved' });
+    assert.deepEqual(await reveal.task('t-none', () => true), { state: 'moved' }, 'a card drawn nowhere keeps the read, which says where the work is');
+    reads = 0;
+    result = { status: 'applied' };
+    assert.deepEqual(await reveal.task('t-card', () => true), { target: card });
+    assert.deepEqual(await reveal.task('t-reply', () => true), { target: reply });
+    assert.equal(reveal.exact('task:t-reply'), null, 'an ordinary task reference still takes its canonical read');
+    assert.equal(reveal.exact('task:t-none'), null, 'nothing drawn: the quote keeps its read');
+    assert.equal(reads, 2, 'the history entry point reads; the work list opens its loaded card directly');
     assert.equal(await reveal.task('t-card', () => false), null, 'a navigation the reader left is dropped');
     result = { status: 'applied' };
     assert.equal(await reveal.revisit('replay:here', () => true), true);
@@ -327,5 +336,85 @@ test('around passes server anchor into applyPage and exact reveal never opens or
         assert.equal(landed.target.dataset.rowAddress, oldAddr);
         assert.equal(landed.target.textContent, 'Exact earlier update');
         assert.equal(neighborCard.dataset.expanded, '0');
+    } finally { env.restore(); }
+});
+
+test('a task whose card is an earlier Continue episode lands on the work\'s shown card, never on its hidden shell', async () => {
+    const node = (data, extra = {}) => ({ isConnected: true, dataset: data, closest: () => null, ...extra });
+    const shell = node({ taskId: 't-first', episodeOf: 't-cur' }, { hidden: true, closest: (s) => (s === '[hidden]' ? shell : null) });
+    const shown = node({ taskId: 't-cur' }, { hidden: false });
+    const feed = { querySelectorAll: () => [shell, shown] };
+    const records = new Map([['t-first', { root: shell }], ['t-cur', { root: shown }]]);
+    const reading = { stick: true, nearBottom: () => true, claim: () => () => true };
+    const result = { status: 'applied', anchor: { state: 'found', history_id: 'chat:1' } };
+    const pager = { around: async () => result, revisit: async () => result, pageOf: () => null };
+    const make = (recs) => createHistoryReveal({ pager, reading, feed, records: recs, present: () => true });
+    assert.equal((await make(records).task('t-first', () => true)).target, shown, 'the work\'s one card stands for its first attempt');
+    assert.equal((await make(records).task('t-cur', () => true)).target, shown);
+    // The shown card is not drawn: the shell is no landing, and the read says it shows nothing of it.
+    const alone = new Map([['t-first', { root: shell }]]);
+    assert.deepEqual(await make(alone).task('t-first', () => true), { state: 'unknown', left: true });
+});
+
+// The read's own fallback — the exact row it named — never lands inside that hidden shell either: the work's one
+// shown card stands for a hidden anchor, and without it there is no landing at all.
+test('a task landing whose named row stands in an earlier episode\'s hidden shell goes to the shown card, never the hidden anchor', async () => {
+    const shown = { isConnected: true, hidden: false, dataset: {}, closest: () => null };
+    const shell = { dataset: { episodeOf: 't-cur' }, closest: (sel) => (sel.includes('episode') ? shell : null) };
+    const lateRow = { dataset: { historyId: 'r-late' }, closest: (sel) => (sel.includes('episode') ? shell : null) };
+    const bySelector = { '[data-task-id]': [], '[data-history-id], [data-source-history-id]': [lateRow] };
+    const feed = { querySelectorAll: (sel) => bySelector[sel] || [] };
+    const reading = { stick: true, nearBottom: () => true, claim: () => () => true };
+    const result = { status: 'applied', anchor: { state: 'found', history_id: 'r-late' } };
+    const pager = { around: async () => result, revisit: async () => result, pageOf: () => null };
+    const make = (recs) => createHistoryReveal({ pager, reading, feed, records: recs, present: () => true });
+    // The registry holds no card of the episode asked for; the row its read named lives in the hidden shell.
+    assert.equal((await make(new Map([['t-cur', { root: shown }]])).task('t-2', () => true)).target, shown,
+        'the work\'s shown card stands for the hidden anchor');
+    assert.deepEqual(await make(new Map()).task('t-2', () => true), { state: 'unknown', left: true },
+        'no shown card to stand for it: no landing at all');
+});
+
+// A Main portal is the card quoted there, but never stands in for an exact row.
+test('mounted task quotes focus the shown card without a read, including a portal; nested rows stay exact', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const shown = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't-cur', rowAddress: 'task:t-cur' }, text: 'The one card' });
+        const shell = env.el('div', { dataset: { taskId: 't-first', rowAddress: 'task:t-first', episodeOf: 't-cur' } });
+        shell.hidden = true;
+        const portal = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't-main', rowAddress: 'task:t-main', portal: '1' } });
+        const gone = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't-gone', episodeOf: 't-away' } });
+        gone.hidden = true;
+        feed.append(shown, shell, portal, gone);
+        const records = new Map([['t-cur', { root: shown }], ['t-first', { root: shell }], ['t-main', { root: portal }], ['t-gone', { root: gone }]]);
+        const reads = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: { claim: () => () => true },
+            pager: { around: async (address) => { reads.push(address); return { status: 'error', error: new Error('offline') }; } } });
+        assert.equal(reveal.exact('task:t-first'), shown, 'the quote opens the card drawn in the shell\'s place');
+        assert.equal(reveal.exact('task:t-cur'), shown, 'a current local card owns its stamped address');
+        assert.equal(reveal.exact('task:t-main'), portal, 'a work-card quote in Main returns to its portal');
+        assert.equal(reveal.exact('task:t-gone'), null, 'a shell whose successor is not drawn lands nowhere');
+        assert.deepEqual(await reveal.task('t-gone', () => true), { state: 'unknown' });
+        assert.deepEqual(reads, ['task:t-gone']);
+        assert.equal(await reveal.task('t-first', () => false), null, 'a navigation the reader left is dropped');
+
+        const address = 'row:9@then#aaaaaaaaaaaa';
+        const group = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'team', expanded: '0' } });
+        const child = env.el('div', { className: 'chat-live-card', dataset: { taskId: 'helper', expanded: '0' } });
+        group.append(child);
+        feed.append(group);
+        records.set('team', { groupId: 'team', root: group, items: [] });
+        records.set('helper', { groupId: 'helper', root: child, isSubagent: true, parentGroupId: 'team', items: [{ replyAddress: address, sourceHistoryId: 'chat:9' }] });
+        const opened = [];
+        const lines = createHistoryReveal({ feed, records, present: () => true, reading: {},
+            pager: { around: async () => ({ status: 'applied', anchor: { state: 'found', row_address: address, history_id: 'chat:9' } }) },
+            expand(record) { opened.push(record.groupId); record.root.dataset.expanded = '1';
+                if (record.groupId === 'helper') child.append(env.el('div', { dataset: { rowAddress: address }, text: 'The quoted line' })); } });
+        assert.equal(lines.exact('task:helper'), child, 'a child reference opens the group and reaches that child');
+        assert.deepEqual(opened.splice(0), ['team']);
+        assert.equal(lines.exact(address, 'chat:9').textContent, 'The quoted line', 'the line itself, never the child or group card holding it');
+        assert.deepEqual(opened.sort(), ['helper', 'team'], 'both collapsed owners open, outside in');
     } finally { env.restore(); }
 });

@@ -1,12 +1,14 @@
 // Continue episodes (task_episodes.js; owner QB = A): the host's admitted successor is the next episode of the SAME
-// chain card. The chain is the host's explicit fact only; every episode is one meta line; the chain card stands
-// at the continued task's own place (the feed's bottom) and takes the work's name; earlier cards stay in place.
+// card. The chain is the host's explicit fact only; every episode is one meta line; the successor's card takes the
+// predecessor's first name, and in Main (only there) its place; the predecessor folds away.
 import assert from 'node:assert/strict';
 import test, { after, before } from 'node:test';
 import { episodeHead, admittedSuccessor, createTaskEpisodes, episodeSpan, namedFacts, noteEpisodeFacts, renderEpisodes } from '../modules/task_episodes.js';
 import { acceptLiveFrame, closingLine, replayedTerminalRecords, selectCardAttempt, syncClosingSentence } from '../modules/settled_card.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { insertTimelineNode } from '../modules/chat_render_batch.js';
+import { anchorCard, nodePlace } from '../modules/chat_timeline_order.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 
 // The browser's text serializer, as utils.escapeHtmlText reads it back.
@@ -229,11 +231,11 @@ function card(id, ts, name) {
         root: { dataset: { ts: String(ts) }, hidden: false }, titleEl: { textContent: name }, episodesEl: lines() };
 }
 
-test('the successor keeps its own place and takes the work\'s name; the predecessor stays; either arrival order', () => {
+test('the successor\'s card takes the work\'s first name and, where Main reanchors it, its first place; the predecessor folds away; either arrival order', () => {
     for (const successorFirst of [false, true]) {
         const records = new Map();
         const moves = [];
-        const episodes = createTaskEpisodes({ records, reanchor: (record, ts) => (moves.push([record.groupId, ts]), true),
+        const episodes = createTaskEpisodes({ records, reanchor: (record, time) => (moves.push([record.groupId, Number(time.ts)]), true),
             activity: () => ({ started_at: 1760117000 }) });
         const first = card('t-1', 1000, 'Audit the projects');
         const next = card('t-2', 5000, 'Continue: Audit the projects');
@@ -243,17 +245,211 @@ test('the successor keeps its own place and takes the work\'s name; the predeces
         episodes.note(first, { continued_by: { state: 'admitted', successor_task_id: 't-2' }, status: 'failed',
             system_type: 'task_summary', ts: '2026-10-10T18:15:00Z' });
         if (!successorFirst) add(next);
-        assert.equal(first.root.hidden, false, 'the predecessor keeps its place');
+        assert.equal(first.root.hidden, true, 'the predecessor folds away');
         assert.equal(first.root.dataset.episodeOf, 't-2');
         assert.equal(next.titleEl.textContent, 'Audit the projects', 'the work keeps its first name');
         assert.equal(next.episodeName, 'Audit the projects');
-        assert.deepEqual(moves, [], 'no card is reanchored to the work\'s first start');
+        assert.deepEqual(moves.at(-1), ['t-2', 1000], 'the card stands where the work began');
         assert.equal(next.episodesEl.hidden, false);
         assert.match(next.episodesEl.innerHTML, /Episode 1.*Episode 2/s);
         assert.match(next.episodesEl.innerHTML, /chat-live-episode-name">Continue: Audit the projects/,
             'the successor keeps its own physical name separately from the work heading');
         assert.equal(episodes.sync({ groupId: 'other', isSubagent: false, root: { dataset: {} } }), false, 'not in a chain');
     }
+});
+
+// A feed of placed rows, ordered as the chat orders them (insertTimelineNode).
+function feedOf(rows) {
+    const feed = { children: [], insertBefore(node, before) {
+        const from = this.children.indexOf(node);
+        if (from !== -1) this.children.splice(from, 1);
+        const at = this.children.indexOf(before);
+        this.children.splice(at === -1 ? this.children.length : at, 0, node);
+        node.parentNode = this;
+    }, appendChild(node) { this.insertBefore(node, null); } };
+    for (const row of rows) insertTimelineNode(feed, row);
+    return feed;
+}
+const row = (id, dataset) => ({ id, dataset: { ...dataset }, parentNode: null });
+const ids = (feed) => feed.children.map((node) => node.id);
+
+test('a room keeps one card at its latest episode through two continuations in either arrival order', () => {
+    for (const order of ['in order', 'successor first']) {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, activity: () => null });
+        const [first, second, third] = [card('t-1', 1000, 'Audit'), card('t-2', 5000, 'Continue: Audit'), card('t-3', 9000, 'Continue: Audit')];
+        for (const record of [first, second, third]) record.root.id = record.groupId;
+        const feed = feedOf([first.root, row('meanwhile', { ts: '3000' }), second.root, row('again', { ts: '7000' }), third.root]);
+        const add = (record) => { records.set(record.groupId, record); episodes.sync(record); };
+        const link = (record, next) => episodes.note(record, { continued_by: { state: 'admitted', successor_task_id: next },
+            status: 'failed', system_type: 'task_summary' });
+        if (order === 'successor first') { add(third); add(second); }
+        add(first);
+        link(first, 't-2');
+        add(second);
+        assert.deepEqual([first.root.hidden, second.root.hidden], [true, false]);
+        assert.equal(second.root.dataset.ts, '5000', 'its own episode\'s place, below what was said meanwhile');
+        link(second, 't-3');
+        add(third);
+        assert.deepEqual([first.root.hidden, second.root.hidden, third.root.hidden], [true, true, false]);
+        assert.equal(third.root.dataset.ts, '9000', 'the newest episode\'s place');
+        for (const record of [first, second, third]) insertTimelineNode(feed, record.root);
+        assert.deepEqual(ids(feed), ['t-1', 'meanwhile', 't-2', 'again', 't-3'], 'nothing moved: every row stays where it was said');
+        assert.match(third.episodesEl.innerHTML, /Episode 1.*Episode 2.*data-episode="3" data-current="1"/s);
+        assert.equal(third.titleEl.textContent, 'Audit', 'the work keeps its first name');
+    }
+});
+
+test('Main keeps the request’s sub-millisecond time and history position when following a continuation', () => {
+    const T = Date.parse('2026-10-10T12:00:00.123Z');
+    for (const [label, request, start, reply] of [
+        // The request and the work's start row inside one millisecond: only their decimal tails order them.
+        ['tails', { ts: String(T), tsTail: '4', historySource: 'chat', historyOffset: '10' },
+            { ts: String(T), tsTail: '8', historySource: 'chat', historyOffset: '11' },
+            { ts: String(T), tsTail: '9', historySource: 'chat', historyOffset: '12' }],
+        // One recorded time: only the history offsets order them.
+        ['offsets', { ts: String(T), historySource: 'chat', historyOffset: '10' },
+            { ts: String(T), historySource: 'chat', historyOffset: '11' },
+            { ts: String(T), historySource: 'chat', historyOffset: '12' }],
+    ]) {
+        const records = new Map();
+        const first = card('t-1', 0, 'Audit');
+        const next = card('t-2', 0, 'Continue: Audit');
+        first.root = { id: 't-1', dataset: { ...start }, hidden: false };
+        next.root = { id: 't-2', dataset: { ts: String(T + 60000), historySource: 'chat', historyOffset: '40' }, hidden: false };
+        const feed = feedOf([row('request', request), first.root, row('reply', reply), row('later', { ts: String(T + 5000) }), next.root]);
+        // Main's reanchor: the chat's own anchorCard, then the card's place in the feed.
+        const reanchor = (record, time, { at } = {}) => {
+            const moved = anchorCard(record, time, at);
+            if (moved) insertTimelineNode(feed, record.root);
+            return moved;
+        };
+        const episodes = createTaskEpisodes({ records, reanchor, activity: () => null });
+        records.set('t-1', first); records.set('t-2', next);
+        episodes.note(first, { continued_by: { state: 'admitted', successor_task_id: 't-2' }, status: 'failed', system_type: 'task_summary' });
+        assert.deepEqual(ids(feed), ['request', 't-1', 't-2', 'reply', 'later'], `${label}: the link stays at the request`);
+        assert.deepEqual(nodePlace(next.root), nodePlace(first.root), `${label}: the whole place, not its millisecond`);
+        episodes.sync(next);
+        assert.deepEqual(ids(feed), ['request', 't-1', 't-2', 'reply', 'later'], `${label}: a repeated sync moves nothing`);
+        // The millisecond alone, as before this change, put the link above the request or below the reply.
+        const bare = { root: row('bare', { ts: String(T + 60000) }) };
+        anchorCard(bare, T, false);
+        insertTimelineNode(feed, bare.root);
+        assert.notDeepEqual(ids(feed).filter((id) => id !== 't-2'), ['request', 't-1', 'bare', 'reply', 'later'],
+            `${label}: the counter-check reproduces the lost place`);
+    }
+});
+
+// #5096 Astra: A → B → C in Main after A's page left. B, still mounted, holds the work's place beside the request; C takes
+// that exact place from B even at a true tie (one millisecond, no comparable history offset), where only the feed's own
+// order says where the request stood. When B leaves too, C keeps the place and holds no pointer to B's node.
+test('Main: a third episode takes the place its middle episode holds after the first one\'s page left, at a true tie', () => {
+    const T = Date.parse('2026-10-10T12:00:00Z');
+    const node = (id, ts) => ({ id, dataset: { ts: String(ts) }, hidden: false, parentNode: null,
+        get nextElementSibling() { const kids = this.parentNode?.children; return kids?.[kids.indexOf(this) + 1] || null; } });
+    const records = new Map();
+    const [first, second, third] = [card('t-1', 0, 'Audit'), card('t-2', 0, 'Continue: Audit'), card('t-3', 0, 'Continue: Audit')];
+    [first.root, second.root, third.root] = [node('t-1', T), node('t-2', T + 5000), node('t-3', T + 9000)];
+    const feed = feedOf([node('request', T), first.root, node('tie', T), node('later', T + 3000), second.root, third.root]);
+    const place = (record) => insertTimelineNode(feed, record.root, null, null, record.episodeAnchor);
+    let episodes = null;
+    episodes = createTaskEpisodes({ records, activity: () => null, show: (record) => episodes.sync(record, () => place(record)),
+        reanchor: (record, time, { at, predecessor } = {}) => {  // chat.js reanchorTaskCard: anchorCard, then its place
+            const moved = anchorCard(record, time, at, predecessor);
+            if (moved) place(record);
+            return moved;
+        } });
+    const link = (record, next) => episodes.note(record, { continued_by: { state: 'admitted', successor_task_id: next },
+        status: 'failed', system_type: 'task_summary' });
+    const leave = (record) => {  // its page left: its node, then its record (chat.js disposeLiveCard)
+        feed.children.splice(feed.children.indexOf(record.root), 1);
+        record.root.parentNode = null;
+        letGoOf(episodes, records, record);
+    };
+    for (const record of [first, second]) records.set(record.groupId, record);
+    link(first, 't-2');
+    assert.deepEqual(ids(feed), ['request', 't-1', 't-2', 'tie', 'later', 't-3'], 'B stands beside the request');
+    leave(first);
+    assert.deepEqual(ids(feed), ['request', 't-2', 'tie', 'later', 't-3'], 'A\'s page left; B keeps the place');
+    records.set(third.groupId, third);
+    episodes.sync(third);
+    link(second, 't-3');
+    assert.deepEqual([second.root.hidden, third.root.hidden], [true, false], 'one visible card');
+    assert.deepEqual(ids(feed), ['request', 't-2', 't-3', 'tie', 'later'], 'C takes the exact place B still knew');
+    assert.deepEqual(nodePlace(third.root), nodePlace(second.root), 'the whole place, not its millisecond');
+    leave(second);
+    assert.equal(third.episodeAnchor, undefined, 'no pointer to a node that left');
+    assert.deepEqual(ids(feed), ['request', 't-3', 'tie', 'later'], 'C keeps the place once B left');
+});
+
+test('a released card hands earlier episodes\' original content back, open Details included, to the work\'s next card', () => {
+    const { prior } = installDom();
+    try {
+        const first = card('t-1', 1000, 'Audit the projects');
+        const next = card('t-2', 5000, 'Continue: Audit the projects');
+        first.timelineEl = document.createElement('div');
+        next.episodeHistoryEl = document.createElement('div');
+        const records = new Map([[first.groupId, first], [next.groupId, next]]);
+        const episodes = createTaskEpisodes({ records, activity: () => null });
+        episodes.note(first, { status: 'failed', system_type: 'task_summary',
+            continued_by: { state: 'admitted', successor_task_id: next.groupId } });
+        const disclosure = first.episodeDisclosure;
+        disclosure.open = true;
+        assert.equal(disclosure.parentNode, next.episodeHistoryEl);
+        episodes.release(next);
+        assert.equal(disclosure.parentNode, null, 'out of the released card, never released with it');
+        assert.equal(first.timelineEl.parentNode, disclosure, 'its original content stays inside');
+        const again = card('t-2', 5000, 'Continue: Audit the projects');
+        again.episodeHistoryEl = document.createElement('div');
+        records.set(again.groupId, again);
+        episodes.sync(again);
+        assert.equal(disclosure.parentNode, again.episodeHistoryEl, 'the work\'s card drawn again carries it');
+        assert.equal(disclosure.open, true, 'as the reader left it');
+    } finally { restoreDom(prior); }
+});
+
+test('an earlier episode unfolded from a released card keeps its own nodes and the Details state its reader left', () => {
+    const { prior } = installDom();
+    try {
+        for (const open of [true, false]) {
+            const shell = (id, ts, name) => {
+                const record = card(id, ts, name);
+                record.root = document.createElement('div');
+                record.root.dataset.ts = String(ts);
+                record.timelineEl = document.createElement('div');
+                record.episodeHistoryEl = document.createElement('div');
+                record.root.append(record.timelineEl, record.episodeHistoryEl);
+                return record;
+            };
+            const first = shell('t-1', 1000, 'Audit the projects'), next = shell('t-2', 5000, 'Continue: Audit the projects');
+            const records = new Map([[first.groupId, first], [next.groupId, next]]);
+            const shown = [];
+            // chat.js places the card again and sets its own expansion from the Details state the reader left.
+            const episodes = createTaskEpisodes({ records, activity: () => null, show: (record) => shown.push(record.groupId),
+                expanded: (record, state) => { record.root.dataset.expanded = state ? '1' : '0'; } });
+            const link = { status: 'failed', system_type: 'task_summary', continued_by: { state: 'admitted', successor_task_id: 't-2' } };
+            episodes.note(first, link);
+            first.episodeDisclosure.open = open;
+            const own = first.timelineEl;
+            const kept = episodes.release(next);
+            records.delete(next.groupId);
+            kept();
+            assert.deepEqual(shown, ['t-1'], 'the newest earlier episode this chat holds stands again');
+            assert.equal(first.root.dataset.expanded, open ? '1' : '0', 'with the Details state its reader left');
+            assert.equal(first.root.hidden, false);
+            assert.equal(first.root.dataset.episodeOf, undefined);
+            assert.equal(own.parentNode, first.root, 'its own timeline back on its own card');
+            assert.equal(first.episodeDisclosure, undefined);
+            // The newest episode's page is read again: the same nodes fold into its new card as the reader left them.
+            const again = shell('t-2', 5000, 'Continue: Audit the projects');
+            records.set(again.groupId, again);
+            episodes.sync(again);
+            assert.equal(first.root.hidden, true);
+            assert.equal(first.episodeDisclosure.parentNode, again.episodeHistoryEl);
+            assert.equal(own.parentNode, first.episodeDisclosure, 'the same original timeline, not a copy');
+            assert.equal(first.episodeDisclosure.open, open);
+        }
+    } finally { restoreDom(prior); }
 });
 
 test('Continue inherits a clock title with its stamp, never translates the same author title', () => {
@@ -370,11 +566,11 @@ test('a successor with no card here is handed on once admitted; a bound claim ha
     records.set('t-2', next);
     episodes.note(first, { status: 'failed', continued_by: { ...bound, state: 'admitted' } });
     assert.equal(handed.length, 1);
-    assert.equal(first.root.hidden, false, 'the predecessor keeps its place');
+    assert.equal(first.root.hidden, true, 'the predecessor folds into the successor\'s card');
     assert.equal(next.titleEl.textContent, 'Audit the projects');
 });
 
-test('a bound claim and its admission both leave the predecessor\'s card in place', () => {
+test('a bound claim never folds a card, even when the claimed successor\'s card is here; its admission does', () => {
     const records = new Map();
     const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
     const first = card('t-1', 1000, 'Audit the projects');
@@ -387,8 +583,65 @@ test('a bound claim and its admission both leave the predecessor\'s card in plac
     assert.equal(next.titleEl.textContent, 'Continue: Audit the projects', 'and the claimed successor takes nothing');
     assert.equal(next.episodesEl.hidden, true);
     episodes.note(first, { status: 'failed', continued_by: { ...claim, state: 'admitted' } });
-    assert.equal(first.root.hidden, false, 'admitted: the predecessor keeps its place');
+    assert.equal(first.root.hidden, true, 'admitted: the predecessor folds into the successor\'s card');
     assert.equal(next.titleEl.textContent, 'Audit the projects');
+});
+
+test('an unknown episode code is inside its disclosure, never in the summary, and updates without replacing content', () => {
+    const { prior } = installDom();
+    try {
+        const first = card('t-1', 1000, 'Audit the projects');
+        const next = card('t-2', 5000, 'Continue: Audit the projects');
+        first.timelineEl = document.createElement('div');
+        next.episodeHistoryEl = document.createElement('div');
+        const records = new Map([[first.groupId, first], [next.groupId, next]]);
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        episodes.note(first, { status: 'failed', system_type: 'task_summary', reason_code: 'example_new_reason',
+            started_at: '2026-10-10T17:00:00Z', ts: '2026-10-12T19:45:00Z', terminal_time: { source: 'unknown', occurred_at: null },
+            continued_by: { state: 'admitted', successor_task_id: next.groupId } });
+        const disclosure = first.episodeDisclosure;
+        assert.match(disclosure.firstElementChild.textContent, /End time not recorded/);
+        assert.doesNotMatch(disclosure.firstElementChild.textContent, /since |Oct 12/);
+        assert.match(disclosure.firstElementChild.textContent, /The recorded reason has no description yet/);
+        assert.doesNotMatch(disclosure.firstElementChild.textContent, /example_new_reason/);
+        const codes = disclosure.querySelector('.chat-episode-codes');
+        assert.equal(codes.textContent, 'Recorded reason: example_new_reason');
+        assert.equal(codes.parentNode, disclosure);
+        assert.equal(codes.hidden, false);
+        assert.equal(first.timelineEl.parentNode, disclosure);
+        episodes.note(first, { status: 'failed', system_type: 'task_summary', reason_code: 'provider_failure' });
+        assert.equal(first.episodeDisclosure, disclosure);
+        assert.equal(disclosure.querySelector('.chat-episode-codes'), codes);
+        assert.equal(codes.hidden, true);
+        assert.equal(codes.textContent, '');
+        assert.equal(first.timelineEl.parentNode, disclosure);
+    } finally { restoreDom(prior); }
+});
+
+
+test('an earlier episode paints its facts again when its heading or disclosed content moved, never on a quiet sync', () => {
+    const { prior } = installDom();
+    try {
+        const first = card('t-1', 1000, 'Audit the projects');
+        const next = card('t-2', 5000, 'Continue: Audit the projects');
+        first.detailsEl = document.createElement('div');
+        next.episodeHistoryEl = document.createElement('div');
+        const records = new Map([[first.groupId, first], [next.groupId, next]]);
+        const painted = [];
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null,
+            meta: (record) => painted.push({ id: record.groupId, words: record.episodeHeadingWords,
+                disclosed: record.detailsEl.parentNode === record.episodeDisclosure }) });
+        episodes.note(first, { wake_summary: 'Checked three of five.',
+            continued_by: { state: 'admitted', successor_task_id: next.groupId } });
+        assert.deepEqual(painted, [{ id: 't-1', words: ['Audit the projects', 'Checked three of five.'], disclosed: true }],
+            'its Details moved in, then its facts were painted with the heading\'s words known');
+        episodes.sync(next);
+        episodes.note(first, { wake_summary: 'Checked three of five.' });
+        assert.equal(painted.length, 1, 'the same heading and the same content paint nothing');
+        episodes.note(first, { wake_summary: 'Checked all five.' });
+        assert.equal(painted.length, 2, 'a heading that says something else paints again');
+        assert.deepEqual(painted[1].words, ['Audit the projects', 'Checked all five.']);
+    } finally { restoreDom(prior); }
 });
 
 test('Details leave out only the closing sentence the heading above them says in exactly those words', () => {
@@ -417,6 +670,44 @@ test('Details leave out only the closing sentence the heading above them says in
         }
         assert.ok(painted(undefined, { wakeSummary: cut, wakeLine: 'Another sentence.', causeHeld: true }).includes(`>${cut}<`),
             'a line of another sentence is not its longer form');
+    } finally { restoreDom(prior); }
+});
+
+test('the original Reviews reading door follows its host, never the old work controls', () => {
+    const { prior } = installDom();
+    try {
+        const first = card('t-1', 1000, 'Audit');
+        const next = card('t-2', 5000, 'Continue: Audit');
+        const third = card('t-3', 9000, 'Continue: publish');
+        first.timelineEl = document.createElement('div');
+        first.reviewSummaryEl = document.createElement('button');
+        first.reviewsHostEl = document.createElement('div');
+        first.footEl = document.createElement('div');
+        const oldStop = document.createElement('button');
+        oldStop.dataset.cancelRun = 't-1';
+        first.footEl.append(first.reviewSummaryEl, oldStop);
+        next.episodeHistoryEl = document.createElement('div');
+        third.episodeHistoryEl = document.createElement('div');
+        const records = new Map([first, next, third].map(record => [record.groupId, record]));
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        episodes.note(first, { status: 'failed', continued_by: { state: 'admitted', successor_task_id: next.groupId } });
+        const disclosure = first.episodeDisclosure;
+        const door = first.reviewSummaryEl;
+        const host = first.reviewsHostEl;
+        assert.deepEqual([...disclosure.children].slice(-3), [first.timelineEl, door, host]);
+        assert.equal(oldStop.parentNode, first.footEl, 'old work control remains in its hidden physical shell');
+        episodes.sync(next);
+        assert.deepEqual([...disclosure.children].slice(-3), [first.timelineEl, door, host], 'sync never reorders or copies them');
+        const late = document.createElement('p');
+        host.appendChild(late);
+        episodes.note(next, { status: 'failed', continued_by: { state: 'admitted', successor_task_id: third.groupId } });
+        assert.equal(first.episodeDisclosure, disclosure);
+        assert.equal(disclosure.parentNode, third.episodeHistoryEl);
+        assert.equal(first.reviewSummaryEl, door);
+        assert.equal(door.parentNode, disclosure);
+        assert.equal(first.reviewsHostEl, host);
+        assert.equal(late.parentNode, host, 'the original controller still owns late content');
+        assert.equal(oldStop.parentNode, first.footEl);
     } finally { restoreDom(prior); }
 });
 
@@ -1010,4 +1301,68 @@ test('a linked Continue gives the work its admitted subject, not the episode’s
         assert.match(next.episodesEl.innerHTML, /chat-live-episode-name">Continue: Новый отчёт/,
             `the attempt keeps its own later name on its line: ${told}`);
     }
+});
+
+// #5096 third review. `linkChain` admits each card's successor the way its record says it (`continued_by`).
+const linkChain = (episodes, chain) => chain.slice(0, -1).forEach((record, index) => episodes.note(record, { status: 'failed',
+    system_type: 'task_summary', continued_by: { state: 'admitted', successor_task_id: chain[index + 1].groupId } }));
+// chat.js disposeLiveCard: what its work keeps runs once the card has left the registry.
+const letGoOf = (episodes, records, record) => { const kept = episodes.release(record); records.delete(record.groupId); kept?.(); };
+
+// (2) A room's card stands where its own episode began even once the earlier episode's page has left, and stays drawn
+// for the work with nothing but its summary.
+test('a room places a continued card at its record\'s start after the earlier episode left, and it still stands for the work', () => {
+    const records = new Map(), moves = [];
+    const episodes = createTaskEpisodes({ records, isMain: false, activity: () => null,
+        reanchor: (record, time) => (moves.push([record.groupId, time]), true) });
+    const first = card('t-1', 1000, 'Audit'), next = card('t-2', 9000, 'Continue: Audit');
+    for (const record of [first, next]) records.set(record.groupId, record);
+    linkChain(episodes, [first, next]);
+    letGoOf(episodes, records, first);
+    moves.length = 0;
+    episodes.note(next, { status: 'completed', system_type: 'task_summary', outcome_final: true,
+        terminal_time: { v: 1, occurred_at: '2026-10-10T12:00:55Z', attempt: { started_at: '2026-10-10T12:00:40Z' } } });
+    assert.deepEqual(moves, [['t-2', { ts: Date.parse('2026-10-10T12:00:40Z'), tsTail: '', exact: true }]], 'its record\'s start places it');
+    assert.equal(next.titleEl.textContent, 'Audit', 'it keeps the work\'s name');
+    assert.equal(episodes.represents(next), true, 'the work\'s card while its own row is loaded');
+    assert.equal(episodes.represents(first), false, 'a card that left stands for nothing');
+});
+
+// (3) A late update of an episode whose page left draws its card again: it folds into the work's card still here, through
+// a middle episode that left too, keeping every known episode's number.
+test('an earlier episode drawn again after its page left folds into the newest card, through a released middle one', () => {
+    const records = new Map();
+    const episodes = createTaskEpisodes({ records, isMain: false, activity: () => null });
+    const chain = [card('t-1', 1000, 'Audit'), card('t-2', 5000, 'Continue: Audit'), card('t-3', 9000, 'Continue: Audit')];
+    for (const record of chain) records.set(record.groupId, record);
+    linkChain(episodes, chain);
+    letGoOf(episodes, records, chain[1]);
+    letGoOf(episodes, records, chain[0]);
+    const late = card('t-1', 1200, 'Audit');
+    records.set(late.groupId, late);
+    let placed = 0;
+    episodes.sync(late, () => { placed += 1; });
+    assert.equal(placed, 1, 'the late card is placed, as a folded shell');
+    assert.deepEqual([late.root.hidden, late.root.dataset.episodeOf, chain[2].root.hidden], [true, 't-3', false], 'one card');
+    assert.match(chain[2].episodesEl.innerHTML, /data-episode="1".*data-episode="3" data-current="1"/s, 'numbers kept');
+    assert.doesNotMatch(chain[2].episodesEl.innerHTML, /data-episode="2"/, 'the released middle episode has no line');
+});
+
+// (3) An unnamed work whose earlier episodes all left keeps no line or Details of them.
+test('an unnamed work\'s card drops the lines and Details of episodes whose pages left', () => {
+    const { prior } = installDom();
+    try {
+        const shell = (id, ts) => Object.assign(card(id, ts, ''), { titleEl: { textContent: '' }, suggestedName: '',
+            timelineEl: document.createElement('div'), episodeHistoryEl: document.createElement('div') });
+        const first = shell('t-1', 1000), next = shell('t-2', 5000);
+        const records = new Map([[first.groupId, first], [next.groupId, next]]);
+        const episodes = createTaskEpisodes({ records, isMain: false, activity: () => null });
+        linkChain(episodes, [first, next]);
+        assert.equal(next.episodeName, undefined, 'the work has no name to keep');
+        assert.deepEqual([next.episodesEl.hidden, next.episodeHistoryEl.hidden], [false, false]);
+        letGoOf(episodes, records, first);
+        episodes.sync(next);
+        assert.deepEqual([next.episodesEl.hidden, next.episodesEl.innerHTML], [true, ''], 'no line of the episode that left');
+        assert.equal(next.episodeHistoryEl.hidden, true, 'no empty Details');
+    } finally { restoreDom(prior); }
 });

@@ -137,7 +137,7 @@ def controller_state(identity: Any, *, observer: dict | None = None) -> str:
 def attempt_owner_controller(attempt: Any) -> Optional[dict]:
     """The process that reserved ``attempt`` (``review_owner_custody.stamp_paid_review_owner``) as the controller of a seat
     row that stamped none of its own: another pid reads dead only once provably gone, else unknown; this process by its
-    session is ``local``; another session on this pid is an earlier holder, gone (``None``: the row's own reading)."""
+    session is ``local``; another session on this pid is an earlier holder, gone (its stamp reads dead); no pid: ``None``."""
     pid = int(getattr(attempt, "review_owner_pid", 0) or 0)
     if pid <= 0:
         return None
@@ -146,7 +146,7 @@ def attempt_owner_controller(attempt: Any) -> Optional[dict]:
         return {"pid": pid, "session": session}
     own = controller_identity()
     if session and own["session"]:
-        return dict(own) if session == own["session"] else None
+        return {**own, "session": session}
     return {"pid": pid, "session": session}
 
 
@@ -799,9 +799,9 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
         root, task_id=task_id or "review", call_id=f"{operation}_prompt")
     request = ReviewRequest(**prompt["request"])
     recorded = dict(prompt["slot"])
-    # A development build with remote engines (#3404, reverted) wrote ``engine`` on every seat: "" is this machine.
-    if recorded.pop("engine", ""):
-        raise ValueError("recorded review seat ran on a remote engine this version cannot reach")
+    # A seat on a named remote engine (``route.engine``; "" is the owned one) is not restored here: its collector types
+    if recorded.pop("engine", ""):  # it lost with this cause, and the rest of its wave is read as usual
+        raise ValueError("recorded review seat ran on a remote engine this collector does not restore")
     slot = ReviewSlot(**{**recorded, "route": ReviewRouteKind(recorded["route"])})
     slot = recorded_review_slot(request, slot, operation, manifest.get("review_operation_binding"))
     expected = review_operation_binding(request, slot, operation)
@@ -829,8 +829,9 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
 
 def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row: dict,
                                   retry_key: str, usage_ctx: Any = None, root_task_id: str = "",
-                                  review_contract: str = "", attempt: Any = None) -> dict:
-    """Collect a frozen consumer row using its recorded assignment, never current slots. A seat its own ``attempt``
+                                  review_contract: str = "", attempt: Any = None, unattended: bool = False) -> dict:
+    """Collect a frozen consumer row using its recorded assignment, never current slots (``unattended``: the after-end
+    pass's final collection, which leaves Settings' last execution alone). A seat its own ``attempt``
     verifiably reserved and has not reached yet (``_unreached_reservation``) keeps the state its row records: no loss.
     A reserved seat that stamped no controller of its own is read under its ``attempt``'s owner
     (``attempt_owner_controller``): a reader in another process never takes an owner still working for dead.
@@ -866,7 +867,7 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
         if fact == COLLECTED:
             from ouroboros.review_seat_outcome import publish_seat_execution
 
-            publish_seat_execution(request, slot, actor, usage_ctx)
+            publish_seat_execution(request, slot, actor, usage_ctx, last_execution=not unattended)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         slot = ReviewSlot(slot_id=str(row.get("slot_id") or row.get("slot") or ""),
                           model=str(row.get("model") or row.get("model_id") or ""))
@@ -1303,8 +1304,8 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
 
     from ouroboros.execution_domain import run_gateway
 
-    try:  # the engine the seat's invocation was bound to (``execution_domain``)
-        gateway = run_gateway(invocation, read_owned_gateway)
+    try:  # the engine the seat's invocation was bound to (``execution_domain``), its handshake bounded like the reads
+        gateway = run_gateway(invocation, lambda: read_owned_gateway(timeout_sec=_OBSERVE_TIMEOUT_SEC), timeout_sec=_OBSERVE_TIMEOUT_SEC)
     except Exception:
         log.debug("attach-only review observation: daemon unavailable", exc_info=True)
         return None

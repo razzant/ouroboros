@@ -753,20 +753,23 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # forms do not move. Every form is this test's own computation on that change merged with origin/ouroboros f021e3a19.
 # Main's three Low/Max forms also take that target's two description changes, which its own record had not taken:
 # extract_pdf_text names a page without a text layer, extract_video_frames a review episode's scratch and its JPEGs.
-# Cold built-in description prose trims (3A static-prefix pass) shrink Main's three Low/Max maps only;
-# helper maps (names only), all six Nano maps, and all external MCP server instructions stay byte-identical.
+# Rolled for session-trio residency: delegate_wait/delegate_message join delegate_start in cold on no-session
+# installs, rolling Main's and helper's Low/Max maps (cold built-in descriptions themselves are unchanged);
+# all six Nano maps and all external MCP instructions remain byte-identical.
+# Rolled Main's three Low/Max maps for skill discovery/adoption: updated cold descriptions of skill_search and
+# skill_install (helper maps, all six Nano maps, and all external MCP instructions remain byte-identical).
 BASE_MAPS = {
-    "main": ("8ea0ea48a32231e2caebae1fac9b77e7c44c5e0c4a138930af32acaaa0170907",
+    "main": ("35495d0b16272a40030857f86e1e8dac7cd039e331735fe0404e22bbd8a2b423",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "helper": ("aaa82bd3c493cf4088c1ee504b4fd32939912ed20c2e11f2a1de20c6023b07cd",
+    "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("0a47d0588f07cbc519e0bca6d108f173179296c67ee4ce54db028b75a28dfa64",
+    "main without list_available_tools": ("0e214d09f8eb48931410b1ecce9056d5a44cc04f82a888e84fe6c4123ffef8e8",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "helper without list_available_tools": ("374038f1c384610b1b2b14cbec4f914ff1bcfe84445444f48e0ac2f27fcf6ad7",
+    "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("3baacfc45dd9efd629fbc0fd1b8cc614f24922303e9034e016d07873fb4dc4f5",
+    "main without enable_tools": ("c6d8303df126a59341ce9d57426d6b8eaca6a81169b8b3bf076db81b82ad4ede",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
-    "helper without enable_tools": ("3f4726dfe217bb0072e241d3e89c765150dfc67589865cc6c327adc5d6463abf",
+    "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
 }
 
@@ -788,3 +791,56 @@ def test_every_map_of_twelve_servers_with_instructions_keeps_its_recorded_bytes(
                 hashlib.sha256(text.encode("utf-8")).hexdigest() for text in maps)
             assert all(" ".join(guide.split()) in text for text in maps for guide in guides.values())
     assert seen == BASE_MAPS
+
+
+def test_mixed_pin_extension_skill_separates_pinned_and_cold_tools(registry, monkeypatch):
+    """When one tool of a multi-tool extension skill is pinned via OUROBOROS_STANDING_TOOLS, Block B lists the pinned
+    tool as loaded from task start without repeating its description, while keeping unpinned siblings' full descriptions
+    and shared_text factoring over the cold subset."""
+    from ouroboros import extension_loader
+    from ouroboros.tool_connections import tool_namespace
+    from ouroboros.tools.registry import ToolEntry
+
+    shared_tail = "Shared extension policy note for workspace widgets across all actions."
+    names = {}
+    for suffix, lead in (("alpha", "Run alpha check."), ("beta", "Run beta check."), ("gamma", "Run gamma check.")):
+        name = extension_loader.extension_surface_name("demo", suffix)
+        names[suffix] = name
+        registry._entries[name] = ToolEntry(
+            name=name,
+            schema={"name": name, "description": f"{lead} {shared_tail}", "parameters": {"type": "object", "properties": {}}},
+            handler=lambda _ctx: "ok",
+        )
+    ns = tool_namespace(names["alpha"])
+
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", names["alpha"])
+    full_map, _ = connection_views(registry, helper=False)
+    assert f"- {ns} (demo): 1 tool, call schemas ≈" in full_map
+    assert f"loaded from task start: {names['alpha']}" in full_map
+    assert "Run alpha check." not in full_map
+    assert f"### {ns} (demo): 2 tools, call schemas ≈" in full_map and "on demand" in full_map
+    assert f"- {names['beta']}: Run beta check." in full_map
+    assert f"- {names['gamma']}: Run gamma check." in full_map
+    assert f"Every tool description ends: {shared_tail}" in full_map
+
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", ",".join(names.values()))
+    all_pinned_map, _ = connection_views(registry, helper=False)
+    assert f"- {ns} (demo): 3 tools, call schemas ≈" in all_pinned_map
+    assert "loaded from task start:" in all_pinned_map
+    assert f"### {ns}" not in all_pinned_map
+    assert "Run beta check." not in all_pinned_map
+
+
+def test_mixed_pin_mcp_server_separates_pinned_and_cold_tools(registry, monkeypatch):
+    """Pinning one tool of an MCP server via OUROBOROS_STANDING_TOOLS keeps it out of that server's cold tool list
+    while retaining server instructions and unpinned siblings."""
+    _servers()
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "mcp_gitlab__create_issue")
+    full_map, _ = connection_views(registry, helper=False)
+    assert "- mcp_gitlab (GitLab): 1 tool, call schemas ≈" in full_map
+    assert "loaded from task start; callable as mcp_gitlab__<name>: create_issue" in full_map
+    cold_gitlab = full_map.split("### mcp_gitlab (GitLab):", 1)[1].split("\n### ", 1)[0]
+    assert "on demand" in cold_gitlab
+    assert "Server instructions: Use numeric project ids, never names." in cold_gitlab
+    assert "- create_issue" not in cold_gitlab
+    assert "- get_merge_request [read-only]:" in cold_gitlab

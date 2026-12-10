@@ -35,17 +35,20 @@ test('a Project keeps its latest represented root: an unfinished one first, neve
     const active = { root: { isConnected: true }, finished: false };
     const child = { root: { isConnected: true }, isSubagent: true };
     const removed = { root: { isConnected: false } };
-    assert.equal(latestRepresentedRoot([done, active, child, removed]), active);
+    const folded = { root: { isConnected: true, hidden: true, dataset: { ts: '2000', episodeOf: 'active' } } };
+    assert.equal(latestRepresentedRoot([done, active, child, removed, folded]), active);
     active.finished = true;
     assert.equal(latestRepresentedRoot([done, active, child]), active);
     assert.equal(latestRepresentedRoot([child, removed]), null);
 });
 
-test('an older prepended card at the same timestamp does not become the latest root', () => {
-    const card = (offset) => ({ root: { isConnected: true, dataset: { ts: '1000' } },
-        historyPosition: { source: 'progress', offset }, finished: true });
+test('the latest root follows the feed order within the same millisecond', () => {
+    const card = (offset, tsTail = '') => ({ root: { isConnected: true,
+        dataset: { ts: '1000', tsTail, historySource: 'progress', historyOffset: String(offset) } }, finished: true });
     const newer = card(500), older = card(100);
     assert.equal(latestRepresentedRoot([newer, older]), newer);
+    const laterTail = card(20, '7'), earlierTail = card(900, '4');
+    assert.equal(latestRepresentedRoot([laterTail, earlierTail]), laterTail, 'decimal time precedes append order');
 });
 
 test('a card\'s own words as a row keep the outcome\'s tone and dot; an unfinished card that leads nowhere is a ring', () => {
@@ -75,6 +78,14 @@ test('a work\'s row goes to its current episode\'s card, else another shown epis
     assert.equal(workCard(held, new Map([['h0', helper]])), null, 'a helper card is never the work\'s place');
     assert.equal(workCard(held, new Map([['c', card({ root: { isConnected: true, hidden: true } })]])), null,
         'an earlier episode hidden under the chain\'s card is not shown');
+    // A folded earlier episode keeps a hidden shell naming the card shown in its place: that card is the work\'s.
+    const shell = card({ root: { isConnected: true, hidden: true, dataset: { episodeOf: 'mid' } } }), shown = card();
+    assert.equal(workCard({ work_id: 'first' }, new Map([['first', shell], ['mid', shown]])), shown);
+    const folded = card({ root: { isConnected: true, hidden: true, dataset: { episodeOf: 'later' } } });
+    assert.equal(workCard({ work_id: 'first' }, new Map([['first', shell], ['mid', folded]])), null,
+        'a shell folded under another shell lands nowhere');
+    assert.equal(workCard({ work_id: 'first' }, new Map([['first', shell], ['mid', card({ isSubagent: true })]])), null,
+        'a helper is never the place, folded or not');
 });
 
 // Both sheets under a bar (the work list, the consciousness chip's Shade) hang from one measure (DESIGN "Room work
@@ -364,6 +375,185 @@ test('a question row\'s name leads to its question, never to a history read; a w
         assert.deepEqual(asked, ['task:t-run']);
         assert.equal(reveals.length, 1);
     } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": after Continue a Project's one card stands at the current episode, Main's portal at the
+// original request. A row goes to where its card stands, and a hidden earlier shell never takes the keyboard.
+test('a continued work\'s row reads its current episode in a Project and its own id in Main; the shown card\'s Details take focus', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const shades = [];
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const run = async (asPanel, loaded, portal = false) => {
+            let page, badge, messages;
+            const holder = node('div', 'holder', mount);
+            if (asPanel) ({ page, badge, messages } = projectRoom(holder));
+            else {
+                page = node('div', 'page', holder);
+                const header = node('div', 'chat-page-header', page);
+                node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+                badge = node('span', 'status-badge thinking', node('div', 'app-page-actions ui-chrome-group', header));
+                messages = node('div', 'chat-messages', page);
+            }
+            const asked = [], focused = [];
+            const card = (id, shown) => {
+                const root = node('div', 'chat-live-card', messages), disclosure = node('button', 'details', root);
+                root.dataset.taskId = id;
+                if (portal) root.dataset.portal = '1';
+                root.hidden = !shown;
+                disclosure.getClientRects = () => (shown && !portal ? [{}] : []);
+                disclosure.focus = () => focused.push(`${id}:details`);
+                root.focus = () => focused.push(`${id}:card`);
+                return { root, disclosureEl: disclosure };
+            };
+            const records = new Map();
+            if (loaded) { records.set('t-first', card('t-first', false)); records.set('t-cur', card('t-cur', true)); }
+            const historyPager = { pageOf: () => 'replay:recent', revisit: async () => ({ status: 'applied' }),
+                around: async (address) => { asked.push(address); return { status: 'anchor', anchor: { state: 'absent' } }; } };
+            const shade = createRoomWork({ page, asPanel, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
+                reading: { stick: false, cancel() {}, scroll() {}, claim: () => () => true }, historyPager,
+                captureVisibleTimelineAnchor: () => null,
+                works: () => workState([running('t-first', { episode: { task_id: 't-cur', live: true } })], room('working')),
+                liveCardRecords: records, pendingSubmissions: new Map() });
+            shades.push(shade);
+            holder.querySelector('.rw-trigger').click();
+            const list = holder.querySelector('.rw-list');
+            list.children.find((el) => el.dataset.id === 't-first').querySelector('.rw-main').click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            return { asked, focused };
+        };
+        // A Project reads the page of the card it shows; a confirmed absent of a live episode falls back to the work's
+        // own message (here absent too: the row then says none of it is saved in this chat).
+        assert.deepEqual((await run(true, false)).asked, ['task:t-cur', 'task:t-first'],
+            'a Project reads the card it shows, then the work\'s own message when none of the episode is saved');
+        assert.deepEqual((await run(false, false)).asked, ['task:t-first'], 'Main keeps its portal\'s place: the work\'s own id');
+        assert.deepEqual((await run(true, true)).focused, ['t-cur:details'], 'the shown card\'s Details, never the hidden shell\'s');
+        assert.deepEqual((await run(false, true)).focused, ['t-cur:details'], 'a native Main card has its own keyboard Details');
+        assert.deepEqual((await run(false, true, true)).focused, ['t-cur:card'], 'a Main portal has no keyboard Details');
+    } finally { shades.forEach((shade) => shade.destroy()); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": the current episode\'s card may be let go with its page while an earlier episode\'s shell,
+// folded under a shown successor, stays. The row then leads to that successor without reading history and takes the
+// keyboard to its own Details; no row lands on a hidden shell, the Project\'s latest one included.
+test('a work whose current card left the page goes to the card its folded earlier episode stands under, without a read', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: false, json: async () => ({}) }));
+    const shades = [];
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const holder = node('div', 'holder', mount);
+        const { page, badge, messages } = projectRoom(holder);
+        const focused = [], asked = [];
+        const card = (id, shown) => {
+            const root = node('div', 'chat-live-card', messages), disclosure = node('button', 'details', root);
+            root.dataset.taskId = id;
+            root.hidden = !shown;
+            disclosure.getClientRects = () => (shown ? [{}] : []);
+            disclosure.focus = () => focused.push(`${id}:details`);
+            root.focus = () => focused.push(`${id}:card`);
+            return { root, disclosureEl: disclosure };
+        };
+        const first = card('t-first', false), mid = card('t-mid', true);
+        first.root.dataset.episodeOf = 't-mid';
+        const shade = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
+            ws: { isConnected: () => false },  // offline: no read could answer
+            reading: { stick: false, cancel() {}, scroll() {}, claim: () => () => true },
+            historyPager: { pageOf: () => null, revisit: async () => ({}),
+                around: async (address) => { asked.push(address); return { status: 'error' }; } },
+            captureVisibleTimelineAnchor: () => null,
+            works: () => workState([running('t-first', { episode: { task_id: 't-cur', live: true } })], room('working')),
+            liveCardRecords: new Map([['t-first', first], ['t-mid', mid]]), pendingSubmissions: new Map() });
+        shades.push(shade);
+        holder.querySelector('.rw-trigger').click();
+        const row = holder.querySelector('.rw-list').children.find((el) => el.dataset.id === 't-first');
+        assert.equal(row.querySelector('.rw-main').dataset.target, 'card', 'the row names a card on screen, not a history lookup');
+        row.querySelector('.rw-main').click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual([asked, focused], [[], ['t-mid:details']], 'no read; the shown successor\'s Details take the keyboard');
+        assert.deepEqual(focused.filter((at) => at !== 't-mid:details'), [], 'neither hidden shell is ever a landing');
+    } finally { shades.forEach((shade) => shade.destroy()); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": the room reads history around the work's first message. A Project's live episode can
+// stand before any of its rows are saved: the row's read that confirmed none of it here falls back to the work's own
+// first message under the same gesture — never a read that could not tell, and never over a navigation that came between.
+test('a live episode with no saved row yet falls back to the work\'s own message; an unknown read is not re-asked and a superseded gesture keeps its own landing', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const shades = [];
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+        const run = async (answer, superseded = false) => {
+            let page, badge, messages;
+            const holder = node('div', 'holder', mount);
+            ({ page, badge, messages } = projectRoom(holder));
+            const asked = [], focused = [];
+            // The work's card is drawn nowhere: its current episode's root was let go with the page that held it.
+            const goneRoot = node('div', 'chat-live-card', node('div', 'away', holder));
+            goneRoot.remove();
+            // Another work with its card drawn: its row navigates at once, and a press on it between the two reads
+            // is the gesture this lookup must not take over.
+            const otherRoot = node('div', 'chat-live-card', messages);
+            otherRoot.dataset.taskId = 't-other';
+            const otherDisclosure = node('button', 'details', otherRoot);
+            otherDisclosure.getClientRects = () => [{}];
+            otherDisclosure.focus = () => focused.push('t-other:details');
+            // The page the fallback read draws: the work's own first message, in this room once that read drew it.
+            const firstRow = node('div', 'chat-bubble user', holder);
+            firstRow.dataset.taskId = 't-first';
+            firstRow.focus = () => focused.push('work:first-message');
+            let supersedeNow = null;
+            const historyPager = { pageOf: () => 'replay:recent', revisit: async () => ({ status: 'applied' }),
+                around: async (address) => {
+                    asked.push(address);
+                    if (address === 'task:t-first' && supersedeNow) supersedeNow();
+                    const drawn = answer(address);
+                    if (address === 'task:t-first' && drawn?.status === 'applied') messages.appendChild(firstRow);
+                    return drawn;
+                } };
+            const shade = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
+                ws: { isConnected: () => true },
+                reading: { stick: false, cancel() {}, scroll() {}, claim: () => () => true }, historyPager,
+                captureVisibleTimelineAnchor: () => null,
+                works: () => workState([running('t-first', { episode: { task_id: 't-cur', live: true } }),
+                    running('t-other')], room('working')),
+                liveCardRecords: new Map([['t-cur', { root: goneRoot }], ['t-other', { root: otherRoot, disclosureEl: otherDisclosure }]]),
+                pendingSubmissions: new Map() });
+            shades.push(shade);
+            holder.querySelector('.rw-trigger').click();
+            const list = holder.querySelector('.rw-list');
+            const rowOf = (id) => list.children.find((el) => el.dataset.id === id);
+            if (superseded) supersedeNow = () => rowOf('t-other').querySelector('.rw-main').click();
+            rowOf('t-first').querySelector('.rw-main').click();
+            await settle();
+            return { asked, focused, rowOf };
+        };
+        const absent = { status: 'anchor', anchor: { state: 'absent' } };
+        const drawn = { status: 'applied', anchor: { state: 'found', history_id: 'r-first' } };
+        // The episode's read confirmed none of it here: the same gesture reads the work's own first message and lands there.
+        assert.deepEqual((await run((address) => (address === 'task:t-cur' ? absent : drawn))).asked,
+            ['task:t-cur', 'task:t-first'], 'a confirmed absent falls back to the work\'s own message');
+        assert.deepEqual((await run((address) => (address === 'task:t-cur' ? absent : drawn))).focused,
+            ['work:first-message'], 'the fallback lands on the work\'s message, not on a told-absent row');
+        // A read that could not tell is not retried under the same press.
+        assert.deepEqual((await run(() => ({ status: 'error', error: new Error('the read could not tell') }))).asked,
+            ['task:t-cur'], 'an unknown read answers once; the fallback is only for a confirmed absent');
+        // A navigation that came between the two reads keeps its own landing; the dropped lookup takes over nothing.
+        const between = await run((address) => (address === 'task:t-cur' ? absent : drawn), true);
+        assert.deepEqual(between.asked, ['task:t-cur', 'task:t-first']);
+        assert.deepEqual(between.focused, ['t-other:details'], 'the superseding gesture\'s landing stands');
+        // Both reads confirmed none: the answer holds, and a press opens the row's details instead of asking again.
+        const neither = await run(() => absent);
+        neither.rowOf('t-first').querySelector('.rw-main').click();
+        await settle();
+        assert.deepEqual(neither.asked, ['task:t-cur', 'task:t-first'], 'a confirmed answer holds while the work\'s facts stay');
+    } finally { shades.forEach((shade) => shade.destroy()); restoreDom(prior); }
 });
 
 test('a question row says its own words as long as its turn item makes the row, read or no read', () => {

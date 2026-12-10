@@ -425,14 +425,14 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     if unexamined:
         mode = get_task_review_mode()  # Off refuses a result review; Required reviews only a root at delivery
         can_review = mode != "off" and (callable_tools is None or "review_change" in callable_tools)
-        paths = (["check the result against what was asked (verify_and_record runs the check and records what it "
-                  "showed)"] if can_check else [])
+        paths = (["run a discriminating check (verify_and_record) if a plausible failure mode remains untested"]
+                 if can_check else [])
         paths += (["ask for a result review (review_change with subject=\"result\" and the seats you choose; its "
                    "verdict comes back before delivery)"] if can_review else [])
-        deliver = "deliver it as it is and say in the answer what was not checked, which the record then shows"
+        deliver = ("deliver your complete answer now citing what you already verified on the real surface "
+                   "(commands, browser/vision, files or skills) and naming anything unchecked")
         lines += [
-            "Before delivery: no recorded check (verify_and_record) or result review has examined this result since it "
-            "last changed.",
+            "Before delivery: no recorded check or result review followed the last tracked change.",
             f"Changed: {_changed_fact(llm_trace)}.",
             f"Recorded about it: {_recorded_fact(receipt_rows, red)}.",
             f"This answer is read by: {_reader_fact(tools._ctx)}.",

@@ -23,7 +23,7 @@ function preflight(state = 'ready', overrides = {}) {
         scanner: {
             status: 'ok',
             engine: 'betterleaks',
-            version: '1.8.1',
+            version: '1.10.1',
             ruleset_sha256: 'rules-sha',
         },
         findings: [],
@@ -149,7 +149,7 @@ test('explicit confirmation creates exactly one ordinary skill_publish task from
         },
     });
     assert.match(payload.expected_output, /Return only the validated GitHub pull-request URL/);
-    assert.match(payload.constraints, /repository-provided checksum-pinned Betterleaks 1\.8\.1 installer/);
+    assert.match(payload.constraints, /repository-provided checksum-pinned Betterleaks 1\.10\.1 installer/);
     assert.match(payload.constraints, /python -m ouroboros\.betterleaks_runtime install/);
     assert.match(payload.constraints, /No account or authentication change is authorized/);
     assert.match(payload.constraints, /missing or corrupt/);

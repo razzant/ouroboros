@@ -171,16 +171,19 @@ def test_unreadable_model_cash_matters_only_if_it_can_decide_the_wave(data_root,
     ("free", "standard", False, 0.0),
     ("metered", "standard", False, 0.005),
     ("uncatalogued", "standard", False, None),
-    ("free", "fast", False, None),
+    ("free", "fast", False, 0.0),  # Cloud.ru omits a tier it cannot carry: the ordinary request it sends (#5202)
+    ("metered", "fast", False, 0.005),
+    ("free", "priority", False, None),  # a word the send refuses is never priced as another tier
     ("free", "standard", True, None),
 ])
-def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
+def test_a_review_prices_the_fieldless_request_only_the_selected_cloudru_route_sends(
         data_root, monkeypatch, name, tier, custom_endpoint, bound):
     from dataclasses import replace
     from ouroboros import pricing
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import _attempt_request
     from ouroboros.llm_routing import resolve_target
+    from ouroboros.model_slots import CALL_TIERS
 
     _reach_global_limit(data_root)
     # The first tuple is the cached tariff for an is_billable=false catalog row.
@@ -201,7 +204,7 @@ def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
     assert wave["binding_axis"] == "global" and wave["fits"] is (bound == 0.0)
     assert ledger_rows(data_root) == before
 
-    if tier == "standard":
+    if tier in CALL_TIERS:  # the physical request the send builds reserves exactly the review's bound
         target["processing_preference"] = tier
         payload = LLMClient()._build_remote_kwargs(target, [{"role": "user", "content": "test"}], "medium",
                                                    1000, "auto", None, None, skip_capability_fetch=True)
@@ -215,6 +218,30 @@ def test_fieldless_standard_review_prices_only_the_selected_cloudru_route(
             with pytest.raises(ua.BudgetExceeded) as refused:
                 ua.reserve_attempt(physical)
             assert refused.value.limit_scope == "global"
+
+
+@pytest.mark.parametrize("tier", ["standard", "fast"])
+def test_a_review_tier_on_a_transport_with_unknown_carriers_stays_unpriced(data_root, monkeypatch, tier):
+    """#5202: a known transport omits a tier it cannot carry and sends the ordinary request, which the review prices as
+    the update door does; a transport whose tier carriers are unknown may still bill the preference, so its review
+    seat stays unpriced while the update door's projection prices the request as sent."""
+    import time
+    from ouroboros import llm_routing, pricing
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.usage_admission import projected_pricing_request
+
+    monkeypatch.setattr(pricing, "_cached_pricing", {"cloudru": {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}})
+    monkeypatch.setattr(pricing, "_pricing_fetched_at", {"cloudru": time.time()})
+    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail("unexpected catalog fetch"))
+
+    def bound(review):
+        return ua._reservation_cost(projected_pricing_request(
+            "cloudru::free", tier, resolve_target, review=review, use_local=False,
+            prompt_tokens_estimate=25, max_completion_tokens=1000))
+
+    assert bound(review=True) == bound(review=False) == 0.0
+    monkeypatch.setattr(llm_routing, "processing_transport_modes", lambda _target: None)
+    assert bound(review=True) is None and bound(review=False) == 0.0
 
 
 @pytest.mark.parametrize("root_cap, group_cap, axis, fits", [
@@ -1173,6 +1200,34 @@ def test_the_commit_gates_binding_wave_never_prices_by_an_expired_catalog(data_r
         refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
     assert (refusal is None) is admitted, refusal
     assert catalog_reads == [previous] + [current] * reads
+
+
+@pytest.mark.parametrize("budget, root_cap, model, admitted, reads", [
+    ("1", None, "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
+    ("1", None, "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused
+    ("100", 1.0, "vendor/free-model", False, 0),  # the work's own spent cap refuses a known $0 too: nothing read
+    ("100", None, "vendor/paid-model", True, 0),  # funded: cached tariffs only, nothing read
+], ids=["reached-free", "reached-paid", "task-cap-free", "funded"])
+def test_a_plan_asks_wave_reads_an_unknown_seats_tariff_once_before_refusing(data_root, monkeypatch, tariffs, budget,
+                                                                             root_cap, model, admitted, reads):
+    """#5202: a plan ask's admission binds (a refused ask writes nothing, its plan included) and its worker starts with
+    no reviewer tariff, so at the reached global limit it reads each unknown API seat's tariff once on the tool's
+    thread, as the commit gate does. A reached per-task cap still refuses every seat; a funded ask reads none."""
+    import threading
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.tools import review_helpers
+    from ouroboros.tools.plan_review_runtime import plan_wave_budget_gate
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known, spent under the root "root"
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    seat = SimpleNamespace(slot_id="critic", model=model, route=ReviewRouteKind.API_CHAT, use_local=False,
+                           processing_preference="")
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="planner", root_task_id="root",
+                                      root_limit_usd=root_cap)):
+        admission = plan_wave_budget_gate(SimpleNamespace(task_id="planner"), [seat], {}, 400)
+    assert (admission is None) is admitted, admission
+    assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)] * reads
 
 
 @pytest.mark.parametrize("member_routes, refused", [

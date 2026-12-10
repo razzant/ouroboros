@@ -1,14 +1,12 @@
 /**
- * Continue episodes of one work (owner QB = A, FINAL_DESIGN D10; placement revised by the owner, 2026-12):
- * a Continue is the next episode of the same work; its card stands at the continued task's own place
- * (the feed's bottom) and earlier episodes keep their cards in place — nothing moves, so new activity of
- * a continued task reads at the bottom like any other new row.
- * The current episode owns the status chip; every episode is one meta line under the
+ * Continue episodes of one work (owner QB = A, FINAL_DESIGN D10): a Continue is the next episode of
+ * the SAME card. The current episode owns the status chip; every episode is one meta line under the
  * title — with its own name, time, past outcome and closing sentence —
  * never a column of chips.
  *
  * The chain is the host's explicit fact only: a settled task's `continued_by` or `continuation_offer`
- * naming its successor once it says `admitted`. A `bound` claim is still pending (its card offers
+ * naming its successor once it says `admitted`, or the host's live `owner_continue_admitted`, written only after that
+ * admission is durable. A `bound` claim is still pending (its card offers
  * Retry Continue) and is no episode yet. Names, projects or an origin message shared by two tasks are
  * not a chain.
  */
@@ -17,6 +15,7 @@ import { isTerminalTaskDetail, reasonCodesNote, taskDoneIsTerminal, taskPresenta
 import { fmt, tr } from './i18n.js';
 import { outcomeTone } from './task_phase_chip.js';
 import { attemptOf, keepsHeldLine, ownsClosingSentence, repeatsTiedSentence } from './settled_card.js';
+import { compareTimelineOrder, epochIso, nodePlace, timelineTime } from './chat_timeline_order.js';
 
 export const workTitle = (name, ownTimeTitle) => name && ownTimeTitle === true ? tr('task.title.own_time', 'Own time') : name;
 
@@ -32,6 +31,20 @@ export function verifiedRunTitle(activity, taskId, attempt) {
 export function admittedSuccessor(row) {
     const admitted = (link) => (link && typeof link === 'object' && link.state === 'admitted' ? link.successor_task_id : '');
     return String(admitted(row?.continued_by) || admitted(row?.continuation_offer) || '').trim();
+}
+
+/** A record's attempt start as written, as a row's coordinate: an ISO instant, or epoch seconds (a control's first record,
+ *  supervisor/queue.py). */
+export const durableStart = (raw) => (typeof raw !== 'number' ? String(raw || '') : Number.isFinite(raw) && raw > 0 ? epochIso(raw) : '');
+
+/** A census row's start, where it is one: only a managed task's row a worker holds dates its run
+ *  (worker_assignment._bind_running); any other row's `started_at` may be when it was queued (gateway/state.py). */
+export const workerStart = (row) => (row?.kind === 'managed_task' && row.carrier === 'worker' ? durableStart(Number(row.started_at)) : '');
+
+// Three independent observations of the same physical task can arrive in any order.
+export function roomEpisodeAttempt(record, worker) {
+    const attempt = Math.max(record?.cardAttempt ?? -1, record?.episode?.attempt ?? -1, worker?.attempt ?? -1);
+    return attempt < 0 ? 1 : attempt;
 }
 
 /** A name without the host's own "Continue: " prefixes, however many (project_naming.without_continue, its twin: its
@@ -152,7 +165,7 @@ export function noteEpisodeFacts(previous = {}, row = {}) {
         else if (named === summary && hostWord({ name: named, summary, cut: next.cut }) === undefined) next.cut = { name: summary, summary };
     }
     const time = row?.terminal_time && typeof row.terminal_time === 'object' ? row.terminal_time : null;
-    next.started ||= String(time?.attempt?.started_at || row?.started_at || '');
+    next.started ||= durableStart(time?.attempt?.started_at || row?.started_at);
     if (row.task_phase === 'finalizing' || row.outcome_final === false) return next;
     const event = row.task_terminal_status || (row.type || row.event) === 'task_done';
     const terminal = row.outcome_final === true || row.system_type === 'task_summary'
@@ -163,7 +176,8 @@ export function noteEpisodeFacts(previous = {}, row = {}) {
         if (observed || terminal || next.finished || time?.source === 'unknown') {
             next.endSource = observed ? time.source : 'unknown';
             next.ended = observed ? time.occurred_at : '';
-            next.addedAt = observed ? '' : String(row.ts || '');
+            // An outcome carried by another attempt's history has no publication time of its own.
+            next.addedAt = observed ? '' : String(row.ts || next.addedAt || '');
         }
     }
     if (terminal) {
@@ -216,6 +230,11 @@ const episodeLine = (episode, head) => {
 
 const isPortal = (record) => record?.root?.dataset?.portal === '1';
 
+// Independently loaded Reviews and actual timeline content (including Files), not bare lifecycle receipts.
+export const hasCardReadingContent = (record) => record.reviewController?.groups.size > 0
+    || record.items?.some((item) => !item.receipt && (item.fullField === 'schedule_report'
+        || !String(item.dedupeKey || '').startsWith('task_done|')));
+
 const pad = (n) => String(n).padStart(2, '0');
 const toDate = (raw) => {
     const value = typeof raw === 'number' ? raw : Date.parse(String(raw || ''));
@@ -255,6 +274,7 @@ function episodeTime(episode, finished, addedAt = episode.addedAt) {
 export function renderEpisodes(el, episodes = [], portal = false) {
     if (!el) return false;
     const lines = episodes.length > 1 ? episodes.map((episode, index) => {
+        if (!episode) return ''; // an admitted episode whose page left still occupies its number
         const current = index === episodes.length - 1;
         const span = episodeTime(episode, !current || episode.finished || episode.phase);
         const outcome = !current && episode.phase ? taskPresentation(episode.phase).headline : '';
@@ -280,18 +300,45 @@ export function renderEpisodes(el, episodes = [], portal = false) {
 }
 
 /**
- * The episode chains of one chat instance. `records` is its card registry; `activity(record)` is the
- * census row its controls read. The host's admitted successor carries the SAME work and its name, and
- * every episode is one meta line on the chain's card. The chain's card stands where the continued work
- * actually is — its own first row, at the bottom of the feed — and earlier episodes keep their own cards
- * in place: nothing moves, nothing folds away, so new activity of a continued task reads at the bottom
- * like any other new row (owner, 2026-12). A successor with no card here runs where
+ * The episode chains of one chat instance. `records` is its card registry; `activity(record)` is the census row its
+ * controls read. The host's admitted successor carries the SAME work, so its card takes the predecessor's name, and
+ * every episode is one meta line on it. Main anchors at the first episode's exact row; a Project anchors at the
+ * current episode's start when known, leaving intervening messages in place.
+ * Earlier content is disclosed using its original nodes;
+ * the hidden physical shell/record stays to take late rows. A successor with no card here runs where
  * this chat sees none of its frames (a Main
  * portal's room): `follow(successorId, predecessor)` may mint its card from the facts it holds.
  * `renamed(record)` hears each name this module sets: the card's one headline owner paints the line under it, and a portal's Project reference names itself again.
+ * `meta(record)` paints an earlier episode's facts again once its heading or disclosed content moved: the heading's own words
+ * (`episodeHeadingWords`) are not said a second time in the Details beneath it.
+ * A released card's work keeps what this chat still holds (`release`): `show(record, options)` places a card again,
+ * `expanded(record, open)` restores the Details its reader left, `forget(id)` lets an unheld one go.
  */
-export function createTaskEpisodes({ records, activity, follow = () => false, renamed = () => {} }) {
-    const predecessors = new Map();  // successor task id -> predecessor task id
+export function createTaskEpisodes({ records, isMain = true, reanchor = () => false, activity = () => null, portals = {}, follow = portals.follow,
+    expand = () => {}, renamed = () => {}, meta = () => {}, show = () => {}, expanded = () => {}, forget = () => {} }) {
+    // A host-admitted link never changes. Index it in both directions so a frame looks up its own work only.
+    const predecessors = new Map(), successors = new Map();
+    /** What still holds a card in its chat: its own rows, its live census row (`activity`), its children, or a run not settled. */
+    const held = (record) => Boolean(record.historyIds?.size || activity(record)
+        || record.subagentsEl?.querySelector('.chat-live-card') || !record.finished && !record.historicalUnavailable && !record.historicalUnconfirmed);
+    const foldedInto = (record) => records.get(record?.root?.dataset?.episodeOf);
+    function episodeFacts(record) {
+        const facts = record.episode || {};
+        if (isMain) return facts;
+        const worker = portals.observedRoomAttempt?.(record);
+        const attempt = roomEpisodeAttempt(record, worker);
+        const current = facts.attempt === attempt || facts.attempt == null && attempt === 1 ? facts : {};
+        return { ...current, attempt, started: current.started || (worker?.attempt === attempt ? worker.started : '') };
+    }
+    /** The newest episode of a work this chat still holds, through episodes whose cards already left. */
+    function newest(record) {
+        let found = record;
+        for (let id = successors.get(record.groupId), seen = new Set([record.groupId]); id && !seen.has(id); id = successors.get(id)) {
+            seen.add(id);
+            found = records.get(id) || found;
+        }
+        return found;
+    }
 
     function chainOf(taskId) {
         const chain = [];
@@ -303,45 +350,112 @@ export function createTaskEpisodes({ records, activity, follow = () => false, re
         return chain;
     }
 
+    // Rehome the ORIGINAL content nodes, not snapshots of their DOM or lifecycle. Their physical
+    // record/controller still receives late files, reviews and history. Old controls stay in its
+    // hidden shell; only the current card offers work controls. The original Reviews door
+    // is a reading control and follows its original host/controller into the disclosure.
+    function disclose(record, chain) {
+        const host = record.episodeHistoryEl;
+        if (!host) return;
+        let shown = 0;
+        for (const [index, previous] of chain.entries()) {
+            if (!previous) continue;
+            let disclosure = previous.episodeDisclosure;
+            if (!disclosure) {
+                disclosure = document.createElement('details');
+                disclosure.className = 'chat-episode-history';
+                disclosure.dataset.episodeTask = previous.groupId;
+                const summary = document.createElement('summary');
+                const codes = document.createElement('p');
+                codes.className = 'chat-episode-codes';
+                disclosure.append(summary, codes);
+                const onToggle = () => { if (disclosure.open) expand(previous); };
+                disclosure.addEventListener('toggle', onToggle);
+                // An episode that stood alone again (`unfold`) keeps the Details its reader left open or closed.
+                if (previous.unfolded) disclosure.open = previous.root?.dataset?.expanded === '1';
+                delete previous.unfolded;
+                previous.episodeDisclosure = disclosure;
+                previous.episodeDisclosureDispose = () => disclosure.removeEventListener('toggle', onToggle);
+            }
+            const facts = episodeFacts(previous);
+            const name = episodeHead(facts, isPortal(record));
+            const label = [fmt('Episode {n}', { n: index + 1 }), name,
+                episodeTime(facts, true, ''), facts.phase && taskPresentation(facts.phase).headline,
+                facts.cause, episodeLine(facts, name)].filter(Boolean).join(' · ');
+            let changed = disclosure.firstElementChild.textContent !== label;
+            if (changed) disclosure.firstElementChild.textContent = label;
+            previous.episodeHeadingWords = [name, facts.summary, facts.line].filter(Boolean);  // the authored words this heading carries
+            const codes = disclosure.querySelector('.chat-episode-codes');
+            codes.textContent = reasonCodesNote(facts.codes);
+            codes.hidden = !codes.textContent;
+            for (const content of [previous.detailsEl, previous.timelineEl, previous.reviewSummaryEl,
+                previous.reviewsHostEl, previous.subagentsEl]) {
+                if (content && content.parentNode !== disclosure) { disclosure.appendChild(content); changed = true; }
+            }
+            const position = host.children[shown++] || null;
+            if (position !== disclosure) host.insertBefore(disclosure, position);
+            if (changed) meta(previous);
+        }
+        host.hidden = false;
+    }
+
     function sync(record) {
         if (!record || record.isSubagent || !record.root) return false;
-        // Its own first row: the chain's card stands there, never moves to an earlier episode's start.
+        // Its own first row, remembered before Main moves the card to where the work began.
         if (record.ownStartedAt === undefined && record.root.dataset.ts) record.ownStartedAt = Number(record.root.dataset.ts);
         record.episode ||= {};
         // Its own name only: once in a chain, suggestedName carries the work's borrowed one.
         if (!record.episodeName && !record.episode.name && record.suggestedName) {
             Object.assign(record.episode, { name: record.suggestedName, ownTimeTitle: record.ownTimeTitle });
         }
-        const successorId = [...predecessors].find(([, predecessor]) => predecessor === record.groupId)?.[0];
-        if (successorId && records.get(successorId)) return sync(records.get(successorId));
-        const chain = chainOf(record.groupId).map((id) => records.get(id)).filter(Boolean);
+        const latest = newest(record), successor = latest !== record ? latest : foldedInto(record);
+        if (successor && successor !== record) return sync(successor);
+        const ids = chainOf(record.groupId), chain = ids.map((id) => records.get(id));
+        const earliest = chain.find(Boolean);
+        const current = { ...episodeFacts(record) };
+        // A Project episode's start wins over a frame's arrival time, even if the durable record corrects it forward.
+        // Main still uses the work's first place (below).
+        let changed = false;
+        if (!isMain && ids.length) {
+            const { attempt, started, ended, addedAt } = current;
+            // A retry's ending keeps its place through history replay until its own start arrives.
+            const place = started || (attempt > 1 && (ended || addedAt));
+            if (place) changed = reanchor(record, { ...timelineTime(place), exact: true });
+        }
+        if (!earliest && ids.length) {
+            // Its earlier episodes' pages all left: their lines and Details leave with them; the work keeps any name it took.
+            if (record.episodeHistoryEl) record.episodeHistoryEl.hidden = true;
+            delete record.episodeAnchor;
+            changed = renderEpisodes(record.episodesEl, []) || changed;
+            if (record.episodeName) return changed;
+        }
         // A lone card's head is its line only while its name stands in for its closing sentence; else the name returns.
         // A portal's own rows and a record's own title need no `task_named` to be painted on a cold card.
-        if (!chain.length) {
+        if (!earliest) {
             const { episode } = record;
             const portal = isPortal(record), shown = episodeHead(episode, portal);
             // The stamp is its own fact: in English the selected name and its translation read the same.
             const stamped = episode.ownTimeTitle === true, restamped = Boolean(record.ownTimeTitle) !== stamped;
             if (!portal && shown === episode.name && !record.lineHead && episode.title !== episode.name
-                && !restamped) return false;
+                && !restamped) return changed;
             record.lineHead = shown !== episode.name;
             record.ownTimeTitle = stamped;
-            return head(record, shown) || restamped;
+            return head(record, shown) || restamped || changed;
         }
-        let changed = false;
         // The work keeps its first name (a successor's own "Continue: …" title is the mechanism's); a closing
         // sentence standing in for one gives way to the subject the host admitted its successor under.
-        const first = chain[0].episode || {};
-        const earliest = chain[0];
+        const first = earliest.episode || {};
+        const retainedName = !chain[0] && (record.episodeName ? record : earliest.episodeName && earliest);
         const sentence = [first.summary, first.line, first.cut?.name];  // a legacy Continue may only repeat it
         const subject = standsIn(first)
-            ? [...chain.slice(1), record].map((r) => r.episode?.admission || continuedSubject(r.episode?.name))
+            ? [...chain.slice(1), record].filter((r) => r && r !== earliest)
+                .map((r) => r.episode?.admission || continuedSubject(r.episode?.name))
                 .find(value => value && !sentence.includes(value)) : '';
         const portal = isPortal(record);
         // The work's head carries the host's stamp only where its first name does; an admitted subject is authored.
-        const ownTimeTitle = !subject && (first.name ? first.ownTimeTitle === true
+        const ownTimeTitle = retainedName ? retainedName.ownTimeTitle === true : !subject && (first.name ? first.ownTimeTitle === true
             : Boolean(earliest.suggestedName) && earliest.ownTimeTitle === true);
-        const name = (subject && (portal ? shownWords(subject) : subject)) || episodeHead(first, portal)
+        const name = retainedName?.episodeName || (subject && (portal ? shownWords(subject) : subject)) || episodeHead(first, portal)
             || workTitle(earliest.suggestedName, earliest.ownTimeTitle) || earliest.titleEl?.textContent || '';
         const restamped = Boolean(name) && Boolean(record.ownTimeTitle) !== ownTimeTitle;
         if (name && (record.episodeName !== name || restamped)) {
@@ -353,18 +467,31 @@ export function createTaskEpisodes({ records, activity, follow = () => false, re
             renamed(record);  // an unnamed successor's latest line stood in for its title; its owner restores the line
             changed = true;
         }
-        // Earlier episodes keep their own cards in place: no card is hidden, no content is moved, and
-        // the chain's card is never reanchored to the work's first start — the continued task's new
-        // activity reads at its own position (the bottom of the feed), like any other new row.
-        for (const predecessor of chain) predecessor.root.dataset.episodeOf = record.groupId;
-        const current = { ...(record.episode || {}) };
-        if (record.finished) current.finished = true;
-        if (!current.started) {
-            const startedSec = Number(activity(record)?.started_at);
-            current.started = Number.isFinite(startedSec) && startedSec > 0 ? startedSec * 1000
-                : current.finished || current.ended ? '' : record.ownStartedAt || '';
+        for (const predecessor of chain) {
+            if (!predecessor) continue;
+            if (!predecessor.root.hidden) { predecessor.root.hidden = true; changed = true; }
+            predecessor.root.dataset.episodeOf = record.groupId;
         }
-        return renderEpisodes(record.episodesEl, [...chain.map((r) => r.episode || {}), current], portal) || changed;
+        disclose(record, chain);
+        record.ownStartedAt ??= 0;  // no row of its own before the chain placed it: that place is the work's, not its start
+        // Main's work place: its first episode's row, else (that page left) a loaded later episode that already took it.
+        const placed = isMain && (chain[0] || chain.find((previous) => previous?.workPlaced));
+        if (isMain && !placed) {
+            // The painted coordinate survives paging, not a reference to a released shell.
+            delete record.episodeAnchor;
+        } else if (isMain) {
+            const { time, at } = nodePlace(placed.root);
+            // Subsequent folded cards can already occupy that slot. Walk only this work's episodes.
+            const predecessor = chain.findLast((previous) => previous?.root.isConnected
+                && compareTimelineOrder(previous.root.dataset, placed.root.dataset) === 0)?.root || placed.root;
+            changed = reanchor(record, time, { at, predecessor }) || changed;
+            // Its own node now holds the work's place for a later episode, once it does.
+            if (compareTimelineOrder(record.root.dataset, placed.root.dataset) === 0) record.workPlaced = true;
+        }
+        if (record.finished) current.finished = true;
+        // A queued run has no start yet: its census row's time is its queue time, and the card's place in Main is the work's.
+        if (isMain) current.started ||= workerStart(activity(record)) || (current.finished || current.ended ? '' : record.ownStartedAt || '');
+        return renderEpisodes(record.episodesEl, [...chain.map((r) => r && episodeFacts(r)), current], portal) || changed;
     }
 
     // The card's one head, written by its naming owner: the name it shows, never the name operations use.
@@ -377,7 +504,45 @@ export function createTaskEpisodes({ records, activity, follow = () => false, re
         return true;
     }
 
+    /** The host's admitted edge from `record` to `successor` (none: '' only syncs the card). */
+    function link(record, successor) {
+        const linked = Boolean(successor) && successor !== record.groupId;
+        const fresh = linked && predecessors.get(successor) !== record.groupId;
+        if (linked) {
+            predecessors.set(successor, record.groupId);
+            successors.set(record.groupId, successor);
+        }
+        const changed = sync(record);
+        // A card drawn before the link (a failed successor shows alone) becomes the work's card now: its chrome follows.
+        const owner = fresh ? foldedInto(record) : null;
+        if (owner?.root?.isConnected) show(owner);
+        return Boolean((linked && (!isMain || !records.get(successor)?.root?.isConnected) && follow?.(successor, record))
+            || changed || owner?.root?.isConnected);
+    }
+
+    /** An earlier episode whose work's card was let go: its own content returns to its own card, shown again, and the
+     *  loaded episodes before it fold into it. Returns whether its Details were open. */
+    function unfold(record) {
+        const disclosure = record.episodeDisclosure, open = disclosure?.open === true;
+        if (record.reviewSummaryEl && record.disclosureEl?.parentNode) {
+            record.disclosureEl.parentNode.insertBefore(record.reviewSummaryEl, record.disclosureEl);
+        }
+        for (const node of [record.reviewsHostEl, record.detailsEl, record.timelineEl, record.subagentsEl]) {
+            if (node && node.parentNode !== record.root) record.root.insertBefore(node, record.episodeHistoryEl);
+        }
+        record.episodeDisclosureDispose?.();
+        disclosure?.remove();
+        for (const field of ['episodeDisclosure', 'episodeDisclosureDispose', 'episodeHeadingWords', 'episodeAnchor']) delete record[field];
+        record.root.hidden = false;
+        delete record.root.dataset.episodeOf;
+        record.unfolded = true;
+        sync(record);
+        meta(record);
+        return open;
+    }
+
     return {
+        predecessorOf: id => predecessors.get(id),
         /** Naming belongs with the chain: physical names and the work heading differ. */
         rename(record, name, title, frame = {}) {
             if (!record || record.isSubagent) return false;
@@ -399,13 +564,48 @@ export function createTaskEpisodes({ records, activity, follow = () => false, re
         note(record, row) {
             if (!record || record.isSubagent || !row || typeof row !== 'object') return false;
             record.episode = noteEpisodeFacts(record.episode, row);
-            const successor = admittedSuccessor(row);
-            const linked = Boolean(successor) && successor !== record.groupId;
-            if (linked) predecessors.set(successor, record.groupId);
-            const changed = sync(record);
-            return Boolean((linked && !records.get(successor)?.root?.isConnected && follow(successor, record)) || changed);
+            return link(record, admittedSuccessor(row));
         },
-        /** A card that became visible: if it belongs to a known chain, the chain's card takes over. */
-        sync: (record) => (record && (predecessors.has(record.groupId) || record.root?.dataset?.episodeOf) ? sync(record) : false),
+        /** The host's `owner_continue_admitted` (written only once the successor is durably admitted, whatever the
+         *  predecessor's own record still says): the same edge, for a predecessor this chat holds. Its record's facts and
+         *  Continue control still come from its own reads. */
+        admitted(predecessorId, successorId) {
+            const record = records.get(String(predecessorId || '')), successor = String(successorId || '').trim();
+            return record && !record.isSubagent && successor ? link(record, successor) : false;
+        },
+        /** A card let go (a page released under a reader elsewhere): the earlier episodes' original content it carries
+         *  stays theirs, out of its release. Returns what its work keeps, to run once it has left the registry: a folded
+         *  episode's work card shows the episodes still loaded; a work's card hands over to the newest earlier episode this
+         *  chat still holds, which stands alone again (`unfold`) while held (`held`), the loaded ones before it folded
+         *  into it, or goes too. */
+        release(record) {
+            if (!record) return null;
+            record.episodeDisclosureDispose?.();
+            for (const node of [...(record.episodeHistoryEl?.children || [])]) node.remove();
+            const owner = foldedInto(record), place = { reorderExisting: true };
+            if (owner && owner !== record) return () => show(owner); // keeps its place unless sync has a new anchor
+            const earlier = chainOf(record.groupId).map((id) => records.get(id)).findLast((r) => r && r !== record);
+            return earlier && (() => (held(earlier) ? (expanded(earlier, unfold(earlier)), show(earlier, place)) : forget(earlier.groupId)));
+        },
+        /** Page rows can leave while an ordinary successor still owns the episode's loaded reading content.
+         * Such detail isn't a standalone hold: when the work's card leaves, `release` still consults `held`. */
+        letGo(id) {
+            const record = records.get(id);
+            if (!record || held(record)) return;
+            const owner = foldedInto(record);
+            if (owner?.root?.isConnected && !isPortal(owner) && (hasCardReadingContent(record) || record.handoverRows?.length)) return;
+            forget(id);
+        },
+        /** A card shown: if it belongs to a known chain, the chain's card takes over. Its own placement (`place`) follows
+         *  that sync, but a folded episode is placed first: its work's card then stands beside it, where it now is. */
+        sync(record, place = () => false) {
+            const owner = foldedInto(record);
+            if (owner && owner !== record) return (place(), show(owner, { reorderExisting: true }));
+            // An earlier episode drawn again (a late frame after its page left) folds into the work's card still here.
+            if (record && (predecessors.has(record.groupId) || successors.has(record.groupId))) sync(record);
+            return place();
+        },
+        /** A continued work's card standing for it: drawn while it is, even with nothing but its summary to show. */
+        represents: (record) => Boolean(record && predecessors.has(record.groupId) && !foldedInto(record)),
     };
 }

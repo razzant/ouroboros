@@ -79,7 +79,8 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     assert "if (rawTs) reanchorTaskCard(record, rawTs);" in minting
     reanchor = src[src.index("function reanchorTaskCard("):src.index("function blockVisible(")]
     assert "const parent = record.isSubagent && liveCardRecords.get(record.parentGroupId);" in reanchor
-    assert "if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert }, seen);" in reanchor
+    # The child forwards its own time, the caller's placement options and the cycle guard, whatever options it names.
+    assert re.search(r"if \(parent\) return reanchorTaskCard\(parent, rawTs, \{ suppressDomInsert\b[^}]*\}, seen\);", reanchor)
     # The lifecycle writer (settled_card.js since #5073) mints the child through chat.js's own minting, so the
     # parent order above still holds; its nesting under the real parent runs as behaviour in
     # web/tests/child_report_label.test.js. Only the wiring is read here.

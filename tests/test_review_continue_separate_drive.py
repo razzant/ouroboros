@@ -1184,7 +1184,8 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
     assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
 
     # S ended and a live S2 (no selection of its own) lands the settled review: S's owed duty still holds the drive.
-    write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
+    # S's room is proven (Main), so its mark is placed and its duty discharged; an unproven room keeps it owed.
+    write_task_result(canonical, SUCCESSOR, "failed", chat_id=1)
     s2 = "synthetic-successor-2"
     s2_root = _successor(a, canonical, SUCCESSOR, successor_root, successor=s2)
     config.reset_runtime_mode_baseline_for_tests()
@@ -1454,3 +1455,34 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
     if initial_wait == "absent":
         # S reading/acking outcomes does NOT mark P as having received an unwaited wave while running.
         assert not received_whole(after, after, task_id=predecessor)
+
+
+def test_a_loan_holds_its_drive_only_while_its_duty_still_collects_from_it(tmp_path, monkeypatch):
+    """A lent source drive is held by an owed duty that still collects from it (a ``left_review`` row). Once that
+    duty's publication is frozen as its owed record (its room not proven), it reads nothing from the drive: the loan
+    holds nothing, and the mark is still placed from that frozen record once its room is proven."""
+    from ouroboros import late_review_marks as late
+    from ouroboros import store
+    from ouroboros.review_state_custody import _loan_owed
+    from tests import _memory_inventory_shared as shared
+    from tests._store_shared import seed_result
+    from tests.test_late_review_marks import _late_marks, _record
+
+    shared.world(tmp_path)
+    seed_result(tmp_path, "lender", {"status": "completed", "chat_id": 7})
+    record = _record(tmp_path, "lender", 7, "FROZEN-ON-ITS-LOAN")
+    mark_id = late.late_review_mark_id(record["surface"], "lender", record["publication_id"])
+    assert late.owe_after_end(tmp_path, mark_id, {"left_review": {"task_id": "lender", "surface": "change"}})
+
+    def holds():
+        with store.open_store(tmp_path, write=False) as txn:
+            return _loan_owed(txn, {"duties": [mark_id]})
+    assert holds(), "a duty that still collects keeps its lent drive"
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: None)
+    assert late.publish_late_review(tmp_path, record).status == "not_activated"
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(late.OWED_SET, mark_id)["status"] == "not_activated"
+    assert not holds(), "a frozen publication reads nothing from the drive"
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: "1")  # its room proven later
+    assert late.replay_owed_late_reviews(tmp_path)["settled"] == 1
+    assert [mark["id"] for mark in _late_marks(tmp_path)] == [mark_id] and not holds()

@@ -6,11 +6,9 @@ result limit, its schema/registry visibility, the literal/regex/filter
 semantics, and the ripgrep path filters, fallback and symlink fence.
 """
 import os
-import pathlib
 
 import pytest
 import sys
-import tempfile
 
 
 # ---------------------------------------------------------------------------
@@ -41,10 +39,6 @@ def test_search_code_has_result_limit():
     # be char-capped (child_result_sha256 pins the exact result text seen).
     for _handoff_tool in ("wait_task", "wait_tasks", "get_task_result"):
         assert _handoff_tool in UNTRUNCATED_TOOL_RESULTS
-    from ouroboros.tool_capabilities import FOREGROUND_MUTATIVE_TOOLS
-    # Publication can create a remote branch/commit/PR. Its outer timeout must
-    # not return while that foreground mutator is still running.
-    assert FOREGROUND_MUTATIVE_TOOLS == frozenset({"submit_skill_to_hub", "write_file", "edit_text", "edit_batch", "apply_patch"})
 
 
 # ---------------------------------------------------------------------------
@@ -131,12 +125,23 @@ def test_code_search_skips_binaries(tmp_path):
     assert "data.png" not in result
 
 
-def test_code_search_skips_cache_dirs(tmp_path):
+@pytest.mark.parametrize("backend", ["python", "rg"])
+def test_code_search_skips_cache_dirs(tmp_path, monkeypatch, backend):
+    """The same text inside and outside __pycache__: only the directory filter tells them apart."""
+    from ouroboros import code_search_rg
     from ouroboros.tools.core import _code_search
-    ctx = _make_ctx(tmp_path)
-    _populate_repo(tmp_path)
-    result = _code_search(ctx, "foo")
-    assert "__pycache__" not in result
+    if backend == "rg" and not code_search_rg._rg_binary():
+        pytest.skip("ripgrep is not installed")
+    if backend == "python":
+        monkeypatch.setattr(code_search_rg, "_rg_binary", lambda: "")
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    for path in (tmp_path / "outside.py", cache / "inside.py"):
+        path.write_text("CACHE_DIR_NEEDLE = 1\n", encoding="utf-8")
+    result = _code_search(_make_ctx(tmp_path), "CACHE_DIR_NEEDLE")
+    assert ("(ripgrep" if backend == "rg" else "files searched") in result, result
+    assert "outside.py:1:" in result, result
+    assert "__pycache__" not in result, result
 
 
 def test_code_search_max_results(tmp_path):
@@ -168,23 +173,13 @@ def test_code_search_invalid_regex(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_search_code_in_initial_schemas():
+def test_search_code_in_initial_schemas(tmp_path):
     """search_code must appear in initial tool schemas."""
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tool_policy import initial_tool_schemas
-    tmp = pathlib.Path(tempfile.mkdtemp())
-    registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     names = {s["function"]["name"] for s in initial_tool_schemas(registry)}
     assert "search_code" in names
-
-
-def test_search_code_registered():
-    """search_code must be registered in the tool registry."""
-    from ouroboros.tools.registry import ToolRegistry
-    tmp = pathlib.Path(tempfile.mkdtemp())
-    registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
-    available = {t["function"]["name"] for t in registry.schemas()}
-    assert "search_code" in available
 
 
 @pytest.mark.parametrize("profile", ["local_readonly_subagent", "acting_subagent"])

@@ -1,5 +1,7 @@
 # Creating Skills for Ouroboros
 
+Before writing a new skill from scratch, check whether your connected sources already offer one with `skill_search` (and inspect candidates with `skill_search(id="<source>/<name>")`).
+
 This is the practical guide for **writing your own skills** that
 Ouroboros can install, review, enable, and execute. It is the
 single place where the manifest schema, the `PluginAPI`, the review
@@ -3388,10 +3390,19 @@ author finish before retrying; scanner approval alone supplies neither.
 The audit pass records the suppressed exact line as an audited false positive.
 Remove or rotate a real credential instead of allowing it.
 
-Packaged installs include Betterleaks 1.8.1. A source checkout installs the
-exact pinned runtime explicitly with:
+New packaged builds include Betterleaks 1.10.1. An in-app Update does not
+replace the scanner bundled with an older application. For a source checkout,
+or when publish preflight asks for the new pinned scanner, install it with:
 
 `python -m ouroboros.betterleaks_runtime install`
+
+The upstream macOS scanner binaries target macOS 13.0 or later. Skill
+publication with this scanner on macOS 12 has not been verified.
+
+The scan keeps the path coverage it had under Betterleaks 1.8.1: Ouroboros
+supplies that release's default path prefilter, so the Bun lockfile exemption
+added in 1.10 does not apply. The rules and finding filters are the pinned
+1.10.1 defaults.
 
 Publish never downloads the scanner automatically. Typed failures return the
 completed stage, external effects, and a repair hint; Ouroboros decides whether
