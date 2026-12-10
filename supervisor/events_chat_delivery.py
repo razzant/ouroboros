@@ -54,6 +54,15 @@ def _said(evt: Dict[str, Any]) -> Dict[str, int]:
     return {}
 
 
+def _beneath_lineage(meta: Any, child: Dict[str, Any]) -> Any:
+    """A frame's metadata over its child's lineage (the event's own facts win); unchanged without child lineage."""
+    if not child:
+        return meta
+    merged = dict(child)
+    merged.update(meta or {})
+    return merged
+
+
 def _on_consumer(handler):
     """A consumer handler writes under the acquisition slice; the shared writers keep callers' waits."""
     @functools.wraps(handler)
@@ -499,9 +508,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 if is_progress and not evt.get(HOST_NARRATION):
                     _m["last_progress_at"] = time.time()
                 task_row = _m.get("task") if isinstance(_m.get("task"), dict) else {}
-                child_meta = subagent_message_meta(task_row, task_id=task_id)
-                if child_meta:
-                    progress_meta = {**child_meta, **(progress_meta or {})}  # the event's own facts win
+                progress_meta = _beneath_lineage(progress_meta, subagent_message_meta(task_row, task_id=task_id))
             if is_progress and isinstance(_m, dict):
                 # Host-attested RUNNING lineage is the cancel authority.
                 progress_meta = dict(progress_meta or {})
@@ -541,9 +548,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 from ouroboros.task_status import load_effective_task_result
 
                 result = load_effective_task_result(ctx.DRIVE_ROOT, task_id, materialize_artifacts=False)
-                child_meta = subagent_message_meta(result, task_id=task_id)
-                if child_meta:
-                    progress_meta = {**child_meta, **(progress_meta or {})}
+                progress_meta = _beneath_lineage(progress_meta, subagent_message_meta(result, task_id=task_id))
             except Exception:
                 log.debug("final lineage recovery failed for %s", task_id, exc_info=True)
         if (evt.get("system_type") == "project_completion_summary"
