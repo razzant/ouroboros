@@ -128,11 +128,100 @@ def inherited_read_base(ctx: Any, root: str, target: pathlib.Path) -> pathlib.Pa
     return max(bases, key=lambda base: len(base.parts), default=None)
 
 
+def shell_on_this_host(ctx: Any) -> bool:
+    """Whether this actor's shell runs on the host filesystem its file tools read (no container or pinned executor)."""
+    from ouroboros.workspace_executor import executor_ref_from_ctx
+
+    try:
+        executor = executor_ref_from_ctx(ctx)
+    except (ValueError, TypeError):
+        return False
+    return executor is None or (executor.kind == "local" and not executor.forbids_host_fallback)
+
+
+def _actor_holds_shell(ctx: Any, profile: str) -> bool:
+    from ouroboros.tools.registry_guards import _disabled_tools
+
+    if "run_command" in _disabled_tools(ctx):
+        return False
+    access = _access()
+    return "shell" in access._POLICY.get(access._effective_policy_profile(profile), {}).get("user_files", set())
+
+
+def host_reach(ctx: Any) -> bool:
+    """Whether a top-level actor meets the Fork 1B host-reach preconditions (owner 10.12, 4B/1B): a top-level
+    principal (Light, Advanced, Pro, Cyber Pro) whose shell runs on this same host filesystem, has no Presence
+    ceiling or disabled shell, and has no configured user_files jail. Children keep their own path class."""
+    import os
+    from ouroboros.presence_authority import presence_ceiling_from_context
+
+    access = _access()
+    profile = access.active_tool_profile(ctx)
+    if profile in {"local_readonly_subagent", "acting_subagent"} or presence_ceiling_from_context(ctx) is not None:
+        return False
+    if (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip():
+        return False
+    return _actor_holds_shell(ctx, profile) and shell_on_this_host(ctx)
+
+
+def outside_home_allowed(ctx: Any) -> bool:
+    """Whether explicit ``user_files`` / shell cwd may reach paths outside home: preserves external-workspace
+    reach (including Presence ceilings checked downstream) alongside unjailed host-shell top-level principals."""
+    access = _access()
+    if access.active_tool_profile(ctx) in {"local_readonly_subagent", "acting_subagent"}:
+        return False
+    return access.is_external_workspace(ctx) or host_reach(ctx)
+
+
+def host_file_reach(ctx: Any, operation: str) -> bool:
+    """Whether an absolute path unclaimed by any finite root auto-routes directly to ``user_files`` on first call."""
+    access = _access()
+    return (host_reach(ctx)
+            and access.decide_tool_access(profile=access.active_tool_profile(ctx),
+                                          root="user_files", operation=operation).allow)
+
+
+def host_reach_hint(ctx: Any, root: str, operation: str, target: pathlib.Path | None = None) -> str:
+    """Actionable hint when an explicit non-user_files root rejects a path this host's user_files admits."""
+    if root == "user_files" or not host_file_reach(ctx, operation):
+        return ""
+    if target is not None and _access().user_files_path_block_reason(ctx, target, operation=operation):
+        return ""
+    return " Your shell reaches it on this host, and so does this call with root='user_files'."
+
+
+def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
+    from ouroboros.body_candidate import serving_alias_root
+    from ouroboros.tool_access_user_files import runtime_owned_roots
+    from ouroboros.tools.tool_resolution import active_repo_dir_for
+
+    access = _access()
+    try:
+        target = pathlib.Path(text).expanduser().resolve(strict=False)
+        active = active_repo_dir_for(ctx)
+        ws_bases = [active] + ([alias] if (alias := serving_alias_root(ctx, active)) is not None else [])
+        if any(access.path_is_relative_to(target, base) for base in ws_bases):
+            return True
+        rt_bases = [access.canonical_data_root(ctx), *runtime_owned_roots(ctx)]
+        return any(access.path_is_relative_to(target, base) or access._path_is_relative_to_casefold(target, base)
+                   for base in rt_bases)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def inferred_outside_root(ctx: Any, path: str, operation: str) -> str:
+    """Fallback ``user_files`` root for an absolute path outside every finite root, serving alias, and runtime root."""
+    access = _access()
+    if not access.is_absolute_path_text(path) or _under_runtime_or_serving(ctx, path):
+        return ""
+    return "user_files" if host_file_reach(ctx, operation) else ""
+
+
 def read_allows_outside_home(ctx: Any) -> bool:
     """Inherit the parent's READ path class without changing action authority."""
     access = _access()
     if access.active_tool_profile(ctx) not in {"local_readonly_subagent", "acting_subagent"}:
-        return access.is_external_workspace(ctx)
+        return outside_home_allowed(ctx)
     found_edge = False
     for record in _parent_records(ctx):
         edge = _value(record, "parent_workspace")

@@ -654,14 +654,17 @@ def restore_cost_ceiling(ctx: Any, saved: Any, *, producer_resume=None) -> Optio
 
 
 def cost_ceiling_disclosure(ceiling: CostCeiling) -> Dict[str, Any]:
-    """The start-of-task shape of the ceiling the loop will actually decide on."""
+    """The start-of-task shape of the ceiling the loop decides on; a known disabled stop says what still stops it."""
+    shown = {"state": ceiling.state, "ceiling_usd": ceiling.ceiling_usd, "root_cap_usd": ceiling.root_cap_usd,
+             "planning_margin_usd": ceiling.planning_margin_usd, "basis": ceiling.basis,
+             "allocation": "unreserved_shared_pool"}
+    if ceiling.state == COST_CEILING_DISABLED and not str(ceiling.basis or "").startswith(COST_BASIS_POLICY_UNVERIFIED):
+        return {**shown, "rule": ("No early in-task cost stop for this task: monetary caps stop new model calls only "
+            "when known spend (confirmed and estimated, subagents included) reaches a configured hard tree cap or "
+            "whole-work group cap, and new paid calls at the shared Total budget. At any of these a task with an exact "
+            "continuation pauses with its work saved; an actor without one ends budget_exhausted instead. Nothing here reserves money.")}
     return {
-        "state": ceiling.state,
-        "ceiling_usd": ceiling.ceiling_usd,
-        "root_cap_usd": ceiling.root_cap_usd,
-        "planning_margin_usd": ceiling.planning_margin_usd,
-        "basis": ceiling.basis,
-        "allocation": "unreserved_shared_pool",
+        **shown,
         "rule": (
             "The early in-task cost stop of THIS task's whole tree, if any. Ordinary tasks have none: new model calls "
             "are refused only when known spend (confirmed and estimated, subagents included) reaches the hard tree "
