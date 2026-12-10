@@ -1127,12 +1127,19 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     red_receipt = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest", "summary": "1 failed"}]
     second_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
     assert "earlier pre-delivery notice above" in second_claim and "Keep this assignment" not in second_claim
-    # Now new same-turn owner steering arrives before a red check -> digest changes -> fresh ask is shown!
+    # Now new same-turn owner steering (both owner_mailbox and second place_confirmed) changes digest -> fresh ask!
     tools._ctx._red_check_noticed = False
     monkeypatch.setattr(owner_words, "work_words_text",
                         lambda ctx, *, audience="reviewer": "## My human's words\nAlso include row totals.")
     steered_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
     assert "Also include row totals." in steered_claim
+    tools._ctx._red_check_noticed = False
+    tools._ctx._owner_directives = [
+        {"source": "place_confirmed", "content": "First place message"},
+        {"source": "place_confirmed", "content": "Second place steering"},
+    ]
+    place2_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
+    assert "First place message" in place2_claim and "Second place steering" in place2_claim
     _reset_turn_state(tools._ctx)
     assert tools._ctx._pre_delivery_ask_shown == ""
 

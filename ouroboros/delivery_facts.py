@@ -316,14 +316,13 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
         objective = _flat_text(contract.get("objective")) if isinstance(contract, dict) else ""
         expected = _flat_text(contract.get("expected_output")) if isinstance(contract, dict) else ""
         init_row = next((row for row in rows if row.get("source") == "initial_text"), None)
-        place_row = next((row for row in rows if row.get("source") == "place_confirmed"), None)
         has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") for row in rows)
         init_txt = _flat_text(init_row.get("content")) if init_row else ""
-        place_txt = _flat_text(place_row.get("content")) if place_row else ""
+        place_txt = "\n\n".join(t for row in rows if row.get("source") == "place_confirmed" and (t := _flat_text(row.get("content"))))
         if place_txt:
             lines.append(_bounded_ask_block(
                 "Words from my human's confirmed account in a place (said where others can hear; whom they are for is my reading):",
-                place_txt, page, task_id, source_note="the confirmed place event (carried in task metadata / opening)"))
+                place_txt, page, task_id, source_note="the confirmed place event (carried in task metadata)"))
         if is_child:
             body = objective + (f"\nExpected output: {expected}" if expected else "")
             body = body or init_txt
