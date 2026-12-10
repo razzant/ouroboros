@@ -113,6 +113,8 @@ def test_reference_resume_keeps_byte_gate(author, monkeypatch, changed):  # noqa
     if changed:  # the settled outcome reads back without the old bytes; changed bytes never inherit its PASS
         assert text.startswith("Review outcome already settled, returned read-only") and _commit_count(a) == 1, text
         assert "value = 3" in _git(a.repo, "diff", "--cached"), "the author's staged change is left as it was"
+        # The readback says what the wave's seats were shown about tests, from its record; this call ran none.
+        assert _handback(text)["tests_exhibit"]["tests_this_call"] == "not run in this call", text
     else:  # the exact bytes: the collected outcome returns, and only the author's continuation lands them
         assert text.startswith("Review outcome returned before commit. ") and _commit_count(a) == 1, text
         with _parent(a):

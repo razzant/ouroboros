@@ -616,6 +616,7 @@ def _reviewed_stage_cycle(
     # Subject evidence and memo are scoped to this exact attempt.
     ctx._last_review_subject_trees = set()
     ctx._managed_review_subject_memo = {}
+    ctx._commit_tests_this_call = "not run in this call"  # until this call's tests gate says otherwise
     classification_paths, snapshot_paths, stage_error = _git()._stage_candidate_for_review(
         ctx,
         commit_message,
@@ -744,6 +745,7 @@ def _reviewed_stage_cycle(
             skip_tests=skip_tests,
             review_rebuttal=review_rebuttal,
             goal=goal, scope=scope, review_only=review_only,
+            staged=pre_fingerprint,  # the exhibit relates recorded runs to its bound HEAD and tree
         )
     if preflight_gate_outcome is not None:
         ctx._review_reconcile_only = False  # refused before collecting: leak no no-dispatch flag (as above)

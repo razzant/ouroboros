@@ -725,6 +725,11 @@ def test_an_observation_of_another_repository_is_left_out_and_a_public_one_stays
     bound = receipts.bind_execution_exhibit({**exhibit, "observed": [foreign, earlier]}, frozen, public=True)
     assert [(entry["tested"]["head"], entry["relation"], entry["differs"]) for entry in bound["observed"]] == [
         (project_head, "other_bytes", ["tree"])]
+    # A green run of another subject is rebound as not run; the author's request travels with it unchanged.
+    request = {"skip_tests": False, "extra_tests": ["tests/test_a.py"], "full_tests": False, "test_reason": "why"}
+    green = {"status": "passed", "tested": {"head": project_head, "tree": project_tree}, "author_request": request}
+    rebound = receipts.bind_execution_exhibit(green, frozen)
+    assert (rebound["status"], rebound["author_request"]) == ("not_run", request)
 
 
 @pytest.mark.parametrize("stop", ["plugins_missing", "lane_never_returned", "nothing_left"])
