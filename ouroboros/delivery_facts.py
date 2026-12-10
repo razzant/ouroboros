@@ -274,3 +274,76 @@ def note_shown_review(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], sho
     """A result review's outcome shown once is a one-shot fact; a hold that showed nothing is noted as nothing."""
     if shown:
         note_delivery_facts(tools, limit_ctx, llm_trace)
+
+
+def _flat_text(value: Any) -> str:
+    if isinstance(value, list):
+        return "\n".join(str(b.get("text") or "") for b in value if isinstance(b, dict)).strip()
+    return str(value or "").strip()
+
+
+def _bounded_ask_block(label: str, text: str, page: int, task_id: str) -> str:
+    if len(text) <= page:
+        return f"{label}\n{text}"
+    reader = (f"get_task_result(task_id={task_id!r}, include_authority=True) or the opening of this conversation"
+              if task_id else "the opening of this conversation")
+    return f"{label} ({len(text):,} chars; exceeds one page — read via {reader})."
+
+
+def ask_as_given_lines(ctx: Any, *, already_shown: bool = False) -> list[str]:
+    """Re-read the ask beside the finish-door facts (owner 10.12, 3A) for every focus kind.
+
+    Typed sources only (never positional ``rows[0]``): delegated children see their own stated
+    assignment plus inherited owner words; scheduled runs include schedule text; Presence keeps
+    place input attributed outside owner words; drafted/self-started roots keep their stated
+    objective. Each block stays within ``DEFAULT_TOOL_RESULT_LIMIT`` (safe on Nano windows) and
+    points to a real reader above it; store failures degrade only the affected block."""
+    if already_shown:
+        return ["The ask as given stands in the earlier pre-delivery notice above."]
+    from ouroboros.owner_words import render_schedule_text, schedule_items, work_words_text
+    from ouroboros.task_results import resolve_ctx_lineage
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT, result_window
+
+    page = DEFAULT_TOOL_RESULT_LIMIT
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    lines = ["The ask this answer must meet, as given:"]
+    is_child = False
+    try:
+        lineage = resolve_ctx_lineage(ctx)
+        is_child = bool(lineage.get("parent_task_id")) and not lineage.get("is_root_task")
+        rows = [row for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)]
+        contract = getattr(ctx, "task_contract", None)
+        objective = _flat_text(contract.get("objective")) if isinstance(contract, dict) else ""
+        expected = _flat_text(contract.get("expected_output")) if isinstance(contract, dict) else ""
+        init_row = next((row for row in rows if row.get("source") == "initial_text"), None)
+        place_row = next((row for row in rows if row.get("source") == "place_confirmed"), None)
+        has_owner_open = any(row.get("source") == "initial_user" for row in rows)
+        if is_child:
+            body = objective + (f"\nExpected output: {expected}" if expected else "")
+            body = body or (_flat_text(init_row.get("content")) if init_row else "")
+            if body:
+                lines.append(_bounded_ask_block("This child task's assignment (not my human's words):", body, page, task_id))
+        elif init_row and (txt := _flat_text(init_row.get("content"))):
+            lines.append(_bounded_ask_block("The work's opening text (verbatim; not recorded as my human's words):", txt, page, task_id))
+        elif place_row and (txt := _flat_text(place_row.get("content"))):
+            lines.append(_bounded_ask_block("Confirmed place input (not my human's words):", txt, page, task_id))
+        elif not has_owner_open and objective:
+            body = objective + (f"\nExpected output: {expected}" if expected else "")
+            lines.append(_bounded_ask_block("This work's stated assignment (not recorded as my human's words):", body, page, task_id))
+    except Exception as exc:
+        lines.append(f"The assignment could not be re-read here ({type(exc).__name__}); it opens this conversation.")
+    audience = "child" if is_child else "root"
+    try:
+        sched = render_schedule_text(schedule_items(ctx), audience=audience).strip()
+        if sched:
+            lines.append(_bounded_ask_block("Scheduled assignment text (not my human's words):", sched, page, task_id))
+    except Exception as exc:
+        lines.append(f"Schedule text could not be re-read here ({type(exc).__name__}).")
+    try:
+        words = work_words_text(ctx, audience=audience)
+        if words:
+            lines.append(words if len(words) <= page else result_window(
+                "My human's words for this work", words, 0, page, lambda n: f"memory_read(owner_words=true, start={n})"))
+    except Exception as exc:
+        lines.append(f"My human's words could not be re-read here ({type(exc).__name__}); they remain in the conversation.")
+    return lines

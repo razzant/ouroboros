@@ -398,7 +398,8 @@ RED_CHECK_NOTICE = "red_check_notice"  # the hold cause of the red check stated 
 
 
 def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],
-                        receipt_rows: List[Dict[str, Any]], told: bool = False, red_told: bool = False) -> tuple:
+                        receipt_rows: List[Dict[str, Any]], told: bool = False, red_told: bool = False,
+                        ask_already_shown: bool = False) -> tuple:
     """The finish-door notice and the two parts it states, ``(text, facts, red)``: never a gate, typed facts only,
     never parsed prose (P5). ``facts`` (owner 12.11: keep the pushback at the exit and make acceptance and quality
     more precise): a result nothing examined since it last changed (``outcomes.result_unexamined``; not where
@@ -422,6 +423,8 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     unexamined = (not told and result_unexamined(llm_trace) and not required_root_wave(tools._ctx)
                   and not _zero_run_closed(tools._ctx, receipt_rows)
                   and review_deadline_reserve_exhausted(tools._ctx) is None)
+    from ouroboros.delivery_facts import ask_as_given_lines
+    ask = ask_as_given_lines(tools._ctx, already_shown=ask_already_shown) if (unexamined or red_due) else []
     if unexamined:
         mode = get_task_review_mode()  # Off refuses a result review; Required reviews only a root at delivery
         can_review = mode != "off" and (callable_tools is None or "review_change" in callable_tools)
@@ -432,7 +435,7 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
         deliver = ("deliver your complete answer now citing what you already verified on the real surface "
                    "(commands, browser/vision, files or skills) and naming anything unchecked")
         lines += [
-            "Before delivery: no recorded check or result review followed the last tracked change.",
+            "Before delivery: no recorded check or result review followed the last tracked change.", *ask,
             f"Changed: {_changed_fact(llm_trace)}.",
             f"Recorded about it: {_recorded_fact(receipt_rows, red)}.",
             f"This answer is read by: {_reader_fact(tools._ctx)}.",
@@ -440,11 +443,11 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
             "Result review: none for this answer; this actor has no review_change." if not can_review else
             f"Result review: none for this answer; under {mode.capitalize()} a result review "
             f"{'of a child ' if mode == 'required' else ''}runs only when you ask for one.",
-            "Ways forward: " + "; ".join([*paths, f"or {deliver}" if paths else deliver]) + ".",
+            "Ways forward, in no order: " + "; ".join([deliver, *paths]) + ".",
         ]
     elif red_due:  # beside an unexamined result the red check is said once, in "Recorded about it"
         lines += [
-            "Before delivery: the last recorded check did not pass, and no recorded check has passed since.",
+            "Before delivery: the last recorded check did not pass, and no recorded check has passed since.", *ask,
             f"Check: {_named_red_check(red)}.",
             f"This answer is read by: {_reader_fact(tools._ctx)}; if you finish now, a clean ending's details will say: "
             f"\"{red_check_phrase({'verification_red': red})}\"",
@@ -497,9 +500,13 @@ def _claim_pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: st
         from ouroboros.outcomes import read_context_verification_receipts
 
         receipt_rows = read_context_verification_receipts(ctx, task_id, fallback_root=drive_root)
-    notice, facts, red = _pre_delivery_facts(tools, drive_root, task_id, llm_trace, receipt_rows, told, red_told)
+    ask_shown = bool(getattr(ctx, "_pre_delivery_ask_shown", False))
+    notice, facts, red = _pre_delivery_facts(
+        tools, drive_root, task_id, llm_trace, receipt_rows, told, red_told, ask_already_shown=ask_shown)
     if notice:
         ctx._pre_delivery_noticed, ctx._red_check_noticed = told or facts, red_told or red
+        if "The ask this answer must meet, as given:" in notice:
+            ctx._pre_delivery_ask_shown = True
         ctx._completion_hold_cause = "pre_delivery_notice" if facts else RED_CHECK_NOTICE
     return notice
 

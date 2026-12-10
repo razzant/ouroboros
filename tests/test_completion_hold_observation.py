@@ -1012,6 +1012,94 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     assert "run a discriminating check (verify_and_record)" in notice and "deliver your complete answer now citing" in notice
 
 
+def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(tmp_path, monkeypatch):
+    """The finish door leads with the ask from typed sources (never rows[0]) and offers its ways unranked:
+    headless initial_text, stamped Main initial_user, delegated child with inherited owner words + own
+    objective, scheduled text, drafted Project with mailbox rows first, Presence place_confirmed outside
+    owner words, Nano-safe page cap with real reader addresses, independent store-failure survival, and
+    no duplicate ask when a later red-check return fires in the same execution."""
+    import ouroboros.owner_words as owner_words
+    from ouroboros.loop_nudges import _claim_pre_delivery_notice, _pre_delivery_facts
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
+
+    tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
+    monkeypatch.setattr(owner_words, "work_words_text",
+                        lambda ctx, *, audience="reviewer": f"## My human's words ({audience})\n[t1] keep the CLI flags")
+    monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
+
+    # 1) Headless unstamped initial_text: shown verbatim before owner words, ways unranked, first-person audience="root".
+    assignment = "Fix the parser.\n\n[HEADLESS_WORKSPACE]\nworkspace: /w\n[END_HEADLESS_WORKSPACE]"
+    tools._ctx.task_id = "task-h"
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": assignment}]
+    notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    lines = notice.split("\n")
+    assert lines[1] == "The ask this answer must meet, as given:" and assignment in notice
+    assert "(root)" in notice and notice.index(assignment) < notice.index("keep the CLI flags") < notice.index("Changed:")
+    ways = next(line for line in lines if line.startswith("Ways forward"))
+    assert ways.startswith("Ways forward, in no order: deliver your complete answer now citing")
+    assert "run a discriminating check (verify_and_record)" in ways
+
+    # 2) Stamped owner Main chat: no duplicate opening block, owner words shown once.
+    tools._ctx._owner_directives = [{"source": "initial_user", "content": "Fix it"}]
+    opened = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "opening text" not in opened and "keep the CLI flags" in opened
+
+    # 3) Delegated child with inherited owner rows: keeps child's own objective + expected_output beside owner words!
+    tools._ctx.task_metadata = {"parent_task_id": "root-1", "is_root_task": False}
+    tools._ctx.task_contract = {"objective": "Audit parser edge cases", "expected_output": "List of concrete bugs"}
+    tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Ship cleanly"}]
+    child_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "This child task's assignment" in child_notice and "Audit parser edge cases" in child_notice
+    assert "Expected output: List of concrete bugs" in child_notice and "(child)" in child_notice
+
+    # 4) Drafted Project root with mailbox rows first (no initial_user / initial_text): keeps stated objective.
+    tools._ctx.task_metadata = {"is_root_task": True}
+    tools._ctx.task_contract = {"objective": "Drafted project objective"}
+    tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Earlier room note"}]
+    drafted = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "This work's stated assignment" in drafted and "Drafted project objective" in drafted
+
+    # 5) Presence turn with place_confirmed before anything else: keeps place input outside owner words.
+    tools._ctx.task_contract = None
+    tools._ctx._owner_directives = [{"source": "place_confirmed", "content": "Peer asked for status"}]
+    place_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Confirmed place input (not my human's words)" in place_notice and "Peer asked for status" in place_notice
+
+    # 6) Scheduled run: renders schedule text beside owner words.
+    monkeypatch.setattr(owner_words, "schedule_items",
+                        lambda ctx: [{"text": "Nightly check", "supplier": "owner", "ref": "sched:1", "ts": "t0"}])
+    tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Earlier note"}]
+    sched_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Scheduled assignment text" in sched_notice and "Nightly check" in sched_notice
+    monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
+
+    # 7) Long ask (> DEFAULT_TOOL_RESULT_LIMIT): real get_task_result + memory_read reader addresses; Nano-safe!
+    page = DEFAULT_TOOL_RESULT_LIMIT
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": "x" * (page + 1)}]
+    monkeypatch.setattr(owner_words, "work_words_text", lambda ctx, *, audience="reviewer": "w" * (page + 1))
+    long_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "get_task_result(task_id='task-h', include_authority=True)" in long_notice and "x" * (page + 1) not in long_notice
+    assert "memory_read(owner_words=true, start=" in long_notice and "w" * (page + 1) not in long_notice
+
+    # 8) Store failure reading owner words keeps the in-memory assignment intact.
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": "Keep this assignment"}]
+    monkeypatch.setattr(owner_words, "work_words_text",
+                        lambda ctx, *, audience="reviewer": (_ for _ in ()).throw(OSError("store")))
+    degraded = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Keep this assignment" in degraded and "My human's words could not be re-read here (OSError)" in degraded
+
+    # 9) Second return in same execution (red check after unexamined) does not repeat the full ask.
+    tools._ctx._pre_delivery_noticed = False
+    tools._ctx._red_check_noticed = False
+    tools._ctx._pre_delivery_ask_shown = False
+    first_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=[])
+    assert "Keep this assignment" in first_claim and tools._ctx._pre_delivery_ask_shown is True
+    red_receipt = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest", "summary": "1 failed"}]
+    second_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
+    assert "earlier pre-delivery notice above" in second_claim and "Keep this assignment" not in second_claim
+
+
 @pytest.mark.parametrize("level", ["observe", "full"])
 def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path, monkeypatch, level):
     """An Observe wake is shown verify_and_record (an owner turn's schemas, В31=B) and refused the call: the notice
