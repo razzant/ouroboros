@@ -201,6 +201,10 @@ def _root_containing_absolute_path(ctx: Any, name: str, text: str) -> str:
     holders = [(label, base) for label, base in profile_readable_root_paths(ctx, operation=operation)
                if path_is_relative_to(target, base)]
     profile = active_tool_profile(ctx)
+    from ouroboros.body_candidate import serving_alias_root
+    if decide_tool_access(profile=profile, root="active_workspace", operation=operation).allow:
+        if (alias := serving_alias_root(ctx, active_repo_dir_for(ctx))) is not None and path_is_relative_to(target, alias):
+            holders.append(("active_workspace", alias))
     for label in ("task_drive", "artifact_store"):
         if decide_tool_access(profile=profile, root=label, operation=operation).allow:
             base = lineage_read_base(ctx, label, target)
@@ -269,16 +273,21 @@ def _normalize_dispatch_paths(
     if name not in _PATH_NORMALIZED_TOOLS:
         return _DispatchPathNormalization()
     root_arg = str(args.get("root") or "")
-    explicit_root = bool(root_arg)
     if not root_arg and name in _ROOT_ARG_REPO_WRITE_TOOLS:
+        from ouroboros.tool_access_reads import inferred_outside_root
+        op = _TARGET_BINDING_OPERATIONS[name]
         paths = _payload_write_paths(name, args)
-        selected = {_root_containing_absolute_path(ctx, name, path) or "active_workspace" for path in paths}
+        selected = {_root_containing_absolute_path(ctx, name, path) or inferred_outside_root(ctx, path, op) or "active_workspace"
+                    for path in paths}
         if len(selected) > 1:
             return _DispatchPathNormalization(text=_MIXED_ROOTS_ERROR, required_root="mixed")
         if selected and next(iter(selected)) != "active_workspace":
             args["root"] = root_arg = next(iter(selected))
     if not root_arg and name in _ROOT_SELECTED_READ_TOOLS:
-        selected = _root_containing_absolute_path(ctx, name, str(args.get("path") or ""))
+        from ouroboros.tool_access_reads import inferred_outside_root
+        raw_p = str(args.get("path") or args.get("dir") or "")
+        selected = (_root_containing_absolute_path(ctx, name, raw_p)
+                    or inferred_outside_root(ctx, raw_p, _TARGET_BINDING_OPERATIONS[name]))
         if selected and selected != "active_workspace":
             args["root"] = root_arg = selected
     root_arg = root_arg or "active_workspace"
@@ -315,14 +324,6 @@ def _normalize_dispatch_paths(
                 args["patch"] = normalize_patch_paths(args["patch"], _normalize)
         except Exception:
             pass
-        if not explicit_root and root_arg == "active_workspace":
-            from ouroboros.tool_access_reads import omitted_root_outside_fallback
-            fb = omitted_root_outside_fallback(ctx, name, args, operation=_TARGET_BINDING_OPERATIONS[name],
-                                               is_abs_fn=_registry().is_absolute_path_text)
-            if fb == "mixed":
-                return _DispatchPathNormalization(text=_MIXED_ROOTS_ERROR, required_root="mixed")
-            if fb == "user_files":
-                args["root"] = "user_files"
         return _DispatchPathNormalization(checked_entries=frozenset(checked_entries))
     if root_arg != "user_files" or name == "query_code":
         return _DispatchPathNormalization()

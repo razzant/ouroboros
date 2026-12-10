@@ -643,8 +643,8 @@ def _select_process_target(
                 except ValueError:
                     continue
     # Host paths outside named roots remain an exact user-files cwd, not `/`.
-    from ouroboros.tool_access_reads import host_reach, shell_on_this_host
-    if (is_external_workspace(ctx) or (host_reach(ctx) and shell_on_this_host(ctx))) and decide_tool_access(
+    from ouroboros.tool_access_reads import outside_home_allowed
+    if outside_home_allowed(ctx) and decide_tool_access(
         profile=profile, root="user_files", operation=operation,
     ).allow:
         for target in physical_candidates:
@@ -759,7 +759,7 @@ def _resolve_target_in_selected_base(
             raise ValueError(
                 f"absolute path {path!r} is outside selected root={root} ({resolved_base}). "
                 f"Roots your profile can {operation}: "
-                f"{operation_roots(active_tool_profile(ctx), operation)}.{host_reach_hint(ctx, root, operation)}"
+                f"{operation_roots(active_tool_profile(ctx), operation)}.{host_reach_hint(ctx, root, operation, target=candidate)}"
             )
     if root == "artifact_store" and operation in _READ_OPS and alias:
         # Delegated captures and activity: written on the CANONICAL drive, read from

@@ -424,13 +424,9 @@ def _list_user_files_dir(ctx: ToolContext, root: pathlib.Path, target: pathlib.P
             items.append(f"...(truncated at {max_entries})")
             break
         suffix = "/" if (kinds[entry.name] == "dir" if kinds is not None else entry.is_dir()) else ""
-        # An external-workspace listing outside the user_files home has no
-        # home-relative form — render the absolute path instead of crashing
-        # the whole listing on relative_to (v6.54.3: the TB2.1
-        # "'/app/…' is not in the subpath of '/root'" class).
-        is_anchor = bool(root.anchor) and root == pathlib.Path(root.anchor)
+        # Outside-home user_files listings have no home-relative form; render the absolute path.
         try:
-            rendered = str(entry) if is_anchor else entry.relative_to(root).as_posix()
+            rendered = entry.relative_to(root).as_posix()
         except ValueError:
             rendered = str(entry)
         items.append(rendered + suffix)
@@ -461,10 +457,8 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     base, target, user_files = binding.base_path, binding.target_path, binding.root == "user_files"
     work = work_domain.is_work(target)  # each folder listed from held descriptors: a link named, never followed
 
-    anchor_base = user_files and bool(base.anchor) and base == pathlib.Path(base.anchor)
-
     def shown(entry: pathlib.Path) -> str:  # an outside-home user_files tree has no home-relative form
-        return str(entry) if (anchor_base or not entry.is_relative_to(base)) else entry.relative_to(base).as_posix()
+        return str(entry) if not entry.is_relative_to(base) else entry.relative_to(base).as_posix()
 
     from ouroboros.task_source_views import logical_virtual_path, merge_virtual_tree_entries, tree_virtual_dir_entries
 
@@ -942,7 +936,8 @@ def _read_file(
         from ouroboros.task_source_views import logical_virtual_path
 
         content = _read_source_text(target, extent, logical_virtual_path(ctx, binding, target))
-        rendered = _render_line_slice(_root_display_path(normalized, path), content,
+        header_path = f"{normalized}:{target}" if opened == str(target) else _root_display_path(normalized, path)
+        rendered = _render_line_slice(header_path, content,
                                       max_lines=max_lines, start_line=start_line,
                                       start_char=start_char, extent=extent, max_chars=max_chars)
         return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)

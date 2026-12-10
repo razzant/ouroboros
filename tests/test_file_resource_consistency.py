@@ -1,6 +1,8 @@
 """File identity and ordinary task capabilities across real registry paths."""
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import shlex
 import sys
@@ -642,6 +644,7 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
     from ouroboros import safety
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.presence_authority import presence_ceiling_payload
+    from ouroboros.safety_gates import is_safe_workspace_write
     from ouroboros.tools.registry import ToolRegistry
     from tests.frozen_presence_authority import build_presence_capability_ceiling
     from tests.frozen_presence_capabilities import (
@@ -650,11 +653,14 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
     )
 
     home, outside, repo, data = (tmp_path / n for n in ("home", "outside", "repo", "data"))
-    for folder in (home, outside / "a", outside / "b", repo, data / "logs"):
+    deliverables = tmp_path / "Deliverables"
+    for folder in (home, outside / "a", outside / "b", repo, data / "logs", deliverables):
         folder.mkdir(parents=True)
     (outside / "a" / "x.py").write_text("alpha_token = 1\n", encoding="utf-8")
     (outside / "b" / "x.py").write_text("beta_token = 2\n", encoding="utf-8")
+    (deliverables / "ok.txt").write_text("deliv_ok\n", encoding="utf-8")
     monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    monkeypatch.setenv("OUROBOROS_DELIVERABLES_ROOT", str(deliverables))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
@@ -663,18 +669,31 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
 
     for mode in ("advanced", "light"):
         monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
-        # First-call read, list, search (and reopening matched path), write, edit_text, edit_batch, apply_patch, cwd
-        assert "alpha_token = 1" in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
-        listed = registry.execute("list_files", {"path": str(outside / "a")})
-        assert str(outside / "a" / "x.py") in listed
+        # First-call read (with reopenable absolute header), list (JSON-decoded for Windows), search
+        read_out = registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+        assert "alpha_token = 1" in read_out and f"user_files:{(outside / 'a' / 'x.py').resolve()}" in read_out
+        listed_items = json.loads(registry.execute("list_files", {"path": str(outside / "a")}))
+        assert str((outside / "a" / "x.py").resolve()) in listed_items
         searched = registry.execute("search_code", {"query": "alpha_token", "path": str(outside)})
-        assert str(outside / "a" / "x.py") in searched and "escapes_root" not in searched
-        # Re-open the path search_code displayed:
-        assert "alpha_token = 1" in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+        assert str((outside / "a" / "x.py").resolve()) in searched and "escapes_root" not in searched
+        # Re-open the path list_files/search_code returned:
+        assert "alpha_token = 1" in registry.execute("read_file", {"path": listed_items[0]})
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     registry.execute("write_file", {"path": str(outside / "made.txt"), "content": "made\n"})
     assert (outside / "made.txt").read_text(encoding="utf-8") == "made\n"
+    # Multi-file write_file spanning home + outside both resolve to user_files; relative + outside stays mixed!
+    multi_ok = registry.execute("write_file", {"files": [
+        {"path": str(home / "in_home.txt"), "content": "h"},
+        {"path": str(outside / "out_home.txt"), "content": "o"},
+    ]})
+    assert "ERROR" not in multi_ok and (home / "in_home.txt").read_text(encoding="utf-8") == "h"
+    assert (outside / "out_home.txt").read_text(encoding="utf-8") == "o"
+    mixed_err = registry.execute("write_file", {"files": [
+        {"path": "rel.txt", "content": "r"},
+        {"path": str(outside / "mixed.txt"), "content": "m"},
+    ]})
+    assert "TOOL_ARG_ERROR" in mixed_err and not (outside / "mixed.txt").exists()
     edit_res = registry.execute("edit_batch", {"edits": [
         {"path": str(outside / "a" / "x.py"), "old_str": "alpha_token = 1", "new_str": "alpha_token = 10"},
         {"path": str(outside / "b" / "x.py"), "old_str": "beta_token = 2", "new_str": "beta_token = 20"},
@@ -685,12 +704,56 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
     patch_text = (f"*** Begin Patch\n*** Update File: {outside / 'made.txt'}\n@@\n-made\n+patched\n*** End Patch\n")
     patch_res = registry.execute("apply_patch", {"patch": patch_text})
     assert "ERROR" not in patch_res and (outside / "made.txt").read_text(encoding="utf-8") == "patched\n", patch_res
-    cwd_res = registry.execute_result("run_command", {"cmd": ["pwd"], "cwd": str(outside)})
-    assert cwd_res.status == "ok", cwd_res.text
+    cwd_res = registry.execute_result("run_command", {"cmd": [sys.executable, "-c", "import os; print(os.getcwd())"], "cwd": str(outside)})
+    assert cwd_res.status == "ok" and str(outside.resolve()) in cwd_res.text, cwd_res.text
 
-    # Explicit wrong root still refuses, with the actionable hint.
+    # POSIX literal backslash filename outside home is not rewritten to a subdirectory separator (Astra #9).
+    if os.name != "nt":
+        (outside / "part").mkdir()
+        (outside / "part" / "name.txt").write_text("nested", encoding="utf-8")
+        (outside / "part\\name.txt").write_text("literal_bs", encoding="utf-8")
+        assert "literal_bs" in registry.execute("read_file", {"path": str(outside / "part\\name.txt")})
+
+    # Safety Supervisor Full coverage still reads outside-home user_files writes (Fable B2: home stays base).
+    from ouroboros.tool_access import build_resolved_resource_binding
+    out_binding = build_resolved_resource_binding(registry._ctx, root="user_files", operation="write", path=str(outside / "made.txt"))
+    in_binding = build_resolved_resource_binding(registry._ctx, root="user_files", operation="write", path=str(home / "in_home.txt"))
+    assert is_safe_workspace_write("write_file", {"root": "user_files", "path": str(outside / "made.txt")}, ctx=registry._ctx, resolved_binding=out_binding) is False
+    assert is_safe_workspace_write("write_file", {"root": "user_files", "path": str(home / "in_home.txt")}, ctx=registry._ctx, resolved_binding=in_binding) is True
+
+    # Presence user_files:Deliverables ceiling on external workspace admits Deliverables and refuses outside-home (Fable B1 / Astra #1).
+    deliv_ceiling = build_presence_capability_ceiling(
+        skill_name="presence-deliv-scope-test",
+        skill_content_hash="c" * 64, state_fingerprint="d" * 64,
+        resolution=PresenceProfileResolution(
+            active=(
+                PresenceSelection("1" * 64, PresenceToolTarget("builtin", "read_file")),
+                PresenceSelection("2" * 64, PresenceResourceTarget("user_files", ("read",), "Deliverables")),
+            ),
+            missing_required=(), missing_optional=(), orphaned=(),
+            runtime=ResolvedPresenceRuntime("main", 10, 10, False),
+            profile_fingerprint="a" * 64, selection_fingerprint="b" * 64, required_selections_present=True,
+        ),
+    )
+    ext_ws = tmp_path / "ext_ws"
+    ext_ws.mkdir()
+    registry._ctx.workspace_root = ext_ws
+    registry._ctx.workspace_mode = "external"
+    registry._ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(deliv_ceiling)}
+    assert "deliv_ok" in registry.execute("read_file", {"root": "user_files", "path": str(deliverables / "ok.txt")})
+    assert "PRESENCE_RESOURCE_BLOCKED" in registry.execute("read_file", {"root": "user_files", "path": str(outside / "a" / "x.py")})
+    # External workspace with disabled run_command also denies omitted-root auto-route (Astra #2).
+    registry._ctx.task_contract = {"disabled_tools": ["run_command"]}
+    assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
+    registry._ctx.workspace_root = None
+    registry._ctx.workspace_mode = ""
+    registry._ctx.task_contract = None
+
+    # Explicit wrong root still refuses, with the actionable hint (and omits hint for runtime_data).
     explicit_refused = registry.execute("read_file", {"root": "active_workspace", "path": str(outside / "a" / "x.py")})
     assert "so does this call with root='user_files'" in explicit_refused
+    runtime_refused = registry.execute("read_file", {"root": "active_workspace", "path": str(data / "logs" / "events.jsonl")})
+    assert "so does this call with root='user_files'" not in runtime_refused
 
     # Negative controls: disabled_tools=["run_command"], Presence ceiling, read-only child, and jail all refuse!
     registry._ctx.task_contract = {"disabled_tools": ["run_command"]}
