@@ -1,14 +1,16 @@
-"""Which gist tells which reply of mine (``memory_view_work.bind``): six properties over histories the host wrote.
+"""Which gist tells which reply of mine (``memory_view_work.bind``), and what a reply's recorded attempt proves.
 
 A work can run in several attempts (a retry, a restart, a resume) and each finish leaves one gist. The view treats
-a reply as told by a gist and, under a tight window, shows the gist's first sentence in its place, so a reply must
-be told only by the gist of the attempt that said it.
+a reply as told by its work's newest gist and, under a tight window, shows the gist's first sentence in its place.
+A reply now records the attempt that said it; that changes no telling and no drawing at any stage or mode. It only
+marks a word's copy of its gist ``established`` when the gist provably tells it: the gist is the finish of the
+reply's own attempt, and that finish's own terminal row (never its Main mirror) was read here and written after it.
 
 Rows are written by the host's own writers: a reply by the chat record builder with the attempt its frame names
 (``message_ingress.log_chat``), a finish as its terminal projection row (``terminal_projection._project_row``) over
 the host's terminal fact (``terminal_time``) and reading stamp, its Main mirror as the completion row, a relay as
-``owner_relay.publish_relay`` stores it. ``_before_gists`` and ``_before_bind`` are the binding this rule replaced,
-verbatim: a row that records no attempt must still read exactly as it did (P4).
+``owner_relay.publish_relay`` stores it, a sealed finish as a published page covers it. ``_before_gists`` and
+``_before_bind`` are the target's binding, verbatim: every history, stamped or not, must read exactly as it did (P4).
 """
 from __future__ import annotations
 
@@ -16,7 +18,8 @@ import dataclasses
 
 import pytest
 
-from ouroboros import memory_floor as mf, memory_forms as forms, memory_view as mv, memory_view_work as work
+from ouroboros import memory_floor as mf, memory_forms as forms, memory_inventory as inv, memory_view as mv
+from ouroboros import memory_view_work as work
 from ouroboros.chat_chain import format_address, row_address
 from tests import _memory_inventory_shared as shared
 
@@ -56,12 +59,16 @@ class World:
                                    drive_root=self.root, require_write=True, **said)
         return self.rows[name]
 
-    def _result(self, task, attempt, gist, chat, dated, fold_read):
+    def _result(self, task, attempt, gist, chat, dated, fold_read, read):
         from ouroboros.memory_reading import finish_stamp
         from ouroboros.terminal_time import terminal_time_fact, terminal_time_patch
 
-        result = {"status": "completed", "task_id": task, "root_task_id": task, "chat_id": chat,
-                  "read_spans": finish_stamp({}),  # every finish carries its stamp; this work recorded nothing
+        stamp = finish_stamp({})  # every finish carries its stamp; a work that recorded nothing counts nothing
+        if read:  # the work was shown that row of its room whole: its fold stands for it
+            at = next(pos for address, _meta, pos in inv.open_room_rows(self.root, chat)
+                      if format_address(address) == self.address(read))
+            stamp.update(room=str(chat), spans=[[at, at]])
+        result = {"status": "completed", "task_id": task, "root_task_id": task, "chat_id": chat, "read_spans": stamp,
                   **({"task_attempt": attempt, "started_at": self._ts()} if self.numbered and attempt is not None else {}),
                   **({"wake_summary": gist} if gist else {}), **({"fold_read": True} if fold_read else {})}
         fact = (terminal_time_patch({}, result, status="completed", task_id=task, observed_at=self._ts())["terminal_time"]
@@ -69,13 +76,13 @@ class World:
         self.facts[task, attempt] = fact
         return {**result, "terminal_time": fact}
 
-    def finish(self, name, task, *, attempt=None, gist="", chat=1, dated=True, fold_read=False):
-        """The finish of one attempt as ``terminal_projection`` writes its row."""
+    def finish(self, name, task, *, attempt=None, gist="", chat=1, dated=True, fold_read=False, read=""):
+        """The finish of one attempt as ``terminal_projection`` writes its row; ``read``: a row it was shown whole."""
         from ouroboros.project_dialogue import append_canonical_task_summary
         from ouroboros.terminal_projection import _project_row
 
-        row = {**_project_row(task, self._result(task, attempt, gist, chat, dated, fold_read), {}, {"chat_id": chat}),
-               "ts": self._ts()}
+        result = self._result(task, attempt, gist, chat, dated, fold_read, read)
+        row = {**_project_row(task, result, {}, {"chat_id": chat}), "ts": self._ts()}
         assert append_canonical_task_summary(self.root, row)
         self.rows[name] = row
         return row
@@ -105,6 +112,16 @@ class World:
                                     "sender": {"task_id": sender}, "target": {"task_id": target}}},
             drive_root=self.root, require_write=True, **said)
         return self.rows[name]
+
+    def seal(self, first, last):
+        """A page of the room holding ``first`` .. ``last`` covers them: they are sealed, no longer open rows."""
+        from ouroboros.chronicle_store import ChronicleStore
+        from ouroboros.tools.chronicle import page_covers
+
+        room = str(self.rows[first]["chat_id"])
+        covers = page_covers(self.root, room, from_addr=self.address(first), to_addr=self.address(last))["covers"]
+        assert ChronicleStore(self.root).publish_page(room_id=room, text="The work and its finish.", covers=covers,
+                                                      author=shared.MIND).ok
 
     def owner(self, name, text):
         from ouroboros import dialogue_store as ds
@@ -210,13 +227,13 @@ def _fit(snapshot, mode, window):
                                    output_reserve=1_000, ratio=1.0, non_memory_tokens=0)
 
 
-# --- the histories: each returns {reply: the gist that tells it or None}, {task: its newest gist} -----------------
+# --- the histories: each returns {reply: whether its gist is established}, {task: its newest gist} -------------
 
 def one_attempt(world):
     world.reply("a1", "solo", attempt=1)
     world.reply("a2", "solo", attempt=1)
     world.finish("end", "solo", attempt=1, gist=G1)
-    return {"a1": G1, "a2": G1}, {"solo": G1}
+    return {"a1": True, "a2": True}, {"solo": G1}
 
 
 def retry(world):
@@ -224,7 +241,7 @@ def retry(world):
     world.finish("end1", "twice", attempt=1, gist=G1)
     world.reply("b1", "twice", attempt=2)
     world.finish("end2", "twice", attempt=2, gist=G2)
-    return {"a1": G1, "b1": G2}, {"twice": G2}
+    return {"a1": False, "b1": True}, {"twice": G2}
 
 
 def direct_turn_then_retry(world):
@@ -232,7 +249,7 @@ def direct_turn_then_retry(world):
     world.finish("end0", "direct", attempt=0, gist=G1)
     world.reply("b1", "direct", attempt=1)
     world.finish("end1", "direct", attempt=1, gist=G2)
-    return {"a1": G1, "b1": G2}, {"direct": G2}
+    return {"a1": False, "b1": True}, {"direct": G2}
 
 
 def first_attempt_left_no_gist(world):
@@ -240,7 +257,7 @@ def first_attempt_left_no_gist(world):
     world.finish("end1", "silent", attempt=1)
     world.reply("b1", "silent", attempt=2)
     world.finish("end2", "silent", attempt=2, gist=G2)
-    return {"a1": None, "b1": G2}, {"silent": G2}
+    return {"a1": False, "b1": True}, {"silent": G2}
 
 
 def correction_between_attempts(world):
@@ -249,7 +266,7 @@ def correction_between_attempts(world):
     world.reply("correction", "fixed", attempt=1)  # said by attempt 1 and stored after its finish
     world.reply("b1", "fixed", attempt=2)
     world.finish("end2", "fixed", attempt=2, gist=G2)
-    return {"a1": G1, "correction": None, "b1": G2}, {"fixed": G2}
+    return {"a1": False, "correction": False, "b1": True}, {"fixed": G2}
 
 
 def reply_between_finish_and_mirror(world):
@@ -257,8 +274,20 @@ def reply_between_finish_and_mirror(world):
     world.reply("a1", "mirrored", attempt=1, chat=chat)
     world.finish("end", "mirrored", attempt=1, gist=G1, chat=chat)
     world.reply("late", "mirrored", attempt=1, chat=chat)
-    world.mirror("copy", "mirrored", attempt=1, gist=G1)
-    return {"a1": G1, "late": None}, {"mirrored": G1}
+    world.mirror("copy", "mirrored", attempt=1, gist=G1)  # the newest gist row, written after ``late``
+    return {"a1": True, "late": False}, {"mirrored": G1}
+
+
+def sealed_finish_open_mirror(world):
+    """A page seals the Project work through its finish; the late reply and the Main mirror stay open."""
+    chat = world.project("paged")
+    world.reply("a1", "paged", attempt=1, chat=chat)
+    world.finish("end", "paged", attempt=1, gist=G1, chat=chat)
+    world.reply("late", "paged", attempt=1, chat=chat)
+    world.mirror("copy", "paged", attempt=1, gist=G1)
+    world.reply("after", "unrelated", chat=chat)
+    world.seal("a1", "end")
+    return {"late": False}, {"paged": G1}
 
 
 def dated_then_recovered(world):
@@ -266,7 +295,7 @@ def dated_then_recovered(world):
     world.finish("end1", "crashed", attempt=1, gist=G1)
     world.reply("b1", "crashed", attempt=2)
     world.finish("end2", "crashed", attempt=2, gist=G2, dated=False)
-    return {"a1": G1, "b1": G2}, {"crashed": G2}
+    return {"a1": False, "b1": True}, {"crashed": G2}
 
 
 def recovered_finish_names_no_attempt(world):
@@ -274,7 +303,7 @@ def recovered_finish_names_no_attempt(world):
     world.finish("end1", "lost", attempt=1, gist=G1)
     world.reply("b1", "lost", attempt=2)
     world.finish("end2", "lost", gist=G2, dated=False)  # a recovered row that kept no attempt: nobody's own finish
-    return {"a1": G1, "b1": None}, {"lost": G2}
+    return {"a1": False, "b1": False}, {"lost": G2}
 
 
 def fold_read_finish(world):
@@ -282,67 +311,93 @@ def fold_read_finish(world):
     world.finish("end1", "reader", attempt=1, gist=G1, fold_read=True)
     world.reply("b1", "reader", attempt=2)
     world.finish("end2", "reader", attempt=2, gist=G2, fold_read=True)
-    return {"a1": G1, "b1": G2}, {"reader": G2}
+    return {"a1": False, "b1": True}, {"reader": G2}
+
+
+def fold_read_then_retry(world):
+    """Attempt 1 folds a row it really read; attempt 2 retries and finishes without a fold."""
+    world.reply("read", "another")
+    world.reply("a1", "rereader", attempt=1)
+    world.finish("end1", "rereader", attempt=1, gist=G1, fold_read=True, read="read")
+    world.reply("b1", "rereader", attempt=2)
+    world.finish("end2", "rereader", attempt=2, gist=G2)
+    return {"a1": False, "b1": True}, {"rereader": G2}
+
+
+def paused_direct_turn(world):
+    """A direct turn paused and resumed: its replies before the pause recorded 0, the pause renumbered the resumed
+    turn and its one finish records 1 (``budget_pause``, ``events_budget``)."""
+    world.reply("a1", "resumed", attempt=0)
+    world.reply("b1", "resumed", attempt=1)
+    world.finish("end", "resumed", attempt=1, gist=G1)
+    return {"a1": False, "b1": True}, {"resumed": G1}
+
+
+def presence_reply_after_its_finish(world):
+    """A v0 Presence turn logs its reply after its finish row (``finish_turn`` after ``handle_task``)."""
+    world.finish("end", "presence-turn", attempt=0, gist=G1)
+    world.reply("a1", "presence-turn", attempt=0)
+    return {"a1": False}, {"presence-turn": G1}
+
+
+def mixed(world):
+    """A reply written before the rule, then numbered replies, then a retry."""
+    world.reply("legacy", "mixed")  # an older body's row: no attempt
+    world.reply("a1", "mixed", attempt=1)
+    world.finish("end1", "mixed", attempt=1, gist=G1)
+    world.reply("b1", "mixed", attempt=2)
+    world.finish("end2", "mixed", attempt=2, gist=G2)
+    return {"legacy": False, "a1": False, "b1": True}, {"mixed": G2}
 
 
 HISTORIES = [one_attempt, retry, direct_turn_then_retry, first_attempt_left_no_gist, correction_between_attempts,
-             reply_between_finish_and_mirror, dated_then_recovered, recovered_finish_names_no_attempt,
-             fold_read_finish]
+             reply_between_finish_and_mirror, sealed_finish_open_mirror, dated_then_recovered,
+             recovered_finish_names_no_attempt, fold_read_finish, fold_read_then_retry, paused_direct_turn,
+             presence_reply_after_its_finish, mixed]
 
 
-def _foci(world):
+def _foci(world, replies):
     """The history's own room, then a room that sees it among my other conversations."""
-    return world.rows["a1"]["chat_id"], world.rooms["beta"]
+    return world.rows[next(iter(replies))]["chat_id"], world.rooms["beta"]
 
 
-# --- P1, P2, P5, P6: replies that recorded their attempt -------------------------------------------------------
+# --- P1, P2, P6: what a reply's recorded attempt proves --------------------------------------------------------
 
 @pytest.mark.parametrize("history", HISTORIES, ids=lambda history: history.__name__)
-def test_a_reply_is_told_only_by_the_gist_of_its_own_attempts_finish_written_after_it(tmp_path, history):
-    """P1: a reply that recorded its attempt takes the gist of the finish of that task and attempt, written after it,
-    and no other (``established``). P2: written after that finish, or with no gist on it, the reply is untold. P5: a
-    finish and its Main mirror are one finish, so a reply between them comes after it. P6: the task line tells the
-    task's newest gist. One rule in this room and among my other conversations."""
+def test_a_gist_is_established_only_for_a_reply_of_its_own_attempt_its_own_finish_read_after_it(tmp_path, history):
+    """P1: a reply's gist is ``established`` exactly when the reply recorded attempt ``k``, its work's newest gist is
+    the finish of ``k``, and that finish's own terminal row, read here, was written after the reply. P2: otherwise
+    it is not, and the reply keeps the target's gist (P4 pins the gist itself). P6: the task line tells the work's
+    newest gist. One rule in this room and among my other conversations."""
     world = World(tmp_path)
     replies, tasks = history(world)
-    for chat in _foci(world):
+    for chat in _foci(world, replies):
         snapshot = world.view(chat)
-        assert {name: _told(snapshot, world)[name] for name in replies} == {
-            name: (gist, True if gist else None) for name, gist in replies.items()}
+        told = _told(snapshot, world)
+        assert {name: told[name] for name in replies} == {name: (tasks[world.rows[name]["task_id"]], established)
+                                                         for name, established in replies.items()}
         for task, gist in tasks.items():
             line = _tasks(snapshot)[task]
             assert line["gist"]["summary"] == gist and work.first_sentence(gist) in line["line"]
+            assert "established" not in line["gist"]  # a task line tells; only a word's copy is marked
 
 
-def test_each_gist_is_drawn_at_its_own_attempts_replies(tmp_path):
-    """P1 as the mind reads it: where replies yield to tellings, each attempt's gist stands at that attempt's replies."""
-    world = World(tmp_path)
-    retry(world)
-    world.reply("later", "other")  # the room's last reply of mine stays whole: let it be another work's
-    here = world.view(1)
-    text = _drawn(here, mf.ordinary_level(here))
-    lines = {name: next(line for line in text.splitlines() if line.startswith(f"[{world.address(name)}; work twice]"))
-             for name in ("a1", "b1")}
-    assert f"«{G1}»" in lines["a1"] and f"«{G2}»" in lines["b1"]
-    there = world.view(world.rooms["beta"])
-    far = _drawn(there, mf.ordinary_level(there))
-    assert far.count(f"«{work.first_sentence(G1)}»") == far.count(f"«{work.first_sentence(G2)}»") == 1
-    assert not any(world.rows[name]["text"] in shown for name in ("a1", "b1") for shown in (text, far))
+# --- P5: a mirror is its finish, never where it was written ----------------------------------------------------
 
-
-@pytest.mark.parametrize("history, untold", [(first_attempt_left_no_gist, "a1"), (correction_between_attempts, "correction")],
-                         ids=["attempt without a gist", "after its attempt's finish"])
-def test_a_reply_no_gist_tells_stays_whole_through_every_ordinary_stage(tmp_path, history, untold):
-    """P2 as the mind reads it: such a reply is not replaced by another attempt's sentence at any ordinary stage,
-    here or among my other conversations, while its work's told reply is."""
+@pytest.mark.parametrize("history", [reply_between_finish_and_mirror, sealed_finish_open_mirror],
+                         ids=lambda history: history.__name__)
+def test_a_mirror_never_moves_where_its_finish_was_written(tmp_path, history):
+    """P5: the Main mirror is written after the late reply and carries the newest gist; still only the finish's own
+    terminal row says where the finish was written, and a sealed one (not read here) says nothing."""
     world = World(tmp_path)
     history(world)
-    world.reply("later", "other")
-    for chat in _foci(world):
-        snapshot = world.view(chat)
-        levels = _stage_levels(snapshot)
-        assert all(world.rows[untold]["text"] in _drawn(snapshot, level) for level in levels)
-        assert world.rows["b1"]["text"] not in _drawn(snapshot, levels[-1])
+    task = world.rows["late"]["task_id"]
+    by_room = inv.open_rows_by_room(world.root)
+    pos = {format_address(address): at for entries in by_room.values() for address, _meta, at in entries}
+    summaries = work.gists(by_room, format_address)
+    assert pos[world.address("copy")] > pos[world.address("late")] and summaries[task]["address"] == world.address("copy")
+    assert summaries["told", task] == 1
+    assert summaries.get(("written", task, 1)) == pos.get(world.address("end"))  # the own row, or none once sealed
 
 
 # --- P3: relays ------------------------------------------------------------------------------------------------
@@ -350,7 +405,7 @@ def test_a_reply_no_gist_tells_stays_whole_through_every_ordinary_stage(tmp_path
 def test_a_relay_records_no_attempt_and_reads_as_before_beside_replies_that_do(tmp_path):
     """P3: a relay's row is its receiver's and records no attempt, whatever its caller passes. One quoting my human
     has no gist, one with its own line is told by that line alone, one without keeps its sender's newest gist, each
-    exactly as before; the sender's and the receiver's own replies keep their own attempts' gists beside them."""
+    exactly as before and never established; the sender's and receiver's own replies beside them are marked."""
     world = World(tmp_path)
     world.reply("t1", "teller", attempt=1)
     world.finish("tend1", "teller", attempt=1, gist=G1)
@@ -368,7 +423,7 @@ def test_a_relay_records_no_attempt_and_reads_as_before_beside_replies_that_do(t
         told, mine, before = _told(world.view(chat), world), _mine(world.view(chat)), _mine(world.before(chat))
         assert told["quoting"] == (None, None) and told["captioned"] == ("Told the receiver where the notes are.", False)
         assert told["bare"] == told["stamped"] == (G2, False)
-        assert (told["t1"], told["t2"]) == ((G1, True), (G2, True))
+        assert (told["t1"], told["t2"]) == ((G2, False), (G2, True))
         assert told["r1"] == ("The receiver finished. Nothing else.", True)
         for name in ("quoting", "captioned", "bare", "stamped"):
             now, was = mine[world.address(name)], before[world.address(name)]
@@ -378,24 +433,24 @@ def test_a_relay_records_no_attempt_and_reads_as_before_beside_replies_that_do(t
     assert "reply_attempt" not in work.speech_facts({**world.rows["bare"], "reply_attempt": 1}, {"kind": "ouroboros"})
 
 
-# --- P4: rows that recorded no attempt -------------------------------------------------------------------------
+# --- P4: no view changes ---------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("numbered", [True, False], ids=["finishes name their attempt", "finishes name none"])
+@pytest.mark.parametrize("rows", ["stamped", "unstamped", "unstamped, finishes name none"])
 @pytest.mark.parametrize("history", HISTORIES, ids=lambda history: history.__name__)
-def test_rows_without_an_attempt_read_exactly_as_before_and_are_never_established(tmp_path, history, numbered):
-    """P4: a reply written before the rule records no attempt (its finish may name its own). It is told as before
-    and marked not established, and the view draws the same text at every ordinary stage and in every mode, roomy
-    and tight."""
-    world = World(tmp_path, stamped=False, numbered=numbered)
+def test_every_history_reads_exactly_as_on_the_target(tmp_path, history, rows):
+    """P4: whether replies record their attempt or not (``mixed`` holds both), each word's work and gist (but for the
+    mark), each task line's gist and the drawn text at every ordinary stage and in Max, Low and Nano, roomy and
+    tight, are the target's binding's over the same stored rows. A word without a recorded attempt is never marked."""
+    world = World(tmp_path, stamped=rows == "stamped", numbered=not rows.endswith("none"))
     history(world)
-    assert not any("reply_attempt" in row for row in world.rows.values())
-    for chat in (1, world.rooms["alpha"], world.rooms["beta"]):
+    for chat in sorted({1, world.rooms["alpha"], world.rooms["beta"], *(row["chat_id"] for row in world.rows.values())}):
         now, was = world.view(chat), world.before(chat)
         assert _mine(now).keys() == _mine(was).keys()
         for address, word in _mine(now).items():
             old = _mine(was)[address]
             assert word.get("work_id") == old.get("work_id") and _unmarked(word.get("gist")) == (old.get("gist") or {})
-            assert ("gist" in word) == ("gist" in old) and (word.get("gist") or {"established": False})["established"] is False
+            assert ("gist" in word) == ("gist" in old)
+            assert "reply_attempt" in word or (word.get("gist") or {"established": False})["established"] is False
         assert {name: task.get("gist") for name, task in _tasks(now).items()} == {
             name: task.get("gist") for name, task in _tasks(was).items()}
         levels = _stage_levels(now)
