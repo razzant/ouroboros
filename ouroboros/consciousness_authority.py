@@ -64,6 +64,7 @@ OBSERVE_ARGUMENT_NARROWED: frozenset[str] = frozenset({
     "cancel_task",
     "manage_schedules",  # reads and lifecycle controls remain; authoring does not
     "configure_presence",  # its reads remain, for Act too (``PLACE_READ_ACTIONS``)
+    "skill_sources",  # listing remains, for Act too (``action="list"``); settings mutations require Full
     "switch_model",  # own-work choices remain; room/Main writes require Full, for Act too
 })
 # Observe withholds every verb that starts work or changes the world beyond
@@ -450,7 +451,8 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
 
     The protected dispatch guard asks this on every call, so it also carries the
     narrowings Act shares: below Full, ``configure_presence`` lists and inspects
-    places (``PLACE_READ_ACTIONS``), and ``switch_model`` writes no room, new-work or Main choice
+    places (``PLACE_READ_ACTIONS``), ``skill_sources`` lists sources only (``action="list"``),
+    and ``switch_model`` writes no room, new-work or Main choice
     and no standing route preference.
     """
     tool = str(name or "").strip()
@@ -463,6 +465,14 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
             "⚠️ RESOURCE_CONSTRAINT_BLOCKED: below Full autonomy a wake lists and inspects "
             "places, it does not change one; your human changes a place on its sheet or by "
             "a word in Main, a Full wake with configure_presence."
+        )
+    if (tool == "skill_sources" and is_consciousness_origin(metadata)
+            and normalize_level(metadata.get("consciousness_autonomy")) != LEVEL_FULL
+            and str(values.get("action") or "list").strip().lower() != "list"):
+        return (
+            "⚠️ RESOURCE_CONSTRAINT_BLOCKED: below Full autonomy a wake lists skill sources, "
+            "it does not add, re-trust or remove one; your human changes sources in Extensions -> "
+            "Sources or by a word in Main, a Full wake with skill_sources."
         )
     if (tool == "switch_model" and is_consciousness_origin(metadata)
             and normalize_level(metadata.get("consciousness_autonomy")) != LEVEL_FULL):

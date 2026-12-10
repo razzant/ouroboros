@@ -305,7 +305,7 @@ def test_boot_holds_the_restored_queue_before_the_restart_marker_is_consumed(tmp
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": persisted.append(reason) or True)
     worker_chat_lane.auto_resume_after_restart()
     assert persisted == ["owner_restart_holds"] and not flag.exists()
-    assert not (tmp_path / "state" / "panic_stop.flag").exists()
+    assert (tmp_path / "state" / "panic_stop.flag").read_bytes() == b""  # the old byte's file, emptied in place
 
 
 def test_panic_adds_no_prerequisite_before_the_kill(tmp_path, monkeypatch):

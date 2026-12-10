@@ -243,6 +243,18 @@ def refresh_in_background(drive_root: pathlib.Path, row: Dict[str, Any], refresh
         return True
 
 
+def wait_for_refresh(drive_root: pathlib.Path, row: Dict[str, Any], *, timeout: float = 15.0) -> bool:
+    """Wait up to ``timeout`` seconds for this view's active background refresh to finish without
+    cancelling it; returns True when no refresh thread remains alive."""
+    key = str(view_cache_dir(drive_root, row))
+    with _THREADS_LOCK:
+        thread = _THREADS.get(key)
+    if thread is None or not thread.is_alive():
+        return True
+    thread.join(timeout=max(0.0, float(timeout)))
+    return not thread.is_alive()
+
+
 def fetch_signals(clone: pathlib.Path, branch: str = "signals", *, url: str = "") -> Optional[bytes]:
     """The ``signals.json`` of a hub's signals branch, or ``None`` when it is unavailable."""
     try:
@@ -325,5 +337,5 @@ def scratch_dir(drive_root: pathlib.Path, label: str) -> pathlib.Path:
 __all__ = [
     "FETCH_TIMEOUT_SEC", "HISTORY_DEPTH", "SkillSourceFetchError", "checkout_at_commit", "clone_dir",
     "fetch_signals", "fetch_tree", "is_refreshing", "last_changed", "read_meta", "refresh_in_background",
-    "repo_cache_dir", "scratch_dir", "sources_state_root", "update_clone", "view_cache_dir",
+    "repo_cache_dir", "scratch_dir", "sources_state_root", "update_clone", "view_cache_dir", "wait_for_refresh",
 ]

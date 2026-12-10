@@ -334,10 +334,12 @@ def _reconcile_and_clear_review_roster(ctx: ToolContext) -> None:
 
 
 def _tests_preflight_block_message(managed_needs_proof: bool, test_err: str) -> str:
-    """The red-preflight block text. Managed merges get the honest mandate
-    wording: the env/skip escapes the ordinary text offers do NOT lift the
-    managed requirement — they only defer the same mandatory suite to the
-    post-commit gate, which would commit and then roll the merge back on red."""
+    """The red-preflight block text: what blocked, and what follows in this mode (outside
+    Cyber Pro the candidate is neither reviewed nor committed; Cyber Pro's panel goes on
+    with this text as its warning and override record). Managed merges get the mandate wording: skip_tests and
+    OUROBOROS_PRE_PUSH_TESTS do NOT lift the managed requirement — they only defer the
+    same mandatory suite to the post-commit gate, which would commit and then roll the
+    merge back on red."""
     if managed_needs_proof:
         return (
             "⚠️ TESTS_PREFLIGHT_BLOCKED: The full hermetic suite is MANDATORY for a "
@@ -348,13 +350,9 @@ def _tests_preflight_block_message(managed_needs_proof: bool, test_err: str) -> 
             "re-run commit_reviewed.\n\n"
             f"{test_err}"
         )
-    return (
-        "⚠️ TESTS_PREFLIGHT_BLOCKED: Tests must pass before the review panel runs and before Git.\n"
-        "Fix the failures below, then re-run commit_reviewed "
-        "(skip_tests=True for intentionally incomplete work).\n"
-        "Set OUROBOROS_PRE_PUSH_TESTS=0 to skip tests entirely.\n\n"
-        f"{test_err}"
-    )
+    outcome = ("Cyber Pro continues to the review panel with this warning" if cyber_review_authority()
+               else "so this candidate was neither reviewed nor committed")
+    return f"⚠️ TESTS_PREFLIGHT_BLOCKED: The tests preflight did not pass; {outcome}. What blocked it:\n\n{test_err}"
 
 
 def _managed_candidate_needs_proof(ctx: ToolContext) -> bool:
@@ -454,10 +452,13 @@ def _preflight_and_tests_gate(
     goal: str = "",
     scope: str = "",
     review_only: bool = False,
+    staged: Optional[dict] = None,
 ) -> Optional[Dict[str, Any]]:
     """Ahead of the panel: the free deterministic checks, the tests preflight, then the author's
     preflight when one row was named (decision 3A). The checks and the tests block as before
-    (Cyber Pro continues with a warning); the preflight only informs. ``None`` = proceed."""
+    (Cyber Pro continues with a warning); the preflight only informs. ``staged``: the bound
+    candidate's (HEAD, tree), which the frozen exhibit relates this work's recorded runs to.
+    ``None`` = proceed."""
     from ouroboros.commit_admission import preflight_evidence_unavailable, run_tests_preflight_with_proof
     from ouroboros.tools.commit_gate import deterministic_preflight, run_commit_preflight
 
@@ -468,6 +469,7 @@ def _preflight_and_tests_gate(
     _managed_needs_proof = _managed_candidate_needs_proof(ctx)
     # The retired advisory's own tests rule, for every commit: the suite runs unless the author
     # says skip_tests (documentation has tests too), and a managed resolution always pays it.
+    before = getattr(ctx, "_preflight_test_evidence", None)  # a run this call's runner starts replaces it
     if not message and (not skip_tests or _managed_needs_proof):
         ctx.emit_progress_fn(
             "Managed candidate lacks a pre-commit test proof — running the mandatory hermetic suite before review..."
@@ -480,14 +482,16 @@ def _preflight_and_tests_gate(
         # recorded by the shared admission helper (commit_admission SSOT).
     elif not message:
         ctx.emit_progress_fn("Tests preflight skipped (skip_tests).")
-    from ouroboros.preflight_receipts import execution_exhibit  # frozen for the author's look and the panel
+    from ouroboros.preflight_receipts import execution_exhibit, tests_this_call, with_author_request  # frozen exhibit
     if message and reason in {"preflight", "infra_failure"}:
         # This invocation never reached the tests, even if ctx holds an earlier proof.
-        ctx._preflight_execution = {"status": "not_run", "reason": (
+        exhibit = {"status": "not_run", "reason": (
             f"tests not started: deterministic preflight refused ({reason}): {message}")}
     else:
-        ctx._preflight_execution = execution_exhibit(ctx, otherwise="tests preflight did not pass" if reason == (
+        exhibit = execution_exhibit(ctx, staged=staged, otherwise="tests preflight did not pass" if reason == (
             "tests_preflight_blocked") else "skipped by the author (skip_tests)" if skip_tests and not _managed_needs_proof else "")
+    ctx._preflight_execution = with_author_request(exhibit, ctx, skip_tests=skip_tests)
+    ctx._commit_tests_this_call = tests_this_call(ctx, before, skip_tests, _managed_needs_proof, reason if message else "")
     if message and cyber_review_authority():
         from ouroboros.tools.review import _handle_review_block_or_warning
 
@@ -1444,7 +1448,7 @@ def get_tools() -> List[ToolEntry]:
         "root": {"type": "string", "enum": ["system_repo"], "default": "system_repo", "description": "The reviewed commit lands in Ouroboros's own body only; review any other root with review_change and commit it with ordinary git."},
         "commit_message": {"type": "string"},
         "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths. Omitted computes candidates (with author_disposition: the reviewed paths); empty never stages the whole tree."},
-        "skip_tests": {"type": "boolean", "default": False, "description": "Skip pre-commit tests."},
+        "skip_tests": {"type": "boolean", "default": False, "description": "Do not start the gate's own tests for this call, pre-commit or post-commit (a managed resolution and evolution still run theirs). Reviewers are told the gate did not run them and are shown your test_reason and the scripts/safe_test.py runs recorded in this task's or its copy owner's test evidence, unless a passing run of this process already covers the candidate: then they are told PASSED and shown no recorded run."},
         "review_rebuttal": {"type": "string", "default": "", "description": "A NEW content-hashed counter-argument buys one paid re-review within capacity; every later code review of this task reads it, whichever copy or checkout it reviews."},
         "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle; a review-pool member or not) for an early informational look at the worktree before the panel, a new look is bought only when the paid review allowance covers it beside a new panel wave; unknown or disabled, or named beside skip_advisory_review=True or an author continuation, is TOOL_ARG_ERROR before anything is staged."},
         "reviewers": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Enabled catalog ids/handles. Omitted means the whole pool; outside Cyber Pro name at least one ticked reviewer. Cyber Pro composes freely. Unticked advisers are heard, not counted; unknown or disabled is TOOL_ARG_ERROR."},

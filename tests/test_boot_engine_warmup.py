@@ -178,3 +178,43 @@ def test_a_foreground_caller_is_not_held_back_while_the_warm_up_waits(boot, monk
         assert boot.warmed == [] and not boot.finished.is_set(), "the task started its engine before the verdict"
     finally:
         _finish(boot, thread)
+
+
+def test_warm_skill_source_caches_skips_pytest_and_panic_and_refreshes_missing_or_stale_git_sources(tmp_path, monkeypatch):
+    from ouroboros import skill_source_catalog, skill_source_git
+
+    rows = [
+        {"id": "cold-hub", "name": "Cold Hub", "kind": "hub", "url": "https://example.test/cold.git",
+         "ref": "main", "trust": "trusted", "confirmed": True},
+        {"id": "fresh-git", "name": "Fresh Git", "kind": "git", "url": "https://example.test/fresh.git",
+         "ref": "main", "trust": "review", "confirmed": True},
+        {"id": "stale-git", "name": "Stale Git", "kind": "git", "url": "https://example.test/stale.git",
+         "ref": "main", "trust": "review", "confirmed": True},
+        {"id": "local-src", "name": "Local", "kind": "local", "path": str(tmp_path), "trust": "review", "confirmed": True},
+        {"id": "clawhub", "name": "ClawHub", "kind": "registry", "url": "https://clawhub.ai", "trust": "review", "confirmed": True},
+    ]
+    monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", json.dumps(rows))
+    started = []
+    monkeypatch.setattr(skill_source_git, "refresh_in_background",
+                        lambda _root, row, _fn: started.append(row["id"]) or True)
+
+    # Under OUROBOROS_PYTEST_ACTIVE=1 (default in test runs), warm-up is a no-op.
+    assert server_boot.warm_skill_source_caches(tmp_path) is None and started == []
+
+    # Under Panic, warm-up is also skipped even when pytest flag is absent.
+    monkeypatch.delenv("OUROBOROS_PYTEST_ACTIVE", raising=False)
+    monkeypatch.setattr("ouroboros.installation_stop.installation_panic", lambda _root, **_kw: True)
+    assert server_boot.warm_skill_source_caches(tmp_path) is None and started == []
+
+    # Outside pytest and Panic, only missing or stale hub/git sources are queued off the boot path.
+    monkeypatch.setattr("ouroboros.installation_stop.installation_panic", lambda _root, **_kw: False)
+    monkeypatch.setattr(skill_source_catalog, "read_snapshot",
+                        lambda _root, row: None if row["id"] == "cold-hub" else {"schema": 1, "entries": []})
+    monkeypatch.setattr(skill_source_git, "read_meta", lambda _root, row: {"id": row["id"]})
+    monkeypatch.setattr(skill_source_catalog, "_stale", lambda meta: meta.get("id") == "stale-git")
+
+    thread = server_boot.warm_skill_source_caches(tmp_path)
+    assert thread is not None
+    thread.join(5)
+    assert not thread.is_alive()
+    assert started == ["cold-hub", "stale-git"]

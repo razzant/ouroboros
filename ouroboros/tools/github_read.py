@@ -880,16 +880,14 @@ SCHEMA: Dict[str, Any] = {
     ),
     "parameters": {"type": "object", "properties": {
         "method": {"type": "string", "enum": list(METHODS),
-                   "description": "whoami | get | list | search | checks | download | api"},
+                   "description": "Operation (see tool description)."},
         "kind": {"type": "string", "enum": list(KINDS),
-                 "description": "Object kind for get/list/search: issue, pr, discussion, comment (conversation), review_comment "
-                                "(inline code review), review, notification, release, label, run, artifact"},
+                 "description": "Object kind for get/list/search/download (see tool description)."},
         "target": {"type": ["integer", "string"], "default": "",
                    "description": "issue/PR/discussion number; comment id (get kind=comment|review_comment); release tag; label name; "
                                   "PR number or 40-hex commit SHA for checks; run id for get run/list artifact, artifact id for download"},
         "include": {"type": "array", "items": {"type": "string", "enum": list(FACETS)}, "default": [],
-                    "description": "get facets, first page each: comments, review_comments, reviews, threads (review threads with ids "
-                                   "for github_write resolve_thread), files, diff, commits; run: log"},
+                    "description": "get facets, first page each (threads includes review-thread ids for github_write resolve_thread); run: log"},
         "job_id": {"type": "integer", "default": 0, "description": "Run log: job id belonging to the selected run/attempt; omitted reads all jobs"},
         "attempt": {"type": "integer", "default": 0, "description": "Run: 0 selects latest; logs pin the observed attempt before capture"},
         "failed_only": {"type": "boolean", "default": False, "description": "Run log: failed steps only; empty when none failed"},

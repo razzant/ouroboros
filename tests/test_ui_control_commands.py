@@ -135,6 +135,11 @@ def test_a_malformed_press_is_refused_and_panic_still_goes_first(host, monkeypat
 
     asked: list = []
     monkeypatch.setattr(server_control, "request_panic", lambda bridge, text, **_kw: asked.append(text) or True)
+
+    async def saved(**_kw):  # the stubbed request saves nothing; its answer is tested elsewhere (#5015)
+        return True
+
+    monkeypatch.setattr(server_control, "panic_input_confirmed", saved)
     client = _app(Route("/api/command", control.api_command, methods=["POST"]))
     refused = client.post("/api/command", json={"cmd": "/bg start", "ui_control": "toggle"})
     assert refused.status_code == 400 and refused.json()["accepted"] is False

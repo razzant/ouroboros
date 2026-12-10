@@ -31,7 +31,6 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
-import re
 import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -47,6 +46,13 @@ from ouroboros.skill_source_git import (
     update_clone,
     view_cache_dir,
 )
+from ouroboros.skill_source_search import (
+    _DEFAULT_MAX_SOURCE_BYTES,
+    _DEFAULT_MAX_TOTAL_BYTES,
+    _name_form,
+    format_available_sources_index,
+    manifest_setup_facts,
+)
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -57,7 +63,6 @@ REFRESH_AFTER_SEC = 600  # a cache older than this is refreshed in the backgroun
 REGISTRY_BROWSE_PAGE = 24  # one Browse page of a registry
 _MAX_ABOUT_CHARS = 20_000
 _SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".ouroboros_env", ".github"})
-_NAME_BREAKS = re.compile(r"[\s_-]+")  # one break in a skill's title or name for the text search
 _MEMO_LOCK = threading.Lock()
 _BUILTIN_MEMO: Dict[str, Dict[str, Any]] = {}
 
@@ -103,10 +108,6 @@ def installed_release_digest(loaded: Any) -> str:
     its payload is unreadable)."""
     digest = str(getattr(loaded, "content_hash", "") or "")
     return digest if is_release_digest(digest) else ""
-
-
-def _name_form(text: Any) -> str:
-    return _NAME_BREAKS.sub(" ", str(text or "").lower()).strip()
 
 
 def _other_names(names: Iterable[Any], *shown: Any) -> List[str]:
@@ -186,8 +187,10 @@ def _manifest_facts(manifest: Any, folder: pathlib.Path | None = None) -> Dict[s
     facts = _connector_facts(manifest)
     raw_icon = manifest.raw_extra.get("icon") or next((row.get("icon") for row in manifest.contributes if row.get("icon")), "")
     facts["icon"] = _catalog_icon(raw_icon, folder)
+    when = str(getattr(manifest, "when_to_use", "") or "").strip()
     return {**facts, "type": str(manifest.type or ""), "needs_keys": keys,
-            "permissions": [str(item) for item in manifest.permissions or []]}
+            "permissions": [str(item) for item in manifest.permissions or []],
+            **({"when_to_use": when} if when else {})}
 
 
 # --- parsing one source tree into a snapshot -------------------------------------------------------
@@ -254,6 +257,8 @@ def _hub_entry(raw: Any, stem: str, clone: pathlib.Path) -> Dict[str, Any]:
         entry["connects"] = connect_services(entry["connects"], raw["connects"])
     if not entry["icon"] and "icon" in raw:
         entry["icon"] = _catalog_icon(raw["icon"])
+    if isinstance(raw.get("when_to_use"), str) and raw["when_to_use"].strip():
+        entry["when_to_use"] = raw["when_to_use"].strip()
     return _with_catalog_words(entry, raw)
 
 
@@ -457,9 +462,9 @@ def _problems(snapshot: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def snapshot_for(drive_root: pathlib.Path, row: Dict[str, Any], *, repo_dir: Optional[pathlib.Path] = None,
-                 refresh: bool = False) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
-    """``(snapshot, status)`` of one source from local data; may start a background refresh. The status names
-    the snapshot's ``problems`` (what it could not offer, and why)."""
+                 refresh: bool = False, network_allowed: bool = True) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """``(snapshot, status)`` of one source from local data; may start a background refresh when
+    ``network_allowed`` is true. The status names the snapshot's ``problems`` (what it could not offer, and why)."""
     kind = row["kind"]
     if kind == "builtin":
         from ouroboros.config import REPO_DIR
@@ -475,13 +480,15 @@ def snapshot_for(drive_root: pathlib.Path, row: Dict[str, Any], *, repo_dir: Opt
     # Views of one repository and revision share its fetch: a view behind the last good one reads it again.
     behind = bool(snapshot and meta.get("commit") and not meta.get("error")
                   and snapshot.get("commit") != meta["commit"])
-    if refresh or snapshot is None or _stale(meta) or behind:
+    if network_allowed and (refresh or snapshot is None or _stale(meta) or behind):
         refresh_in_background(drive_root, row, refresh_source)
     from ouroboros.skill_source_git import is_refreshing
 
-    status: Dict[str, Any] = {"state": "ready" if snapshot else ("reading" if is_refreshing(drive_root, row) or not meta
-                                                                 else "error"),
-                              "last_read_at": str((snapshot or {}).get("read_at") or "")}
+    if not network_allowed:
+        state = "ready" if snapshot else ("error" if meta.get("error") else "unread")
+    else:
+        state = "ready" if snapshot else ("reading" if is_refreshing(drive_root, row) or not meta else "error")
+    status: Dict[str, Any] = {"state": state, "last_read_at": str((snapshot or {}).get("read_at") or "")}
     if meta.get("error"):
         status["error"] = str(meta["error"])
     if snapshot is not None and is_refreshing(drive_root, row):
@@ -561,6 +568,8 @@ def items_for(row: Dict[str, Any], snapshot: Optional[Dict[str, Any]]) -> List[D
             item["install_specs"] = entry["install_specs"]
         if entry.get("updated_at"):
             item["updated_at"] = entry["updated_at"]
+        if str(entry.get("when_to_use") or "").strip():
+            item["when_to_use"] = str(entry["when_to_use"]).strip()
         out.append(item)
     return out
 
@@ -590,45 +599,7 @@ def _registry_page_items(row: Dict[str, Any], page: Dict[str, Any]) -> List[Dict
     return out
 
 
-def _names(item: Dict[str, Any]) -> List[str]:
-    """The names an item is shown and found by: the title its card prints, its widget's title, the other full names
-    it is known by (``search_names``) and its id."""
-    return [str(name) for name in (item.get("title"), item.get("widget_title"), *(item.get("search_names") or []),
-                                   item.get("name")) if name]
-
-
-def matches_words(item: Dict[str, Any], query: str) -> bool:
-    """The text search of the local catalogs (``GET /api/skill-catalog/search``, ``skill_search``): ``query`` is the
-    item's catalog id, or every word of it occurs in one of the item's names or its description. In those names
-    space, ``_`` and ``-`` are one break, so the title a card prints and its id typed as words find the same entry,
-    and a lone ``-`` or ``_`` between words is no word of its own («Claudexor - Quotas»); a query of nothing else
-    keeps its literal meaning."""
-    if str(query or "").strip().lower() == str(item.get("id") or "").lower():
-        return True
-    names = _names(item)
-    text = " ".join([*names, str(item.get("description") or "")]).lower()
-    forms = [form for form in map(_name_form, names) if form]
-
-    def found(word: str) -> bool:
-        form = _name_form(word)
-        return word in text or bool(form) and any(form in name for name in forms)
-
-    words = str(query or "").lower().split()
-    return all(found(word) for word in [word for word in words if _name_form(word)] or words)
-
-
-def name_rank(item: Dict[str, Any], query: str) -> int:
-    """How wholly ``query`` names ``item``, for the order of a capped answer: 0 it is the item's technical identity as
-    typed (its name, catalog id or registry slug, case aside), 1 it is one of the names the item is shown by, its id
-    spelled out included (space, ``_`` and ``-`` alike), 2 neither (its words matched)."""
-    typed = str(query or "").strip().lower()
-    if typed and typed in {str(item.get(key) or "").lower() for key in ("name", "id", "registry_slug")}:
-        return 0
-    wanted = _name_form(query)
-    return 1 if wanted and wanted in {_name_form(name) for name in (*_names(item), item.get("registry_slug"))} else 2
-
-
-def registry_items(row: Dict[str, Any], query: str, *, limit: int = 16) -> List[Dict[str, Any]]:
+def registry_items(row: Dict[str, Any], query: str, *, limit: int = 16, enrich: bool = True) -> List[Dict[str, Any]]:
     """ClawHub search hits as items (network; called on an explicit search only). A query that begins with the
     local ``<source_id>/`` prefix of this row (case aside) is stripped of it for the registry call, so a pasted
     catalog id finds the hit; the rest of the slug, namespace included, is asked with its original case."""
@@ -638,8 +609,9 @@ def registry_items(row: Dict[str, Any], query: str, *, limit: int = 16) -> List[
     prefix = f"{row['id']}/"
     if text[:len(prefix)].lower() == prefix.lower():
         text = text[len(prefix):]
+    extra = {"enrich": False} if not enrich else {}
     return _registry_page_items(row, search(text, limit=limit, registry_url=row.get("url") or None,
-                                              include_metadata=True, timeout_sec=15))
+                                              include_metadata=True, timeout_sec=15, **extra))
 
 
 def registry_browse(row: Dict[str, Any], *, sort: str = "popular", cursor: str = "",
@@ -1177,7 +1149,7 @@ def _join_installed(items: List[Dict[str, Any]], index: Dict[str, Dict[str, Any]
 
 
 def catalog_view(drive_root: pathlib.Path, *, rows: Optional[List[Dict[str, Any]]] = None, refresh: bool = False,
-                 repo_dir: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+                 repo_dir: Optional[pathlib.Path] = None, network_allowed: bool = True) -> Dict[str, Any]:
     """``GET /api/skill-catalog``: every connected source's items from local data, plus source states."""
     from ouroboros.skill_sources import load_sources
 
@@ -1187,7 +1159,8 @@ def catalog_view(drive_root: pathlib.Path, *, rows: Optional[List[Dict[str, Any]
     statuses = []
     snaps: Dict[str, Any] = {}
     for row in rows:
-        snapshot, status = snapshot_for(drive_root, row, repo_dir=repo_dir, refresh=refresh)
+        snapshot, status = snapshot_for(drive_root, row, repo_dir=repo_dir,
+                                        refresh=refresh, network_allowed=network_allowed)
         snaps[row["id"]] = snapshot
         items.extend(items_for(row, snapshot))
         for category in (snapshot or {}).get("categories") or []:
@@ -1198,8 +1171,111 @@ def catalog_view(drive_root: pathlib.Path, *, rows: Optional[List[Dict[str, Any]
     return {"items": items, "categories": list(categories.values()), "sources": statuses}
 
 
+def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, Any]], *,
+                             drive_root: Optional[pathlib.Path] = None) -> None:
+    """Match a registry item (``clawhub/<slug>``) by its provenance ``source_key`` and full ``entry``
+    slug, never by foreign-bucket leaf names (ClawHub auto-dedupes namespaced/colliding local folders)."""
+    slug = str(item.get("registry_slug") or "").strip().lower()
+    if not slug:
+        return
+    for current in index.values():
+        record = current.get("record")
+        if not record:
+            continue
+        local_name = str(current.get("name") or "")
+        key = _record_key(record, _record_source_fields(record, current.get("skill_dir"),
+                                                        local_name=local_name, drive_root=drive_root))
+        if key is None or key != item.get("source_key"):
+            continue
+        if str(record.get("entry") or "").strip().lower() != slug:
+            continue
+        release = record.get("release") or {}
+        if local_name:
+            item["name"] = local_name
+        item["installed"] = {
+            "state": "installed",
+            "version": release.get("version", ""),
+            "digest": release.get("digest", ""),
+            "modified": None,
+            "update_available": bool(item.get("version") and release.get("version")
+                                     and release.get("version") != item.get("version")),
+            "source_key": key,
+        }
+        return
+
+
+def registry_item_detail(drive_root: pathlib.Path, row: Dict[str, Any], slug: str, *,
+                         max_about_chars: int = _MAX_ABOUT_CHARS, network_allowed: bool = True) -> Dict[str, Any]:
+    """Detail preview for a registry item (ClawHub ``<source>/<slug>``)."""
+    from ouroboros.marketplace.clawhub import ClawHubNotFoundError, _detail_summary
+
+    if not network_allowed:
+        raise PermissionError(f"Reading {row['name']} details requires network access (allowed_resources.network=false).")
+    try:
+        summary = _detail_summary(slug, registry_url=row.get("url") or None, timeout_sec=15, merge_skill_detail=True)
+    except ClawHubNotFoundError:
+        raise LookupError(f"{slug!r} is not in {row['name']}") from None
+    built = _registry_page_items(row, {"results": [summary]})
+    if not built:
+        raise LookupError(f"{slug!r} is not a skill in {row['name']}")
+    item = built[0]
+    _join_registry_installed(item, installed_index(drive_root), drive_root=drive_root)
+    raw = summary.raw if isinstance(summary.raw, dict) else {}
+    full_about = str(raw.get("readme") or raw.get("markdown") or summary.description or summary.summary or "")
+    about, truncated = full_about[:max_about_chars], len(full_about) > max_about_chars
+    uses = [{"kind": "key", "id": key, "label": f"Uses your {key}"} for key in item.get("needs_keys") or []]
+    versions = [{"version": v, "digest": "", "current": v == summary.latest_version}
+                for v in (summary.versions or ([summary.latest_version] if summary.latest_version else []))]
+    links = {k: v for k, v in {"homepage": summary.homepage}.items() if v}
+    return {"item": item, "about": about, "about_error": "", **({"about_truncated": True} if truncated else {}),
+            "uses": uses, "versions": versions, "links": links}
+
+
+def render_available_sources_index(
+    drive_root: pathlib.Path,
+    *,
+    repo_dir: Optional[pathlib.Path] = None,
+    installed_names: Iterable[str] = (),
+    max_source_bytes: int = _DEFAULT_MAX_SOURCE_BYTES,
+    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
+) -> tuple[str, str]:
+    """Passive Turn-0 projection of uninstalled skills across connected sources (zero network/threads)."""
+    from ouroboros.skill_sources import load_sources
+
+    rows = load_sources()
+    if not rows:
+        return "", ""
+    root = pathlib.Path(drive_root)
+    raw_snaps = cached_snapshots(root, rows, repo_dir=repo_dir)
+    snaps = {row["id"]: raw_snaps.get(row["id"], (row, None))[1] for row in rows}
+    metas = {row["id"]: (read_meta(root, row) if row.get("kind") in {"hub", "git"} else {}) for row in rows}
+    items_by_id = {row["id"]: items_for(row, snaps.get(row["id"])) for row in rows if snaps.get(row["id"]) is not None}
+    return format_available_sources_index(
+        rows, snaps, metas, items_by_id,
+        installed_names=installed_names, max_source_bytes=max_source_bytes, max_total_bytes=max_total_bytes,
+    )
+
+
+def append_available_sources(lines: List[str], operative: List[str], drive_root: pathlib.Path,
+                             repo_dir: Optional[pathlib.Path], summary_rows: Iterable[Any]) -> None:
+    """Append the passive connected-sources index to ``lines`` and ``operative`` (fail-soft with gap note)."""
+    try:
+        installed = {str(row.get("name") or "") for row in summary_rows if isinstance(row, dict) and row.get("name")}
+        avail_full, avail_op = render_available_sources_index(
+            pathlib.Path(drive_root), repo_dir=repo_dir, installed_names=installed)
+        if avail_full:
+            lines.append(avail_full)
+        if avail_op:
+            operative.append(avail_op)
+    except Exception as exc:
+        note = f"Available skill sources could not be read ({type(exc).__name__}); skill_search() reads them."
+        lines.append(note)
+        operative.append(note)
+
+
 def find_item(drive_root: pathlib.Path, item_id: str, *, rows: Optional[List[Dict[str, Any]]] = None,
-              repo_dir: Optional[pathlib.Path] = None) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+              repo_dir: Optional[pathlib.Path] = None,
+              network_allowed: bool = True) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     """``(row, item, snapshot)`` for a catalog id from local data; ``LookupError`` when unknown."""
     from ouroboros.skill_sources import load_sources, source_by_id
 
@@ -1214,7 +1290,10 @@ def find_item(drive_root: pathlib.Path, item_id: str, *, rows: Optional[List[Dic
         return row, {"id": item_id, "source_id": row["id"], "source_name": row["name"], "trust": row["trust"],
                      "name": "", "registry_slug": name, "digest": "", "version": "", "withdrawn": None,
                      "official": False, "source_key": source_key(row)}, {}
-    snapshot, _status = snapshot_for(drive_root, row, repo_dir=repo_dir)
+    if not network_allowed and row["kind"] in {"hub", "git"}:
+        snapshot = read_snapshot(drive_root, row)
+    else:
+        snapshot, _status = snapshot_for(drive_root, row, repo_dir=repo_dir)
     item = next((it for it in items_for(row, snapshot) if it["name"] == name), None)
     if item is None:
         raise LookupError(f"{name!r} is not in {row['name']}")
@@ -1222,7 +1301,7 @@ def find_item(drive_root: pathlib.Path, item_id: str, *, rows: Optional[List[Dic
 
 
 def entry_payload_dir(drive_root: pathlib.Path, row: Dict[str, Any], snapshot: Dict[str, Any], name: str, *,
-                      repo_dir: Optional[pathlib.Path] = None) -> pathlib.Path:
+                      repo_dir: Optional[pathlib.Path] = None, network_allowed: bool = True) -> pathlib.Path:
     """The local folder holding an entry's files (fetching a pointer's author repository at its commit)."""
     entry = next((e for e in snapshot.get("entries") or [] if e.get("name") == name), None)
     if entry is None:
@@ -1235,6 +1314,9 @@ def entry_payload_dir(drive_root: pathlib.Path, row: Dict[str, Any], snapshot: D
     elif row["kind"] == "local":
         base = pathlib.Path(row["path"])
     elif source.get("kind") == "git":
+        if not network_allowed:
+            raise PermissionError("Reading an external author repository requires network access "
+                                  "(allowed_resources.network=false).")
         base = checkout_at_commit(drive_root, source["repo"], source["commit"])
         return _inside(base, source.get("path", "")) or base
     else:  # Consumers keep this path after return, so even a currently matching shared clone is not stable.
@@ -1248,16 +1330,21 @@ def entry_payload_dir(drive_root: pathlib.Path, row: Dict[str, Any], snapshot: D
 
 
 def item_detail(drive_root: pathlib.Path, item_id: str, *, rows: Optional[List[Dict[str, Any]]] = None,
-                repo_dir: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+                repo_dir: Optional[pathlib.Path] = None, network_allowed: bool = True) -> Dict[str, Any]:
     """``GET /api/skill-catalog/item/{source_id}/{name}``: the detail sheet data."""
-    row, item, snapshot = find_item(drive_root, item_id, rows=rows, repo_dir=repo_dir)
+    row, item, snapshot = find_item(drive_root, item_id, rows=rows, repo_dir=repo_dir, network_allowed=network_allowed)
+    if row["kind"] == "registry":
+        return registry_item_detail(drive_root, row, str(item.get("registry_slug") or ""),
+                                    max_about_chars=_MAX_ABOUT_CHARS, network_allowed=network_allowed)
     _join_installed([item], installed_index(drive_root), {row["id"]: row}, {row["id"]: snapshot}, drive_root=drive_root)
-    about, about_error = "", ""
-    manifest = None
+    about, about_error, truncated = "", "", False
+    manifest, folder = None, None
     try:
-        folder = entry_payload_dir(drive_root, row, snapshot, item["name"], repo_dir=repo_dir)
+        folder = entry_payload_dir(drive_root, row, snapshot, item["name"],
+                                   repo_dir=repo_dir, network_allowed=network_allowed)
         manifest = read_manifest(folder)
-        about = str(getattr(manifest, "body", "") or "")[:_MAX_ABOUT_CHARS]
+        full_about = str(getattr(manifest, "body", "") or "")
+        about, truncated = full_about[:_MAX_ABOUT_CHARS], len(full_about) > _MAX_ABOUT_CHARS
     except Exception as exc:
         about_error = str(exc)[:300]
     # The release's own manifest says what it can use (a pointer's item lacks it), and the services and icon its catalog
@@ -1268,11 +1355,18 @@ def item_detail(drive_root: pathlib.Path, item_id: str, *, rows: Optional[List[D
              "permissions": released.get("permissions", []),
              "connects": item.get("connects") or released.get("connects", []),
              "icon": item.get("icon") or released.get("icon", {})}
+    if not item.get("when_to_use") and released.get("when_to_use"):
+        facts["when_to_use"] = released["when_to_use"]
+    secret_ids, sign_ins = manifest_setup_facts(manifest)
     uses = [{"kind": "permission", "id": perm, "label": _PERMISSION_WORDS.get(perm, perm)}
             for perm in facts["permissions"]]
     uses += [{"kind": "key", "id": key, "label": f"Uses your {key}"} for key in facts["needs_keys"]]
     signals = item.get("signals") or {}
-    return {"item": {**item, **facts}, "about": about, "about_error": about_error, "uses": uses,
+    return {"item": {**item, **facts}, "about": about, "about_error": about_error,
+            **({"about_truncated": True} if truncated else {}),
+            **({"secret_fields": secret_ids} if secret_ids else {}),
+            **({"sign_ins": sign_ins} if sign_ins else {}),
+            "uses": uses,
             "versions": [{"version": item["version"], "digest": item["digest"], "current": True}],
             "links": {key: value for key, value in {"repo": item.get("repo_url"), "author_repo": item.get("author_repo"),
                                                     "discussion": signals.get("discussion_url")}.items() if value}}
@@ -1329,10 +1423,10 @@ def probe_source(drive_root: pathlib.Path, *, url: str = "", path: str = "", rev
 
 
 __all__ = [
-    "CATALOG_WORDS", "REFRESH_AFTER_SEC", "add_search_names", "builtin_snapshot", "cached_snapshots", "catalog_view",
-    "entry_payload_dir", "find_item", "install_listing", "installed_index", "installed_release_digest",
-    "listing_install_fields", "listing_snapshots", "live_widget_titles", "matches_words", "name_rank",
+    "CATALOG_WORDS", "REFRESH_AFTER_SEC", "add_search_names", "append_available_sources", "builtin_snapshot",
+    "cached_snapshots", "catalog_view", "entry_payload_dir", "find_item", "install_listing", "installed_index",
+    "installed_release_digest", "listing_install_fields", "listing_snapshots", "live_widget_titles",
     "item_detail", "items_for", "parse_hub_tree", "parse_plain_tree", "probe_source", "read_manifest", "read_snapshot",
-    "record_matches_row", "refresh_source", "registry_browse", "registry_items", "row_for_record", "snapshot_for", "tree_release_digest",
-    "update_state",
+    "record_matches_row", "refresh_source", "registry_browse", "registry_item_detail", "registry_items",
+    "render_available_sources_index", "row_for_record", "snapshot_for", "tree_release_digest", "update_state",
 ]

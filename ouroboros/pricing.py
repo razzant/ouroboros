@@ -931,9 +931,14 @@ def emit_llm_usage_event(
         except Exception:
             pass
         from ouroboros.event_usage import event_token_counts
+        from ouroboros.provider_connections import PROVIDER_KINDS
+        from ouroboros.provider_models import parse_model_route
 
         resolved_provider = provider or str(usage.get("provider") or "") or (
             "local" if str(model or "").endswith(" (local)") else "openrouter")
+        resolved_connection = str(usage.get("connection") or "").strip()
+        if not resolved_connection and resolved_provider in PROVIDER_KINDS:
+            resolved_connection = parse_model_route(str(model or ""), use_local=False).connection or "default"
         event_queue.put_nowait({
             "type": "llm_usage",
             "ts": utc_now_iso(),
@@ -944,6 +949,7 @@ def emit_llm_usage_event(
             "api_key_type": infer_api_key_type(model, resolved_provider),
             "model_category": infer_model_category(model),
             "provider": resolved_provider,
+            **({"connection": resolved_connection} if resolved_connection else {}),
             "source": source,
             **{key: usage[key] for key in ("llm_call_id", "execution_id", "round_id", "round", "session_id")
                if key in usage},

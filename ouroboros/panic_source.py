@@ -70,7 +70,9 @@ def _record_source(root, *, ingress, owner_surface="unknown", peer=None, client_
 
 def record_source(root, **evidence):
     try:
-        _record_source(root, **evidence)
+        from ouroboros.server_control import panic_root  # the folder pinned at admission, a look, never a walk (#5015)
+
+        _record_source(panic_root(root), **evidence)
     except Exception:
         log.exception("Panic source evidence could not be prepared")
 

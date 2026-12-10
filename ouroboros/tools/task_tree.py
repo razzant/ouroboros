@@ -95,9 +95,12 @@ def get_tools() -> List[ToolEntry]:
     # per-value consequence belongs here rather than in prose elsewhere. Read
     # from the validator's own frozenset, sorted so the enum order is stable
     # across worker processes (a frozenset's iteration order is not).
+    # Keep the full per-value explanation once on payload.disposition and point
+    # children[].disposition to it with the same validator-derived enum (Bug 4).
+    disposition_enum = sorted(CHILD_RESULT_DISPOSITIONS)
     disposition_schema = {
         "type": "string",
-        "enum": sorted(CHILD_RESULT_DISPOSITIONS),
+        "enum": disposition_enum,
         "description": (
             "integrated = consumed by this answer (item closes); irrelevant = not needed "
             "here (the child result stays as evidence; item closes); deferred = STILL OWED: "
@@ -107,6 +110,11 @@ def get_tools() -> List[ToolEntry]:
             "while a step or sibling reads it by a path you passed (the host cannot see such "
             "paths), stay deferred or save what must outlive it."
         ),
+    }
+    batch_disposition_schema = {
+        "type": "string",
+        "enum": disposition_enum,
+        "description": "Same enum and consequences as payload.disposition.",
     }
 
     return [
@@ -133,7 +141,7 @@ def get_tools() -> List[ToolEntry]:
                 # constant keeps the schema from becoming a false promise on drift.
                 "text": {"type": "string", "maxLength": _MAX_TEXT_CHARS,
                          "description": f"Short coordination text (<={_MAX_TEXT_CHARS} chars)."},
-                "needs_parent_attention": {"type": "boolean", "default": False, "description": "Force a parent early-wait return (implied by blocker/question/interface_contract/review_requested)."},
+                "needs_parent_attention": {"type": "boolean", "default": False, "description": "Force a parent early-wait return (implied by the five attention beacons listed above)."},
                 "payload": {
                     "type": "object",
                     "description": (
@@ -153,15 +161,12 @@ def get_tools() -> List[ToolEntry]:
                         "child_result_sha256": {"type": "string"},
                         "children": {
                             "type": "array",
-                            "description": (
-                                "Batch child dispositions: entries of {child_task_id, "
-                                "disposition, child_result_sha256}."
-                            ),
+                            "description": "Batch child dispositions (see payload description).",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "child_task_id": {"type": "string"},
-                                    "disposition": disposition_schema,
+                                    "disposition": batch_disposition_schema,
                                     "child_result_sha256": {"type": "string"},
                                 },
                                 "required": [

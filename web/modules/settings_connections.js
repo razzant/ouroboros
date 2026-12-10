@@ -16,7 +16,7 @@ import { CONFIRMS, bindSettingRows, commitSetting, outcomeLine, readSettings, se
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentOf } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
 import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
-import { CONSENT_REVOKED, consentEdit, guardChip, markTestCode, nextOutcome, paintServerCheck, providerTestNetworkErrorStatus,
+import { CONSENT_REVOKED, consentEdit, guardChip, keyHeadChip, keyRefusalBannerHtml, markTestCode, nextOutcome, paintServerCheck, providerTestNetworkErrorStatus,
     providerTestStatusText, providerTestTone, restoreConsent, retargetConsent, testVerdict } from './connection_server_check.js';
 import { PROVIDER_CARDS, choiceWords, connectionConsentHtml, connectionFieldsHtml, connectionRowHtml, paintConnectionChoices, pressConnectionChoice,
     optionShown, seedConnectionChoices } from './settings_provider_cards.js';
@@ -50,13 +50,18 @@ export function connectionNameFor(label, taken = []) {
 
 /** A row's status word and meta line: what is true of this key now (docs/DESIGN.md §6). `legacyAddress`:
  * the built-in compatible row is served by the legacy OPENAI_BASE_URL pair, which only Settings edits. */
-export function connectionRowFacts({ draft = false, enabled = true, configured = false, source = '', usedBy = [], legacyAddress = '', fixed = false } = {}) {
+export function connectionRowFacts({ draft = false, enabled = true, configured = false, source = '', usedBy = [], legacyAddress = '', fixed = false, refusalEpisode = null } = {}) {
     if (draft) return { tone: 'neutral', label: 'Not saved', meta: '' };
     const users = usedBy.join(', ');
     if (!enabled) return { tone: 'neutral', label: 'Disabled', meta: `${users ? `Named by ${users}` : 'Not used by any role'} · nothing is sent through it` };
     const use = users ? `used by ${users}` : 'not used by any role';
     const legacy = legacyAddress ? `Legacy OpenAI Base URL ${legacyAddress} with the OpenAI API key${fixed ? '' : ' · change the address in Settings → Accounts and keys'}` : '';
     if (!configured) return { tone: 'neutral', label: 'No key', meta: legacy ? `${legacy} · ${use}` : `${use[0].toUpperCase()}${use.slice(1)}` };
+    if (refusalEpisode && typeof refusalEpisode === 'object') {
+        const tag = Number.isInteger(refusalEpisode.status_code) ? ` · HTTP ${refusalEpisode.status_code}` : '';
+        const words = String(refusalEpisode.words || '').trim();
+        return { tone: 'warn', label: `Refusing${tag}`, meta: [words, source === 'environment' ? 'Provided by environment' : legacy || 'Enabled', use].filter(Boolean).join(' · ') };
+    }
     return { tone: 'ok', label: 'Ready', meta: `${source === 'environment' ? 'Provided by environment' : legacy || 'Enabled'} · ${use}` };
 }
 
@@ -203,7 +208,8 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         const changed = draft || moved || rowFingerprint(row) !== rowBaselines.get(row);
         const fixed = !draft && checkerUses(deployment, id);
         const facts = connectionRowFacts({ draft: changed, enabled, fixed,
-            configured: Boolean(entry?.configured), source: entry?.source, usedBy: usage.get(id) || [], legacyAddress: legacy });
+            configured: Boolean(entry?.configured), source: entry?.source, usedBy: usage.get(id) || [], legacyAddress: legacy,
+            refusalEpisode: entry?.refusal_episode || null });
         const status = row.querySelector('[data-connection-status]');
         Object.assign(status, { textContent: facts.label, hidden: false });
         status.dataset.tone = facts.tone;
@@ -600,9 +606,7 @@ export function keyHeads(settings = {}, { tests = TESTS } = {}) {
             path: keyPath(entry.kind, entry.builtin ? '' : entry.name),
             title: keyName(entry.kind, entry.builtin ? '' : entry.name),
             meta: [from, ...chosen, usedWords(usage.get(entry.id))].filter(Boolean).join(' · '),
-            chip: fixed ? { text: 'Set by your organization', tone: 'neutral' }
-                : test && test.tone !== 'ok' ? { text: test.text, tone: 'warn' }
-                    : !entry.configured ? { text: 'No key', tone: 'neutral' } : test ? { text: test.text, tone: 'ok' } : null,
+            chip: keyHeadChip({ fixed, test, configured: entry.configured, refused: entry.refusal_episode || null }),
         });
     }
     return { keys, more };
@@ -721,6 +725,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
                 <p class="settings-card-note" data-connection-unidentified hidden></p>
                 <p class="settings-card-note" data-key-fixed${fixed ? '' : ' hidden'}>Set by your organization: its Safety Supervisor sends through this key.</p>
                 <p class="settings-card-note" data-connection-fixed-fields hidden></p>
+                ${keyRefusalBannerHtml(!key.fresh && listed()?.refusal_episode, fixed)}
                 <div class="ui-action-row">
                     ${fixed ? '' : '<button type="button" class="btn btn-save" data-editor-save>Save</button>'}
                     <button type="button" class="btn btn-default" data-connection-test>Test</button>
@@ -830,6 +835,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (gone || sent !== generation) return;
         // The list's head says it short; the key's own line carries the server's words.
         if (!key.fresh && !moved()) TESTS.set(id(), { text: verdict.code ? guardChip(verdict.code) : verdict.text, tone: verdict.tone });
+        const refusalBanner = find('[data-connection-refusal]');
+        if (refusalBanner && verdict.tone === 'ok') refusalBanner.hidden = true;
         withheld = nextOutcome(answered, withheld);  // what the check withheld for decides the box (connection_server_check.js)
         const hint = qwen() ? qwenCloudTestHint(answered) : '';
         say(hint ? { ...verdict, text: `${verdict.text}. ${hint}` } : verdict);
