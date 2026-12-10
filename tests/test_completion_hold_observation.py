@@ -1028,19 +1028,22 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
                         lambda ctx, *, audience="reviewer": f"## My human's words ({audience})\n[t1] keep the CLI flags")
     monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
 
-    # 1) Headless unstamped initial_text: shown verbatim before owner words, ways unranked, first-person audience="root".
+    # 1) Headless unstamped initial_text (+ separate expected_output): shown verbatim before owner words, ways unranked.
     assignment = "Fix the parser.\n\n[HEADLESS_WORKSPACE]\nworkspace: /w\n[END_HEADLESS_WORKSPACE]"
     tools._ctx.task_id = "task-h"
+    tools._ctx.task_contract = {"expected_output": "CSV summary"}
     tools._ctx._owner_directives = [{"source": "initial_text", "content": assignment}]
     notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     lines = notice.split("\n")
     assert lines[1] == "The ask this answer must meet, as given:" and assignment in notice
-    assert "(root)" in notice and notice.index(assignment) < notice.index("keep the CLI flags") < notice.index("Changed:")
+    assert "Expected output: CSV summary" in notice
+    assert notice.index(assignment) < notice.index("keep the CLI flags") < notice.index("Changed:")
     ways = next(line for line in lines if line.startswith("Ways forward"))
     assert ways.startswith("Ways forward, in no order: deliver your complete answer now citing")
     assert "run a discriminating check (verify_and_record)" in ways
 
-    # 2) Stamped owner Main chat: no duplicate opening block, owner words shown once.
+    # 2) Stamped own owner Main chat: no duplicate opening block, owner words shown once.
+    tools._ctx.task_contract = None
     tools._ctx._owner_directives = [{"source": "initial_user", "content": "Fix it"}]
     opened = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "opening text" not in opened and "keep the CLI flags" in opened
@@ -1051,20 +1054,24 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Ship cleanly"}]
     child_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "This child task's assignment" in child_notice and "Audit parser edge cases" in child_notice
-    assert "Expected output: List of concrete bugs" in child_notice and "(child)" in child_notice
+    assert "Expected output: List of concrete bugs" in child_notice and "keep the CLI flags" in child_notice
 
-    # 4) Drafted Project root with mailbox rows first (no initial_user / initial_text): keeps stated objective.
+    # 4) Drafted Project root even with a CARRIED parent initial_user row keeps its own stated objective + expected_output.
     tools._ctx.task_metadata = {"is_root_task": True}
-    tools._ctx.task_contract = {"objective": "Drafted project objective"}
-    tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Earlier room note"}]
+    tools._ctx.task_contract = {"objective": "Drafted project objective", "expected_output": "Design memo"}
+    tools._ctx._owner_directives = [{"source": "initial_user", "content": "Parent turn", "carried": True}]
     drafted = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
-    assert "This work's stated assignment" in drafted and "Drafted project objective" in drafted
+    assert "This work's stated assignment" in drafted and "Drafted project objective" in drafted and "Design memo" in drafted
 
-    # 5) Presence turn with place_confirmed before anything else: keeps place input outside owner words.
+    # 5) Presence turn with BOTH place_confirmed AND long initial_text keeps true confirmed-owner provenance!
     tools._ctx.task_contract = None
-    tools._ctx._owner_directives = [{"source": "place_confirmed", "content": "Peer asked for status"}]
+    tools._ctx._owner_directives = [
+        {"source": "place_confirmed", "content": "Ouroboros, send me the nightly report by nine"},
+        {"source": "initial_text", "content": "Host place wrapper " + ("h" * 200)},
+    ]
     place_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
-    assert "Confirmed place input (not my human's words)" in place_notice and "Peer asked for status" in place_notice
+    assert "Words from my human's confirmed account in a place" in place_notice
+    assert "Ouroboros, send me the nightly report by nine" in place_notice and "(not my human's words)" not in place_notice.split("Host place wrapper")[0]
 
     # 6) Scheduled run: renders schedule text beside owner words.
     monkeypatch.setattr(owner_words, "schedule_items",
@@ -1076,13 +1083,24 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     assert "Scheduled assignment text" in sched_notice and "Nightly check" in sched_notice
     monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
 
-    # 7) Long ask (> DEFAULT_TOOL_RESULT_LIMIT): real get_task_result + memory_read reader addresses; Nano-safe!
+    # 7) Long ask (> DEFAULT_TOOL_RESULT_LIMIT): exact zero-gap seam with memory_read(owner_words=true, start=N)!
     page = DEFAULT_TOOL_RESULT_LIMIT
+    real_words = owner_words.render_owner_words(
+        [{"source": "initial_user", "text": " ".join(f"tok{i:04d}" for i in range(2600)), "ts": "2026-12-10T00:00:00Z", "ref": "row:1"}],
+        [], audience="reviewer", root_task_id="task-h",
+    )
+    assert len(real_words) > page
     tools._ctx._owner_directives = [{"source": "initial_text", "content": "x" * (page + 1)}]
-    monkeypatch.setattr(owner_words, "work_words_text", lambda ctx, *, audience="reviewer": "w" * (page + 1))
+    monkeypatch.setattr(owner_words, "work_words_text", lambda ctx, *, audience="reviewer": real_words if audience == "reviewer" else "WRONG_AUDIENCE")
     long_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
-    assert "get_task_result(task_id='task-h', include_authority=True)" in long_notice and "x" * (page + 1) not in long_notice
-    assert "memory_read(owner_words=true, start=" in long_notice and "w" * (page + 1) not in long_notice
+    assert "opening of this conversation" in long_notice and "x" * (page + 1) not in long_notice
+    import re
+    m = re.search(r"memory_read\(owner_words=true, start=(\d+)\)", long_notice)
+    assert m is not None, long_notice
+    next_start = int(m.group(1))
+    # Verify exact seam: notice page ends at real_words[:next_start] and memory_read resumes at real_words[next_start:]
+    assert real_words[next_start - 40:next_start] in long_notice
+    assert real_words[next_start:next_start + 40] not in long_notice
 
     # 8) Store failure reading owner words keeps the in-memory assignment intact.
     tools._ctx._owner_directives = [{"source": "initial_text", "content": "Keep this assignment"}]
@@ -1091,7 +1109,8 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     degraded = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "Keep this assignment" in degraded and "My human's words could not be re-read here (OSError)" in degraded
 
-    # 9) Second return in same execution (red check after unexamined) does not repeat the full ask.
+    # 9) Second return in same execution deduplicates; new turn reset clears _pre_delivery_ask_shown (Astra #6).
+    from ouroboros.loop import _reset_turn_state
     tools._ctx._pre_delivery_noticed = False
     tools._ctx._red_check_noticed = False
     tools._ctx._pre_delivery_ask_shown = False
@@ -1100,6 +1119,8 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     red_receipt = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest", "summary": "1 failed"}]
     second_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
     assert "earlier pre-delivery notice above" in second_claim and "Keep this assignment" not in second_claim
+    _reset_turn_state(tools._ctx)
+    assert tools._ctx._pre_delivery_ask_shown is False
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])

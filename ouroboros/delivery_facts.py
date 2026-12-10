@@ -282,22 +282,25 @@ def _flat_text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _bounded_ask_block(label: str, text: str, page: int, task_id: str) -> str:
-    if len(text) <= page:
+def _bounded_ask_block(label: str, text: str, page: int, task_id: str, *, include_task_result: bool = True) -> str:
+    avail = max(1, page - len(label) - 1)
+    if len(text) <= avail:
         return f"{label}\n{text}"
-    reader = (f"get_task_result(task_id={task_id!r}, include_authority=True) or the opening of this conversation"
-              if task_id else "the opening of this conversation")
-    return f"{label} ({len(text):,} chars; exceeds one page — read via {reader})."
+    reader = ("the opening of this conversation"
+              + (f" (and task description via get_task_result(task_id={task_id!r}, include_authority=True))"
+                 if task_id and include_task_result else ""))
+    return f"{label} ({len(text):,} chars; exceeds one page — read {reader})."
 
 
 def ask_as_given_lines(ctx: Any, *, already_shown: bool = False) -> list[str]:
     """Re-read the ask beside the finish-door facts (owner 10.12, 3A) for every focus kind.
 
     Typed sources only (never positional ``rows[0]``): delegated children see their own stated
-    assignment plus inherited owner words; scheduled runs include schedule text; Presence keeps
-    place input attributed outside owner words; drafted/self-started roots keep their stated
-    objective. Each block stays within ``DEFAULT_TOOL_RESULT_LIMIT`` (safe on Nano windows) and
-    points to a real reader above it; store failures degrade only the affected block."""
+    assignment plus inherited owner words; scheduled runs include schedule text; confirmed-place
+    owner words keep their true provenance; drafted/self-started roots keep their stated objective
+    even when a parent's initial_user row was carried. Each block stays within
+    ``DEFAULT_TOOL_RESULT_LIMIT`` (safe on Nano windows) and pages the exact same document its
+    named reader serves; store failures degrade only the affected block."""
     if already_shown:
         return ["The ask as given stands in the earlier pre-delivery notice above."]
     from ouroboros.owner_words import render_schedule_text, schedule_items, work_words_text
@@ -317,17 +320,24 @@ def ask_as_given_lines(ctx: Any, *, already_shown: bool = False) -> list[str]:
         expected = _flat_text(contract.get("expected_output")) if isinstance(contract, dict) else ""
         init_row = next((row for row in rows if row.get("source") == "initial_text"), None)
         place_row = next((row for row in rows if row.get("source") == "place_confirmed"), None)
-        has_owner_open = any(row.get("source") == "initial_user" for row in rows)
+        has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") for row in rows)
+        init_txt = _flat_text(init_row.get("content")) if init_row else ""
+        place_txt = _flat_text(place_row.get("content")) if place_row else ""
+        if place_txt and (not init_txt or place_txt not in init_txt):
+            lines.append(_bounded_ask_block(
+                "Words from my human's confirmed account in a place (said where others can hear; whom they are for is my reading):",
+                place_txt, page, task_id, include_task_result=False))
         if is_child:
             body = objective + (f"\nExpected output: {expected}" if expected else "")
-            body = body or (_flat_text(init_row.get("content")) if init_row else "")
+            body = body or init_txt
             if body:
                 lines.append(_bounded_ask_block("This child task's assignment (not my human's words):", body, page, task_id))
-        elif init_row and (txt := _flat_text(init_row.get("content"))):
-            lines.append(_bounded_ask_block("The work's opening text (verbatim; not recorded as my human's words):", txt, page, task_id))
-        elif place_row and (txt := _flat_text(place_row.get("content"))):
-            lines.append(_bounded_ask_block("Confirmed place input (not my human's words):", txt, page, task_id))
-        elif not has_owner_open and objective:
+        elif init_txt:
+            body = init_txt + (f"\nExpected output: {expected}" if expected and expected not in init_txt else "")
+            lines.append(_bounded_ask_block(
+                "The work's opening text (verbatim; not recorded as my human's words):",
+                body, page, task_id))
+        elif not has_own_owner_open and objective:
             body = objective + (f"\nExpected output: {expected}" if expected else "")
             lines.append(_bounded_ask_block("This work's stated assignment (not recorded as my human's words):", body, page, task_id))
     except Exception as exc:
@@ -336,11 +346,12 @@ def ask_as_given_lines(ctx: Any, *, already_shown: bool = False) -> list[str]:
     try:
         sched = render_schedule_text(schedule_items(ctx), audience=audience).strip()
         if sched:
-            lines.append(_bounded_ask_block("Scheduled assignment text (not my human's words):", sched, page, task_id))
+            lines.append(_bounded_ask_block("Scheduled assignment text (not my human's words):", sched, page, task_id, include_task_result=False))
     except Exception as exc:
         lines.append(f"Schedule text could not be re-read here ({type(exc).__name__}).")
     try:
-        words = work_words_text(ctx, audience=audience)
+        # Use the default ("reviewer") rendering so page 1 and memory_read(owner_words=true, start=N) index one exact string.
+        words = work_words_text(ctx)
         if words:
             lines.append(words if len(words) <= page else result_window(
                 "My human's words for this work", words, 0, page, lambda n: f"memory_read(owner_words=true, start={n})"))

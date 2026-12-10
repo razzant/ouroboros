@@ -300,7 +300,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_presence_forced_declaration", "_presence_forced_pending", "_presence_completion_accepted",
             "_presence_selection_seq", "_presence_released", "_presence_delivered", "_presence_covered",
             "_swarm_handoff_attempt", "_task_acceptance_sealed_fence_token", "_task_acceptance_sealed_fence_generation",
-            "_owner_reply_revision", "_answered_reply_rows", "_owner_message_sent", "_main_message_sent", "_main_message_sent_latest", "_pre_delivery_noticed",
+            "_owner_reply_revision", "_answered_reply_rows", "_owner_message_sent", "_main_message_sent", "_main_message_sent_latest", "_pre_delivery_noticed", "_pre_delivery_ask_shown",
             "_red_check_noticed", "_subagent_handoff_shown", "_delivery_repair", "_display_checked", "_display_repaired",
         ) if getattr(ctx, key, None) is not None},
         # The block keeps its stored name; the task-acceptance flags it once carried are gone
