@@ -462,15 +462,15 @@ def merged_under_record(drive_root: Any, task_id: str, record_id: str) -> List[D
 
 
 def review_settlement_facts(root: Any, task_id: str, record_id: str, revision: Any, *, in_room: bool = False) -> tuple:
-    """Optional merge enrichment; room proof is absent on a failed read, never a frozen negative."""
+    """Optional merge enrichment; room proof is absent on a failed read or while unproven, never a frozen negative."""
     from ouroboros.late_review_marks import owning_room
     import logging
 
     room_facts = {}
     try:
-        room_facts["room_id"] = owning_room(root, task_id, None)
+        room_facts = {key: room for key, room in {"room_id": owning_room(root, task_id, None)}.items() if room is not None}
         receipts = merged_under_record(root, task_id, record_id)
-        return receipts, room_facts, review_settlement_words(receipts, room_facts["room_id"], revision, in_room=in_room)
+        return receipts, room_facts, review_settlement_words(receipts, room_facts.get("room_id"), revision, in_room=in_room)
     except Exception:
         logging.getLogger(__name__).warning("Merge facts unavailable for review %s", record_id, exc_info=True)
         return [], room_facts, []

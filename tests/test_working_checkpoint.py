@@ -412,6 +412,41 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     assert not wc.checkpoint_path(tmp_path, "t-wait", 1).exists(), "the consumer retired the captured file"
 
 
+@pytest.mark.parametrize("new_id", [False, True])
+def test_a_resumed_task_is_told_its_own_held_paid_waves_and_nothing_is_woken(tmp_path, monkeypatch, new_id):
+    """The restore notice ends with an inventory of the resumed task's own paid waves review custody still holds
+    outside this process, one line of facts each (surface, attempt, when started), and nothing after it: no other
+    task's wave, a predecessor execution's included, no call to make, and nothing launched, parked or woken."""
+    from ouroboros import owner_wait
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait")
+    task_id = "t-retry" if new_id else "t-wait"
+    if new_id:
+        write_task_result(tmp_path, task_id, "running")
+    for number, holder in enumerate(("t-wait", "t-other", "t-retry"), start=1):
+        update_state(tmp_path, lambda state, task=holder, n=number: state.record_attempt(CommitAttemptRecord(
+            ts=f"2026-12-0{n}T00:00:00+00:00", commit_message="review", status="reviewing", phase="late_wait",
+            task_id=task, repo_key=f"/repo-{task}", tool_name="review_change", attempt=n, paid=True,
+            review_record_id=f"rl-{task}", review_retry_key=f"round-{task}", late_result_pending=True,
+            review_owner_pid=4_194_301, review_owner_session_id="gone", triad_raw_results=[
+                {"slot_id": "s1", "model_id": "m", "status": "error", "operation_id": f"op-{task}",
+                 "operation_state": "in_flight", "late_result_pending": True}])))
+    registry = _registry(tmp_path, monkeypatch, task_id, 2)
+    registry._ctx.working_recovery = handoff
+    woken = []
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: woken.append(a) or True)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    messages: list = []
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), messages, {}, {}, set())
+    notice = next(str(row.get("content") or "") for row in messages
+                  if "continued from its working checkpoint" in str(row.get("content") or ""))
+    _head, *waves = notice.split("[Review custody]", 1)[1].split("\n")  # the head's own line, then one line per wave
+    own = 3 if new_id else 1
+    assert len(waves) == 1 and waves[0].endswith(f"change review, attempt #{own}, started 2026-12-0{own}T00:00:00+00:00"), waves
+    assert woken == []
+
+
 @pytest.mark.parametrize("start", ["first", "restored", "unfrozen", "unusable"])
 def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(tmp_path, monkeypatch, start):
     from ouroboros import loop
