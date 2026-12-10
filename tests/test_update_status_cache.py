@@ -63,15 +63,34 @@ def _wire(monkeypatch, *, cache_channel="stable", cache_ref="refs/ouroboros-mana
     monkeypatch.setattr(git_ops, "git_capture", fake_git_capture)
     monkeypatch.setattr(control, "get_version", lambda: "6.87.5")
 
+    # The passive read compares HEAD with the cached tip through ``update_source.probe_readers``: the
+    # serving checkout read, with the probe's objects lent to that one child, never a fetch. That reader
+    # runs Git itself rather than passing through ``git_capture``, so both of its readers are pointed
+    # at this one scripted Git; otherwise the comparison would run real Git against invented SHAs.
+    reader_commands: list = []
+
+    def scripted_reader(cmd):
+        # Through the module attribute, so a test that replaces ``git_capture`` afterwards
+        # replaces the lent reader's Git too.
+        reader_commands.append(cmd)
+        return git_ops.git_capture(cmd)
+
+    monkeypatch.setattr(git_ops._update_source, "probe_readers", lambda: (scripted_reader, scripted_reader))
+    monkeypatch.setattr(git_ops._update_source, "read_serving_git", lambda cmd, **_kw: git_ops.git_capture(cmd))
+    return reader_commands
+
 
 def test_passive_status_uses_cache_only_for_same_target_identity(monkeypatch):
-    _wire(monkeypatch)
+    reads = _wire(monkeypatch)
 
     status = git_ops.compute_managed_update_status(fetch=False)
 
     assert status["available"] is True
     assert status["latest_sha"] == LATEST
     assert status["from_cache"] is True
+    # Reads only: the lent reader compares HEAD with the cached tip; it never fetches, resolves in the
+    # probe's store or writes.
+    assert {cmd[1] for cmd in reads} == {"merge-base", "rev-list"}
 
 
 @pytest.mark.parametrize("fetch", [False, True])
@@ -123,18 +142,17 @@ def test_payload_reads_version_from_pinned_sha(monkeypatch):
     )
     seen = []
 
-    def fake_capture(cmd):
-        seen.append(cmd)
+    def fake_read(cmd, *, extra_objects, no_fetch=False):
+        seen.append((cmd, no_fetch))
         return 0, "6.87.5", ""
 
-    monkeypatch.setattr(git_ops, "git_capture", fake_capture)
+    monkeypatch.setattr(git_ops._update_source, "read_serving_git", fake_read)
     monkeypatch.setattr(control, "get_version", lambda: "6.87.5")
 
     payload = control._managed_update_payload(fetch=False, include_tags=False)
 
     assert payload["latest_version"] == "6.87.5"
-    assert ["git", "show", f"{LATEST}:VERSION"] in seen
-    assert ["git", "show", "managed/main:VERSION"] not in seen
+    assert seen == [(["git", "show", f"{LATEST}:VERSION"], True)]
 
 
 def test_failed_remote_check_is_typed_not_reported_as_current(monkeypatch):
@@ -302,6 +320,7 @@ def test_passive_payload_projects_letter_without_writing_it(monkeypatch):
 
     payload = control._managed_update_payload(fetch=False, include_tags=False)
 
+    assert payload["latest_version"] == "6.87.5"
     assert payload["letter"]["relation"] == "pending"
     assert payload["letter"]["text"] == "one paragraph"
     assert payload["letter"]["author_version"] == "6.87.4"
