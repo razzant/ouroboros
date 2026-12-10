@@ -99,10 +99,10 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
 
 
 def _criterion_source_note(receipt: dict) -> str:
-    """Format criterion_source provenance for recorded verification verdicts."""
+    """Format criterion_source provenance for recorded verification verdicts: whose criterion, not who wrote the check."""
     c_src = str(receipt.get("criterion_source") or "")
-    return ("; criterion_source=agent_defined (self-authored check)" if c_src == "agent_defined"
-            else (f"; criterion_source={c_src}" if c_src else ""))
+    return ("; criterion_source=agent_defined (default when undeclared)"
+            if c_src == "agent_defined" else (f"; criterion_source={c_src}" if c_src else ""))
 
 
 def _publish_verification(ctx: ToolContext, text: str, receipt: dict, *, compared: bool, detail: str = "") -> str:
@@ -1034,8 +1034,7 @@ def _verify_and_record(
                 "the active profile can read). Receipt recorded."
             )
         verdict = "OBSERVED" if obs_status == "observed" else "FAIL"
-        src_note = _criterion_source_note(receipt) if obs_status == "fail" else ""
-        text = f"verify_and_record [artifact_observation] {verdict}: {detail}{src_note}. Receipt recorded."
+        text = f"verify_and_record [artifact_observation] {verdict}: {detail}{_criterion_source_note(receipt)}. Receipt recorded."
         return _publish_verification(ctx, text, receipt, compared=False, detail=detail) if obs_status == "fail" else text
 
     # no_visible_machine_contract: an honest escape hatch — no host run, the agent's
@@ -1069,7 +1068,7 @@ def get_tools() -> List[ToolEntry]:
                 "contract_kind": {"type": "string", "enum": list(_CONTRACT_KINDS), "description": "Declare how the deliverable is verifiable; the host never guesses."},
                 "criterion_id": {"type": "string", "default": "", "description": "Supported claim id from task_contract.acceptance_claims, when present."},
                 "criterion_source": {"type": "string", "enum": ["task_stated", "agent_defined"], "default": "agent_defined", "description": "task_stated: stated in task/instructions; agent_defined: synthesized by you. Flag only: double-check an agent_defined criterion matches the actual requirement."},
-                "criterion_basis": {"type": "string", "default": "", "description": "Optional line explaining why an agent_defined check sufficiently proves the task's requirement."},
+                "criterion_basis": {"type": "string", "default": "", "description": "Optional: which plausible failure this check or observation would tell apart from success, and what remains unchecked."},
                 "zero_run_decision": {"type": "string", "enum": list(_ZERO_RUN_DECISIONS), "description": "delegation_zero_run only: actor's typed decision when no selected physical leaf started."},
                 "zero_run_basis": {"type": "string", "description": "Required for delegation_zero_run: concise host-visible evidence/blocker, never inferred from final prose."},
                 "check": {"description": "Command as argv (['pytest','-q']) or shell one-liner (required for run kinds).", "type": ["array", "string"], "items": {"type": "string"}},

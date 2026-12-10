@@ -80,7 +80,7 @@ def test_bugfix5_verify_head_tail_and_criterion_source(tmp_path, monkeypatch):
         "contract_kind": "explicit_command", "cwd": str(repo),
         "check": [sys.executable, "-c", "print('ok')"], "expected": "ok",
     })
-    assert "criterion_source=agent_defined (self-authored check)" in res.text
+    assert "criterion_source=agent_defined (default when undeclared)" in res.text
 
 
 @pytest.mark.parametrize("bad_value", [-1, 21, True, False, "2"])
@@ -138,7 +138,7 @@ def test_bugfix6_compact_context_keep_last_n_zero_and_one(tmp_path):
 def test_runtime_selection_header_never_splits_verifier_stdout_literal():
     body = (
         "verify_and_record [explicit_command] recorded: exit=0 (no output comparison); root=r, cwd=c; "
-        "criterion_source=agent_defined (self-authored check). Receipt recorded.\n\n"
+        "criterion_source=agent_defined (default when undeclared). Receipt recorded.\n\n"
         "Preamble line from verifier\nSTDOUT:\nreal verifier payload"
     )
     attached = _attach_runtime_selection_header(body, {"selected_path": "/usr/bin/python3", "source": "system"})
@@ -157,4 +157,8 @@ def test_verify_and_record_artifact_observation_fail_shows_criterion_source(tmp_
         artifact_paths=[str(tmp_path / "missing-deliverable.txt")],
     )
     assert "FAIL:" in res
-    assert "criterion_source=agent_defined (self-authored check)" in res
+    assert "criterion_source=agent_defined (default when undeclared)" in res
+    existing = tmp_path / "deliverable.txt"
+    existing.write_text("made", encoding="utf-8")
+    observed = _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=[str(existing)])
+    assert "OBSERVED" in observed and "criterion_source=agent_defined (default when undeclared)" in observed
