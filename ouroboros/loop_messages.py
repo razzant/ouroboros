@@ -1035,7 +1035,7 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     from ouroboros.event_usage import format_cumulative_token_fact
     from ouroboros.loop_routes import priced_schemas
     from ouroboros.nanny_pacing import nanny_burn_fact
-    from ouroboros.transcript_prefix import SCOPED_SANCTION_ATTR, cache_facts, reasoning_retirement_fact
+    from ouroboros.transcript_prefix import cache_facts, reasoning_retirement_fact
 
     usage = ctx.accumulated_usage
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
@@ -1057,10 +1057,6 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     from ouroboros.lead_fact import model_fact_words
     from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
     carried, over_active, cue_shown = facts_delta_baseline(ctx.messages)
-    scoped_rebuild = bool(getattr(tool_ctx, SCOPED_SANCTION_ATTR, None) or getattr(ctx, SCOPED_SANCTION_ATTR, None))
-    if scoped_rebuild or (usage.get("_context_anchor_rewritten") and anchor_round is not None
-                          and int(anchor_round) == int(ctx.round_idx) - 1):
-        carried, over_active, cue_shown = {}, False, ""
     mode_seg = f"mode {mode_words(getattr(ctx, 'context_fit_plan', None), ctx.active_context_mode)}"
     model_seg = model_fact_words(tool_ctx, ctx.active_model)
     delta_state: Dict[str, Any] = {}
@@ -1187,6 +1183,7 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
         delta_segment(parts, carried, delta_state, "focus", "self-authored focus: none",
                       gloss="; my human reads nothing under this work's name")
     elif focus_fact:
+        delta_state["focus"] = focus_fact
         parts.append(focus_fact)
     parts.extend(filter(None, [reasoning_retirement_fact(usage, ctx.round_idx),
                                superseded_host_fact(ctx.messages, carried=carried, delta_state=delta_state)]))
@@ -1218,7 +1215,7 @@ def _money_facts(facts: Dict[str, Any], *, carried: Optional[Dict[str, str]] = N
                  delta_state: Optional[Dict[str, Any]] = None) -> list:
     """Each money bound under its own name, as known, unknown or absent; nothing summed."""
     from ouroboros import task_pacing
-    from ouroboros.context_budget import delta_segment, with_gloss
+    from ouroboros.context_budget import delta_segment
 
     parts: list = []
     wallet = facts.get("wallet") if isinstance(facts.get("wallet"), dict) else {}
@@ -1226,14 +1223,18 @@ def _money_facts(facts: Dict[str, Any], *, carried: Optional[Dict[str, str]] = N
     if status == "known":
         lim = wallet.get("limit_usd")
         val = f"shared wallet ${float(wallet['remaining_usd']):.2f} known headroom" + (f" of ${float(lim):.2f} limit" if lim is not None else "")
-        text = with_gloss(carried, delta_state, "wallet_known", val, " (unreserved; shared with other tasks)")
+        gloss = " (unreserved; shared with other tasks)"
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "wallet", val, gloss=gloss, gloss_key="wallet_known")
+        else:
+            parts.append(f"{val}{gloss}")
     else:
-        val = text = ("shared wallet: no global limit" if status == "no_global_limit"
-                      else f"shared wallet unknown ({wallet.get('reason') or 'not observed'})")
-    if carried is not None and delta_state is not None:
-        delta_segment(parts, carried, delta_state, "wallet", val, shown=text)
-    else:
-        parts.append(text)
+        val = ("shared wallet: no global limit" if status == "no_global_limit"
+               else f"shared wallet unknown ({wallet.get('reason') or 'not observed'})")
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "wallet", val)
+        else:
+            parts.append(val)
     ceiling = facts.get("cost_ceiling")
     ceiling = ceiling if isinstance(ceiling, task_pacing.CostCeiling) else None
     cap = ceiling.root_cap_usd if ceiling is not None else None

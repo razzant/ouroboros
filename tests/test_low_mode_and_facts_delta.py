@@ -410,7 +410,6 @@ def test_5a_unified_delta_and_first_appearance_glosses(monkeypatch):
 def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_scoped_rebuild_and_tool_less():
     from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row
     from ouroboros.loop_messages import _build_context_facts
-    from ouroboros.transcript_prefix import SCOPED_SANCTION_ATTR
 
     # Structured baseline survives live clock ("time sampled ..."), multiline model citation with " | model ",
     # tariff withdrawal, scoped prefix rebuild, and tool-less routes (priced_schemas -> None).
@@ -450,31 +449,39 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     assert "compact_context(working_note=" not in line2
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line2, extra={FACTS_DELTA_KEY: state2}))
 
-    # Scoped system/tools prefix rebuild stamped on ToolContext (production slot) resets baseline once!
-    from ouroboros.transcript_prefix import sanction_rewrite
-
+    # Focus transition (none -> unavailable -> none) re-emits none instead of leaving stale error (Astra #11).
+    none_focus = "self-authored focus: none; my human reads nothing under this work's name"
     ctx.round_idx = 3
-    sanction_rewrite(ctx.tools._ctx, "ceiling_changed", scope="tools")
-    line3, state3 = _build_context_facts(ctx, now=1_700_000_180.0)
-    assert " | window " in line3 and "compact_context(working_note=" in line3
-    assert "mode" in state3 and "window" in state3 and state3.get("over_target_cue_shown")
-    delattr(ctx.tools._ctx, SCOPED_SANCTION_ATTR)
+    line3, state3 = _build_context_facts(ctx, focus_fact=none_focus, now=1_700_000_180.0)
+    assert "self-authored focus: none; my human reads nothing under this work's name" in line3
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line3, extra={FACTS_DELTA_KEY: state3}))
-    # Ordinary Round 4 resumes delta suppression once the scoped sanction is consumed.
     ctx.round_idx = 4
-    line4, state4 = _build_context_facts(ctx, now=1_700_000_210.0)
-    assert " | window " not in line4 and "compact_context(working_note=" not in line4
-    assert "window" not in state4 and "over_target_cue_shown" not in state4
+    line4_err, state4_err = _build_context_facts(ctx, focus_fact="own focus unavailable (OSError)", now=1_700_000_200.0)
+    assert "own focus unavailable (OSError)" in line4_err and state4_err.get("focus") == "own focus unavailable (OSError)"
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", line4_err, extra={FACTS_DELTA_KEY: state4_err}))
+    ctx.round_idx = 5
+    line5_back, state5_back = _build_context_facts(ctx, focus_fact=none_focus, now=1_700_000_210.0)
+    assert "self-authored focus: none" in line5_back
 
-    # Retiring earlier visible baseline rows while a sparse follow-up row survives must NOT hide re-emission!
+    # Retiring earlier visible baseline rows while a sparse follow-up row survives must restore missing glosses
+    # (wallet_known included, Astra #12) and baseline facts instead of marking suppressed glosses visible!
+    m10 = {"wallet": {"status": "known", "remaining_usd": 10.0, "limit_usd": 20.0}}
+    m9 = {"wallet": {"status": "known", "remaining_usd": 9.0, "limit_usd": 20.0}}
+    w1, sw1 = _build_context_facts(ctx, money=m10, now=1_700_000_220.0)
+    assert "(unreserved; shared with other tasks)" in w1
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", w1, extra={FACTS_DELTA_KEY: sw1}))
+    w2, sw2 = _build_context_facts(ctx, money=m9, now=1_700_000_222.0)
+    assert "shared wallet $9.00" in w2 and "(unreserved; shared with other tasks)" not in w2
+    # Retire the $10 row holding the gloss; keep only the $9 row without the gloss -> next row with $9 MUST re-emit it!
     ctx.messages = [
         bound_host_row("ouroboros_host_state_retired", "[HOST STATE RETIRED] earlier facts retired"),
-        bound_host_row("ouroboros_context_facts", line4, extra={FACTS_DELTA_KEY: state4}),
+        bound_host_row("ouroboros_context_facts", w2, extra={FACTS_DELTA_KEY: sw2}),
     ]
-    ctx.round_idx = 5
-    line5, state5 = _build_context_facts(ctx, now=1_700_000_225.0)
+    ctx.round_idx = 6
+    line5, state5 = _build_context_facts(ctx, money=m9, now=1_700_000_225.0)
     assert " | mode " in line5 and " | window " in line5 and "compact_context(working_note=" in line5
-    assert state5.get("window") and state5.get("over_target_cue_shown")
+    assert "shared wallet $9.00" in line5 and "(unreserved; shared with other tasks)" in line5
+    assert state5.get("window") and state5.get("over_target_cue_shown") and state5.get("gloss:wallet_known") == "1"
 
     # Window-capped Low (W - R < 250K or input-only < 250K) reports window cap accurately without guessing reply reserve.
     ctx.messages.clear()

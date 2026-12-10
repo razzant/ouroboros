@@ -659,10 +659,10 @@ def cost_ceiling_disclosure(ceiling: CostCeiling) -> Dict[str, Any]:
              "planning_margin_usd": ceiling.planning_margin_usd, "basis": ceiling.basis,
              "allocation": "unreserved_shared_pool"}
     if ceiling.state == COST_CEILING_DISABLED and not str(ceiling.basis or "").startswith(COST_BASIS_POLICY_UNVERIFIED):
-        return {**shown, "rule": (
-            "No early in-task cost stop for this task: monetary caps stop new model calls only when known spend "
-            "(confirmed and estimated, subagents included) reaches a configured hard tree cap or whole-work group cap, "
-            "and new paid calls at the shared Total budget. Nothing here reserves money.")}
+        return {**shown, "rule": ("No early in-task cost stop for this task: monetary caps stop new model calls only "
+            "when known spend (confirmed and estimated, subagents included) reaches a configured hard tree cap or "
+            "whole-work group cap, and new paid calls at the shared Total budget. At any of these a task with an exact "
+            "continuation pauses with its work saved; an actor without one ends budget_exhausted instead. Nothing here reserves money.")}
     return {
         **shown,
         "rule": (

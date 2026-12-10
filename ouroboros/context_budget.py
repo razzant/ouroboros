@@ -93,14 +93,16 @@ def over_target_cue(*, input_only: bool, compact_callable: bool, window_capped: 
 
 
 def delta_segment(parts: list, carried: Dict[str, str], delta_state: Dict[str, Any], key: str, value: str,
-                  *, shown: Optional[str] = None, gloss: str = "") -> None:
+                  *, shown: Optional[str] = None, gloss: str = "", gloss_key: str = "") -> None:
     """5A unified delta rule: emit a fact only when it differs from the intact baseline still in view;
-    an explanatory gloss rides the first row in this baseline where its fact is emitted."""
-    if carried.get(key, "") != value:
+    an explanatory gloss rides the first row in this baseline where its fact is emitted (and restores if retired)."""
+    gkey = f"gloss:{gloss_key or key}"
+    missing_gloss = bool(gloss) and gkey not in carried
+    if carried.get(key, "") != value or missing_gloss:
         text = value if shown is None else shown
-        if gloss and f"gloss:{key}" not in carried:
+        if missing_gloss:
             text = f"{text}{gloss}"
-            delta_state[f"gloss:{key}"] = "1"
+            delta_state[gkey] = "1"
         if text:
             parts.append(text)
         delta_state[key] = value
