@@ -152,6 +152,22 @@ test('R3 a terminal census before first history preserves source narration and i
     assert.equal(card.querySelector('[data-live-phase]').textContent, 'Stopped', 'replay without a terminal row keeps the known census outcome');
 });
 
+test('history moves an already mounted card when it finds earlier work across an intervening message', async t => {
+    const task = { task_id: 'replayed-progress', is_progress: true, narration: true };
+    const meanwhile = row('chat:12', 'Meanwhile', { ts: '2026-09-12T12:01:00Z' });
+    const later = row('progress:13', 'Still checking', { ...task, ts: '2026-09-12T12:02:00Z' });
+    const f = fixture(t, page([meanwhile, later]));
+    await f.refresh();
+    const card = walkCard(f.messages, task.task_id);
+    assert.ok(card);
+    const order = () => f.messages.children.map(node => node.dataset.taskId || node.dataset.historyId).filter(Boolean);
+    assert.deepEqual(order(), ['chat:12', task.task_id]);
+
+    await f.refresh(page([row('progress:11', 'Started checking', task), meanwhile, later]));
+    assert.ok(walkCard(f.messages, task.task_id) === card, 'replay keeps the original card');
+    assert.deepEqual(order(), [task.task_id, 'chat:12'], 'the same card belongs before the intervening message');
+});
+
 // One saved message and nothing else: every page below it is empty down to the
 // archive floor. This is the sparse Project room that grew a 64-click pill.
 const sparseRoom = (t, floor = 5) => fixture(t,
