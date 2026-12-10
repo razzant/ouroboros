@@ -107,7 +107,9 @@ def _start_epoch(raw: Any) -> Optional[float]:
     return start if start > 0 and math.isfinite(start) else None
 
 
-def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
+def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
+                     carried: Optional[Dict[str, str]] = None,
+                     delta_state: Optional[Dict[str, Any]] = None) -> str:
     """The facts line's time segment, read from the Time clock owners (#1786) per round.
 
     Calendar time since this task's clock origin and execution time (the carried
@@ -124,6 +126,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
     import datetime
     import time
     from ouroboros.config import explicit_execution_timeout_sec, resolve_task_execution_timeout_sec
+    from ouroboros.context_budget import delta_segment, with_gloss
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.model_wait import budget_paused_seconds, current_model_wait, execution_elapsed_seconds
     from ouroboros.task_pacing import effective_finalization_reserve_sec
@@ -147,16 +150,42 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
         executed = execution_elapsed_seconds({**meta, "started_at": start, "budget_paused_sec": paused}, now)
         left = None if limit is None else max(0.0, limit - executed)
     if start is None:
-        parts.append("wall elapsed unknown (no recorded start)")
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "clock_start", "wall elapsed unknown (no recorded start)")
+        else:
+            parts.append("wall elapsed unknown (no recorded start)")
     else:
-        parts.append(f"wall {max(0.0, now - start) / 60:.1f} min since start {stamp(start)}")
-    parts.append("execution elapsed unknown" if executed is None
-                 else f"execution {executed / 60:.1f} min (quota waits and pauses excluded)")
+        start_iso = stamp(start)
+        if carried is not None and delta_state is not None and carried.get("clock_start") == start_iso:
+            parts.append(f"wall {max(0.0, now - start) / 60:.1f} min")
+        else:
+            parts.append(f"wall {max(0.0, now - start) / 60:.1f} min since start {start_iso}")
+            if delta_state is not None:
+                delta_state["clock_start"] = start_iso
+    if executed is None:
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "clock_exec_state", "execution elapsed unknown")
+        else:
+            parts.append("execution elapsed unknown")
+    else:
+        if delta_state is not None and carried is not None and carried.get("clock_exec_state"):
+            delta_state["clock_exec_state"] = ""
+        parts.append(with_gloss(carried, delta_state, "clock_exec",
+                                f"execution {executed / 60:.1f} min", " (quota waits and pauses excluded)"))
     if limit is None:
-        parts.append("no execution limit")
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "exec_limit", "no execution limit")
+        else:
+            parts.append("no execution limit")
     elif left is None:
-        parts.append(f"execution limit {limit / 60:.1f} min, remaining unknown")
+        seg = f"execution limit {limit / 60:.1f} min, remaining unknown"
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "exec_limit", seg)
+        else:
+            parts.append(seg)
     else:
+        if delta_state is not None and carried is not None and carried.get("exec_limit"):
+            delta_state["exec_limit"] = ""
         basis = "task execution budget" if limit == explicit_execution_timeout_sec(meta) else "global execution ceiling"
         parts.append(f"{basis} {limit / 60:.1f} min, {left / 60:.1f} min left")
     deadline = parse_deadline_ts(meta.get("deadline_at"))

@@ -89,11 +89,39 @@ def over_target_cue(*, input_only: bool, compact_callable: bool, window_capped: 
     return f"{base}; {fold}" if compact_callable else base
 
 
+def delta_segment(parts: list, carried: Dict[str, str], delta_state: Dict[str, Any], key: str, value: str,
+                  *, shown: Optional[str] = None, gloss: str = "") -> None:
+    """5A unified delta rule: emit a fact only when it differs from the intact baseline still in view;
+    an explanatory gloss rides the first row in this baseline where its fact is emitted."""
+    if carried.get(key, "") != value:
+        text = value if shown is None else shown
+        if gloss and f"gloss:{key}" not in carried:
+            text = f"{text}{gloss}"
+            delta_state[f"gloss:{key}"] = "1"
+        if text:
+            parts.append(text)
+        delta_state[key] = value
+
+
+def with_gloss(carried: Optional[Dict[str, str]], delta_state: Optional[Dict[str, Any]],
+               key: str, text: str, gloss: str) -> str:
+    """Attach a producer's explanatory gloss once per intact baseline when this moving fact first appears."""
+    if not text or not gloss:
+        return text
+    if carried is None or delta_state is None:
+        return f"{text}{gloss}"
+    gkey = f"gloss:{key}"
+    if gkey in carried:
+        return text
+    delta_state[gkey] = "1"
+    return f"{text}{gloss}"
+
+
 _FACTS_SEG_PREFIXES = (
-    "round ", "mode ", "model ", "window ", "memory: ", "memory ", "Max room ", "my other conversations ",
-    "target ", "target room ", "input ", "predicted free ", "free unknown", "over target ",
-    "largest by kind ", "own notes ", "previous usable input cache ", "cache ", "last response ",
-    "history changes ", "images in view ", "before this round's size pass", "own ", "cumulative ",
+    "round ", "mode ", "model ", "window evidence: ", "window ", "memory: ", "memory ", "Max room ",
+    "my other conversations ", "target ", "target room ", "input ", "reply reservation ", "predicted free ",
+    "free unknown", "over target ", "largest by kind ", "own notes ", "previous usable input cache ", "cache ",
+    "last response ", "history changes ", "images in view ", "before this round's size pass", "own ", "cumulative ",
     "shared wallet: ", "shared wallet ", "hard tree cap ", "in-task cost ceiling ",
     "task tree spend ", "whole-work group spend ", "quota ", "Main room ", "cached catalog tariff ",
     "tariff ", "time sampled ", "elapsed ", "waited ", "observed tool results ", "self-authored focus",
@@ -143,11 +171,10 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
             continue
         structured = row.get(FACTS_DELTA_KEY)
         if isinstance(structured, Mapping):
-            for key in ("mode", "model", "window", "target", "tariff", "subagents"):
-                if key in structured:
-                    val = str(structured.get(key) or "")
-                    if val or key == "tariff":
-                        carried[key] = val
+            for key, raw in structured.items():
+                if key in {"over_target_active", "over_target_cue_shown"}:
+                    continue
+                carried[str(key)] = "" if raw is None else str(raw)
             if "over_target_active" in structured:
                 over_active = bool(structured.get("over_target_active"))
                 if not over_active:
@@ -162,8 +189,12 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
                     carried["mode"] = seg
                 elif seg.startswith("model "):
                     carried["model"] = seg
+                elif seg.startswith("window evidence: "):
+                    carried["window_evidence"] = seg[len("window evidence: "):]
                 elif seg.startswith("window "):
                     carried["window"] = seg
+                elif seg.startswith("reply reservation "):
+                    carried["reserve"] = seg
                 elif seg.startswith("target ") and not seg.startswith("target room "):
                     carried["target"] = seg
                 elif seg.startswith(("cached catalog tariff ", "tariff ")):

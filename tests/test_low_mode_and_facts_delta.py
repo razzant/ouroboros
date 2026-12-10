@@ -325,6 +325,88 @@ def test_2a_floor_allowances_never_invert_margin_over_window_on_256k_to_337k():
             assert a["budget"] is None and a["margin"] == a["window"]
 
 
+def test_5a_unified_delta_and_first_appearance_glosses(monkeypatch):
+    """Unified Rule 1 delta: steady zeros/unknowns and qualifiers emit on change and after any reset;
+    a gloss rides the first row where its fact actually appears (even mid-baseline, e.g. superseded rows
+    on round 2 or a wallet becoming known later), never strips authored focus text, round_limit clears
+    cleanly on unbounded -> finite -> unbounded, and legacy window_evidence rows never overwrite window."""
+    from ouroboros import loop
+    from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row, facts_delta_baseline
+    from ouroboros.loop_messages import _build_context_facts
+
+    limit_box = {"val": None}
+    monkeypatch.setattr(loop, "_resolve_loop_max_rounds", lambda _ctx: limit_box["val"])
+    tool_ctx = SimpleNamespace(task_started_at=1_700_000_000.0, last_model_reply_at=None)
+    usage = {"_context_profile": "owner_low", "_context_prompt_estimate": 120_000, "_context_reply_allowance_tokens": 65_536,
+             "_context_response_reserve_tokens": 65_536, "_context_capacity_total_tokens": 1_000_000,
+             "_context_target_total_tokens": 250_000, "_context_target_input_tokens": 250_000,
+             "_context_anchor_input_tokens": 118_000, "_context_anchor_round": 1, "_context_accepted_input_tokens": 118_000}
+    ctx = SimpleNamespace(round_idx=1, active_context_mode="low", active_model="openai/gpt-5.4", messages=[],
+                          tool_schemas=[{"type": "function", "function": {"name": "compact_context"}}],
+                          tools=SimpleNamespace(_ctx=tool_ctx, available_tools=lambda: ["compact_context"]),
+                          context_fit_plan=SimpleNamespace(provider="openrouter", rendered_mode="low", preferred_mode="low"),
+                          accumulated_usage=usage)
+    # R1: wallet unknown, no superseded rows yet -> all steady zeros/unknowns & clock start/exec gloss shown once.
+    r1, s1 = _build_context_facts(ctx, money={}, now=1_700_000_060.0)
+    assert r1.startswith("[CONTEXT_FACTS] round 1 (no round limit) | ")
+    assert "reply reservation 65,536" in r1 and " | window " in r1 and "window evidence" not in r1
+    assert "own notes in view 0" in r1 and "own cost unknown" in r1 and "observed tool results 0 (0 errored)" in r1
+    assert "shared wallet unknown (not observed)" in r1 and "since start " in r1
+    assert "(quota waits and pauses excluded)" in r1 and "no execution limit" in r1
+    assert "superseded host rows" not in r1
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", r1, extra={FACTS_DELTA_KEY: s1}))
+
+    # R2: steady zeros/unknowns suppressed; superseded rows appear for the FIRST time -> gloss shown here!
+    # Wallet transitions unknown -> known for the FIRST time -> unreserved gloss shown here!
+    # Authored focus containing literal gloss text is NOT corrupted.
+    ctx.round_idx, usage["_context_prompt_estimate"] = 2, 121_000
+    usage.update({"_context_anchor_input_tokens": 119_000, "_context_anchor_round": 2})
+    authored_focus = "own focus: keep (quota waits and pauses excluded) verbatim"
+    r2, s2 = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 12.5, "limit_usd": 50.0}},
+                                  focus_fact=authored_focus, now=1_700_000_120.0)
+    assert r2.startswith("[CONTEXT_FACTS] round 2 | ")
+    assert "reply reservation" not in r2 and "own notes in view" not in r2 and "own cost unknown" not in r2
+    assert "observed tool results" not in r2 and "no execution limit" not in r2 and "since start " not in r2
+    assert "window evidence: largest accepted input 118,000" in r2
+    assert "superseded host rows 1 ~" in r2 and "(leave at a rebuild that starts before them)" in r2
+    assert "shared wallet $12.50 known headroom of $50.00 limit (unreserved; shared with other tasks)" in r2
+    assert authored_focus in r2
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", r2, extra={FACTS_DELTA_KEY: s2}))
+
+    # R3: superseded & wallet glosses now suppressed; round limit changes unbounded -> 20 max.
+    limit_box["val"] = 20
+    ctx.round_idx = 3
+    usage["_context_accepted_input_tokens"] = 119_000
+    r3, s3 = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 11.0, "limit_usd": 50.0}},
+                                  now=1_700_000_180.0)
+    assert r3.startswith("[CONTEXT_FACTS] round 3 of 20 max | ")
+    assert "window evidence: largest accepted input is the anchor" in r3
+    assert "(leave at a rebuild that starts before them)" not in r3 and "(unreserved; shared with other tasks)" not in r3
+    assert "shared wallet $11.00 known headroom of $50.00 limit" in r3
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", r3, extra={FACTS_DELTA_KEY: s3}))
+
+    # R4: round limit lifted back to unbounded -> "(no round limit)" re-appears cleanly!
+    limit_box["val"] = None
+    ctx.round_idx = 4
+    r4, s4 = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 11.0, "limit_usd": 50.0}},
+                                  now=1_700_000_240.0)
+    assert r4.startswith("[CONTEXT_FACTS] round 4 (no round limit) | ")
+    assert "shared wallet" not in r4 and "window evidence" not in r4
+
+    # Reset via sleep notice restores full baseline & glosses.
+    ctx.messages = [{"role": "user", "content": "[SYSTEM NOTICE]\nYou slept for a while."}]
+    again, _ = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 11.0}}, now=1_700_000_300.0)
+    assert "reply reservation 65,536" in again and " | window " in again and "(quota waits and pauses excluded)" in again
+    assert "(unreserved; shared with other tasks)" in again
+
+    # Legacy header without structured metadata: window evidence never overwrites window.
+    legacy = bound_host_row("ouroboros_context_facts",
+                            "[CONTEXT_FACTS] round 1 | window 1,000,000 | window evidence: largest accepted input 900,000")
+    carried_legacy, _, _ = facts_delta_baseline([legacy])
+    assert carried_legacy["window"] == "window 1,000,000"
+    assert carried_legacy["window_evidence"] == "largest accepted input 900,000"
+
+
 def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_scoped_rebuild_and_tool_less():
     from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row
     from ouroboros.loop_messages import _build_context_facts
