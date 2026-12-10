@@ -10,6 +10,7 @@ import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
 
+from tests._task_map_shared import pick_on_map
 from tests.ui_failure_evidence import FailureEvidence
 
 
@@ -794,10 +795,11 @@ def run_chat_viewport_smoke(
                 page.fill("#chat-input", "")
                 page.evaluate(_SETTLE_TWO_FRAMES)
 
-                # The reader is inside a child. Naming the parent and growing its
+                # The reader is inside a child, picked on its parent's map. Naming the parent and growing its
                 # visible timeline above that child must keep the child stationary.
                 parent = page.locator('.chat-live-card[data-task-id="vp-parent"]')
                 parent.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
+                pick_on_map(page, "vp-child-2")
                 child_selector = '.chat-live-card[data-task-id="vp-child-2"] > [data-live-summary-button]'
                 mid = put_at_viewport_top(page, child_selector)
                 page.evaluate(_SETTLE_TWO_FRAMES)
@@ -827,7 +829,10 @@ def run_chat_viewport_smoke(
                 assert abs(child_after_growth - child_before) <= 6
 
                 # A child mounted in an earlier card must not move the next
-                # top-level card the reader is looking at.
+                # top-level card the reader is looking at. The reader has picked
+                # on the parent's map, so the newcomer takes free room on it (a
+                # bead, the team's "+N" or a count on its parent's token) and the
+                # map does not grow above what they read (DESIGN §5).
                 anchor_id = "vp-follow-1"
                 anchor_selector = f'.chat-live-card[data-task-id="{anchor_id}"]'
                 mid = put_at_viewport_top(page, anchor_selector)
@@ -835,6 +840,7 @@ def run_chat_viewport_smoke(
                 assert mid["remaining"] > 160, mid
                 anchor_before = card_top(page, anchor_id)
                 parent_before_mount = parent.evaluate("card => card.getBoundingClientRect().height")
+                canvas_before_mount = parent.locator(".task-map-canvas").evaluate("el => el.getBoundingClientRect().height")
                 late_child_frame = {
                     "type": "chat", "role": "assistant", "is_progress": True,
                     "chat_id": 1, "task_id": "vp-late-child",
@@ -845,25 +851,30 @@ def run_chat_viewport_smoke(
                     "ts": "2026-08-03T10:04:00+00:00",
                 }
                 emit_frame(page, late_child_frame)
-                # Observe this mount's real height change before testing the
-                # viewport; elapsed animation frames alone do not establish it.
-                # A missing or zero-height child still fails.
+                # Observe this mount on the map before testing the viewport;
+                # elapsed animation frames alone do not establish it. A child
+                # missing from its parent's team, or not drawn there, still fails.
                 try:
-                    page.wait_for_function("""minimum => {
+                    page.wait_for_function("""() => {
                         const parent = document.querySelector('.chat-live-card[data-task-id="vp-parent"]');
-                        const child = parent?.querySelector(':scope > .chat-subagents > [data-task-id="vp-late-child"]');
-                        return child && child.getBoundingClientRect().height > 0
-                            && parent.getBoundingClientRect().height > minimum;
-                    }""", arg=parent_before_mount + 30, timeout=10_000)
+                        const box = parent?.querySelector(':scope > .chat-subagents[data-map]');
+                        const child = box?.querySelector('.chat-live-card[data-task-id="vp-late-child"]');
+                        const map = box?.querySelector(':scope > .task-map');
+                        return child?.dataset.mapPlace === 'off'
+                            && map.querySelector('.task-map-team')?.textContent.trim() === '5 subagents'
+                            && Boolean(map.querySelector('[data-go="vp-late-child"], [data-new="vp-late-child"], .task-map-more.new'));
+                    }""", timeout=10_000)
                 except PlaywrightError as exc:
-                    geometry = parent.evaluate("""(card, before) => {
+                    geometry = parent.evaluate("""card => {
                         const child = card.querySelector('[data-task-id="vp-late-child"]');
-                        return {before, after: card.getBoundingClientRect().height,
-                            expanded: card.dataset.expanded, childHeight: child?.getBoundingClientRect().height,
-                            childParent: child?.parentElement?.dataset.subagentsFor};
-                    }""", parent_before_mount)
-                    raise AssertionError(f"Late child did not grow its parent: {geometry}") from exc
-                assert parent.evaluate("card => card.getBoundingClientRect().height") > parent_before_mount + 30
+                        return {place: child?.dataset.mapPlace, team: card.querySelector('.task-map-team')?.textContent,
+                            childParent: child?.parentElement?.dataset.subagentsFor,
+                            drawn: [...card.querySelectorAll('.task-map-els > *')].map(el => `${el.className}:${el.dataset.id || el.dataset.new || ''}`)};
+                    }""")
+                    raise AssertionError(f"Late child did not join its parent's map: {geometry}") from exc
+                page.evaluate(_SETTLE_TWO_FRAMES)
+                assert parent.locator(".task-map-canvas").evaluate("el => el.getBoundingClientRect().height") == canvas_before_mount
+                assert abs(parent.evaluate("card => card.getBoundingClientRect().height") - parent_before_mount) <= 1
                 assert abs(card_top(page, anchor_id) - anchor_before) <= 6
                 # The row's own sleep mark (chat_row_sleep.js `data-laid`) is the browser's rendering hint, not a write of
                 # the card: a no-op frame writes nothing else.
@@ -1177,7 +1188,6 @@ def run_chat_viewport_smoke(
                 assert jump_state(page)["dotCount"] == 1
 
                 review_child = page.locator('.chat-live-card[data-task-id="vp-late-child"]')
-                review_before = review_child.evaluate("card => card.getBoundingClientRect().height")
                 emit_frame(page, {
                     "type": "chat", "role": "assistant", "is_progress": True,
                     "chat_id": 1, "task_id": "vp-late-child",
@@ -1197,6 +1207,12 @@ def run_chat_viewport_smoke(
                     }]},
                 })
                 assert review_child.get_attribute("data-expanded") == "0"
+                # The reader picks the finished child on the map (it landed in the
+                # background as a bead) and reads its collapsed card under it.
+                pick_on_map(page, "vp-late-child")
+                page.evaluate(_SETTLE_TWO_FRAMES)
+                review_before = review_child.evaluate("card => card.getBoundingClientRect().height")
+                assert review_before > 0
                 set_remaining(page, 0)
                 put_at_viewport_top(page, anchor_selector)
                 anchor_before = card_top(page, anchor_id)

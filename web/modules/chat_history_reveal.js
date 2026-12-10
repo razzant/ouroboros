@@ -55,6 +55,13 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             opened.set(record, record.root?.dataset.expanded === '1');
             expand(record);
         };
+        // A team's map shows the member that holds the target itself (surface): a card holding it only through that map,
+        // an ancestor on its trunk or the map's root, stays as its reader left it.
+        const throughMap = (card, member) => {
+            const box = member?.closest?.('.chat-subagents[data-map]');
+            return Boolean(box && card) && card !== member && (box.contains(card) || card.dataset?.taskId === box.dataset.subagentsFor);
+        };
+        const memberOf = (node) => node?.closest?.('.chat-subagents[data-map] .chat-live-card.subagent') || null;
         function find() {
             const nodes = [...feed.querySelectorAll('[data-row-address], [data-history-id]')].filter(node =>
                 node.dataset.originProjected !== '1' && (!address.startsWith('row:') || !node.closest?.('[data-portal="1"]')));
@@ -71,21 +78,26 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const names = item => (drawnAs && item.replyAddress === drawnAs)
                 || (id && !item.replyAddress && (item.historyId === id || item.sourceHistoryId === id));
             const record = [...records.values()].find(record => record.root?.dataset.portal !== '1' && record.items?.some(names));
-            for (let owner = record; owner && !opened.has(owner); owner = records.get(owner.parentGroupId)) {
+            const holder = memberOf(record?.root);
+            for (let owner = record, seen = new Set(); owner && !opened.has(owner) && !seen.has(owner); owner = records.get(owner.parentGroupId)) {
+                seen.add(owner);
                 if (owner.root?.dataset.portal === '1') return null;
-                disclose(owner);
+                if (!throughMap(owner.root, holder)) disclose(owner);
                 if (owner.episodeDisclosure) owner.episodeDisclosure.open = true;
             }
             target = find();
         }
+        const member = memberOf(target);
         for (let node = target?.parentElement; node && node !== feed; node = node.parentElement) {
             if (node.matches?.('details')) node.open = true;
             const record = records.get(node.dataset.taskId);
-            if (node.matches?.('.chat-live-card') && record) disclose(record);
+            if (node.matches?.('.chat-live-card') && record && !throughMap(node, member)) disclose(record);
         }
-        // A deck owns this row's visibility (including nested lines inside a tucked card): open it before landing.
-        if (!target || target.closest?.('[hidden]')
-                || (target.getClientRects?.().length === 0 && !target.closest?.('[data-deck-tucked="1"]'))) return null;
+        // A deck owns this row's visibility (including nested lines inside a tucked card), and a team's map the
+        // visibility of its members, placed or not yet (task_map.js): their surface opens them before landing.
+        if (!target || target.closest?.('[hidden]') || (target.getClientRects?.().length === 0
+                && !target.closest?.('[data-deck-tucked="1"]')
+                && !target.closest?.('.chat-subagents[data-map] .chat-live-card.subagent'))) return null;
         // Earlier episodes have their own native toggle reader; portals have no Details here.
         for (const [record, wasOpen] of opened) {
             if (!record.episodeDisclosure && record.root?.dataset.portal !== '1') hydrate(record, wasOpen);

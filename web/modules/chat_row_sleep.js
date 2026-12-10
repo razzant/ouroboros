@@ -27,8 +27,8 @@ const CHANGED_FRAMES = 30;  // a row that changes often (a streaming answer, a l
 const HELD_FRAMES = 12;     // a width that held this long has stopped moving (chat_reading_position.js)
 // What changes a row's size besides its text and children: its classes, a part hidden or opened, an inline size,
 // a picture's source, a note a deck tucks away or brings back, the ledges a stack's front card reserves room for
-// (chat_relay_deck.js).
-const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges'];
+// (chat_relay_deck.js), the member a team's map shows or puts away (task_map.js).
+const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges', 'data-map', 'data-map-place'];
 // What on the page's root restyles every row: the theme, the layout, the language and its direction.
 const RESTYLING = ['data-theme', 'data-layout', 'lang', 'dir'];
 const ROWS = '.chat-bubble, .chat-live-card';  // the rows that sleep; a history control or notice never does

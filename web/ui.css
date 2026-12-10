@@ -2686,6 +2686,7 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
     --mark-gap: 3px;
     --mark-fact: 7px;
     --mark-wave: status-mark-bounce;  /* a sheet that hides marks rests their wave with none */
+    --mark-lift: 4px;                 /* how high the wave lifts a dot; a smaller mark lifts it less */
     --mark-ink: currentColor;
     --mark-unread: var(--accent-light);
     --mark-owner: var(--amber);
@@ -2735,7 +2736,7 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
 .status-mark[data-hue="neutral"] { color: var(--text-meta); }
 @keyframes status-mark-bounce {
     0%, 100% { transform: translateY(0) scale(1); opacity: 0.55; }
-    50% { transform: translateY(-4px) scale(1.18); opacity: 1; }
+    50% { transform: translateY(calc(-1 * var(--mark-lift))) scale(1.18); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
     .status-mark[data-shape="moving"] > i { animation: none; }

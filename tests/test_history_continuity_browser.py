@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests.test_chat_history_paging_browser import (
     MAIN, _append, _assert_at_newest, _evidence_dir, _open, _open_project, _step, _idle, _result, _screenshot, _FRAMES,
 )
@@ -772,6 +773,8 @@ def _open_nested_full_output(page, url, project):
     child = page.locator(f'{feed} .chat-live-card[data-task-id="nested-child"]')
     for card in (parent, child):
         card.wait_for(state='attached')
+        if card is child:  # a helper is read under its root's map once picked there
+            pick_on_map(page, 'nested-child', within=feed)
         if card.get_attribute('data-expanded') != '1':
             card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
     line = child.locator(':scope > [data-live-timeline] > .chat-live-line.expandable')
@@ -1010,6 +1013,8 @@ def test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_i
             # child's full output, a box inside the child card inside its parent.
             for task in ('nested-parent', 'nested-child'):
                 _toggle_card(page, card(task), True)
+                if task == 'nested-parent':  # the closed root put its team away: its helper is picked on the map again
+                    pick_on_map(page, 'nested-child', within=feed)
             line = card('nested-child').locator(':scope > [data-live-timeline] > .chat-live-line.expandable')
             output = line.locator(':scope > .chat-live-line-body-full')
             if not output.is_visible():

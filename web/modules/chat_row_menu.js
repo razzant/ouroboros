@@ -33,6 +33,15 @@ const RELEASE_MS = 260;  // the lift's way back (style.css), after which the row
 const MOVE_TOLERANCE_PX = 10;
 const ROW = '.chat-bubble, .chat-live-card[data-task-id], .chat-live-line, [data-work-reply-row]';
 const BARE_LINE = '.chat-live-line:not([data-work-reply-row])';  // a timeline line the host gave no row address
+// A member drawn on a root's map (task_map.js), or a group of them, is no row: no gesture there is about the root's
+// card, a press only picks; nor is a coordinator's Team door, which lists that member's team. The root's own token, its
+// own team's door and the map's empty place stay that card's. A map belongs to the root its container is for: an
+// earlier Continue episode's map rides in its successor's card (task_episodes.js) and is none of that card's rows.
+const MAP_PICK = '.task-map-els > :not([data-kind="root"]), .task-map-door:not([data-kind="root"])';
+const mapOtherThan = (node, row) => {
+    const owner = node.closest('.task-map')?.parentElement?.dataset.subagentsFor;
+    return Boolean(owner) && owner !== row.dataset.taskId;
+};
 const NATIVE = 'a[href], input, textarea, select, [contenteditable="true"], video, audio';
 
 const shown = (node) => Boolean(node?.isConnected && !node.hidden && !node.disabled);
@@ -59,7 +68,7 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
 
     const rowOf = (node) => {
         const row = node?.closest?.(ROW);
-        return row && feed.contains(row) ? row : null;
+        return row && feed.contains(row) && !node.closest(MAP_PICK) && !mapOtherThan(node, row) ? row : null;
     };
 
     const recordOf = (row) => row.matches('.chat-live-card') ? cardOf(row.dataset.taskId || '') : null;

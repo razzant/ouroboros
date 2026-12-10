@@ -26,6 +26,7 @@ from ouroboros.consciousness_view import describe_consciousness_state
 from tests import test_subscription_setup_browser as setup_browser
 from tests._queue_state import gateway, make_queue_ready, read_state  # noqa: F401
 from tests._shared import answer_projects
+from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import work_fields
 
 subscription_ui = setup_browser.subscription_ui
@@ -539,14 +540,21 @@ def test_nested_cards_show_their_own_current_work(subscription_ui, tmp_path, mon
     sleeper = root.locator(f'.subagent[data-task-id="{reader}"]').locator(summary)
     sibling = root.locator(f'.subagent[data-task-id="{queued}"]').locator(summary)
     root.scroll_into_view_if_needed()
-    for head, word in [(root.locator(summary), "Working"), (sleeper, "Waiting"), (sibling, "Queued")]:
+    # The team's map stands one helper under it at a time: the reader picks each member, then reads its head where it stands.
+    for head, word, member in [(root.locator(summary), "Working", None), (sleeper, "Waiting", reader),
+                               (sibling, "Queued", queued)]:
+        if member:
+            pick_on_map(page, member, within="#chat-messages")
+            head.scroll_into_view_if_needed()
         chip = head.locator("[data-live-phase]")
         expect(chip).to_have_text(word)
         expect(chip).to_be_in_viewport()
-    cause = sleeper.locator("[data-live-phase-secondary]")
-    expect(cause).to_have_text("Sleeping until its external run finishes · 1 external run still working")
-    expect(cause).to_be_in_viewport()
-    expect(sibling).not_to_contain_text("external run")
+        if member == reader:
+            cause = head.locator("[data-live-phase-secondary]")
+            expect(cause).to_have_text("Sleeping until its external run finishes · 1 external run still working")
+            expect(cause).to_be_in_viewport()
+        if member == queued:
+            expect(head).not_to_contain_text("external run")
     out = producer_evidence_dir(tmp_path, "room-work", env="OUROBOROS_UI_EVIDENCE_DIR")
     page.screenshot(path=str(out / f"nested-members-{width}.png"), animations="disabled")
 
@@ -580,10 +588,15 @@ def test_only_the_nested_waiter_shows_that_its_selected_helper_needs_owner_resum
     def head(task_id):
         return page.locator(f'.chat-live-card[data-task-id="{task_id}"] > [data-live-summary-button]')
 
+    # A nested helper is read where the reader has picked it on its team's map.
+    pick_on_map(page, waiter)
+    expect(head(waiter)).to_be_visible()
     expect(head(waiter).locator("[data-live-phase]")).to_have_text("Waiting")
     phrase = "1 subagent it waits for is paused until you resume it"
     expect(head(waiter)).to_contain_text(phrase)
     expect(head(root)).not_to_contain_text(phrase)
+    pick_on_map(page, other)
+    expect(head(other)).to_be_visible()
     expect(head(other).locator("[data-live-phase]")).to_have_text("Waiting")
     expect(head(other)).not_to_contain_text(phrase)
 

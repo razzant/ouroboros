@@ -116,15 +116,24 @@ test('a drawn row is a destination app needs no read for; a portal or a row not 
     env.doc.body.append(feed, input);
     const card = env.el('div', { dataset: { rowAddress: 'task:c0ffee42' } });
     const portal = env.el('div', { dataset: { rowAddress: 'task:d3adb33f', portal: '1' } });
+    const inPortal = env.el('div', { dataset: { rowAddress: 'task:feedf00d' } });
+    const copy = env.el('div', { dataset: { rowAddress: 'task:5eed5eed', originProjected: '1' } });
+    portal.append(inPortal);
+    feed.append(card, portal, copy);
     const drawn = new Map([[card.dataset.rowAddress, card], [portal.dataset.rowAddress, portal]]);
-    const pinned = [];
+    const pinned = [], revealed = [];
+    // The room's real exact() opens, hydrates and surfaces what it finds (a member is picked on its map): a reveal's
+    // work, which a look asked before the room is shown never does.
     const replies = createChatReplies({ feed, input, reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: true }),
-        history: () => ({ exact: (address) => drawn.get(address) || null, pin: (address, node) => pinned.push([address, node]) }) });
+        history: () => ({ exact: (address) => { revealed.push(address); return drawn.get(address) || null; },
+            pin: (address, node) => pinned.push([address, node]) }) });
     t.after(() => replies.destroy());
     assert.equal(replies.draws('task:c0ffee42'), true);
     assert.equal(replies.draws('task:d3adb33f'), false, 'its work lives in another room, which the read names');
+    assert.equal(replies.draws('task:feedf00d'), false, 'inside a portal, its work lives in another room too');
+    assert.equal(replies.draws('task:5eed5eed'), false, 'a copy projected from another room');
     assert.equal(replies.draws('task:0badf00d'), false);
-    assert.deepEqual(pinned, [], 'draws() inspection never sets an explicit pin');
+    assert.deepEqual([pinned, revealed], [[], []], 'draws() only looks: it never reveals or sets an explicit pin');
     assert.deepEqual(await replies.reveal('task:c0ffee42', () => false), null);
     assert.deepEqual(pinned, [], 'a superseded reveal never sets an explicit pin');
     assert.deepEqual(await replies.reveal('task:c0ffee42'), { state: 'found', target: card });

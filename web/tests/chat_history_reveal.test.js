@@ -329,3 +329,47 @@ test('around passes server anchor into applyPage and exact reveal never opens or
         assert.equal(neighborCard.dataset.expanded, '0');
     } finally { env.restore(); }
 });
+
+test('a quote landing in a map member opens that member and an earlier episode\'s successor, never a card holding it only through the map', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const card = (taskId, member = false) => env.el('div', { className: `chat-live-card${member ? ' subagent' : ''}`, dataset: { taskId, expanded: '0' } });
+        const quoted = 'row:7@then#aaaaaaaaaaaa', older = 'row:7@then#bbbbbbbbbbbb';
+        // A root's map holds A, whose own container holds B (task_map.js: a member's container has no map); B's line is quoted.
+        const team = (rootId, address) => {
+            const a = card(`${rootId}-a`, true), b = card(`${rootId}-b`, true);
+            const line = env.el('div', { className: 'chat-live-line', dataset: { rowAddress: address }, text: 'B reported' });
+            b.append(env.el('div', { className: 'chat-live-timeline' }, line));
+            a.append(env.el('div', { className: 'chat-subagents', dataset: { subagentsFor: a.dataset.taskId } }, b));
+            return { a, b, line, box: env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: rootId } }, a) };
+        };
+        const root = card('r'), now = team('r', quoted);
+        root.append(now.box);
+        // A collapsed member draws its lines once opened: until then its record alone names the quoted row.
+        const later = 'row:7@then#cccccccccccc', cold = team('c', later), coldRoot = card('c');
+        cold.line.remove();
+        coldRoot.append(cold.box);
+        // An earlier Continue episode's map rides in its successor's card, inside that episode's disclosure (task_episodes.js).
+        const successor = card('s'), then = team('p', older);
+        const episode = env.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 'p' } }, then.box);
+        successor.append(env.el('div', { className: 'chat-live-episode-history' }, episode));
+        feed.append(root, successor, coldRoot);
+        const records = new Map([[root, 'r'], [now.a, 'r'], [now.b, 'r-a'], [successor, ''], [then.a, 'p'], [then.b, 'p-a'],
+            [coldRoot, ''], [cold.a, 'c'], [cold.b, 'c-a']]
+            .map(([el, parent]) => [el.dataset.taskId, { groupId: el.dataset.taskId, root: el, parentGroupId: parent }]));
+        records.get('c-b').items = [{ replyAddress: later }];
+        const opened = [], hydrated = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: {}, pager: {},
+            expand(record) { opened.push(record.groupId); if (record.root === cold.b) cold.b.firstElementChild.append(cold.line); },
+            hydrate: (record) => hydrated.push(record.groupId) });
+        assert.equal(reveal.exact(quoted), now.line);
+        assert.deepEqual([opened.splice(0), hydrated.splice(0)], [['r-b'], ['r-b']], 'the member, never A or the map\'s root');
+        assert.equal(reveal.exact(older), then.line);
+        assert.deepEqual([opened.splice(0), hydrated.splice(0), episode.open], [['p-b', 's'], ['p-b', 's'], true],
+            'the member and its successor');
+        assert.equal(reveal.exact(later), cold.line);
+        assert.deepEqual([opened, hydrated], [['c-b'], ['c-b']], 'a line drawn by its opening: still the member alone');
+    } finally { env.restore(); }
+});

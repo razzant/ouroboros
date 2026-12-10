@@ -207,12 +207,12 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     }
 
     const drawn = (address) => history()?.exact(address) || (!history() && rowOf(address));
-    /** Whether a reveal of `address` lands here without a read: its row is drawn and is not a portal, whose work
-     * lives in another room. */
-    const draws = (address) => {
-        const node = drawn(address);
-        return Boolean(node) && node.dataset.portal !== '1';
-    };
+    /** Whether a reveal of `address` lands here without a read: its own row or work card is drawn here, neither a copy
+     * projected from another room, in a portal, whose work lives in another room, nor in a shell kept hidden (an earlier
+     * episode's card, task_episodes.js), as the reveal itself requires. A look only: app.js asks before it shows this
+     * room, so nothing opens, hydrates or is picked on a map before the reveal itself lands. */
+    const draws = (address) => Boolean(address) && [...feed.querySelectorAll('[data-row-address]')].some((node) =>
+        node.dataset.rowAddress === address && node.dataset.originProjected !== '1' && !node.closest?.('[data-portal="1"], [hidden]'));
 
     /** A search's first matching words, when what the reader sees left them out: first each scrolling box between them
      * and the feed (a wide code line, table or formula) brings them inside its own clip on the axis it scrolls, then

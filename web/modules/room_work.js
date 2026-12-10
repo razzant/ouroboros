@@ -1207,8 +1207,21 @@ export function createRoomWork({
         // The reader was following the present: Back is the return to it.
         if (place?.present && showLatest) { backAnchor = null; hideBack(); await showLatest(); return; }
         reading.cancel();
-        const restore = () => (restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
-            : restoreVisibleTimelineAnchor(anchor, { cardOnly: true }) ? 'near' : '');
+        // The member card the reader was reading under a team's map shows again first (a later pick may have put it
+        // away), its notes open when a line of them was read (a page read again draws the card folded), so its line
+        // lands exactly.
+        const reshow = () => {
+            const link = anchor.cardChain?.[0], record = records.get(link?.taskId || '');
+            const card = link?.node?.isConnected ? link.node : record?.root;
+            if (!card?.isConnected || !card.matches?.('.chat-live-card.subagent')) return;
+            const notes = anchor.lineKey && record?.root === card ? record.timelineEl : null;
+            surfaceRow(notes && card.contains(notes) ? notes : card);
+        };
+        const restore = () => {
+            reshow();
+            return restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
+                : restoreVisibleTimelineAnchor(anchor, { cardOnly: true }) ? 'near' : '';
+        };
         let returned = restore();
         if (!returned && place?.cursor && history) {  // the page the reader left was let go: read it again
             const drawn = await history.revisit(place.cursor, () => intent === navigationIntent);

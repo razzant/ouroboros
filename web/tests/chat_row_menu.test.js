@@ -746,6 +746,71 @@ test('a phone swipe and the actual row menu quote the same exact System row or c
     } finally { f.close(); }
 });
 
+test('a member, a group or a coordinator\'s Team door on a root\'s map is no row by any gesture; the root\'s own token and door and the map\'s empty place are its card, an earlier episode\'s are not', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const f = fixture({ phone: true });
+    try {
+        const { card } = workCard(f);
+        const mark = (className, kind) => f.el('button', { className, dataset: kind ? { kind } : {} }, f.el('span'));  // task_map.js
+        // A root's map stands first in its container for child cards (task_map.js container/mount).
+        const drawMap = (rootId, into) => {
+            const token = mark('task-map-node', 'root');
+            const others = [mark('task-map-node', 'leaf'), mark('task-map-hit', 'hit'), mark('task-map-more', 'more'), mark('task-map-pip')];
+            const layer = f.el('div', { className: 'task-map-els' }, token, ...others);
+            // Its Team door lists the team the map shows: a coordinator's (`team`) or the root's own (`root`).
+            const doors = [mark('task-map-door', 'team'), mark('task-map-door', 'root')];
+            into.append(f.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: rootId } },
+                f.el('div', { className: 'task-map' }, f.el('div', { className: 'task-map-counts' }, ...doors), layer)));
+            return { token, others, layer, doors };
+        };
+        const { token, others, layer, doors } = drawMap('t-1', card);
+        // An earlier Continue episode keeps its own map in its successor's card (task_episodes.js disclose).
+        const history = f.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 't-0' } });
+        card.append(f.el('div', { className: 'chat-live-episode-history' }, history));
+        const earlier = drawMap('t-0', history);
+        const fingers = (x) => [{ identifier: 1, clientX: x, clientY: 220 }];
+        const menu = () => {
+            const open = f.openMenu();
+            open?.emit('keydown', { key: 'Escape', target: menuRows(open)[0] });
+            return Boolean(open);
+        };
+        const gestures = {
+            button(node) { node.emit('contextmenu', { clientX: 5, clientY: 5 }); return menu(); },
+            key(node) {  // a token holds the focus, the map's empty place never does
+                const focused = node.closest('button');
+                focused?.focus();
+                focused?.emit('keydown', { key: 'F10', shiftKey: true });
+                return Boolean(focused) && menu();
+            },
+            hold(node) {
+                f.touch(node, 'pointerdown');
+                t.mock.timers.tick(600);
+                f.touch(node, 'pointerup');
+                return menu();
+            },
+            swipe(node) {
+                node.emit('touchstart', { touches: fingers(300) });
+                for (const x of [280, 205]) node.emit('touchmove', { touches: fingers(x), cancelable: true });
+                node.emit('touchend', { touches: [], changedTouches: fingers(205) });
+                return f.started.splice(0).join() === 'task:t-1';
+            },
+        };
+        const answered = (node) => Object.entries(gestures).filter(([, act]) => {
+            const did = act(node);
+            t.mock.timers.tick(1000);
+            return did;
+        }).map(([name]) => name);
+        for (const node of others) assert.deepEqual(answered(node.children[0]), [], node.className);
+        assert.deepEqual(answered(token.children[0]), ['button', 'key', 'hold', 'swipe']);
+        assert.deepEqual(answered(layer), ['button', 'hold', 'swipe']);
+        // A coordinator's Team door lists that member's team, no row of the root's card; the root's own door is its card.
+        assert.deepEqual(doors.map((door) => answered(door.children[0])), [[], ['button', 'key', 'hold', 'swipe']]);
+        // That episode's root is not the card's: no gesture on its map opens or quotes the current work.
+        for (const node of [earlier.token, ...earlier.others, ...earlier.doors]) assert.deepEqual(answered(node.children[0]), [], `earlier ${node.className}`);
+        assert.deepEqual(answered(earlier.layer), [], 'an earlier episode\'s empty map place');
+    } finally { f.close(); }
+});
+
 test('child narration and final report quote their own addresses; unstamped timeline rows open their card\'s doors, never its Reply', () => {
     const actions = createMessageActions();
     actions.register({ key: 'any_bubble', label: 'Bubble action', applies: () => true, run() {} });

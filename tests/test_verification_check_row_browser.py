@@ -31,6 +31,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import test_ui_smoke_playwright as smoke
+from tests._task_map_shared import pick_on_map
 from tests.test_owner_wait_integration import wait_clone as clone_fixture
 
 direct_server_with_data = smoke.direct_server_with_data
@@ -113,6 +114,9 @@ def _evidence(data_dir):
 
 
 def _open(card):
+    """Opens a card's Details; a helper is read once picked on its root's subagent map (DESIGN §5 "The subagent map")."""
+    if card.get_attribute("data-subagent") == "1":
+        pick_on_map(card.page, card.get_attribute("data-task-id"))
     if card.get_attribute("data-expanded") != "1":
         card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
 

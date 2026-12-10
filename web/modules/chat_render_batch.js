@@ -263,7 +263,7 @@ export function keepSelection(doc) {
 }
 
 const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
-function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
+export function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
     if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
     if (caret) restoreTextControlCaret(active, caret);
     const connected = partial ? ranges.filter(intactRange) : ranges.every(intactRange) ? ranges : [];

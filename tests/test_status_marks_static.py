@@ -40,6 +40,7 @@ owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-f
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color
 owner | web/style.css | .costs-spend-bar[data-reached="1"] > i | background
 owner | web/style.css | .chat-live-phase[data-chip-tone="owner"] | background, color
+owner | web/style.css | .task-map-bead[data-hue="owner"] | background
 owner | web/style.css | .chat-question-nav | background, color
 owner | web/style.css | .nav-project-row:not(.active) .nav-project-says[data-kind="ask"] | color
 owner | web/peer_links.css | .peer-letter-word[data-tone="owner"] | color
