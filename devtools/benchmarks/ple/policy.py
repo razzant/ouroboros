@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import hashlib
 import importlib
+import itertools
 import json
+import mimetypes
 import pkgutil
+import posixpath
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .vendor import taskbridge
 
@@ -49,6 +53,10 @@ WORK_TOOLS = frozenset({
 HOST_SKILLS = ("unix_computer_use", "windows_computer_use", "ui_look")
 # The kit's task server (container_mcp.py); vendor bytes stay unchanged.
 TASK_MCP = Path(__file__).resolve().parent / "container_mcp.py"
+# Folder under the task's workdir for the relay's exact copies of applications' embedded binary resources.
+ATTACHMENTS = "mcp-attachments"
+# Line ends of an event stream, as the MCP client splits them (httpx_sse: CRLF, CR or LF, nothing else).
+_EOL = re.compile(r"\r\n|\r|\n")
 
 
 @dataclass(frozen=True)
@@ -122,11 +130,20 @@ def world_id(name: str) -> str:
 
 
 class Relay(taskbridge.Relay):
-    """Serialize a trial's file mutations through their last acknowledgement, even if the caller disconnects."""
+    """A trial's relay: file mutations in order, and applications' binary results copied into the task.
+
+    One write_file, edit_file or attachment copy runs at a time, held through its last acknowledgement even if
+    the caller disconnects. When a task application's tools/call result carries an embedded binary resource (a
+    ``resource`` part with a base64 ``blob``), exactly those bytes are written in the task container under a name
+    that holds no file yet, and a text part after the resource names that path. Only that result's message is
+    re-encoded, its own parts unchanged and in order; every other reply, and every other event of a stream, passes
+    through byte for byte. A resource's URI is never fetched.
+    """
 
     def __init__(self, session: taskbridge.Session):
         super().__init__(session)
         self._mutation = asyncio.Lock()
+        self._copies = itertools.count(1)
 
     async def _route(self, method, path, query, headers, body):
         if method == "POST" and path == f"/{self.token}/edit_file":
@@ -173,6 +190,161 @@ class Relay(taskbridge.Relay):
             await self.session.write_file(path, current.replace(old, new))
             return count
 
+    async def _mcp(self, method, rest, query, headers, body):
+        status, back, payload = await super()._mcp(method, rest, query, headers, body)
+        calls = _tool_calls(body) if method == "POST" and status == 200 else set()
+        if calls:
+            app = unquote(rest.partition("/")[0])  # the server name, as the kit's relay resolves it
+            kind = next((value for key, value in back.items() if key.lower() == "content-type"), "")
+            payload = await _edited(payload, kind, lambda message: self._attach(app, calls, message)) or payload
+        return status, back, payload
+
+    async def _attach(self, app: str, calls: set, message: dict) -> bool:
+        """Copy each embedded binary resource of one tools/call result into the task; True if notes were added."""
+        result = message.get("result")
+        content = result.get("content") if isinstance(result, dict) else None
+        if _rpc_id(message.get("id")) not in calls or not isinstance(content, list):
+            return False
+        parts = []
+        for part in content:
+            parts.append(part)
+            resource = part.get("resource") if isinstance(part, dict) and part.get("type") == "resource" else None
+            if isinstance(resource, dict) and isinstance(resource.get("blob"), str):
+                parts.append({"type": "text", "text": await self._copy(app, resource)})
+        if len(parts) == len(content):
+            return False
+        result["content"] = parts
+        return True
+
+    async def _copy(self, app: str, resource: dict) -> str:
+        """Write a blob's exact bytes at a free task-side name; the note says where, or why not."""
+        what, path = "embedded resource above", ""
+        try:
+            data = base64.b64decode("".join(resource["blob"].split()), validate=True)  # as the native projection
+            what += f" ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()})"
+            async with self._mutation:
+                path = await self._free(app, resource)
+                size = await self.session.write_file(path, data)
+            if size != len(data):
+                raise taskbridge.TaskError(f"the task container reports {size} bytes written")
+        except taskbridge.Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the call already acted: a named gap, never a failure or a resend
+            where = f"; {path} may hold an incomplete copy" if path else ""
+            return (f"[PLE relay] The {what} was not copied into the task container ({type(exc).__name__}: {exc})"
+                    f"{where}. The call itself completed: do not repeat it to obtain a copy.")
+        return f"[PLE relay] The {what} is copied exactly into the task container: {path}"
+
+    async def _free(self, app: str, resource: dict) -> str:
+        """The next name under ATTACHMENTS with no file at it; the caller holds the mutation lock."""
+        slug = re.sub(r"[^a-z0-9]+", "-", app.lower()).strip("-")[:32].rstrip("-") or "app"
+        suffix = _suffix(resource)
+        for _ in range(100):
+            path = posixpath.join(self.session.workdir, ATTACHMENTS, f"{slug}-{next(self._copies)}{suffix}")
+            if not (await self.session.read_result(path)).get("ok"):  # the kit reads regular files only
+                return path
+        raise taskbridge.TaskError(f"no free name under {ATTACHMENTS} after 100 tries")
+
+
+def _rpc_id(value):
+    """A JSON-RPC request id (text or an integer), else None."""
+    return value if isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool)) else None
+
+
+def _tool_calls(body: bytes) -> set:
+    """The ids of the tools/call requests in an MCP POST body: one message or a batch."""
+    try:
+        sent = json.loads(body)
+    except ValueError:
+        return set()
+    messages = sent if isinstance(sent, list) else [sent]
+    return {_rpc_id(m.get("id")) for m in messages if isinstance(m, dict) and m.get("method") == "tools/call"} - {None}
+
+
+def _suffix(resource: dict) -> str:
+    """The extension of the resource URI's path, else of its media type, else .bin; nothing is fetched."""
+    uri, media = resource.get("uri"), resource.get("mimeType")
+    try:
+        named = posixpath.splitext(urlsplit(uri).path)[1] if isinstance(uri, str) else ""
+    except ValueError:
+        named = ""
+    typed = mimetypes.guess_extension(media.partition(";")[0].strip().lower(), strict=False) \
+        if isinstance(media, str) else None
+    return next((suffix for suffix in (named, typed) if suffix and re.fullmatch(r"\.[A-Za-z0-9]{1,12}", suffix)),
+                ".bin")
+
+
+def _json(value) -> str:
+    return json.dumps(value, separators=(",", ":"))  # ASCII: a lone surrogate or a line separator stays escaped
+
+
+async def _edit_all(value, edit) -> bool:
+    """Apply ``edit`` to each JSON-RPC message of one message or a batch; True if any changed."""
+    changed = False
+    for message in value if isinstance(value, list) else [value]:
+        if isinstance(message, dict) and await edit(message):
+            changed = True
+    return changed
+
+
+async def _edited(payload: bytes, content_type: str, edit) -> bytes | None:
+    """``payload`` with ``edit`` applied to its JSON-RPC messages, or None when none changed.
+
+    A JSON reply is one message or a batch. An event stream carries one per ``message`` event, read as the MCP
+    client reads it: lines end at CRLF, CR or LF and a blank line ends an event. Every event left unchanged, and
+    an unfinished last event the client never dispatches, keeps its exact text.
+    """
+    media = content_type.partition(";")[0].strip().lower()
+    try:
+        text = payload.decode("utf-8")
+        value = json.loads(text) if media == "application/json" else None
+    except ValueError:
+        return None
+    if media == "application/json":
+        return _json(value).encode() if await _edit_all(value, edit) else None
+    if media != "text/event-stream":
+        return None
+    out, lines, start, changed = [], [], 0, False
+    for end in _EOL.finditer(text):
+        lines.append((text[start:end.start()], end.group()))
+        start = end.end()
+        if lines[-1][0]:
+            continue
+        event = await _edited_event(lines, edit)
+        changed = changed or event is not None
+        out.append("".join(line + eol for line, eol in lines) if event is None else event)
+        lines = []
+    out.append("".join(line + eol for line, eol in lines) + text[start:])
+    return "".join(out).encode() if changed else None
+
+
+async def _edited_event(lines: list, edit) -> str | None:
+    """One complete event, its data edited, or None unless it is a ``message`` event whose message changed."""
+    kind, data = "message", []
+    for line, _ in lines:
+        if not line or line.startswith(":"):
+            continue
+        name, _, value = line.partition(":")
+        value = value[1:] if value.startswith(" ") else value
+        if name == "event":
+            kind = value or "message"
+        elif name == "data":
+            data.append(value)
+    try:
+        message = json.loads("\n".join(data)) if kind == "message" and data else None
+    except ValueError:
+        return None
+    if message is None or not await _edit_all(message, edit):
+        return None
+    out, placed = [], False
+    for line, eol in lines:
+        if line.partition(":")[0] != "data":
+            out.append(line + eol)
+        elif not placed:
+            out.append(f"data: {_json(message)}{eol}")
+            placed = True
+    return "".join(out)
+
 
 def mcp_servers(relay: taskbridge.Relay) -> list[dict]:
     """The container server's own tools and one row per task application, all reached through this relay."""
@@ -214,10 +386,11 @@ def description(session: taskbridge.Session, servers: list[dict]) -> str:
         f"{app_instruction}\n"
         "Work offline from the task material and installed tools. Do not use external services, "
         "search for graders or reference answers, or leave background processes running. "
-        "Application data and files are needed inside the task container. If an application returns a result "
-        "only as an embedded binary resource, the native marker points to a service copy you cannot open: use "
-        "the application's own export into the task container or a text or table selection it offers, and do not "
-        "repeat a command that already had its effect just to obtain the answer. "
+        "Application data and files are needed inside the task container. When an application returns a file "
+        f"as an embedded binary resource, the relay copies its exact bytes under {ATTACHMENTS}/ in the task "
+        "directory and adds a note after it with that container path and SHA-256; the native marker's own path "
+        "is a service copy you cannot open. Do not repeat a command that already had its effect just to obtain a "
+        "copy: if the note reports a failed copy, use the application's own export into the task container. "
         "In your final message summarize what you produced and give the container paths.\n\n"
         "Task instruction (verbatim)\n\n"
         f"{session.instruction}"

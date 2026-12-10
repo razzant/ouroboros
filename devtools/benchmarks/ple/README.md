@@ -51,17 +51,24 @@ review of the answer's prose against the instruction, not a check of the
 deliverables.
 
 Data and files from a task application belong in the evaluator's task
-container. When an application returns a result only as an embedded binary
-resource, the native marker points at a service copy on the serve host that the
-task cannot open. Use the application's own export into the task container, or a
-text or table selection it offers, when one is available; do not repeat a
-command that already had its effect just to obtain the answer. The task cannot
-read files on the serve host.
+container. When a `tools/call` result carries an embedded binary resource (a
+`resource` part with a base64 `blob`), the relay writes exactly those bytes to
+a name that holds no file yet, `<workdir>/mcp-attachments/<app>-<n><ext>`. Once
+the evaluator acknowledges the full size, a text part after the resource names
+that path and the SHA-256. The extension comes from the URI's path or the media
+type; the URI is never fetched. JSON and event-stream replies are read alike.
+Only that result's message is re-encoded, its own parts unchanged and in order,
+so images still reach the model natively; any other reply, or other event of a
+stream, passes through byte for byte. A failed copy becomes a note with its
+reason, never an error or a resent call. The evaluator's 10 MB `http` reply
+bounds an attachment; the relay answers 502 above it. Text resources, image and
+audio parts and resource links are not copied. The native marker still names
+the serve host's own copy, which the task cannot open.
 
-Within a trial, the relay handles one `write_file` or `edit_file` at a time.
-It waits for the evaluator to acknowledge the last chunk before admitting the
-next edit, even if the original caller disconnects. Plain reads, shell commands
-and writes made by applications do not take this lock.
+Within a trial, the relay handles one `write_file`, `edit_file` or attachment
+copy at a time. It waits for the evaluator to acknowledge the last chunk before
+admitting the next edit, even if the original caller disconnects. Plain reads,
+shell commands and writes made by applications do not take this lock.
 
 The time left when the task is admitted sets its execution budget. The
 runtime begins finalizing one grace period before that budget ends and stops
