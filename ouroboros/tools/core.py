@@ -31,7 +31,7 @@ from ouroboros.tool_access import (
     active_tool_profile,  # noqa: F401
     normalize_root,  # noqa: F401
     normalize_runtime_data_path,  # noqa: F401
-    UserFilesPathBlockedError,
+    path_is_relative_to, UserFilesPathBlockedError,
     user_files_path_block_reason,
 )
 from ouroboros.utils import atomic_write_json, read_text, safe_relpath, utc_now_iso, write_text_atomic  # noqa: F401
@@ -987,9 +987,10 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
 
     max_results = min(max(1, max_results), _MAX_SEARCH_RESULTS)
     root_path = binding.base_path
-    display_path = binding.target_path.relative_to(root_path).as_posix() if normalized in {"active_workspace", "system_repo"} else path
-    display_search_path = _root_display_path(normalized, display_path)
     search_root = binding.target_path
+    outside_home_search = normalized == "user_files" and not path_is_relative_to(search_root, root_path)
+    display_path = binding.target_path.relative_to(root_path).as_posix() if normalized in {"active_workspace", "system_repo"} else path
+    display_search_path = f"{normalized}:{search_root}" if outside_home_search else _root_display_path(normalized, display_path)
     if normalized != "user_files":
         # Reject a search ROOT that escapes its resource root (e.g. the requested path is an
         # in-tree symlink pointing outside — untrusted child project/deliverable trees) BEFORE
@@ -1024,7 +1025,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     )
     if protected_root_read_block and (search_kind == "file" if work else search_root.is_file()):
         return protected_root_read_block
-    root_resolved = work_domain.settle(root_path)  # a work root keeps its spelling; any other resolves as before
+    root_resolved = work_domain.settle((search_root if search_root.is_dir() else search_root.parent) if outside_home_search else root_path)
     _rt_search_root = str(root_resolved) if normalized == "runtime_data" else ""
     # Filter receipt (D3, capinv-447): every file present under the search root
     # but excluded before reading is COUNTED by typed reason, so "No matches"
@@ -1165,7 +1166,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 continue
 
             files_searched += 1
-            rel = fp.relative_to(root_path).as_posix()
+            shown_path = f"{normalized}:{fp}" if outside_home_search else _root_display_path(normalized, fp.relative_to(root_path).as_posix())
 
             # These lines are read_file's own (universal newlines, splitlines, code points).
             for lineno, line in enumerate(text.splitlines(), 1):
@@ -1173,7 +1174,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                     shown = line.rstrip() if len(line) <= MATCH_WINDOW_CHARS else match_window(
                         line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)),
                         read_line=lineno if decodable else 0)
-                    matches.append(f"{_root_display_path(normalized, rel)}:{lineno}: {shown}")
+                    matches.append(f"{shown_path}:{lineno}: {shown}")
                     if len(matches) >= max_results:
                         truncated = True
                         break

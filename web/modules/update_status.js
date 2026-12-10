@@ -17,6 +17,7 @@ import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { errorWords } from './ui_primitives.js';
 import { fmt } from './i18n.js';
 import { durationLabel, formatBytes } from './storage_format.js';
+import { createUpdateAnnouncement } from './update_announcement.js';
 
 // Fail-soft wrapper around the api_client update helpers (the pill must never throw the app).
 async function safe(fn) {
@@ -33,9 +34,9 @@ export function updatePillText() {
     return 'Update';
 }
 
-// The capsule's look (owner 22.11: not the crimson; 24.11, «Рельс снаружи»): a neutral capsule holding the glyph of
-// what it says, beside its words, which are its name. The rail it stands in shows the glyph alone (style.css), so each
-// state the owner treats differently has its own: an update on offer the arrow up, its local caveat and a concluded
+// The capsule's look (owner 8.12, «Метка в конце строки»): a flat tone capsule at the end of the version's line, the
+// glyph of what it says beside its line word (updatePillWord), its sentence the title. Each state the owner treats
+// differently has its own glyph: an update on offer the arrow up, its local caveat and a concluded
 // failure or uncertainty a warning (their tones are the capsule's), a stage the sync arrows, a needed restart, the
 // owner's step, the restart arrow (a reviewed resolution whose merge committed included), and a reviewed resolution
 // that stopped short of a conclusion (its gate blocked, its local work awaiting recovery, or its transaction gone from
@@ -43,10 +44,69 @@ export function updatePillText() {
 // outcome's warning, and like a stage it has no close. Pressed, it opens Dashboard → Updates, which says the state in
 // full.
 const PILL_GLYPHS = Object.freeze({
-    offer: ['arrow-circle-up', 'filled'], caveat: ['warning', 'filled'],
+    offer: ['arrow-up', 'regular'], caveat: ['warning', 'filled'],
     outcome: ['warning', 'filled'], stage: ['arrow-sync', 'filled'], restart: ['arrow-clockwise', 'regular'],
     unresolved: ['alert', 'filled'],
 });
+
+// The capsule keeps the short state word legible when a narrow drawer has to ellipsize the version beside it.
+// Its title and accessible description give the full state. Every stage is `Updating…` but the rollback's.
+const PILL_WORDS = Object.freeze({
+    'Restoring version…': 'Restoring…', 'Restart needed': 'Restart', 'Update not concluded': 'Unfinished',
+    'Update outcome unconfirmed': 'Unclear',
+});
+export const updatePillWord = (words, kind) => PILL_WORDS[words]
+    || (kind === 'stage' ? 'Updating…' : kind === 'outcome' ? 'Failed' : words);
+
+/** Whether a status could not say what the last whole read offered (a failed check, a status the server could not
+ *  read): it ends no standing offer; an attempt or transaction at work does say. `boot_deferred` is no such gap: it
+ *  says this serving generation's boot left Update alone (restart reconciliation, updates.js), while the status still
+ *  carries its own check, so a read that says no update ends the offer and a verified one announces. */
+export const announcementUnread = (status, { proven = true } = {}) => Boolean(status)
+    && !(status.update_tx?.active || status.update_progress?.active)
+    && (statusReadFailed(status) || status.check_ok === false || !proven);
+
+/** Whether a read itself establishes what its channel offers: a completed check (`check_ok: true`) or a cache-proven
+ *  passive one (its own `checked_at`). A passive read whose cache could not establish availability (`check_ok` null,
+ *  no stamp, `official_status_requires_check`) says nothing of an offer, and neither does a check that failed: a
+ *  stamp such an answer can carry is the one the check that minted it left, never its own finding. The row's merged
+ *  reading may still hold the stamp of an earlier check (mergeRead), so the proof is read from the read as it
+ *  arrived, never from the merge. */
+export const readProvesOffer = (status) => Boolean(status) && !statusReadFailed(status) && status.check_ok !== false
+    && (status.check_ok === true || Boolean(String(status.checked_at || '').trim()));
+
+// Work, an owed restart or a shown attempt with no identifiable build supersedes the whole offer.
+function attemptBlocksAllOffers(status, attempt, shown) {
+    const progress = status?.update_progress;
+    return Boolean(status?.update_tx?.active || progress?.active
+        || (progress?.restart_required && progress.current_generation !== false)
+        || (attempt && !attempt.terminal)
+        || (shown && !String(progress?.target_sha || '').trim()));
+}
+
+/** Verified commit eligible for a one-time arrival toast, or '' when unverified, stale, active, already running, or
+ *  matching the retained attempt's target; a newer target still announces over an older failure. */
+export function announceableTarget(status, attempt = null, shown = false) {
+    if (!status || status.available !== true || !updatesOffered(status) || status.check_ok === false || statusReadFailed(status) || status.update_tx?.active) return '';
+    const checkedAt = String(status.checked_at || '').trim(), checkedTarget = String(status.checked_target_sha || '').trim(), latestSha = String(status.latest_sha || '').trim();
+    const requiresCheck = !status.from_cache && Array.isArray(status.warnings) && status.warnings.includes('official_status_requires_check');
+    if ((status.check_ok !== true && (requiresCheck || !checkedAt || !checkedTarget)) || (status.from_cache === true && (!checkedAt || !checkedTarget))) return '';
+    if (status.latest_sha === '' || (checkedTarget && latestSha && checkedTarget !== latestSha)) return '';
+    const target = checkedTarget || latestSha;
+    if (!target || (typeof status.behind === 'number' && status.behind <= 0)) return '';
+    const [currentSha, runningSha] = [status.current_sha, status.running_sha].map((v) => String(v || '').trim());
+    if ((currentSha && target === currentSha) || (runningSha && target === runningSha)) return '';
+    if (attemptBlocksAllOffers(status, attempt, shown) || target === String(status.update_progress?.target_sha || '').trim()) return '';
+    return target;
+}
+
+/** An unread status at rest can keep arrivals; sync separately retires the build named by a concluded attempt. */
+export function arrivalReading(status, attempt, shown, { proven = true } = {}) {
+    const target = announceableTarget(status, attempt, shown);
+    return { target,
+        keepsOffer: !target && updatesOffered(status) && announcementUnread(status, { proven })
+            && !attemptBlocksAllOffers(status, attempt, shown) };
+}
 
 export function updatePillDetail(status = {}) {
     const currentVersion = String(status.current_version || '');
@@ -473,6 +533,9 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
     const key = attemptOutcome(progress);
     const base = {
         id: String(progress.operation_id),
+        // The attempt record's own target, whatever the status's check fields say of the offer: what the attempt
+        // concluded for, distinct from the checked target it may share a status with.
+        targetSha: String(progress.target_sha || '').trim(),
         when: String(progress.outcome_at || progress.stage_started_at || progress.started_at || ''),
         details: attemptDetails(progress, key),
     };
@@ -755,7 +818,7 @@ export function shareStatusRead(status, ticket, source) {
 // (the Dashboard row's `localRestart`). It is no reading of the server: it has no ticket and enters no reader's status.
 // The version row's capsule says it in an attempt's place and stays the door to the page that holds Restart now: an
 // owed restart over whatever the row read, never an update on offer or an older stage beside it; the wait for one it
-// asked (`wait`) only where the row read no attempt of its own.
+// asked (`wait`) over any prior, concluded, dismissed or pre-restart record, yielding only to a live current-generation stage.
 export function shareLocalRestart(verdict, phase) {
     const local = restartPhase(phase) && restartPhase(verdict?.state), wait = verdict?.state === 'restarting';
     globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:update-local-restart', { detail: local ? {
@@ -895,6 +958,9 @@ export const UP_TO_DATE_MS = 4000;
 export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = () => apiClient.updateStatus(),
     checkNow = (selection) => apiClient.updateCheck(selection), upToDateMs = UP_TO_DATE_MS, onStatus = null } = {}) {
     let latest = null;
+    // Whether the read `latest` last took proved what its channel offers (readProvesOffer); an unproven one keeps a
+    // standing announcement of that channel and checkout, as an unread one does.
+    let readProven = true;
     let latestTicket = 0; // the issue order of the request whose attempt facts `latest` holds (updateReadTicket)
     // The row's one ordered status, read on two axes that carry their own proof of being newer: the channel's check,
     // stamped once by the server (`checked_at`) so a strictly newer stamp is a newer observation and an equal one the
@@ -940,7 +1006,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     let hideable = '';  // the terminal attempt the close button hides now; '' while it is not offered
     let localRestart = null;  // the Updates page's own restart, said in an attempt's place (shareLocalRestart)
     // The capsule and its close button: one notice whose end sits where the notice does (a hide on another page is
-    // no ending). Both stand on the version's line, the close beside the capsule (style.css).
+    // no ending). The notice is the body (its tone's flat fill, style.css) at the version line's end; its words and,
+    // after a concluded attempt, its × are its two targets inside it.
     function ensurePill() {
         let pill = document.getElementById('update-pill');
         if (!pill) {
@@ -950,7 +1017,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             pill = document.createElement('button');
             pill.id = 'update-pill';
             pill.type = 'button';
-            pill.className = 'btn btn-default btn-sm update-pill';
+            pill.className = 'btn btn-sm update-pill';
             pill.hidden = true;
             pill.addEventListener('click', () => {
                 if (openDashboardTab) openDashboardTab('updates');
@@ -958,9 +1025,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             });
             closeButton = document.createElement('button');
             closeButton.type = 'button';
-            // The shared neutral capsule (ui.css .btn.btn-default), sized by its tokens (style.css); its reach is the
-            // capsule family's.
-            closeButton.className = 'btn btn-default update-notice-close';
+            // A quiet .btn inside the notice's body, sized by its tokens (style.css); its reach is the capsule family's.
+            closeButton.className = 'btn btn-ghost update-notice-close';
             closeButton.hidden = true;
             closeButton.setAttribute('aria-label', 'Hide this notice');
             closeButton.title = 'Hide this notice. The update record stays in Dashboard → Updates.';
@@ -987,33 +1053,54 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     // rewriting the words it put in place, as it does every other authored text.
     let pillSays = '';
     function paintPill(pill, words, kind) {
-        if (pillSays === `${kind}:${words}` && pill.querySelector?.('.update-pill-words')) return;
-        pillSays = `${kind}:${words}`;
+        const line = updatePillWord(words, kind);
+        if (pillSays === `${kind}:${line}` && pill.querySelector?.('.update-pill-words')) return;
+        pillSays = `${kind}:${line}`;
         const [name, style] = PILL_GLYPHS[kind];
         const glyph = Object.assign(document.createElement('span'), { className: 'update-pill-glyph' });
         glyph.dataset.says = kind;
         glyph.innerHTML = fluentIcon(name, 16, style);
         const said = Object.assign(document.createElement('span'), { className: 'update-pill-words' });
-        said.textContent = words;
+        said.textContent = line;
         pill.replaceChildren(glyph, said);
+    }
+
+    const announcement = createUpdateAnnouncement({
+        openUpdates: () => (openDashboardTab ? openDashboardTab('updates') : showPage?.('dashboard')),
+        onRetireFocus: () => landFocus(ensurePill(), checker),
+    });
+
+    // The phone's menu button carries the update's dot where the shell shows none of its own: app.js paints its status mark from html[data-update-mark] (green an offer, local changes or a needed restart, red a failure) and names it.
+    let markSaid = null;
+    function markUpdate(mark) {
+        if (markSaid === mark) return;
+        markSaid = mark;
+        const marks = globalThis.document?.documentElement?.dataset;
+        if (marks && mark) marks.updateMark = mark;
+        else if (marks) delete marks.updateMark;
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:update-mark', { detail: { mark } }));
     }
 
     // The version row (the column's foot): the version in its check, the check's answer and its words for readers.
     const version = document.getElementById('nav-version');
     const row = version?.closest?.('.sidebar-foot-meta') || null;
 
-    // Where a keyboard reader lands when the update control it held goes away, and only then: the first of `kept` that
-    // still shows (what is left of the notice or the row, in the order each caller names), else the rail's last
-    // destination, Settings: the version row is the column's foot after the Projects (owner 25.11), the rail its
-    // sibling. Never Main's row, which follows the rail in document order (owner 24.11, «Рельс снаружи»), and never the
-    // page. Every page this module mounts in holds the row in that foot: mountNavRail composes it for a retained
-    // v7.7.0 to v7.12 document as well (tests/test_ui_shell_legacy_browser.py), so no wider fallback is reachable,
-    // and a page with no version row, which none ships, gets no landing of ours.
+    // Where a keyboard reader lands when the update control it held goes away, and only then: the first of `kept` that still shows (what is left of the notice or
+    // the row, in the order each caller names), else the rail's last destination, Settings: the version row is the column's foot after the Projects (owner 25.11), the rail its
+    // sibling. Never Main's row, which follows the rail in document order (owner 24.11, «Рельс снаружи»), and never the page. Every page this module mounts in holds
+    // the row in that foot: mountNavRail composes it for a retained v7.7.0 to v7.12 document as well (tests/test_ui_shell_legacy_browser.py), so no wider fallback
+    // is reachable, and a page with no version row, which none ships, gets no landing of ours.
+    // A node takes the landing only where a reader can reach it: not inside a layer made inert (the phone's closed
+    // drawer) and laid out. There, nothing of the row is reachable: the landing is the ☰ that opens it, which carries
+    // the update's mark (app.js paintNavToggles), never a guess deeper in the page.
     function landFocus(...kept) {
         const rail = row?.closest?.('.nav-rail')
             || row?.parentElement?.querySelector?.('.nav-rail') || null;
         const beside = [...(rail?.querySelectorAll?.('[data-nav-page]') || [])].pop();
-        const landing = [...kept, beside].find((node) => node?.isConnected && !node.hidden);
+        const reachable = (node) => node?.isConnected && !node.hidden && !node.closest?.('[inert]')
+            && (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
+        const toggles = [...(document.querySelectorAll?.('[data-mobile-nav-toggle]') || [])];
+        const landing = [...kept, beside].find(reachable) || toggles.find(reachable);
         landing?.focus?.({ preventScroll: true });
     }
     let checker = null;
@@ -1094,6 +1181,11 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         } else if (!plain && version.parentElement !== checker) {
             checker.insertBefore(version, slot);
         }
+        if (plain) {
+            if (version.textContent) version.title = version.textContent;
+        } else {
+            version.removeAttribute?.('title');
+        }
         checker.hidden = plain;
         const busy = busyEpoch === channelEpoch;
         if (busy) checker.setAttribute('aria-busy', 'true');
@@ -1148,6 +1240,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             const heldTip = {};
             if (same) for (const key of TIP_FACTS) if (key in held) heldTip[key] = held[key];
             latest = { ...status, ...heldTip, ...checkoutObservations(status), ...carried };
+            readProven = true;
             return;
         }
         // A partial, failed or outrun answer keeps the last good check of its revision (sameHead) standing and takes only the answer's
@@ -1160,6 +1253,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const keep = {};
         if (sameHead(latest, status)) for (const key of CHECK_FACTS) if (key in (latest || {})) keep[key] = latest[key];
         latest = { ...answer, ...keep, ...checkoutObservations(status), ...carried };
+        readProven = readProvesOffer(status);
     }
 
     // A passive read's channel change retires the row's outcome for every kind: the words belong to the channel the
@@ -1241,9 +1335,11 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const pillHeld = document.activeElement === pill;
         const closeHeld = Boolean(closeButton) && !closeButton.hidden && document.activeElement === closeButton;
         // The page's own restart stands in the attempt's place: owed, over whatever the row read; the wait for the one
-        // it asked, only where the row read no attempt.
+        // it asked, over any prior, concluded, dismissed or pre-restart record, yielding only to a live current-generation stage.
         const read = updateAttemptView(status?.update_progress, status?.update_tx);
-        const attempt = localRestart && !(localRestart.wait && read) ? localRestart : read;
+        const liveRead = Boolean(read && !read.terminal && read.says === 'stage'
+            && (status?.update_progress?.active || status?.update_progress?.current_generation !== false));
+        const attempt = localRestart && !(localRestart.wait && liveRead) ? localRestart : read;
         // A stage always shows; a concluded attempt shows only if its outcome has a word for the pill (a success has
         // none) and this browser has not hidden it. What is hidden is the notice: the record stays in the panel.
         const shown = Boolean(attempt?.pill) && !(attempt.terminal && attempt.id === dismissedUpdateAttempt());
@@ -1253,8 +1349,9 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const available = status?.available === true && updatesOffered(status);
         const local = Boolean(!shown && available && (status.dirty || status.local_changes !== 'absent'));
         pill.classList.toggle('has-local', local);
-        // An update on offer is a neutral capsule like every other state (owner 22.11); its caveat and an attempt keep
-        // their tones.
+        // The notice's tone (style.css): an offer green, its caveat amber, an attempt its own (a failure red, the rest,
+        // a needed restart included, neutral).
+        const tone = shown ? attempt.tone : local ? 'warn' : 'ok';
         hideable = shown && attempt.terminal ? attempt.id : '';
         if (closeButton) closeButton.hidden = !hideable;
         pill.classList.toggle('has-close', Boolean(hideable));
@@ -1270,7 +1367,26 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             }
         }
         pill.hidden = !shown && !available;
-        if (ownedNotice) ownedNotice.hidden = pill.hidden;
+        if (ownedNotice) {
+            ownedNotice.hidden = pill.hidden;
+            ownedNotice.dataset.tone = tone;
+            ownedNotice.classList.toggle('has-close', Boolean(hideable));
+        }
+        row?.classList.toggle('has-notice', !pill.hidden);
+        const { target, keepsOffer } = arrivalReading(status, attempt, shown, { proven: readProven });
+        const unread = announcementUnread(status);
+        // The ☰'s dot says what waits for the owner (a needed restart too, never work going on): behind a terminal attempt's capsule a confirmed offer is no less an offer; a failure keeps its red.
+        const offered = Boolean(target) || Boolean(shown && attempt.terminal && available && !unread && !status.update_progress?.active && !status.update_tx?.active);
+        markUpdate(pill.hidden ? '' : tone !== 'neutral' ? tone : attempt.says === 'restart' || offered ? 'ok' : '');
+        announcement.sync(target, {
+            unread: keepsOffer,
+            channel: String(status?.update_channel || ''),
+            head: String(status?.current_sha || ''),
+            running: String(status?.running_sha || ''),
+            // The concluded attempt's own target: it ends the arrival of the very build it concluded even when the
+            // unread read's check fields no longer name the standing target (update_announcement.sync).
+            attemptTarget: attempt?.terminal ? String(attempt?.targetSha || '') : '',
+        });
         renderCheck();
         // The pill that held the focus is going away: a keyboard reader lands on the row's own visible check, else
         // beside the row (landFocus) — only because this element itself held the focus, and nowhere else.
@@ -1292,11 +1408,16 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             : latest && !updatesOffered(latest) ? unofferedWords(latest) : '');
     }
 
-    // A passive read's answer owns the row's live facts (its attempt record, its checkout observations — it
-    // fetched them now) but cannot revert a settled check: where the row holds the newer stamped tip the read's
-    // older tip facts stay out; an answer that cannot show itself newer never replaces what the row read. A read
-    // that names a different channel or installed revision (sameHead) than the one the row's facts belong to is that
-    // one's own first reading: none of the stamped tip or checkout observations the row held survive into it.
+    // A passive read's answer owns the row's live facts (its attempt record, its checkout observations — it fetched them now) but cannot revert a settled check: where the row holds
+    // the newer stamped tip the read's older tip facts stay out; an answer that cannot show itself newer never replaces what the row read. A read that names a different channel or
+    // installed revision (sameHead) than the one the row's facts belong to is that one's own first reading: none of the stamped tip or checkout observations the row held survive into it.
+    // A read that proves nothing of the channel's check (readProvesOffer — a passive status the cache could not
+    // establish, or a check that failed) never blends either: the facts of a check stay together, so the held check's
+    // reading — its `available` with the very stamp and target it was verified with — stands as the last known one.
+    // Grafting the held stamp onto such a read's `available: false` and empty tip (the producer's initial defaults,
+    // not findings) would let another surface read the merged record as a verified "Up to date" while the standing
+    // offer's own arrival toast still says an update exists; the read's own answer of a failed check (its `check_ok`,
+    // its warnings) stays with the read, visible wherever it is shown, and ends no standing offer.
     function mergeRead(status) {
         const held = latest || {};
         if (held.update_channel && status.update_channel && held.update_channel !== status.update_channel) {
@@ -1305,10 +1426,18 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const merged = { ...status };
         if (sameHead(held, status)) {
             Object.assign(merged, checkoutObservations(status, true));
-            for (const key of TIP_FACTS) {
-                if (key in held && (newerStamp(held.checked_at, status.checked_at) || !(key in status))) {
-                    merged[key] = held[key];
+            if (readProvesOffer(status)) {
+                for (const key of TIP_FACTS) {
+                    if (key in held && (newerStamp(held.checked_at, status.checked_at) || !(key in status))) {
+                        merged[key] = held[key];
+                    }
                 }
+            } else if (status.available !== true) {
+                // The facts of a check stay together: the held check's reading — its `available` with the very stamp
+                // and target it was verified with — stands as the last known one. A read that itself claims an
+                // available update is taken as it stands (the toast's proof is announceableTarget's own); one whose
+                // `available: false` is the producer's default while it proves nothing must not erase the standing offer.
+                for (const key of CHECK_FACTS) if (key in held) merged[key] = held[key];
             }
         }
         if (!('update_channel' in status) && 'update_channel' in held) merged.update_channel = held.update_channel;
@@ -1346,6 +1475,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                     const kept = furtherStage(latest, status)
                         ? Object.fromEntries(ATTEMPT_FACTS.map((key) => [key, latest[key]])) : null;
                     latest = { ...mergeRead(overUnreadStatus(latest, status)), ...kept };
+                    readProven = readProvesOffer(status);
                     if (!kept) latestTicket = ticket;
                     channelUnknown = false; // any readable status names the channel this install holds now
                     retireOutcome(latest);
@@ -1383,6 +1513,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         channelEpoch += 1;
         channelLeft = channelUnknown ? '' : String(latest?.update_channel || '');
         latest = afterChannelSave(latest);
+        readProven = true;
         channelUnknown = true;
         outcome = null;
         clearTimeout(outcomeTimer);
@@ -1402,6 +1533,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         if (source === 'row' || (channelUnknown && channelLeft && status?.update_channel === channelLeft)
             || heldStatusOutranks(latest, latestTicket, status, ticket)) return;
         latest = mergeRead(status);
+        readProven = readProvesOffer(status);
         latestTicket = ticket;
         channelUnknown = false;
         retireOutcome(latest);
@@ -1409,7 +1541,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     };
     // The page's own restart, said while the page holds it and gone when it lets go (shareLocalRestart).
     const onLocalRestart = ({ detail }) => {
-        if (detail?.headline === localRestart?.headline && detail?.text === localRestart?.text) return;
+        if (detail?.wait === localRestart?.wait && detail?.headline === localRestart?.headline && detail?.text === localRestart?.text) return;
         localRestart = detail || null;
         renderPill();
     };
@@ -1437,7 +1569,10 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             window.removeEventListener('ouro:update-status-read', onStatusRead);
             window.removeEventListener('ouro:update-local-restart', onLocalRestart);
             clearTimeout(outcomeTimer);
+            announcement.dispose();
             ownedNotice?.remove();
+            row?.classList.remove('has-notice');
+            markUpdate('');
             if (checker) {  // the version stays, as plain text where the page put it
                 row.insertBefore(version, checker);
                 [checker, said].forEach((node) => node.remove());

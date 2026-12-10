@@ -1029,13 +1029,13 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
                          focus_fact: str = "", subagents_fact: Optional[str] = None,
                          now: Optional[float] = None) -> tuple[str, Dict[str, Any]]:
     """Build the round's ``[CONTEXT_FACTS]`` text and its structured delta state (5A)."""
-    from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS, facts_delta_baseline, over_target_cue
+    from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS, delta_segment, facts_delta_baseline, over_target_cue
     from ouroboros.context_runtime_facts import round_clock_fact
     from ouroboros.context_source_view import superseded_host_fact
     from ouroboros.event_usage import format_cumulative_token_fact
     from ouroboros.loop_routes import priced_schemas
     from ouroboros.nanny_pacing import nanny_burn_fact
-    from ouroboros.transcript_prefix import SCOPED_SANCTION_ATTR, cache_facts, reasoning_retirement_fact
+    from ouroboros.transcript_prefix import cache_facts, reasoning_retirement_fact
 
     usage = ctx.accumulated_usage
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
@@ -1057,36 +1057,29 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     from ouroboros.lead_fact import model_fact_words
     from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
     carried, over_active, cue_shown = facts_delta_baseline(ctx.messages)
-    scoped_rebuild = bool(getattr(tool_ctx, SCOPED_SANCTION_ATTR, None) or getattr(ctx, SCOPED_SANCTION_ATTR, None))
-    if scoped_rebuild or (usage.get("_context_anchor_rewritten") and anchor_round is not None
-                          and int(anchor_round) == int(ctx.round_idx) - 1):
-        carried, over_active, cue_shown = {}, False, ""
     mode_seg = f"mode {mode_words(getattr(ctx, 'context_fit_plan', None), ctx.active_context_mode)}"
     model_seg = model_fact_words(tool_ctx, ctx.active_model)
     delta_state: Dict[str, Any] = {}
-    parts = [_round_fact(ctx, tool_ctx)]
-    for key, seg in (("mode", mode_seg), ("model", model_seg)):
-        if carried.get(key) != seg:
-            parts.append(seg)
-            delta_state[key] = seg
-    notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted else "",
+    round_seg = _round_fact(ctx, tool_ctx)
+    gloss = round_seg[len(f"round {ctx.round_idx}"):] if round_seg.endswith(")") else ""
+    parts = [f"round {ctx.round_idx}" if gloss and carried.get("round_limit") == gloss else round_seg]
+    if carried.get("round_limit") != gloss:
+        delta_state["round_limit"] = gloss
+    notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted and accepted != anchor else "",
                                f"refused at ~{int(refused):,}" if refused else "") if note]
-    largest = f" ({'; '.join(notes)})" if notes else ""
     source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens")) if measured else ""
-    window_seg = (source or ("window unknown" if capacity is None else f"window {int(capacity):,}")) + largest
-    if carried.get("window") != window_seg:
-        parts.append(window_seg)
-        delta_state["window"] = window_seg
+    evidence = "; ".join(notes) or ("largest accepted input is the anchor" if accepted else ("unmeasured" if not measured else "none on this route"))
+    for key, seg, shown in (("mode", mode_seg, None), ("model", model_seg, None),
+            ("window", source or ("window unknown" if capacity is None else f"window {int(capacity):,}"), None),
+            ("window_evidence", "; ".join(notes), f"window evidence: {evidence}")):
+        delta_segment(parts, carried, delta_state, key, seg, shown=shown)
     parts.extend(filter(None, [memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages)]))
     effective_target = target_input if target_input is not None else target
     capped = False
     if effective_target is not None:
         capped = target_input is not None and target is not None and int(target_input) < int(target)
-        target_seg = (f"target {int(effective_target):,} (Low {int(target):,} capped by window)"
-                      if capped else f"target {int(effective_target):,}")
-        if carried.get("target") != target_seg:
-            parts.append(target_seg)
-            delta_state["target"] = target_seg
+        delta_segment(parts, carried, delta_state, "target", f"target {int(effective_target):,} (Low {int(target):,} "
+                      "capped by window)" if capped else f"target {int(effective_target):,}")
     if estimate is None:
         parts.append("input unmeasured")
     else:
@@ -1098,12 +1091,12 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
         if usage.get("_context_measurement_basis") == "refused_input":  # a changed candidate is counted, not stated
             how = "host estimate at the density of the size-refused request: its provider-stated input over its estimate"
         floor = int(usage.get("_context_response_reserve_tokens") or reserve or 0)
-        parts.append(f"input ~{int(estimate):,} before this line ({how}) + reply reservation {int(reserve or 0):,}")
+        parts.append(f"input ~{int(estimate):,} before this line ({how})")
+        delta_segment(parts, carried, delta_state, "reserve", f"reply reservation {int(reserve or 0):,}"
+                      + (f" (reply floor {floor:,})" if floor != int(reserve or 0) else ""))
         # Known-window admission acts on this prediction; a reservation is no provider observation.
-        parts.append(f"predicted free ~{int(capacity) - int(estimate) - floor:,}"
-                     + (f" (reply floor {floor:,})" if floor != int(reserve or 0) else "")
-                     if capacity is not None and refused is None else
-                     "free unknown (acceptance established no reply room)")
+        parts.append(f"predicted free ~{int(capacity) - int(estimate) - floor:,}" if capacity is not None
+                     and refused is None else "free unknown (acceptance established no reply room)")
         book = int(usage.get("_context_required_book_tokens") or 0)
         if effective_target is not None:  # a directly required handbook stands beside the target, never inside it
             input_only = target_input is not None
@@ -1134,14 +1127,20 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     parts.append("largest by kind " + largest_parts_text(largest_parts(ctx, measured=measured)))
     from ouroboros.context_compaction import _capsule_metadata
     # The mind's own folds stay countable to it (17.10.2026: after 42 folds it told the owner it never folded).
-    parts.append(f"own notes in view {sum(1 for row in ctx.messages if (_capsule_metadata(row)[1] or {}).get('authorship') == 'actor')}")
-    parts.extend(cache_facts(ctx, now))  # the previous landing and account, history changes, images (C2 S3)
+    delta_segment(parts, carried, delta_state, "own_notes",
+                  f"own notes in view {sum(1 for row in ctx.messages if (_capsule_metadata(row)[1] or {}).get('authorship') == 'actor')}")
+    for cf in cache_facts(ctx, now):  # the previous landing and account, history changes, images (C2 S3)
+        if cf.startswith("previous usable input cache "):
+            delta_segment(parts, carried, delta_state, "prev_cache", cf)
+        else:
+            parts.append(cf)
     cost = usage.get("cost")
-    parts.append((f"own recorded cost ${float(cost):.2f}" + (" (total not final)" if usage.get("cost_final") is False else ""))
-                 if cost is not None else "own cost unknown")
+    delta_segment(parts, carried, delta_state, "own_cost",
+                  (f"own recorded cost ${float(cost):.2f}" + (" (total not final)" if usage.get("cost_final") is False else ""))
+                  if cost is not None else "own cost unknown")
     parts.extend(filter(None, [format_cumulative_token_fact(usage)]))  # beside the cost, unknown counters left out
     facts = dict(money or {})
-    parts.extend(_money_facts(facts))
+    parts.extend(_money_facts(facts, carried=carried, delta_state=delta_state))
     parts.extend([f"quota {facts['quota']}"] if facts.get("quota") is not None else [])  # never a standing "unknown"
     parts.extend([facts["main_room"]] if facts.get("main_room") is not None else [])
     _prev_cache = usage.get("_last_round_cache_usage") or {}
@@ -1167,16 +1166,11 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
             _eff_routing = None
     tariff_seg = cached_tariff_text(ctx.active_model, _prov, usage.get("_context_prompt_estimate"),
                                     unknown="", served_provider=_prev_up, routing=_eff_routing)
-    prev_tariff = carried.get("tariff")
-    if tariff_seg and prev_tariff != tariff_seg:
-        parts.append(tariff_seg)
-        delta_state["tariff"] = tariff_seg
-    elif not tariff_seg and prev_tariff and prev_tariff != "tariff unavailable":
-        parts.append("tariff unavailable")
-        delta_state["tariff"] = "tariff unavailable"
+    delta_segment(parts, carried, delta_state, "tariff",
+                  tariff_seg or ("tariff unavailable" if carried.get("tariff") else ""))
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
-            parts.append(round_clock_fact(tool_ctx, now))
+            parts.append(round_clock_fact(tool_ctx, now, carried=carried, delta_state=delta_state))
             parts.extend(part for part in (nanny_burn_fact(tool_ctx), _final_answer_fact(tool_ctx)) if part)
         except Exception:
             log.debug("time/nanny facts unavailable for the facts line", exc_info=True)
@@ -1184,15 +1178,18 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     if waited := float(usage.get("_slot_waited_sec") or 0.0):  # ``loop_transport.SLOT_WAITED_KEY``: the install's limit, no provider's
         parts.append(f"waited {f'{waited / 60.0:.1f} min' if waited >= 60 else f'{max(1, round(waited))} s'} so far in line "
                      "under this install's Requests at once per model limit")
-    parts.append(_tool_results_fact(usage))
-    parts.extend(filter(None, [focus_fact, reasoning_retirement_fact(usage, ctx.round_idx), superseded_host_fact(ctx.messages)]))
-    mode_fact = subagents_fact_line() if subagents_fact is None else subagents_fact
-    if mode_fact and carried.get("subagents") == mode_fact:
-        mode_fact = ""
-    elif mode_fact:
-        delta_state["subagents"] = mode_fact
-    line = f"{CONTEXT_FACTS_HEADER} " + " | ".join(parts) + ("\n" + mode_fact if mode_fact else "")
-    return line, delta_state
+    delta_segment(parts, carried, delta_state, "tool_results", _tool_results_fact(usage))
+    if focus_fact == "self-authored focus: none; my human reads nothing under this work's name":
+        delta_segment(parts, carried, delta_state, "focus", "self-authored focus: none",
+                      gloss="; my human reads nothing under this work's name")
+    elif focus_fact:
+        delta_state["focus"] = focus_fact
+        parts.append(focus_fact)
+    parts.extend(filter(None, [reasoning_retirement_fact(usage, ctx.round_idx),
+                               superseded_host_fact(ctx.messages, carried=carried, delta_state=delta_state)]))
+    sub_parts: list = []
+    delta_segment(sub_parts, carried, delta_state, "subagents", subagents_fact_line() if subagents_fact is None else subagents_fact)
+    return f"{CONTEXT_FACTS_HEADER} " + " | ".join(parts) + ("\n" + sub_parts[0] if sub_parts else ""), delta_state
 
 
 def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, measured: bool = True,
@@ -1214,27 +1211,30 @@ def _round_fact(ctx: Any, tool_ctx: Any) -> str:
     return f"round {ctx.round_idx}" + (" (no round limit)" if limit is None else f" of {int(limit)} max")
 
 
-def _money_facts(facts: Dict[str, Any]) -> list:
-    """Each money bound under its own name, as known, unknown or absent; nothing summed.
-
-    The shared wallet is unreserved and moves with every task's spending; the hard
-    tree cap and an in-task ceiling bound THIS tree; tree spend is known (settled)
-    spend with open holds beside it and its ledger snapshot's age."""
+def _money_facts(facts: Dict[str, Any], *, carried: Optional[Dict[str, str]] = None,
+                 delta_state: Optional[Dict[str, Any]] = None) -> list:
+    """Each money bound under its own name, as known, unknown or absent; nothing summed."""
     from ouroboros import task_pacing
+    from ouroboros.context_budget import delta_segment
 
-    parts = []
-    wallet = facts.get("wallet")
-    status = wallet.get("status") if isinstance(wallet, dict) else ""
+    parts: list = []
+    wallet = facts.get("wallet") if isinstance(facts.get("wallet"), dict) else {}
+    status = wallet.get("status") or ""
     if status == "known":
-        limit = wallet.get("limit_usd")
-        parts.append(f"shared wallet ${float(wallet['remaining_usd']):.2f} known headroom"
-                     + (f" of ${float(limit):.2f} limit" if limit is not None else "")
-                     + " (unreserved; shared with other tasks)")
-    elif status == "no_global_limit":
-        parts.append("shared wallet: no global limit")
+        lim = wallet.get("limit_usd")
+        val = f"shared wallet ${float(wallet['remaining_usd']):.2f} known headroom" + (f" of ${float(lim):.2f} limit" if lim is not None else "")
+        gloss = " (unreserved; shared with other tasks)"
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "wallet", val, gloss=gloss, gloss_key="wallet_known")
+        else:
+            parts.append(f"{val}{gloss}")
     else:
-        reason = wallet.get("reason") if isinstance(wallet, dict) else ""
-        parts.append(f"shared wallet unknown ({reason or 'not observed'})")
+        val = ("shared wallet: no global limit" if status == "no_global_limit"
+               else f"shared wallet unknown ({wallet.get('reason') or 'not observed'})")
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "wallet", val)
+        else:
+            parts.append(val)
     ceiling = facts.get("cost_ceiling")
     ceiling = ceiling if isinstance(ceiling, task_pacing.CostCeiling) else None
     cap = ceiling.root_cap_usd if ceiling is not None else None

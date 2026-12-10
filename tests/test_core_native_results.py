@@ -194,6 +194,11 @@ def test_user_files_path_refusal_stays_a_policy_denial(tmp_path, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(home))
     ctx = ToolContext(repo_dir=repo, drive_root=drive)
     outside = repo / "sample.txt"
+    # Without a jail, a principal whose shell runs here passes the home check (owner 10.12, 4B/1B); the runtime's own
+    # repository still refuses, as a policy denial.
+    unjailed = _published(ctx, "read_file", lambda: core_file_tools._read_file(ctx, str(outside), root="user_files"))
+    assert unjailed.code == "USER_FILES_PATH_BLOCKED" and "overlaps the Ouroboros repo/runtime workspace" in unjailed.text
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(home))
 
     read = _published(ctx, "read_file", lambda: core_file_tools._read_file(ctx, str(outside), root="user_files"))
     listed = _published(ctx, "list_files", lambda: core_file_tools._list_files(ctx, str(repo), root="user_files"))

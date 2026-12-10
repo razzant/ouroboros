@@ -274,3 +274,95 @@ def note_shown_review(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], sho
     """A result review's outcome shown once is a one-shot fact; a hold that showed nothing is noted as nothing."""
     if shown:
         note_delivery_facts(tools, limit_ctx, llm_trace)
+
+
+def _flat_text(value: Any) -> str:
+    if isinstance(value, list):
+        return "\n".join(str(b.get("text") or "") for b in value if isinstance(b, dict)).strip()
+    return str(value or "").strip()
+
+
+def _bounded_ask_block(label: str, text: str, page: int, task_id: str, *, source_note: str = "") -> str:
+    avail = max(1, page - len(label) - 1)
+    if len(text) <= avail:
+        return f"{label}\n{text}"
+    if source_note:
+        trailer = f"\n... ({len(text):,} chars total; remainder in {source_note})."
+        keep = max(1, avail - len(trailer))
+        return f"{label}\n{text[:keep]}{trailer}"
+    reader = ("the opening of this conversation"
+              + (f" (and task description via get_task_result(task_id={task_id!r}, include_authority=True))" if task_id else ""))
+    return f"{label} ({len(text):,} chars; exceeds one page — read {reader})."
+
+
+def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[list[str], str]:
+    """Re-read the ask beside the finish-door facts (owner 10.12, 3A) for every focus kind, returning
+    ``(lines, digest)``. Deduplicates within one turn only when the ask digest is unchanged, so later
+    same-turn steering always reaches the finish door."""
+    import hashlib
+    from ouroboros.owner_words import render_schedule_text, schedule_items, work_words_text
+    from ouroboros.task_results import resolve_ctx_lineage
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT, result_window
+
+    page = DEFAULT_TOOL_RESULT_LIMIT
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    lines = ["The ask this answer must meet, as given:"]
+    is_child = False
+    try:
+        lineage = resolve_ctx_lineage(ctx)
+        is_child = bool(lineage.get("parent_task_id")) and not lineage.get("is_root_task")
+        rows = [row for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)]
+        contract = getattr(ctx, "task_contract", None)
+        objective = _flat_text(contract.get("objective")) if isinstance(contract, dict) else ""
+        expected = _flat_text(contract.get("expected_output")) if isinstance(contract, dict) else ""
+        init_row = next((row for row in rows if row.get("source") == "initial_text"), None)
+        has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") for row in rows)
+        init_txt = _flat_text(init_row.get("content")) if init_row else ""
+        place_txt = "\n\n".join(t for row in rows if row.get("source") == "place_confirmed" and (t := _flat_text(row.get("content"))))
+        if place_txt:
+            lines.append(_bounded_ask_block(
+                "Words from my human's confirmed account in a place (said where others can hear; whom they are for is my reading):",
+                place_txt, page, task_id, source_note="the confirmed place event (carried in task metadata)"))
+        if is_child:
+            body = objective + (f"\nExpected output: {expected}" if expected else "")
+            body = body or init_txt
+            if body:
+                lines.append(_bounded_ask_block("This child task's assignment (not my human's words):", body, page, task_id))
+        elif init_txt:
+            lines.append(_bounded_ask_block(
+                "The work's opening text (verbatim; not recorded as my human's words):",
+                init_txt, page, task_id))
+            if expected:
+                lines.append(_bounded_ask_block("Expected output:", expected, page, task_id, source_note="task contract"))
+        elif not has_own_owner_open and objective:
+            body = objective + (f"\nExpected output: {expected}" if expected else "")
+            lines.append(_bounded_ask_block("This work's stated assignment (not recorded as my human's words):", body, page, task_id))
+    except Exception as exc:
+        lines.append(f"The assignment could not be re-read here ({type(exc).__name__}); it opens this conversation.")
+    audience = "child" if is_child else "root"
+    try:
+        sched = render_schedule_text(schedule_items(ctx), audience=audience).strip()
+        if sched:
+            lines.append(_bounded_ask_block("Scheduled assignment text (not my human's words):", sched, page, task_id,
+                                            source_note="schedule metadata"))
+    except Exception as exc:
+        lines.append(f"Schedule text could not be re-read here ({type(exc).__name__}).")
+    try:
+        # Use the default ("reviewer") rendering so page 1 and memory_read(owner_words=true, start=N) index one exact string.
+        words = work_words_text(ctx)
+        if words:
+            lines.append(words if len(words) <= page else result_window(
+                "My human's words for this work", words, 0, page, lambda n: f"memory_read(owner_words=true, start={n})"))
+    except Exception as exc:
+        lines.append(f"My human's words could not be re-read here ({type(exc).__name__}); they remain in the conversation.")
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    if prev_ask_sha256 and prev_ask_sha256 == digest:
+        return ["The ask as given stands in the earlier pre-delivery notice above."], digest
+    return lines, digest
+
+
+def ask_as_given_lines(ctx: Any, *, already_shown: bool = False, prev_ask_sha256: str = "") -> list[str]:
+    """Return finish-door ask lines (compatibility wrapper around ``ask_as_given_with_digest``)."""
+    if already_shown and not prev_ask_sha256:
+        return ["The ask as given stands in the earlier pre-delivery notice above."]
+    return ask_as_given_with_digest(ctx, prev_ask_sha256=prev_ask_sha256)[0]

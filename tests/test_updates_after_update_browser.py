@@ -123,7 +123,9 @@ FACTS = """() => {
         cardText: card.innerText, attemptShown: shown(document.querySelector('#updates-attempt')),
         attemptHeadline: text(document.querySelector('#updates-attempt-headline')),
         footButtons: [...foot.querySelectorAll(':scope > button')].filter(shown).map(text),
+        // The capsule's visible line word and its detailed sentence title (owner 8.12, B).
         notice: {shown: Boolean(notice) && !notice.hidden, text: pill && !pill.hidden ? text(pill) : '',
+                 title: pill && !pill.hidden ? pill.title || '' : '',
                  close: Boolean(close) && !close.hidden, tone: pill?.dataset.tone || ''},
         open: details.open, rawOpen: raw.open, rawShown: shown(raw), rawLabel: text(raw.querySelector('summary')),
         rawText: shown(pre) ? pre.textContent : null, rawOverflow: pre.scrollWidth - pre.clientWidth,
@@ -446,8 +448,8 @@ def test_zero_missing_and_long_values_keep_their_words_and_fit(updates_ui, width
 
 
 def test_samples_wait_for_their_attempt_and_never_join_another(updates_ui):
-    running = {**applied(), "active": True, "current_generation": True, "outcome": "", "result": "",
-               "concluded_by": "", "stage": "checking", "stage_started_at": datetime.now(timezone.utc).isoformat()}
+    running = {**applied(), "active": True, "current_generation": True, "outcome": "", "outcome_at": "", "result": "",
+               "concluded_by": "", "stage": "checking", "stage_started_at": "2026-10-21T09:04:00+00:00"}
     current = {"status": status(record(after=None), progress=running)}
     page, transport, reads = open_updates(updates_ui, current)
     # While its update runs, the existing Last attempt is hidden and its samples with it (the accepted cost of A).
@@ -455,7 +457,8 @@ def test_samples_wait_for_their_attempt_and_never_join_another(updates_ui):
     assert during["headline"] == "Checking the update and dependencies…" and not during["attemptShown"]
     assert "RSS" not in during["cardText"] and during["strayBlocks"] == 0
     # The notice names the stage and offers no close: the attempt itself ends it.
-    assert during["notice"] == {"shown": True, "text": "Checking update…", "close": False, "tone": "neutral"}, during
+    assert during["notice"] == {"shown": True, "text": "Updating…",
+                                "title": "Checking the update and dependencies…", "close": False, "tone": "neutral"}, during
     capture(page, "running")
 
     current["status"] = status(record())
@@ -476,7 +479,8 @@ def test_samples_wait_for_their_attempt_and_never_join_another(updates_ui):
     assert "could not be saved" in other["cardText"] and other["heads"] == []
     assert other["rawLabel"] == "Raw record (not matched to this attempt)"
     # Its failure keeps a closable notice; the panel offers no button of its own for it.
-    assert other["notice"] == {"shown": True, "text": "Update not applied", "close": True, "tone": "error"}, other
+    assert {k: v for k, v in other["notice"].items() if k != "title"} == {"shown": True, "text": "Failed", "close": True, "tone": "error"}, other
+    assert other["notice"]["title"].startswith("No update was applied."), other["notice"]
     assert other["footButtons"] == [], other["footButtons"]
     assert json.loads(other["rawText"]) == current["status"]["after_update"]
     capture(page, "another-operation", "#updates-attempt")
@@ -522,7 +526,8 @@ def test_the_notice_closes_itself_and_leaves_the_last_attempt_whole(updates_ui, 
     page.locator("#updates-attempt-details > summary").click()
     toggle(page, "#updates-attempt-raw > summary", "Enter")
     shown = facts(page)
-    assert shown["notice"] == {"shown": True, "text": "Update outcome unconfirmed", "close": True, "tone": "neutral"}
+    assert {k: v for k, v in shown["notice"].items() if k != "title"} == {"shown": True, "text": "Unclear", "close": True, "tone": "neutral"}, shown["notice"]
+    assert shown["notice"]["title"].startswith("The last update outcome is unconfirmed."), shown["notice"]
     assert shown["attemptHeadline"] == "The last update outcome is unconfirmed." and shown["footButtons"] == []
     assert shown["heads"] == ["Before the update (recorded sample, server process)", "After the update"], shown["heads"]
     assert [pair["label"] for pair in shown["pairs"]] == [*(label for label in LABELS if label != "Duty overruns"), "Sample"], shown["pairs"]

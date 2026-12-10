@@ -196,9 +196,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/reset/v1` | confirmed intent (CLIENT_CONTRACT §15) |
 | GET | `/api/git/log` | |
 | POST | `/api/git/rollback` | |
-| POST | `/api/git/promote` | |
+| POST | `/api/git/promote` | off-loop recovery-point promotion under the managed update lock |
 | GET | `/api/update/status` | passive, no network/prose |
-| POST | `/api/update/check` | |
+| POST | `/api/update/check` | fetching check, unchanged by the 6 h background probe (`03`, `05`) |
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |
