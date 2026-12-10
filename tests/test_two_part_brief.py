@@ -1252,6 +1252,48 @@ def test_both_packet_callers_restore_the_words_section_on_fallback(tmp_path, mon
     assert "OMISSION NOTE" not in words
 
 
+def test_the_brief_counts_the_tests_exhibit_before_it_omits_the_words(tmp_path, monkeypatch):
+    """The pure builder takes the fit ladder's first step as the gate does: a packet over its seat's limit by the
+    tests exhibit's full form alone counts the runs and keeps the words to the owner whole; where even the counted
+    exhibit does not fit, the words are omitted too, the exhibit still counted (astra c5 B2)."""
+    from ouroboros.preflight_receipts import execution_section
+    from ouroboros.tools import review as review_tool, review_admission
+
+    frozen, _repo = _subject(tmp_path, before='def caption():\n    return "The notebook is blue."\n',
+                             after='def caption():\n    return "The notebook is green."\n')
+    run = {"source": "host_test_run", "runner": "scripts/safe_test.py", "outcome": "exited", "exit": 0,
+           "relation": "same_bytes", "command": "python scripts/run_tests.py", "evidence": "test-evidence/run-a"}
+    exhibit = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed": [run, {**run, "exit": 1}]}
+    cap, packets, fit = [10**9], [], review_admission.fit_triad_prompt
+
+    def fitted(*args, **kwargs):  # the ladder's own answer: the packet it settled on and any refusal
+        packets.append(fit(*args, **kwargs))
+        return packets[-1]
+    monkeypatch.setattr(review_admission, "fit_triad_prompt", fitted)
+    monkeypatch.setattr(review_tool, "_load_checklist_section", lambda *a, **k: "Fixture checklist.")
+    monkeypatch.setattr(review_tool, "estimate_tokens", len)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
+    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: cap[0])
+    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **k: pytest.fail("no probe"))
+
+    def packet():
+        build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "data", preflight_execution=exhibit)
+        prompt, _stable, refusal = packets[-1]
+        assert not refusal, refusal
+        return prompt
+
+    full = packet()
+    whole, counted = execution_section(exhibit), execution_section(exhibit, compact=True)
+    words, omitted = frozen.review_words.render(10**9), frozen.review_words.omission()
+    assert whole in full and words in full
+    expected = full.replace(whole, counted)  # over the limit by the exhibit's full form alone
+    cap[0] = len(expected) + 1
+    assert len(full) > cap[0] and packet() == expected  # the words whole, the runs counted
+    expected = expected.replace(words, omitted)
+    cap[0] = len(expected) + 1
+    assert len(full.replace(whole, counted)) > cap[0] and packet() == expected
+
+
 # razzant/ouroboros#4330: a packet reviewer's full files are the reviewed Git tree's, never a later edit of the folder.
 # After ``git add`` (B) the working file may already hold another revision (C). The diff shows B, so the touched-file
 # pack beside it, and each decision taken from that text, must hold B in every door that assembles a packet: the
