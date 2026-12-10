@@ -114,6 +114,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── scheduled_tasks.json ← cron/one-shot, `kind:"notify"` (§5)
 │   │   ├── claudexor_rotation_provisioning.json
 │   │   ├── claudexor_route_health.json
+│   │   ├── route_health.json ← revision-bound API connection refusal episodes (§6)
 │   │   ├── subscription_census.json ← `.request` triggers read
 │   │   ├── subagent_last_delegation.json ← not dispatch authority
 │   │   ├── update_letter.json

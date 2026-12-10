@@ -4,6 +4,7 @@ Readiness, smoke checks and restart exit are controlled boundaries; no native
 restart is claimed. All storage and Git work belong to replace_scene.
 """
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -641,7 +642,7 @@ def test_a_boot_smoke_rollback_door_that_raises_is_a_known_failure(replace_scene
     def exhausted(*_args, **_kwargs):
         raise OSError(24, "Too many open files")
 
-    monkeypatch.setattr(store_switch, "subprocess", SimpleNamespace(run=exhausted))
+    monkeypatch.setattr(store_switch, "subprocess", SimpleNamespace(run=exhausted, TimeoutExpired=subprocess.TimeoutExpired))
     result = retained_attempt.boot("server-b")
     assert result.get("error") != "exception" and result["rolled_back"] is False and resets == []
     assert result["observed"] == {"outcome": "failed", "attempt_id": tx["attempt_id"], "reason": "rollback_incomplete"}

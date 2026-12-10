@@ -151,12 +151,15 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
             outcome, "skipped by the author (skip_tests)")
         exhibit = dict(ctx._preflight_execution)
         observed = exhibit.pop("observed", [])
+        # The author's request is kept beside the gate's fact, all defaults included (a managed run ignores a skip).
+        assert exhibit.pop("author_request", None) == {"skip_tests": outcome == "managed_unbound", "extra_tests": [],
+                                                       "full_tests": False, "test_reason": ""}
         assert exhibit == {"status": "not_run", "reason": reason}
         assert tests == {"policy": "NOT_RUN", "result": "unknown", **(
             {"reason": "tests_proof_not_for_this_candidate"} if outcome.endswith("unbound") else {})}
         section = receipts.execution_section(ctx._preflight_execution)
         if outcome != "failed":  # nothing ran red: the compatible NOT_RUN line stays the whole fact
-            assert not observed and section.endswith(
+            assert not observed and section.splitlines()[1] == (
                 f"NOT_RUN: {reason}. No passing test result is claimed for this candidate.")
             return
         # The red run reaches every seat as what it was, on these bytes, never as "not run".
@@ -166,7 +169,7 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
         assert run["evidence"] == ctx._preflight_test_evidence and run["terminal"] == "read"
         assert "test_red" in run["diagnosis"] and "assert False" in run["diagnosis"]
         assert "FAILED: a lane exited red, on the bytes of this candidate" in section
-        assert "NOT_RUN names the missing proof only; the runs and checks below did happen." in section
+        assert "NOT_RUN names the missing proof only; the runs and checks below were recorded." in section
         assert "test_red" in section and "never proof" in section
 
 

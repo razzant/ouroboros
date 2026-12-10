@@ -485,7 +485,9 @@ def test_the_owned_engine_spawn_hands_its_breakaway_request_unchanged_to_the_sup
     monkeypatch.setattr(custody, "spawn_supervised",
                         lambda command, **kwargs: spawned.update(kwargs) or _UnpublishedChild(424242))
     manager = claudexor_daemon.OwnedClaudexorDaemon()
-    manager._spawn([sys.executable], SimpleNamespace(status=dict), manager._generation)
+    from ouroboros.claudexor_served_runtime import SelectedRuntime
+
+    manager._spawn(SelectedRuntime([sys.executable], "external"), manager._generation)
     assert asked == [{"breakaway_from_job": True}]
     assert spawned["creationflags"] == 0x01000200 and spawned["scope"] == "daemon"
 
@@ -878,6 +880,40 @@ def test_real_main_ends_the_engine_for_a_signal_accepted_during_a_startup_failur
     assert exited.value.code == 1 and len(headless_main.stopped) == 1
 
 
+def test_real_main_yields_to_a_panic_exit_that_began_during_its_startup_stop(headless_main, monkeypatch):
+    """#5015 r4 F1(b) (Neon 1, Opus R4-3): a signal's Quit during startup stops the server, which a door's Panic ended
+    first (exit 99): the lifecycle's Panic exit owns the process. ``main`` runs no record cleanup, engine stop or
+    ``sys.exit`` over it; it waits, bounded, then ends the process itself."""
+    launcher, steps = headless_main.launcher, []
+
+    def awaited(port, abort_event, lifecycle_thread):
+        headless_main.accept()
+        return False, port
+
+    def stop_agent():
+        steps.append("stop agent")
+        launcher._panic_exiting.set()  # what that generation's retirement sets inside this stop
+        return True
+
+    class Ended(BaseException):
+        pass
+
+    def leave(code):
+        steps.append(("exit", code))
+        raise Ended
+
+    monkeypatch.setattr(launcher, "_await_server_ready", awaited)
+    monkeypatch.setattr(launcher, "stop_agent", stop_agent)
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: steps.append(reason) or [])
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: launcher._panic_exiting.is_set() and steps.append(
+        ("wait", seconds)))
+    monkeypatch.setattr(launcher.os, "_exit", leave)
+    with pytest.raises(Ended):
+        launcher.main(["--no-ui"])
+    assert [step if isinstance(step, str) else step[0] for step in steps] == ["stop agent", "wait", "exit"]
+    assert steps[-1] == ("exit", 0) and headless_main.stopped == []
+
+
 def test_real_main_startup_failure_without_quit_keeps_the_engine(headless_main, monkeypatch, capsys):
     launcher = headless_main.launcher
     monkeypatch.setattr(launcher, "_await_server_ready", lambda port, abort_event, lifecycle_thread: (False, port))
@@ -969,6 +1005,224 @@ def test_panic_during_the_server_stop_owns_the_exit_without_an_engine_quit(close
     background.owner_exit.set()  # what exit_launcher(owner=True) marks before it starts this body
     background._close()
     assert launcher._quit.requested.is_set() and events == ["stop agent"]
+
+
+class _Parked(BaseException):
+    """The bounded wait ``yield_to_panic_exit`` takes before its own exit; here it ends the close body."""
+
+
+@pytest.mark.parametrize("window,moment", [(True, "server stop"), (False, "server stop"), (True, "orphan cleanup")])
+def test_a_panic_exit_that_began_during_the_close_owns_the_process(close_body, monkeypatch, window, moment):
+    """#5015 r4 F1(b) (Carbon R4-1, Opus R4-2, Neon 1): an owner's Quit runs the close body; a door's Panic ends the
+    server meanwhile (exit 99) and the lifecycle's Panic exit owns the process (``_panic_exiting``; this launcher's own
+    ``background.panic`` stays clear). With the main window or still in startup, during the server stop or the
+    orphan cleanup after it, the close starts no further teardown, engine stop, lock release or exit beside that
+    exit: it only waits for it, bounded."""
+    import launcher
+
+    background, events = close_body
+
+    def stop_agent():
+        events.append("stop agent")
+        if moment == "server stop":
+            launcher._panic_exiting.set()  # what that generation's retirement sets inside this stop
+        return True
+
+    def orphans():
+        events.append("reap orphans")
+        if moment == "orphan cleanup":
+            launcher._panic_exiting.set()
+
+    def wait(seconds):
+        events.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(launcher, "stop_agent", stop_agent)
+    monkeypatch.setattr(launcher, "_kill_orphaned_children", orphans)
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: events.append(reason) or [])
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    if not window:
+        monkeypatch.setattr(launcher, "_webview_window", None)
+        monkeypatch.setattr(launcher, "_agent_proc", SimpleNamespace(pid=4242))  # published: the startup close stops it
+        monkeypatch.setattr(sys.modules["webview"], "windows", [], raising=False)
+    background.owner_exit.set()  # an owner's Quit: an ordinary teardown would stop the engine
+    with pytest.raises(_Parked):
+        background._close()
+    assert [step if isinstance(step, str) else step[0] for step in events] == (
+        ["stop agent", "wait"] if moment == "server stop" else ["stop agent", "reap orphans", "wait"])
+
+
+def test_panic_during_the_startup_closes_server_stop_owns_the_exit_without_an_engine_quit(close_body, monkeypatch):
+    """#5015 r4 F1(b): as ``test_panic_during_the_server_stop_owns_the_exit_without_an_engine_quit``, in startup: this
+    launcher's own Panic accepted while the startup close stops the published server. The close returns to it: no
+    record cleanup, engine stop or setup end over its non-daemon Panic owner."""
+    import launcher
+
+    background, events = close_body
+    monkeypatch.setattr(launcher, "stop_agent", lambda: background.panic.set() or events.append("stop agent") or True)
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: events.append(reason) or [])
+    monkeypatch.setattr(launcher, "_webview_window", None)
+    monkeypatch.setattr(launcher, "_agent_proc", SimpleNamespace(pid=4242))
+    monkeypatch.setattr(sys.modules["webview"], "windows", [], raising=False)
+    monkeypatch.setattr(background, "end_setup", lambda *a: events.append("end setup"))
+    background.owner_exit.set()
+    background._close()
+    assert launcher._quit.requested.is_set() and events == ["stop agent"]
+
+
+def test_a_pre_main_window_never_decides_over_a_panic_exit(close_body, monkeypatch):
+    """#5015 r4 F1(b): a setup or startup-failure window whose close ended its loop decides Quit's engine stop in
+    ``ended_before_main``, on the main thread. Under the lifecycle's Panic exit it decides nothing and returns
+    nothing that would end that exit's daemon thread: it waits for it, bounded."""
+    import launcher
+
+    background, events = close_body
+    launcher._panic_exiting.set()
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: events.append(("wait", seconds)) or (
+        _ for _ in ()).throw(_Parked()))
+    with pytest.raises(_Parked):
+        background.ended_before_main(lambda: events.append("decided"))
+    assert [step[0] for step in events] == ["wait"]
+
+
+@pytest.mark.parametrize("owner", ["this launcher's Panic", "the lifecycle's Panic exit"])
+def test_a_startup_close_with_no_server_to_stop_still_looks_for_panic_before_the_engine(close_body, monkeypatch,
+                                                                                       owner):
+    """#5015 r5 Neon N5-2(1): a startup close with no published server (none yet, or its generation already retired)
+    stops nothing, yet looks once more before Quit's engine stop: a Panic that took the exit right after its first
+    look (this launcher's own press, or the lifecycle's Panic exit for a server that ended with 99) owns it, so the
+    close starts no engine stop or setup end over it: it returns to the press's owner, or waits for that exit."""
+    import launcher
+
+    background, events = close_body
+    looks, look = [], background.panic_owns_exit
+
+    def first_look_then_panic():
+        owns = look()
+        looks.append(owns)
+        if len(looks) == 1:  # the Panic lands right after the body's first look
+            (background.panic if owner == "this launcher's Panic" else launcher._panic_exiting).set()
+        return owns
+
+    def wait(seconds):
+        events.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(background, "panic_owns_exit", first_look_then_panic)
+    monkeypatch.setattr(launcher, "_webview_window", None)  # startup: _agent_proc and _agent_start stay None
+    monkeypatch.setattr(sys.modules["webview"], "windows", [], raising=False)
+    monkeypatch.setattr(background, "end_setup", lambda *a: events.append("end setup"))
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    background.owner_exit.set()  # an owner's Quit: an ordinary startup close would stop the engine
+    parked = False
+    try:
+        background._close()
+    except _Parked:
+        parked = True
+    local = owner == "this launcher's Panic"
+    assert [step if isinstance(step, str) else step[0] for step in events] == ([] if local else ["wait"])
+    assert looks == ([False, True] if local else [False]) and parked is not local
+
+
+@pytest.mark.parametrize("owner", ["this launcher's Panic", "the lifecycle's Panic exit"])
+def test_a_startup_failure_shows_no_window_beside_a_panic_that_took_the_exit(close_body, monkeypatch, owner):
+    """#5015 r5 Neon N5-2(2): the server never became ready, and while main stops it (or joins the lifecycle thread)
+    a Panic takes the exit: this launcher's own press, or the lifecycle's Panic exit for a server that ended with 99.
+    main paints no Startup Failed window and runs no window loop or Quit decision beside it: it returns to the press's
+    owner, or waits for that exit, bounded."""
+    import launcher
+
+    _first, events = close_body
+    owners, real = [], launcher.Background
+
+    def stop_agent():
+        events.append("stop agent")
+        (owners[-1].panic if owner == "this launcher's Panic" else launcher._panic_exiting).set()
+        return True
+
+    def wait(seconds):
+        events.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(launcher.threading, "Thread", lambda **kw: SimpleNamespace(
+        start=lambda: None, join=lambda **kw: None, is_alive=lambda: False))
+    for name, value in (("_await_server_ready", lambda *a: (False, 1)), ("stop_agent", stop_agent),
+                        ("paint_room", lambda window: events.append("paint")),
+                        ("Background", lambda *a, **kw: owners.append(real(*a, **kw)) or owners[-1])):
+        monkeypatch.setattr(launcher, name, value)
+    monkeypatch.setattr(sys.modules["webview"], "create_window",
+                        lambda title, **kw: events.append(("window", title)) or SimpleNamespace(), raising=False)
+    monkeypatch.setattr(sys.modules["webview"], "start", lambda **kw: events.append("window loop"), raising=False)
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    if owner == "this launcher's Panic":
+        assert launcher.main([]) is None
+        assert events == ["stop agent"]
+    else:
+        with pytest.raises(_Parked):
+            launcher.main([])
+        assert [step if isinstance(step, str) else step[0] for step in events] == ["stop agent", "wait"]
+
+
+class _Stuck(BaseException):
+    """A Settings read on a stuck volume: it never returns."""
+
+
+def _stuck_settings(events):
+    def of(*_args, **_kwargs):
+        events.append("settings read")
+        raise _Stuck
+
+    return of
+
+
+def test_a_startup_failure_yields_to_the_panic_exit_before_it_reads_settings(close_body, monkeypatch):
+    """#5015 r5b X4: the server never became ready and, while main stopped it, the lifecycle's Panic exit took the
+    exit. main waits for that exit (bounded) before the Startup Failed page reads Settings: a read stuck on its volume
+    would keep main from that bound."""
+    import launcher
+
+    _first, events = close_body
+
+    def stop_agent():
+        events.append("stop agent")
+        launcher._panic_exiting.set()
+        return True
+
+    def wait(seconds):
+        events.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(launcher.threading, "Thread", lambda **kw: SimpleNamespace(
+        start=lambda: None, join=lambda **kw: None, is_alive=lambda: False))
+    monkeypatch.setattr(launcher, "_await_server_ready", lambda *a: (False, 1))
+    monkeypatch.setattr(launcher, "stop_agent", stop_agent)
+    monkeypatch.setattr(launcher.StartupFailure, "of", _stuck_settings(events))
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    with pytest.raises(_Parked):
+        launcher.main([])
+    assert events == ["stop agent", ("wait", reaper.PANIC_EXIT_WAIT_SEC)]
+
+
+def test_a_headless_startup_failure_yields_to_the_panic_exit_before_it_reads_settings(headless_main, monkeypatch):
+    """#5015 r5b X4, headless: the same order with no window; nothing reads Settings ahead of the bounded wait."""
+    launcher, steps = headless_main.launcher, []
+
+    def stop_agent():
+        steps.append("stop agent")
+        launcher._panic_exiting.set()
+        return True
+
+    def wait(seconds):
+        steps.append(("wait", seconds))
+        raise _Parked
+
+    monkeypatch.setattr(launcher, "_await_server_ready", lambda port, abort_event, lifecycle_thread: (False, port))
+    monkeypatch.setattr(launcher, "stop_agent", stop_agent)
+    monkeypatch.setattr(launcher.StartupFailure, "of", _stuck_settings(steps))
+    monkeypatch.setattr(launcher.time, "sleep", wait)
+    with pytest.raises(_Parked):
+        launcher.main(["--no-ui"])
+    assert steps == ["stop agent", ("wait", reaper.PANIC_EXIT_WAIT_SEC)]
 
 
 def test_a_lost_window_or_indicator_exits_without_an_engine_quit(close_body):
@@ -1071,8 +1325,8 @@ def test_a_panic_accepted_after_an_involuntary_exits_decision_leaves_the_owed_qu
     """A lost indicator's exit decided ``not_requested``; then the owner's Quit is marked and a Panic accepted before
     ``leave`` looks again. That owed decision would stop the engine, but Panic owns persistence and the exit: one
     decision, no engine stop, no exit(0). Negative control (evidence): with ``leave``'s ``while not
-    self.panic.is_set()`` as ``while True`` this case decides again and stops the engine, and every other case here
-    still passes."""
+    self.panic_owns_exit()`` as ``while True`` this case decides again and stops the engine, and every other case
+    here still passes."""
     import launcher
     from ouroboros import server_control
     from ouroboros.config import PANIC_EXIT_CODE

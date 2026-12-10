@@ -571,16 +571,14 @@ def test_the_built_in_models_pages_are_checked_against_the_reply_its_route_would
         assert pages_fit({"provider": "local"}, payload, whole=True)
 
 
-def test_a_max_asked_back_takes_its_one_notice_where_the_frames_would_keep_it_out():
-    """Astra pc2-r4: a Max I asked back is checked at its send seam with the whole reply and the work's room beside it
-    (``loop_routes.max_unfit``). Its paged copy goes only where the frames leave that room too, by the estimate on a
-    server that counts nothing and by the built-in model's exact count, so they never keep out a Max its one notice
-    would bring back (80 000 window, 4 096 reply, 10 000 work: the frames' 935 tokens left 531 too few); any other
-    send, and a Max whose work the frames leave room for, keeps its pages."""
-    from ouroboros import usage_accounting as ua
-    from ouroboros.context_budget import LocalContextTooLargeError
-    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
-    from ouroboros.llm_attempt import bound_reply_allowance, pages_fit
+def test_a_max_asked_back_goes_as_its_one_notice_on_every_lane(monkeypatch):
+    """Astra pc2-r4, pc2-r5: a Max asked back from a temporary Low is checked at its send seam with the whole reply
+    and the work's room by the final copy's count (``loop_routes.max_unfit``), which the paged choice cannot know
+    before the copy is built (the clock line and the send's own packing came after it: 406 tokens short on ``/v1``,
+    and on Ollama a one notice 2 tokens larger than its pages). Such a send takes no pages on any lane, as before the
+    pages, so frames never keep it out; an ordinary Max, a Low and a call with no Max asked back keep their pages."""
+    from ouroboros import llm_ollama_wire, usage_accounting as ua
+    from ouroboros.local_request_pages import pages_allowed, paged_route_system
 
     def asked(work):
         def predicate(_request):
@@ -589,24 +587,151 @@ def test_a_max_asked_back_takes_its_one_notice_where_the_frames_would_keep_it_ou
         return predicate
 
     room, pages = _room()
+    canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST]
+    max_ = replace(_nano(200_000), rendered_mode="max", profile="owner_max")
+    for context, predicate, kept in ((max_, asked(10_000), False), (max_, asked(0), False), (max_, None, True),
+                                     (max_, asked(None), True), (replace(max_, rendered_mode="low"), asked(10_000), True)):
+        with ua.bind_physical_attempt_context(context, candidate_predicate=predicate):
+            assert pages_allowed(False) is kept
+            target = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1"}
+            paged_route_system(target, copy.deepcopy(canonical), None, 512)
+            assert ("pieces" in target["wire_layout"]["notice"]) is kept
+            gguf = {"provider": "openai-compatible",
+                    "ollama_record": {"template_source": llm_ollama_wire.GGUF_TEMPLATE}}
+            llm_ollama_wire.native_copy(gguf, copy.deepcopy(canonical), paged=True)
+            assert ("pieces" in gguf["wire_layout"]["notice"]) is kept
+
+
+def test_a_max_asked_back_on_the_built_in_model_is_counted_once_as_its_one_notice(monkeypatch):
+    """The built-in model's sender asks the same question before it counts: a Max asked back is counted once, as its
+    one notice, with its whole reply; an ordinary Max keeps its pages."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from tests.test_context_local_density import _exact, _instance
+
+    counted = []
+
+    def tokens(payload):
+        counted.append(any("[SYSTEM NOTICE continues" in json.dumps(row.get("content"), ensure_ascii=False)
+                           for row in payload["messages"]))
+        return 20_000
+
+    def asked(_request):
+        return True
+    asked.start_room = lambda: 10_000
+
+    _instance(monkeypatch, _exact(tokens, window=80_000), window=80_000)
+    room, pages = _room()
     canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST, HANDLES, FACTS]
-    rows, _moved, notice = project_local_system_prefix(copy.deepcopy(canonical), layered=True)
-    payload = {"model": "m", "messages": project_wire_messages(rows), "max_tokens": 4_096}
-    measured = {"supported": True, "input_is_exact": True, "input_tokens": 66_435, "context_window": 80_000,
-                "native_input_sha256": local_model_server.input_fingerprint(payload)}
-    built_in = {"provider": "local", "wire_layout": {"notice": notice}, "local_input_measurement": measured}
-    max_ = replace(_nano(80_000), rendered_mode="max", response_reserve_tokens=4_096)
-    for predicate, kept in ((None, True), (asked(1_000), True), (asked(10_000), False)):
+    max_ = replace(_nano(80_000), rendered_mode="max", profile="owner_max")
+    for predicate, paged in ((asked, False), (None, True)):
+        counted.clear()
         with ua.bind_physical_attempt_context(max_, candidate_predicate=predicate):
-            if kept:
-                assert bound_reply_allowance(built_in, dict(payload))["max_tokens"] == 4_096
-            else:
-                with pytest.raises(LocalContextTooLargeError):
-                    bound_reply_allowance(built_in, dict(payload))
-    words = {"messages": [{"role": "user", "content": "word " * 50_000}], "max_tokens": 4_096}  # ~62k tokens
-    spare = 80_000 - 4_096 - bounded_prompt_tokens_for_payload(words, 0)  # what its estimate leaves beside the reply
-    for work, fits in ((spare, True), (spare + 1, False)):
-        with ua.bind_physical_attempt_context(max_, candidate_predicate=asked(work)):
-            assert pages_fit({"provider": "openai-compatible"}, words) is fits
-        with ua.bind_physical_attempt_context(replace(max_, rendered_mode="low"), candidate_predicate=asked(work)):
-            assert pages_fit({"provider": "openai-compatible"}, words)  # a Low send keeps its own check
+            target, _candidate = LLMClient()._prepared_local_candidate(
+                copy.deepcopy(canonical), None, 4_096, "auto", None, "", held=True,
+                base_url="http://127.0.0.1:1/v1", paged=True)
+        assert counted == [paged] and ("pieces" in target["wire_layout"]["notice"]) is paged
+
+
+def test_a_turn_keeps_the_one_notice_it_sent_and_the_next_turn_pages_again():
+    """AGY Neon pc2-aud Z1, at the note: a one notice that reached a local server holds its turn's form on that route
+    (``note_sent_form``); a paged send, a cloud send, another turn and (Astra pc2-r7 No. 3) another server the turn
+    reaches mark nothing there and keep their pages."""
+    from types import SimpleNamespace
+
+    from ouroboros import usage_accounting as ua
+    from ouroboros.local_request_pages import note_sent_form, pages_allowed
+
+    def sent(round_id, notice, route="local"):
+        return SimpleNamespace(sealed_layout={} if notice is None else {"local_notice": notice},
+                               physical_context=SimpleNamespace(round_id=round_id, route_fp=route))
+
+    def allowed(round_id, route="local"):
+        with ua.bind_physical_attempt_context(replace(_nano(200_000), round_id=round_id, route_fp=route)):
+            return pages_allowed(False)
+
+    note_sent_form(sent("exec_z1a:round:1", {"message": 1, "pieces": [[1, 0, 10]]}))  # pages went: nothing to hold
+    note_sent_form(sent("exec_z1b:round:1", None))  # a cloud send carries no local notice
+    note_sent_form(sent("", {"message": 1, "part": "lead"}))  # a helper's send names no turn
+    assert allowed("exec_z1a:round:2") and allowed("exec_z1b:round:2")
+    note_sent_form(sent("exec_z1a:round:2", {"message": 1, "part": "lead"}, route="go"))  # another server's one notice
+    assert allowed("exec_z1a:round:3") and not allowed("exec_z1a:round:3", route="go")
+    note_sent_form(sent("exec_z1a:round:3", {"message": 1, "part": "lead"}))  # its one notice went here
+    assert not allowed("exec_z1a:round:4") and allowed("exec_z1c:round:1") and allowed("exec_z1b:round:3")
+
+
+def test_a_one_notice_holds_its_turn_only_once_its_server_got_it(tmp_path):
+    """Astra pc2-r7 No. 2: the form a turn keeps is the one its server got (``reached_form`` around the physical
+    attempt in ``llm_attempt._execute_candidate``). A one notice refused after its admission but before the transport
+    (here the attempt limit; a row withdrawn in the model's queue ends the same way, ``released``) leaves the turn's
+    pages free; one its server answered holds them for the rest of the turn on that route."""
+    from contextlib import nullcontext
+
+    from ouroboros import llm_attempt as attempts, usage_accounting as ua
+    from ouroboros.local_request_pages import pages_allowed
+    from tests.test_physical_candidate_capture import _Response, _scope
+
+    turn = replace(_nano(80_000), round_id="exec_r7:round:1", route_fp="gguf")
+
+    def one_notice(limit):
+        target = {"provider": "openai-compatible", "usage_model": "fixture", "base_url": "http://127.0.0.1:8080/v1",
+                  "wire_layout": {"notice": {"message": 1, "part": "lead"}}}
+        candidate = attempts._physical_candidate({"model": "fixture", "messages": [{"role": "user", "content": SAID}]})
+        with ua.usage_scope(_scope(tmp_path)), ua.bind_physical_attempt_context(turn):
+            request = attempts._attempt_request(target, candidate)
+            with ua.physical_attempt_limit(0) if limit else nullcontext():
+                attempts._execute_candidate(request, _Response, attempts._candidate_before_dispatch(candidate, request))
+        return request
+
+    def allowed():
+        with ua.bind_physical_attempt_context(replace(turn, round_id="exec_r7:round:2")):
+            return pages_allowed(False)
+
+    with pytest.raises(ua.PhysicalAttemptLimitExceeded):
+        one_notice(limit=True)
+    assert ua.last_physical_attempt_capture().state == "released" and allowed()
+    assert one_notice(limit=False).sealed_layout["local_notice"] == {"message": 1, "part": "lead"} and not allowed()
+
+
+def test_a_joined_send_predicate_still_names_a_max_asked_back(monkeypatch):
+    """AGY Neon pc2-aud Z2: where a call joins its own candidate check to the round's fit predicate, the joined check
+    still names the Max asked back (``start_room``), so that send takes no pages either."""
+    from ouroboros import loop_llm_call
+
+    seen = []
+
+    def bind(_context, *, candidate_predicate=None):
+        seen.append(candidate_predicate)
+        raise RuntimeError("bound")
+
+    def fit(_request):
+        return True
+    fit.start_room = lambda: 10_000
+
+    monkeypatch.setattr(loop_llm_call, "bind_physical_attempt_context", bind)
+    with pytest.raises(RuntimeError, match="bound"):
+        loop_llm_call._send_main_candidate(None, {}, model="m", use_local=True, deadline_ts=None,
+                                           physical_context=None, candidate_predicate=lambda _r: True,
+                                           physical_fit_predicate=fit)
+    assert seen and seen[0].start_room is fit.start_room and seen[0](object()) is True
+
+
+def test_ollama_prices_its_pages_with_the_catalogue_it_will_carry(monkeypatch):
+    """AGY Neon pc2-aud Z3: a ``none`` choice and a withheld catalogue send no tools, so the paged copy's check prices
+    none; an ``auto`` catalogue that goes is priced with it."""
+    from ouroboros import llm_attempt, llm_ollama_wire
+
+    priced = []
+    monkeypatch.setattr(llm_attempt, "pages_fit", lambda _target, payload, **_kw: priced.append(payload["tools"]) or True)
+    monkeypatch.setattr(llm_attempt, "bound_reply_allowance", lambda _target, payload: payload)
+    room, pages = _room()
+    canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST]
+    tools = [{"type": "function", "function": {"name": "read_file", "description": "Read a file.",
+                                               "parameters": {"type": "object", "properties": {}}}}]
+    for choice, optional, takes, carried in (("auto", False, True, True), ("none", False, True, False),
+                                              ("auto", True, False, False)):
+        target = {"provider": "openai-compatible", "resolved_model": "m", "ollama_tools": takes,
+                  "ollama_record": {"template_source": llm_ollama_wire.GGUF_TEMPLATE}}
+        llm_ollama_wire.payload_for(target, copy.deepcopy(canonical), tools, None, 512, choice, None, stream=False,
+                                    response_format=None, window=80_000, tools_optional=optional)
+        assert bool(priced[-1]) is carried

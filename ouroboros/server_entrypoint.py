@@ -195,8 +195,9 @@ def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, re
     """
     from ouroboros.platform_layer import file_lock_exclusive_nb
     from ouroboros.runtime_limits import SERVER_ADMISSION_WAIT_SEC
+    from ouroboros.server_control import pin_panic_root
 
-    root = os.path.realpath(data_dir)
+    root = pin_panic_root(data_dir)  # its real path, also Panic's pinned one: resolved before any request (#5015)
     lock_path = pathlib.Path(root) / "state" / SERVER_LOCK_NAME
     with _admission_lock:
         if _admission.get("root") == root:

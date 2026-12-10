@@ -1,0 +1,352 @@
+"""Targeted tests for Commit C3: wire differential mind layer shedding, observed_refusal, and honest preflight receipt."""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros import (
+    llm_routing,
+    route_health,
+    route_inspection,
+    serving_preferences as sp,
+    usage_accounting as ua,
+)
+from ouroboros.llm import LLMClient
+from ouroboros.llm_attempt import single_physical_send
+from ouroboros.tools.control_route_options import apply_switch_model_route_options
+
+
+@pytest.fixture
+def isolated_root(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
+    monkeypatch.delenv("OUROBOROS_SETTINGS_SHA256", raising=False)
+    sp._MEMO.clear()
+    sp._PINNED_REFUSALS.clear()
+    sp._WORK_REFUSALS.clear()
+    route_health._CACHE.clear()
+    return root
+
+
+class _HttpError(RuntimeError):
+    def __init__(self, msg: str, *, status_code: int, code: str = "", body: dict | None = None, model_output_received: bool = False):
+        super().__init__(msg)
+        self.status_code = status_code
+        if code:
+            self.code = code
+        self.body = body or {"error": {"code": status_code, "message": msg}}
+        self.model_output_received = model_output_received
+
+
+class _OkResponse:
+    def __init__(self, text: str = "ok"):
+        self._payload = {"id": "gen-ok", "choices": [{"message": {"content": text}, "finish_reason": "stop"}], "usage": {"cost": 0.01}}
+
+    def model_dump(self):
+        return dict(self._payload)
+
+
+def _openrouter_target(route_model: str = "openrouter@or-anth::anthropic/claude-opus-5.5", rev: str = "api:openrouter@or-anth#rev1"):
+    return {
+        "provider": "openrouter",
+        "connection": "or-anth",
+        "resolved_model": "anthropic/claude-opus-5.5",
+        "usage_model": route_model,
+        "dispatch_account": rev,
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key": "sk-or-test",
+        "supports_openrouter_extensions": True,
+    }
+
+
+def test_standing_mind_layer_sheds_on_404_marks_observed_refusal_and_resets_on_rev_or_resave(isolated_root, monkeypatch):
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
+    sp.save_serving_preference(route_key, {"ignore": ["Anthropic"]}, by="mind", why="avoid 400", drive_root=isolated_root)
+
+    target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    assert routing.get("ignore") == ["Anthropic"]
+    assert target.get("_mind_routing_layer_active") == "mind_standing"
+    assert target.get("_owner_baseline_routing") == {"require_parameters": True}
+
+    client = LLMClient(api_key="sk-or-test")
+    sent_providers: list[dict] = []
+
+    def create(**kwargs):
+        prov = (kwargs.get("extra_body") or {}).get("provider") or {}
+        sent_providers.append(dict(prov))
+        if prov.get("ignore"):
+            raise _HttpError(
+                "No endpoints available matching your guardrail",
+                status_code=404,
+                body={"error": {"code": 404, "message": "No endpoints available matching your guardrail"}, "openrouter_metadata": {"attempts": []}},
+            )
+        return _OkResponse("rescued")
+
+    resp = client._create_chat_completion_with_retries(
+        create,
+        {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing}},
+        target,
+    )
+    assert resp.model_dump()["choices"][0]["message"]["content"] == "rescued"
+    assert len(sent_providers) == 2
+    assert sent_providers[0].get("ignore") == ["Anthropic"]
+    assert "ignore" not in sent_providers[1] and sent_providers[1].get("require_parameters") is True
+
+    # Standing entry now carries observed_refusal bound to rev1 and yields automatically on next send!
+    saved = sp.get_serving_preference(route_key, drive_root=isolated_root)
+    assert saved["observed_refusal"]["status"] == 404
+    assert saved["observed_refusal"]["connection_revision"] == "api:openrouter@or-anth#rev1"
+
+    target2 = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing2 = llm_routing.openrouter_chat_routing(target2, [], drive_root=isolated_root)
+    assert "ignore" not in routing2
+    assert target2["_routing_provenance"]["_drop_code"] == "serving_layer_refused"
+    assert target2.get("_mind_routing_layer_active") is None
+
+    # Rotating connection revision automatically re-activates standing without any timer!
+    target3 = _openrouter_target(route_key, "api:openrouter@or-anth#rev2")
+    routing3 = llm_routing.openrouter_chat_routing(target3, [], drive_root=isolated_root)
+    assert routing3.get("ignore") == ["Anthropic"]
+
+    # Re-saving standing preference clears observed_refusal immediately even on rev1!
+    sp.save_serving_preference(route_key, {"ignore": ["Anthropic"]}, by="mind", why="retry after fix", drive_root=isolated_root)
+    saved_after = sp.get_serving_preference(route_key, drive_root=isolated_root)
+    assert "observed_refusal" not in saved_after
+    target4 = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    assert llm_routing.openrouter_chat_routing(target4, [], drive_root=isolated_root).get("ignore") == ["Anthropic"]
+
+
+def test_shedding_402_rescues_without_durable_mark_and_baseline_failure_blames_nothing(isolated_root, monkeypatch):
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
+    sp.save_serving_preference(route_key, {"only": ["Anthropic"]}, by="mind", why="prefer anthropic", drive_root=isolated_root)
+    client = LLMClient(api_key="sk-or-test")
+
+    # 402 BYOK bypass rescues current send cleanly WITHOUT writing durable observed_refusal!
+    target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    calls = []
+
+    def create_402(**kwargs):
+        prov = (kwargs.get("extra_body") or {}).get("provider") or {}
+        calls.append(dict(prov))
+        if prov.get("only"):
+            raise _HttpError("Insufficient credits on BYOK", status_code=402)
+        return _OkResponse("ok-after-402")
+
+    resp = client._create_chat_completion_with_retries(
+        create_402,
+        {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing}},
+        target,
+    )
+    assert resp.model_dump()["choices"][0]["message"]["content"] == "ok-after-402"
+    assert len(calls) == 2
+    assert "observed_refusal" not in sp.get_serving_preference(route_key, drive_root=isolated_root)
+
+    # When BOTH mind layer AND baseline fail, blame NOTHING on mind layer and propagate baseline_exc!
+    target_both = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing_both = llm_routing.openrouter_chat_routing(target_both, [], drive_root=isolated_root)
+    base_exc = _HttpError("Account key disabled", status_code=401)
+
+    def create_both_fail(**kwargs):
+        prov = (kwargs.get("extra_body") or {}).get("provider") or {}
+        if prov.get("only"):
+            raise _HttpError("No endpoints available", status_code=404)
+        raise base_exc
+
+    with pytest.raises(_HttpError) as caught:
+        client._create_chat_completion_with_retries(
+            create_both_fail,
+            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing_both}},
+            target_both,
+        )
+    assert caught.value is base_exc
+    assert "observed_refusal" not in sp.get_serving_preference(route_key, drive_root=isolated_root)
+
+
+def test_shedding_guards_owner_words_single_send_inflight_402_output_and_pinned_settings(isolated_root, monkeypatch):
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
+    client = LLMClient(api_key="sk-or-test")
+
+    # 1. owner_words standing layer NEVER sheds!
+    sp.save_serving_preference(route_key, {"ignore": ["Anthropic"]}, by="owner_words", owner_words="no anthropic", drive_root=isolated_root)
+    target_ow = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing_ow = llm_routing.openrouter_chat_routing(target_ow, [], drive_root=isolated_root)
+    assert target_ow.get("_mind_routing_layer_active") is None
+    ow_calls = 0
+
+    def fail_404(**kwargs):
+        nonlocal ow_calls
+        ow_calls += 1
+        raise _HttpError("No endpoints available", status_code=404)
+
+    with pytest.raises(_HttpError):
+        client._create_chat_completion_with_retries(
+            fail_404,
+            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing_ow}},
+            target_ow,
+        )
+    assert ow_calls == 1
+
+    # Switch back to mind standing layer for remaining guard tests.
+    sp.clear_serving_preference(route_key, allow_owner_clear=True, drive_root=isolated_root)
+    sp.save_serving_preference(route_key, {"ignore": ["Anthropic"]}, by="mind", drive_root=isolated_root)
+
+    # 2. single_physical_send() MUST NOT shed!
+    target_ss = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing_ss = llm_routing.openrouter_chat_routing(target_ss, [], drive_root=isolated_root)
+    ss_calls = 0
+
+    def fail_ss(**kwargs):
+        nonlocal ss_calls
+        ss_calls += 1
+        raise _HttpError("No endpoints available", status_code=404)
+
+    with single_physical_send(lambda _r: None), pytest.raises(_HttpError):
+        client._create_chat_completion_with_retries(
+            fail_ss,
+            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing_ss}},
+            target_ss,
+        )
+    assert ss_calls == 1
+
+    # 3. 402 openrouter_in_flight_budget, 401, 429, 503, ToS 403, and post-output failures MUST NOT shed!
+    assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("held", status_code=402, code="openrouter_in_flight_budget")) is None
+    assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("bad key", status_code=401)) is None
+    assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("rate limit", status_code=429)) is None
+    assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("down", status_code=503)) is None
+    assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("prohibited due to a violation of provider terms of service", status_code=403)) is None
+    assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("midstream", status_code=400, model_output_received=True)) is None
+
+    # 4. Under real OUROBOROS_SETTINGS_SHA256 pin, async shedding rescues cleanly without crashing!
+    import hashlib
+    from ouroboros import config as _cfg
+    settings_file = isolated_root / "settings.json"
+    settings_bytes = b"{}\n"
+    settings_file.write_bytes(settings_bytes)
+    monkeypatch.setattr(_cfg, "SETTINGS_PATH", settings_file)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_SHA256", hashlib.sha256(settings_bytes).hexdigest())
+    target_async = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing_async = llm_routing.openrouter_chat_routing(target_async, [], drive_root=isolated_root)
+
+    async def create_async(**kwargs):
+        prov = (kwargs.get("extra_body") or {}).get("provider") or {}
+        if prov.get("ignore"):
+            raise _HttpError("No endpoints available", status_code=404)
+        return _OkResponse("async-rescued")
+
+    resp_async = asyncio.run(
+        client._create_chat_completion_with_retries_async(
+            create_async,
+            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing_async}},
+            target_async,
+        )
+    )
+    assert resp_async.model_dump()["choices"][0]["message"]["content"] == "async-rescued"
+    # Pinned fallback cache now yields on next dispatch too!
+    target_async2 = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing_async2 = llm_routing.openrouter_chat_routing(target_async2, [], drive_root=isolated_root)
+    assert "ignore" not in routing_async2
+    assert target_async2["_routing_provenance"]["_drop_code"] == "serving_layer_refused"
+
+
+def test_preflight_receipt_discloses_catalog_scope_and_recent_empirical_stats(isolated_root, monkeypatch):
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: ({}, ""))
+    monkeypatch.setattr(
+        "ouroboros.llm_routing.resolve_target",
+        lambda m, **kw: {
+            "provider": "openrouter", "resolved_model": "anthropic/claude-opus-5.5",
+            "usage_model": "anthropic/claude-opus-5.5", "base_url": "https://openrouter.ai/api/v1", "connection": "",
+        },
+    )
+    # Seed one recent failed attempt on the default connection.
+    req = ua.AttemptRequest(
+        model="anthropic/claude-opus-5.5", provider="openrouter", connection="default",
+        reservation_usd=1.0, drive_root=isolated_root, task_id="t1", root_task_id="t1",
+    )
+    with pytest.raises(_HttpError):
+        ua.execute_physical_attempt(req, lambda: (_ for _ in ()).throw(_HttpError("No endpoints available", status_code=404)))
+
+    ctx = SimpleNamespace(
+        drive_root=isolated_root, task_id="root1", task_metadata={"type": "user"},
+        active_model="anthropic/claude-opus-5.5", active_use_local=False, work_route_options=None,
+    )
+    receipt, err = apply_switch_model_route_options(ctx, route_options={"ignore": ["baidu"]}, route_scope="standing")
+    assert not err and receipt is not None
+    assert receipt["checked_scope"] == "public_endpoint_catalog"
+    assert "guardrails" in receipt["scope_note"]
+    assert receipt["empirical_recent"]["failed_calls"] == 1
+    assert receipt["empirical_recent"]["failure_causes"][0]["status"] == 404
+
+    # inspect_route reflects standing_yielding when observed_refusal is active.
+    sp.record_observed_refusal(
+        "anthropic/claude-opus-5.5",
+        connection_revision=route_health.live_connection_revision_key("anthropic/claude-opus-5.5"),
+        status=404, words="guardrail", drive_root=isolated_root,
+    )
+    view = route_inspection.inspect_route(route="anthropic/claude-opus-5.5", drive_root=isolated_root)
+    assert view["controls"]["standing_yielding"] is True
+
+
+def test_signature_repair_runs_before_shedding_and_dropped_work_attributes_standing(isolated_root, monkeypatch):
+    route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
+    sp.save_serving_preference(route_key, {"ignore": ["Google"]}, by="mind", drive_root=isolated_root)
+    client = LLMClient()
+    monkeypatch.setattr(client, "_rotate_openrouter_session_affinity", lambda payload, target: payload)
+
+    # 1. Stale reasoning-signature 400 repairs signature FIRST without shedding or blaming standing!
+    target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    monkeypatch.setattr(
+        client, "_openrouter_signature_retry_kwargs",
+        lambda t, cand, err: ({**cand, "_sig_stripped": True} if not cand.get("_sig_stripped") else None),
+    )
+    seen_calls = []
+
+    def create_sig(**kwargs):
+        seen_calls.append(kwargs)
+        if not kwargs.get("_sig_stripped"):
+            raise _HttpError("Invalid thought signature", status_code=400)
+        return _OkResponse("sig-repaired")
+
+    resp = client._create_chat_completion_with_retries(
+        create_sig,
+        {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing}},
+        target,
+    )
+    assert resp.model_dump()["choices"][0]["message"]["content"] == "sig-repaired"
+    assert len(seen_calls) == 2
+    assert (seen_calls[1].get("extra_body") or {}).get("provider", {}).get("ignore") == ["Google"]
+    assert "observed_refusal" not in (sp.get_serving_preference(route_key, drive_root=isolated_root) or {})
+
+    # 2. If work layer was dropped at composition, active_layer attributes mind_standing!
+    t_attr = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    sp.attach_mind_layer_shed_context(
+        t_attr, route_model="anthropic/claude-opus-5.5", route_key=route_key, conn_rev="api:openrouter@or-anth#rev1",
+        drive_root=isolated_root, composed_provider={"ignore": ["Google"]}, owner_baseline_provider={},
+        eff_work_mind={"only": ["Bad"]}, standing_opts={"ignore": ["Google"]}, provenance={"_dropped_layer": "work"},
+    )
+    assert t_attr["_mind_routing_layer_active"] == "mind_standing"
+
+    # 3. Re-saving work route options via set_work_route_choice evicts in-process _WORK_REFUSALS.
+    work_ctx = SimpleNamespace(work_route_options=None)
+    sp.set_work_route_choice(work_ctx, route_key, {"only": ["Anthropic"]})
+    sp.record_mind_layer_shed_result(
+        {
+            "_mind_routing_layer_active": "mind_work", "_mind_routing_route_key": route_key,
+            "_mind_routing_connection_revision": "api:openrouter@or-anth#rev1",
+            "_mind_routing_work_options": {"only": ["Anthropic"]},
+        },
+        status_code=404, words="guardrail",
+    )
+    assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is not None
+    sp.set_work_route_choice(work_ctx, route_key, {"only": ["Anthropic"]})
+    assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is None

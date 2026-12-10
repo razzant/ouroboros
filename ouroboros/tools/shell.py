@@ -788,15 +788,12 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("run_script", {
             "name": "run_script",
             "description": (
-                (
-                    'Run a declared interpreter on a temporary inline script in a private directory of the mapped '
-                    "workspace or task drive. Python does not add cwd to imports. Node's staged .js follows its package "
-                    "for format/imports, regardless of an outside cwd. Pass module_format to force that one call's Node "
-                    "module format — 'esm' stages an ES module (.mjs), 'commonjs' stages CommonJS (.cjs) — when the "
-                    "project's own rules would reject the script. Omit it and the project's rules apply; the package "
-                    "scope and its '#imports' stay the same either way. Keep reusable scripts in a skill payload and "
-                    'invoke those files with run_command. The underlying command result echoes the resolved cwd.'
-                )
+                "Run a declared interpreter on a temporary inline script in a private directory of the mapped "
+                "workspace or task drive. Python does not add cwd to imports. Node's staged .js follows its package "
+                "for format/imports, regardless of an outside cwd (use module_format to override format when the "
+                "project's own rules would reject the script). "
+                "Keep reusable scripts in a skill payload and invoke those files with run_command. "
+                "The underlying command result echoes the resolved cwd."
             ),
             "parameters": {"type": "object", "properties": {
                 "script": {"type": "string"},
@@ -804,35 +801,25 @@ def get_tools() -> List[ToolEntry]:
 	                "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: 'esm' stages the script as an ES module (.mjs), 'commonjs' as CommonJS (.cjs). Omit to keep the project's own rules — a staged .js follows the nearest package.json, and the package scope with its '#imports' is unchanged either way."},
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. Docker backend aliases inside active_workspace are accepted."},
-	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Requires Settings access. Env var → key; diagnostics mask secrets."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Same semantics as run_command.env_from_settings."},
 	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
-	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
-	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
+	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Same as run_command.bucket."},
+	                "skill_name": {"type": "string", "description": "Same as run_command.skill_name."},
 	                "outputs": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. The store is created lazily. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
+	                    "description": "Same semantics as run_command.outputs.",
 	                },
 	                "scratch": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": (
-	                        (
-    'Throwaway verification files only, confined to cwd: new untracked files or untracked files this '
-    'task created earlier (adopted by sha, safe to redeclare). Tracked files and directories refuse. '
-    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch. Use '
-    'outputs for deliverables.'
-)
-	                    ),
+	                    "description": "Same semantics as run_command.scratch.",
 	                },
 	                "timeout_sec": {
 	                    "type": "integer",
-	                    "description": (
-	                        "Optional per-call timeout in seconds for long scripts (alias: timeout). Narrowed only by "
-	                        "the task's deadline or budget; one this platform cannot wait on is refused. Omit for the default."
-	                    ),
+	                    "description": "Same semantics as run_command.timeout_sec.",
 	                },
 	                **RESULT_VIEW_PARAMS,
 	            }, "required": ["script"]},

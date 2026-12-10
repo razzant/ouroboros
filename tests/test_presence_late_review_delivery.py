@@ -648,3 +648,36 @@ def test_saved_wait_cursors_do_not_prove_receipt_of_a_settled_presence_outcome(t
         with store.open_store(tmp_path, write=False) as txn:
             [duty] = list(txn.set_rows(OWED_SET).values())
         assert ended_left_review(dict(duty["left_review"])) != "collected"
+
+
+@pytest.mark.parametrize("index", ["unreadable", "absent"])
+def test_a_presence_review_settled_with_its_record_unreadable_owes_its_mark(tmp_path, monkeypatch, index):
+    """Presence speech departs at once, so a settled review whose record cannot be read now has no reader in the
+    turn: it owes its mark as unread feedback (``left="unread"``), which a saved whole receipt retires as before. A
+    delivery that learned of no such record owes nothing here."""
+    from ouroboros.review_pause import retire_unread_review
+
+    for sub in ("logs", "locks", "state"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="speech-turn")
+    told = []
+
+    def settled(ctx, _sha, rows=None, refusal=False):
+        ctx._result_review_unread = "rl-unread" if index == "unreadable" else ""
+        return None
+    monkeypatch.setattr(review_result, "_reserve_refused", lambda *_a, **_k: False)
+    monkeypatch.setattr("ouroboros.tools.review_change.run_review_change", lambda *_a, **_k: {"state": "settled"})
+    monkeypatch.setattr(review_result, "settled_result_record", settled)
+    monkeypatch.setattr(review_result, "_result_rows", lambda _ctx: [
+        {"record_id": "rl-unread", "review_wave_id": "round-unread", "verdict": {"aggregate": "FAIL"}, "subject": {}}])
+    monkeypatch.setattr(review_result, "_unread_review", lambda *a, **k: told.append(a[4]) or False)
+    subject = SimpleNamespace(diff_sha="d" * 64, tree_sha="t" * 64)
+    assert review_result._presence_result_review(ctx, "spoken", {}, subject, None, owed=True) is False
+    if index == "absent":
+        assert unread_duties(tmp_path) == [] and told == []
+        return
+    assert unread_duties(tmp_path) == ["rl-unread"] and told[0]["record_id"] == "rl-unread"
+    with store.open_store(tmp_path, write=False) as txn:
+        [duty] = [row["left_review"] for row in txn.set_rows(OWED_SET).values()]
+    assert (duty["retry_key"], duty["task_id"], duty["surface"]) == ("round-unread", "speech-turn", "result")
+    assert retire_unread_review(ctx, surface="result", record_id="rl-unread") is True and unread_duties(tmp_path) == []

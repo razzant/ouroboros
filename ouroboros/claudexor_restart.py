@@ -118,16 +118,18 @@ def restart_preview() -> Dict[str, Any]:
     """What Restart Claudexor would end and start, read now; changes nothing, starts nothing."""
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_exit_facts import runtime_facts
-    from ouroboros.engine_pin_policy import engine_pin_transition
+    from ouroboros.claudexor_served_runtime import engine_standing
+    from ouroboros.engine_pin_policy import engine_pin_transition, standing_lines
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
     from ouroboros.gateways.claudexor_live_runs import read_live_runs
 
-    state, serving, live, calls, error = ENGINE_NOT_STARTED, None, None, None, ""
+    state, serving, live, calls, error, recovering = ENGINE_NOT_STARTED, None, None, None, "", False
     if owned_daemon_provisioned():
         state = ENGINE_NOT_ANSWERING
         try:
             with read_owned_gateway(timeout_sec=SHORT_POLL_TIMEOUT_SEC) as gateway:
                 state, serving = ENGINE_SERVING, (gateway.engine_version, gateway.engine_build_sha)
+                recovering = getattr(gateway, "serving_mode", "") == "recovery_only"  # answers; no floor proven
                 live = read_live_runs(gateway, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
                 try:  # optional: older engines have no status route, and a count is never invented
                     calls = (runtime_facts(gateway.daemon_status(timeout_sec=SHORT_POLL_TIMEOUT_SEC))["admission"]
@@ -172,12 +174,17 @@ def restart_preview() -> Dict[str, Any]:
     transition = engine_pin_transition(pin, serving)
     warnings = []
     if transition["direction"] == "backward":
-        warnings.append({
-            "code": PIN_BELOW_SERVING, "pin_version": pin.version, "serving_version": serving[0],
-            "message": (f"This Ouroboros version pins Claudexor {pin.version}, older than the serving {serving[0]}. "
-                        f"Engine data only moves forward: after the restart {pin.version} may refuse the data "
-                        f"{serving[0]} wrote, and then Claudexor does not start."),
-        })
+        # What the restart's start runs, from the engine's own files (the kept copy of the release that served this
+        # data, or nothing until an update); without that record, the pin alone, which a normal-mode engine's data
+        # refuses; one answering in recovery only proves no floor (its store may never have opened), so it may.
+        then = (f"{pin.version} may refuse the data {serving[0]} wrote, and then Claudexor does not start" if recovering
+                else f"{pin.version} cannot start with the data {serving[0]} used, and nothing runs on this engine "
+                f"until an update to a version that pins {serving[0]} or newer")
+        said = standing_lines(engine_standing()) or [
+            f"This Ouroboros version pins Claudexor {pin.version}, older than the serving {serving[0]}. Engine data only "
+            f"moves forward: after the restart {then}."]
+        warnings.append({"code": PIN_BELOW_SERVING, "pin_version": pin.version, "serving_version": serving[0],
+                         "message": " ".join(said)})
     engine = {"state": state, "serving": transition["serving"], "pin": transition["target"],
               "direction": transition["direction"]}
     active, queued = ((calls.get(key) or {}).get("model") for key in ("active", "queued")) if calls else (None, None)

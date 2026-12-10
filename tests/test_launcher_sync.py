@@ -514,7 +514,7 @@ def test_recorded_server_cleanup_kills_verified_process_group(monkeypatch, tmp_p
     monkeypatch.setattr(launcher, "process_group_id", lambda _pid: 33333)
     monkeypatch.setattr(launcher, "process_command", lambda _pid: f"{sys.executable} {server_py}")
     monkeypatch.setattr(launcher, "current_process_group_id", lambda: 99999)
-    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda: set())
+    monkeypatch.setattr(launcher, "_retained_shared_daemon_pids", lambda bounded=False: set())
     monkeypatch.setattr(launcher, "time", types.SimpleNamespace(sleep=lambda *_a, **_k: None, monotonic=time.monotonic))
     monkeypatch.setattr(launcher, "terminate_process_group_id", lambda pgid, **kw: killed.append(("term", pgid)))
     monkeypatch.setattr(launcher, "kill_process_group_id", lambda pgid, **kw: killed.append(("killpg", pgid)))

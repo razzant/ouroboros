@@ -380,23 +380,59 @@ _UNKNOWN_INSTALLS: Dict[str, Dict[str, Any]] = {}
 _INSTALLING: set = set()  # names whose install is running now: a second press is refused, not queued
 
 
+def _installer() -> Tuple[List[str], str]:
+    """This Mac's Claudexor CLI for a remote engine's Check or Install (this version's pinned one), and what failed when
+    there is none (``""`` when found). Both presses are explicit owner actions, so a missing CLI is prepared here, once
+    per press: the runtime manager's ``ensure`` of this version's pin, which an attach to a newer engine no longer makes
+    on its own; never in a process that only attaches (an isolated review prepares no engine)."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager
+    from ouroboros.review_run_isolation import attach_home, run_cap_from_env
+
+    manager = get_runtime_manager()
+    command = manager.resolve_cli_command(require_npm=False)
+    if command:
+        return command, ""
+    if attach_home() is not None or run_cap_from_env() is not None:
+        return [], "an isolated review prepares no engine"
+    try:
+        manager.ensure()
+    except ClaudexorRuntimeError as exc:
+        return [], f"{exc.code}: {str(exc)[:300]}"
+    command = manager.resolve_cli_command(require_npm=False)
+    return command, ("" if command else "the prepared runtime offers no Claudexor CLI")
+
+
+def _installer_unready(failure: str) -> str:
+    """The press's refusal when this Mac's Claudexor installer could not be prepared (``failure``: what failed): nothing
+    ran on the server, and the ways that remain: a separate install there and, below the release that served this
+    computer's engine data (``claudexor_served_runtime.engine_standing``), an update to a version that pins it."""
+    from ouroboros.claudexor_served_runtime import engine_standing
+
+    try:
+        standing = engine_standing()
+    except Exception:  # unreadable: the way that holds either way
+        log.debug("The engine standing is unreadable for the installer's words", exc_info=True)
+        standing = {}
+    served = standing["record"]["version"] if standing.get("relation") in ("below", "major_differs") else ""
+    return (f"The Claudexor installer could not be prepared on this computer: {failure}. Nothing was run on the server. "
+            "You can install Claudexor separately on the server" + (
+                f", or update Ouroboros to a version that pins Claudexor {served} or newer" if served else "") + ".")
+
+
 def _cli(name: str, args: List[str], wait_sec: float, *, effect: bool = False) -> Dict[str, Any]:
     """One run of this Mac's Claudexor CLI (``claudexor remote …``, its pinned managed command, no shell, a tracked
-    child) answering JSON. A missing CLI or a read that is not its JSON is a typed refusal, never a success. With
-    ``effect`` (the install) a command that ran but gave no readable answer (killed at its time limit, stopped, not
-    its JSON) is ``install_outcome_unknown``: something may have been installed."""
+    child) answering JSON. A missing CLI is prepared by this press first (``_installer``); one that cannot be, or a read
+    that is not its JSON, is a typed refusal, never a success. With ``effect`` (the install) a command that ran but
+    gave no readable answer (killed at its time limit, stopped, not its JSON) is ``install_outcome_unknown``: something
+    may have been installed."""
     import json
 
     from ouroboros import remote_engines
-    from ouroboros.claudexor_runtime import ClaudexorRuntimeManager
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
-    command = ClaudexorRuntimeManager().resolve_cli_command(require_npm=False)
+    command, failure = _installer()
     if not command:
-        return {"ok": False, "code": "engine_install_unavailable", "message": (
-            "The Claudexor installer is not ready on this computer. Open Settings → Accounts and keys → Codex and press "
-            "‘Check accounts (starts the agent daemon)’. No sign-in is needed for this step. Return here and press "
-            "Check again. You can also install Claudexor separately on the server.")}
+        return {"ok": False, "code": "engine_install_unavailable", "message": _installer_unready(failure)}
     try:
         answer = remote_engines.run_tracked([*command, "remote", *args, "--json"], timeout_sec=wait_sec,
                                             what=f"Claudexor's {args[0]} for {name}", check=False)

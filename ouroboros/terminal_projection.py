@@ -516,16 +516,19 @@ def completion_notice(record: dict) -> dict:
                and objective.get("status") in {"pass", "not_evaluated"} and phase in {"done", "warn"})
     gate = card_line(record.get(WORK_KEY))
     incident = provider_incident_line(record)
+    conn_ref = record.get("terminal_connection_refusal") if isinstance(record.get("terminal_connection_refusal"), dict) else None
     return {"neutral": neutral, "detail": detail or ("" if neutral else full or str(record.get("reason_detail") or "")), "phase": phase,
-            **({"review_gate": gate} if gate else {}), **({"provider_incident": incident} if incident else {})}
+            **({"review_gate": gate} if gate else {}), **({"provider_incident": incident} if incident else {}),
+            **({"connection_refusal": dict(conn_ref)} if conn_ref and conn_ref.get("connection_id") else {})}
 
 
 def provider_completion_fields(record: dict) -> dict:
     """A card can recover this attempt's typed incident without replacing ordinary completion facts."""
     from ouroboros.task_finalization import provider_incident_line
 
+    has_refusal = isinstance(record.get("terminal_connection_refusal"), dict) and bool(record["terminal_connection_refusal"].get("connection_id"))
     if (record.get("status") == "failed" and record.get("reason_code") in {"provider_unavailable", "context_capacity"}
-            and provider_incident_line(record)):
+            and (provider_incident_line(record) or has_refusal)):
         return {"completion_notice": completion_notice(record)}
     return {}
 

@@ -587,7 +587,8 @@ class ResourceDeferral:
         self._retained: tuple | None = None
 
     def retain(self, receiver: Any, error: Exception, values: dict) -> None:
-        self._retained = (receiver, error, values)
+        binding = (_REPREPARE.get() or {}).get(self.role)
+        self._retained = (receiver, error, values, bool(binding and binding[2]))
         self.fact = {"reason": model_wait_reason(error), "role": self.role, "model": str(values.get("model") or ""),
                      "transport_reason": model_wait_reason(error, caller_reason=False),
                      "physical_attempt_id": getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None),
@@ -595,8 +596,9 @@ class ResourceDeferral:
                      "account_rotation": copy.deepcopy(getattr(error, "account_rotation", None))}
 
     def ask_owner(self, context: "TaskModelWait") -> dict:
-        receiver, error, values = self._retained
-        return context.wait(receiver, error, values)
+        receiver, error, values, wakes = self._retained
+        with context.register_reprepare(self.role, lambda kwargs: kwargs, owner_model_wake=wakes):
+            return context.wait(receiver, error, values, after_fallback_walk=True)
 
     def terminal(self, *, fallbacks_tried: list, owner_wait: str) -> dict:
         """The typed temporary non-success when no route recovered it and no owner wait follows."""
@@ -1020,16 +1022,25 @@ class TaskModelWait:
             return {str(row.get("_slot_id") or "") for row in self.waits.values() if row.get("state") == "waiting"}
 
     def wait(self, llm: Any, error: Exception, kwargs: dict,
-             caller_cancel: threading.Event | None = None) -> dict:
+             caller_cancel: threading.Event | None = None, *, after_fallback_walk: bool = False) -> dict:
         """Hold this call's live stack; metadata checks never generate an answer."""
         from ouroboros import config
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+        from ouroboros.provider_connections import api_connection_for_model
         from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
+        from ouroboros.route_choice import (
+            CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, apply_wait_rebind, wait_watch_change, wait_watch_entry,
+        )
 
         role = kwargs["model_role"]
         binding = (_REPREPARE.get() or {}).get(role)
         owner_model_wake = bool(binding and binding[2])
+        watch_state = wait_watch_entry(
+            self, role, kwargs["model"], bool(kwargs.get("use_local")),
+            round_wake=owner_model_wake, after_fallback_walk=after_fallback_walk,
+        )
+        conn_id = api_connection_for_model(kwargs["model"], bool(kwargs.get("use_local")))
         try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
@@ -1053,6 +1064,7 @@ class TaskModelWait:
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
+               **({"connection": conn_id} if conn_id else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
                "processing_preference": str(kwargs.get("processing_preference") or ""),
                "credential_profile_id":"" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
@@ -1094,6 +1106,15 @@ class TaskModelWait:
                 if control:
                     resolution = control
                     raise ModelWaitInterrupted(control, role=role, cause=error)
+                watch_reason, watch_payload = wait_watch_change(self, watch_state)
+                if watch_reason == ROUTE_MOVED_WAKE:
+                    resolution = ROUTE_MOVED_WAKE
+                    if watch_payload is None:
+                        raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error)
+                    return apply_wait_rebind(kwargs, watch_payload)
+                if watch_reason == CONNECTION_UPDATED_WAKE:
+                    resolution = CONNECTION_UPDATED_WAKE
+                    return kwargs
                 self._drain_controls()
                 with self.lock:
                     action = row.pop("_action", None)
@@ -1149,7 +1170,8 @@ class TaskModelWait:
                 self.quota_leave(wait_id, slot_id)
             row.update(state="resolved", resolution=resolution)
             self._publish(row, applied_request_id=request_id)
-            if resolution in {"resource_available", "model_switched", "retry_requested"} and (
+            if resolution in {"resource_available", "model_switched", "retry_requested",
+                              ROUTE_MOVED_WAKE, CONNECTION_UPDATED_WAKE} and (
                     self.tool_context is not None or "review_operation" in self.row_facts):
                 from types import SimpleNamespace
 
@@ -1348,46 +1370,6 @@ def owner_awaits_current_call() -> bool:
     from supervisor.active_activity import reply_expected
 
     return getattr(current_usage_scope(), "category", "") not in _AFTER_THE_REPLY and reply_expected(task)
-
-
-def announce_capability_refusal(error: Exception, *, drive_root: Any) -> None:
-    """One owner notice per account/model episode when no account can serve a model.
-
-    An account-service fact, not a helper's answer and not a timer: the engine's
-    typed facts decide (``capability_notice``), its episode is the delivery id, and
-    the unchanged durable outbox sends one row however many helpers hit it; a
-    successful differential call never enters here. The task that first saw it is
-    named, not part of the id. A bare library caller gets the same diagnostics on
-    its error and no chat side effect.
-    """
-    from ouroboros.llm_substitution import capability_notice
-
-    owner = current_model_wait()
-    if owner is None or owner.closed:
-        return
-    notice = capability_notice(getattr(error, "problem", None) or {})
-    if notice is None:
-        return
-    delivery_id, text = notice
-    root = owner.canonical_root or drive_root
-    try:
-        from ouroboros.projects_registry import task_presentation_snapshot
-
-        label = task_presentation_snapshot(root, owner.task_id, task=owner.task).get("target_label") or ""
-    except Exception:
-        label = ""  # the notice outranks its label
-    try:
-        from supervisor.schedule_notes import owner_chat_id
-        from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
-
-        enqueue_terminal_delivery_outcome(root, {
-            "type": "send_message", "chat_id": owner_chat_id(root), "task_id": "",
-            "text": text + (f"\nFirst seen in {label}." if label else ""), "role": "system",
-            "system_type": "model_capability_notice", "delivery_id": delivery_id,
-        }, event_queue=owner.event_queue)
-    except Exception:
-        import logging
-        logging.getLogger(__name__).warning("Capability refusal notice could not be queued", exc_info=True)
 
 
 @contextlib.contextmanager
