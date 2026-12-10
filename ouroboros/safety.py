@@ -653,7 +653,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     call's place facts come from the descriptor being dispatched (``ext_tool``), never a later publication."""
     from ouroboros.place_guard import place_evidence, safety_place_facts
     from ouroboros.tool_effects import mcp_sends_as
-    from ouroboros.safety_evidence import checked_call_evidence, focus_event_source, with_author
+    from ouroboros.safety_evidence import checked_call_evidence, focus_event_source, own_repository, with_author
 
     metadata = getattr(ctx, "task_metadata", None) or {}
     kind = work_kind(metadata)
@@ -698,7 +698,8 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     bundle = {
         "work": {"kind": kind, "label": "linked Ouroboros" if letter else ("your work" if kind == "owner" else "consciousness"),
                  "root_task_id": _root_id(ctx), "task_id": getattr(ctx, "task_id", ""), "runtime_mode": _runtime_mode(ctx),
-                 "consciousness_autonomy": metadata.get("consciousness_autonomy"), "now": utc_now_iso("seconds")},
+                 "consciousness_autonomy": metadata.get("consciousness_autonomy"), "now": utc_now_iso("seconds"),
+                 **own_repository(ctx)},
         "occasion": {"cause": occasion, "consciousness_cause": metadata.get("consciousness_cause"),
                      "origin_wake_task_id": metadata.get("origin_wake_task_id"), "focus": focus,
                      "sources": sources, "retained_host_sources": isinstance(directives, list), **link},
