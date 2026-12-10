@@ -313,20 +313,22 @@ def inspect_and_stage_workspace_path(
             with fh:
                 mode_bits = stat.S_IMODE(opened_st.st_mode)
                 hasher, size = hashlib.sha256(), 0
-                fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                dst_open = os.fdopen(fd, "wb")
+                try:  # the input is open: a stage that cannot be made or written refuses the entry, never "missing"
+                    fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except OSError as exc:  # nothing was created, so nothing is removed
+                    raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace path {rel} not staged: {exc}") from exc
                 try:
-                    while block := fh.read(1 << 20):
-                        hasher.update(block)
-                        size += len(block)
-                        dst_open.write(block)
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        dst_open.close()
+                    with os.fdopen(fd, "wb") as dst_open:
+                        while block := fh.read(1 << 20):
+                            hasher.update(block)
+                            size += len(block)
+                            dst_open.write(block)
+                except Exception as exc:
                     with contextlib.suppress(OSError):
-                        stage_path.unlink()
+                        stage_path.unlink()  # the partial copy this call created
+                    if isinstance(exc, OSError):
+                        raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace path {rel} not copied: {exc}") from exc
                     raise
-                dst_open.close()
                 return {
                     "type": "file",
                     "mode": mode_bits,
@@ -352,7 +354,8 @@ def _stat_of(path: pathlib.Path) -> Optional[List[int]]:
 
 def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> bool:
     """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry), or an ignored ``HEAD``
-    beside ``objects/`` and ``refs/`` (Git lists a bare repository file by file): held, never released."""
+    beside ``objects/`` and ``refs/`` (Git lists a bare repository file by file): held, never released, except in a
+    receipted review seat, which goes without it (``prepare_review_seat_release``)."""
     entry = pathlib.Path(workspace_root) / str(rel_path).rstrip("/")
     if os.path.lexists(entry / ".git"):
         return True
@@ -756,18 +759,21 @@ def prepare_review_seat_release(
     """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt.
     ``receipt``: the seat's own durable capture receipt; the residual capture saves every ordinary file it can read
     that the receipt's patch left out, skipping what it cannot take (a populated gitlink, a link's target, a special
-    entry, either side of a file replaced by a folder) and the installation settings the receipt names. For such a
-    seat it is best effort: its callers release the copy whatever this returns, as before this capture existed; a seat
-    without a receipt keeps its copy when this refuses."""
+    entry, either side of a file replaced by a folder, one whose private stage copy fails) and the installation settings
+    the receipt names. For such a seat it is best effort: its callers release the copy whatever this returns, as
+    before this capture existed, and a refusal of the whole capture (an ignored repository, commits over the size
+    limit, a write the store refuses) can leave even ordinary sibling files unsaved. A seat without a receipt keeps
+    its copy when this refuses. Run by terminal release and pruning, never by a live thread's next turn, which
+    replaces its predecessor's copy directly."""
     from ouroboros.delegate_named_evidence import INSTALLATION_SETTINGS_GAP
     from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
     from ouroboros.utils import atomic_write_json
 
-    if area.is_symlink():
-        return {"ok": False, "reason": CAPTURE_UNPROVEN}
-    if not area.is_dir():
-        return {"ok": True, "receipt": receipt or {"status": "retained", "auto_captured": True, "cleanup_error": ""}}
-    try:
+    try:  # an I/O error, its first look at the copy included, refuses (a receipted seat's callers release anyway)
+        if area.is_symlink():
+            return {"ok": False, "reason": CAPTURE_UNPROVEN}
+        if not area.is_dir():
+            return {"ok": True, "receipt": receipt or {"status": "retained", "auto_captured": True, "cleanup_error": ""}}
         if marker is None:
             try:
                 marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))

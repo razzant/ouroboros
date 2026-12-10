@@ -1414,6 +1414,33 @@ def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tm
     assert manifest_bytes is not None and json.loads(manifest_bytes.decode("utf-8"))["files"][raw_rel_str]["sha256"] == hashlib.sha256(b"raw-byte-payload").hexdigest()
 
 
+def test_a_missing_input_is_missing_and_a_stage_that_cannot_be_made_is_a_refused_entry(tmp_path):
+    """Only the input's own lookup reports ``missing``. Once the input is open, a stage folder gone (ENOENT on the
+    destination) or a stage name already taken (EEXIST) refuses the entry: the input stays as it was, a stage this
+    call did not create is never removed, and a healthy stage copies the same bytes."""
+    import errno
+
+    root, stage_root = tmp_path / "work", tmp_path / "stage"
+    (root / "results").mkdir(parents=True)
+    stage_root.mkdir()
+    payload = b"day\treading\n1\t12.88\n"
+    (root / "results" / "observations.tsv").write_bytes(payload)
+    assert wr.inspect_and_stage_workspace_path(root, "results/gone.tsv", stage_root / "blob-0") == {"type": "missing"}
+    assert wr.inspect_and_stage_workspace_path(root, "absent/gone.tsv", stage_root / "blob-0") == {"type": "missing"}
+
+    for stage, cause in ((tmp_path / "lost" / "blob-1", errno.ENOENT), (stage_root / "taken", errno.EEXIST)):
+        if cause == errno.EEXIST:
+            stage.write_bytes(b"another writer's stage")
+        with pytest.raises(wr.ResidualCaptureRefused) as refused:
+            wr.inspect_and_stage_workspace_path(root, "results/observations.tsv", stage)
+        assert refused.value.reason == wr.CAPTURE_UNPROVEN and refused.value.__cause__.errno == cause
+        assert (root / "results" / "observations.tsv").read_bytes() == payload
+        assert stage.read_bytes() == b"another writer's stage" if cause == errno.EEXIST else not stage.exists()
+
+    staged = wr.inspect_and_stage_workspace_path(root, "results/observations.tsv", stage_root / "blob-2")
+    assert staged["type"] == "file" and staged["stage_file"].read_bytes() == payload and staged["size"] == len(payload)
+
+
 def test_enospc_adopt_deferred(tmp_path, monkeypatch):
     import errno
     import sqlite3
