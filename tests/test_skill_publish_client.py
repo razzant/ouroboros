@@ -58,7 +58,7 @@ def test_http_status_and_github_message_are_preserved(monkeypatch, status, body)
         assert "name" in error.message
 
 
-@pytest.mark.parametrize("kind", ["invalid_json", "graphql", "connection", "timeout"])
+@pytest.mark.parametrize("kind", ["http", "invalid_json", "graphql", "connection", "timeout"])
 def test_token_never_appears_in_errors_tracebacks_or_logs(monkeypatch, caplog, kind):
     caplog.set_level(logging.DEBUG)
 

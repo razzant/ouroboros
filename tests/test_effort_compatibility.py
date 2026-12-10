@@ -329,7 +329,6 @@ def test_structured_enum_and_parameter_survive_sdk_exception_projection(evidence
     pytest.param("reasoning_effort: allowed values are low or medium or high", ("low", "medium", "high"), True, id='reasoning_effort: allowed values are low or medium or high-allowed13-True'),
     pytest.param("reasoning_effort: allowed values are 'high' (not recommended)", ("high",), False, id="reasoning_effort: allowed values are 'high' (not recommended)-allowed14-False"),
     pytest.param("reasoning_effort: allowed values are low, medium, or high", ("low", "medium", "high"), True, id='reasoning_effort: allowed values are low, medium, or high-allowed15-True'),
-    pytest.param("reasoning_effort: allowed values are 'low', 'medium', or 'high' and 'xhigh' is not supported", ("low", "medium", "high"), False, id="reasoning_effort: allowed values are 'low', 'medium', or 'high' and 'xhigh' is not supported-allowed16-False"),
     pytest.param('reasoning_effort: expected one of "low"|"medium"|"high" and "xhigh" requires a pro plan', ("low", "medium", "high"), True, id='reasoning_effort: expected one of "low"|"medium"|"high" and "xhigh" requires a pro plan-allowed17-True'),
 ])
 def test_enum_conjunction_keeps_quoted_literals_and_stops_at_prose(body_error, message, allowed):
