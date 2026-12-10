@@ -245,7 +245,7 @@ _NOT_PASSED: Any = object()  # ``skills`` omitted: the section discovers them it
 
 @timed_section("installed_skills")
 def _build_installed_skills_section(env: Any, *, skills: Any = _NOT_PASSED, selected_skill: str = "",
-                                    first_view: Any = None) -> str:
+                                    first_view: Any = None, include_available_sources: bool = False) -> str:
     """Every enabled, admitted skill in both forms: the compact one keeps its status, description and
     trigger (owner 2.11.2026); schedules and model experience are the full form's, and which of an extension's
     tools this actor has, and where, is told by the actor's own map and tool list alone (``tool_connections``). A long field
@@ -273,7 +273,7 @@ def _build_installed_skills_section(env: Any, *, skills: Any = _NOT_PASSED, sele
         if not isinstance(skills, SkillDiscoveryFailure):
             note_enabled_skill_digests(first_view, skills)
     try:
-        return _installed_skills_section(env, skills, selected_skill)
+        return _installed_skills_section(env, skills, selected_skill, include_available_sources=include_available_sources)
     except Exception as exc:
         log.debug("Failed to build installed skills section", exc_info=True)
         from ouroboros.utils import truncate_within_limit
@@ -305,7 +305,7 @@ def _manifest(row: dict, card: bool = False) -> str:
         f"{bucket}, skill_name={str(row['name'])!r}, path={str(row['manifest_file'])!r}")
 
 
-def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -> HostSection:
+def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "", *, include_available_sources: bool = False) -> HostSection:
     # ``skills``: the context build's own discovery, so this catalog and its always-on block agree
     from ouroboros.skill_catalogue import (SkillDiscoveryFailure, always_in_context_skills, discover_context_skills,
                                            off_state, skill_status)
@@ -385,6 +385,9 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -
             lines.append("  Tools: skill_exec")
     _append_unadmitted(lines, operative, summary.get("skills") or [], env.drive_root, _field, off_state, skill_status,
                        summary.get("unreadable_sources") or [], selected_skill)
+    if include_available_sources:
+        from ouroboros.skill_source_catalog import append_available_sources
+        append_available_sources(lines, operative, env.drive_root, getattr(env, "repo_dir", None), summary.get("skills") or [])
     for form in (lines, operative):  # the call each address completes, once per form, before the untrusted metadata
         if any(line.startswith(_ADDRESSED) or _WHOLE in line for line in form):
             form.insert(len(_INSTALLED_SKILLS_HEADING) - 1, _MANIFEST_READ)

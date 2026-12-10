@@ -63,12 +63,13 @@ class FakeBridge:
 
 
 @pytest.fixture
-def panic_bridge(native_guard, monkeypatch):  # noqa: F811 — imported pytest fixture
+def panic_bridge(native_guard, monkeypatch, tmp_path):  # noqa: F811 — imported pytest fixture
     from ouroboros.server_control import PanicIngress
 
     bridge = FakeBridge()
     bridge.stopped = threading.Event()
-    bridge.panic = PanicIngress(bridge.stopped.set)  # no process coordinator
+    # No process coordinator; the door's data folder, as the server builds both: its 202 confirms this publication.
+    bridge.panic = PanicIngress(bridge.stopped.set, tmp_path)
     monkeypatch.setattr('ouroboros.panic_source.record_source', lambda *a, **kw: None)
     yield bridge
     for thread in threading.enumerate():

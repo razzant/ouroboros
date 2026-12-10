@@ -166,9 +166,9 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
 
     def _route_preferences_view() -> List[Dict[str, Any]]:
         try:
-            from ouroboros.serving_preferences import list_serving_preferences
+            from ouroboros.serving_preferences import list_serving_preferences_view
 
-            return list_serving_preferences(drive_root=data_dir)
+            return list_serving_preferences_view(drive_root=data_dir)
         except Exception:
             log.debug("Serving preferences unreadable for cost breakdown", exc_info=True)
             return []

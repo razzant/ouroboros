@@ -70,45 +70,63 @@ def test_standing_seeds_are_exact_valid_and_semantically_consistent(tmp_path):
     assert _names(max_schemas) == _names(low_schemas)
     assert set(_names(max_schemas)) == set(STANDARD_STANDING_SEED)
     assert set(_names(nano_schemas)) == set(NANO_STANDING_SEED)
-    # On the heavier install class (agent sessions configured), delegate_start stands beside the seed.
+    # On the heavier install class (agent sessions configured), the session trio stands beside the seed.
     from ouroboros.settings_integrity import task_settings_scope
 
     with task_settings_scope(_work({"enabled": True, "items": [_SESSION_ROW]})):
         session_schemas = initial_tool_schemas(reg, context_mode="max")
-    assert set(_names(session_schemas)) == set(_names(max_schemas)) | {"delegate_start"}
+    assert set(_names(session_schemas)) == set(_names(max_schemas)) | {"delegate_start", "delegate_wait", "delegate_message"}
 
 
 def test_delegate_start_stands_where_the_work_can_start_a_session_and_stays_on_demand_elsewhere(tmp_path,
                                                                                               monkeypatch):
     """A room starts an external coding session itself where its work's catalog is switched on and holds a switched-on
-    agent-session row (owner 6 Dec 2026): delegate_start then stands in Low and Max and leaves Block B's cold list;
-    Nano keeps its floor. Elsewhere, a list or row switched off included (a start there refuses), it stays on demand,
-    mapped there with its description and callable through call_tool. An invalid catalog is unknown, which keeps it
-    standing. The answer is read once per work from its task-start settings, so the work's tools[] and Block B do not
-    move between its rounds."""
+    agent-session row: delegate_start, delegate_wait and delegate_message then stand in Low and Max and leave Block B's
+    cold list; Nano keeps its floor. Elsewhere (including installs with only linked Ouroboroses or prior runs), all
+    three stay on demand, mapped there with their descriptions and callable through call_tool. An invalid catalog is
+    unknown, which keeps all three standing. The answer is read once per work from its task-start settings, so the
+    work's tools[] and Block B do not move between its rounds."""
     from ouroboros import subagent_runtime
     from ouroboros.settings_integrity import task_settings_scope
 
     reg = _make_registry(tmp_path)
     reads, read = [], subagent_runtime.runtime_subagent_settings
     monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **kw: reads.append(1) or read(**kw))
+    session_trio = ("delegate_start", "delegate_wait", "delegate_message")
 
-    def standing(mode):
-        return "delegate_start" in _names(initial_tool_schemas(reg, context_mode=mode))
+    def standing_all(mode):
+        names = set(_names(initial_tool_schemas(reg, context_mode=mode)))
+        return all(t in names for t in session_trio)
 
-    def cold():
-        return "\n- delegate_start: " in connection_views(reg, helper=False)[0]
+    def standing_none(mode):
+        names = set(_names(initial_tool_schemas(reg, context_mode=mode)))
+        return all(t not in names for t in session_trio)
+
+    def cold_all():
+        conn = connection_views(reg, helper=False)[0]
+        return all(f"\n- {t}: " in conn for t in session_trio)
+
+    def cold_none():
+        conn = connection_views(reg, helper=False)[0]
+        return all(f"\n- {t}: " not in conn for t in session_trio)
 
     for catalog in ({"enabled": True, "items": [_API_ROW, _SESSION_ROW]},
                     {"enabled": "yes", "items": []}):  # invalid: unknown, never "no sessions"
         with task_settings_scope(_work(catalog)):
-            assert standing("max") and standing("low") and not standing("nano") and not cold(), catalog
+            assert standing_all("max") and standing_all("low") and standing_none("nano") and cold_none(), catalog
     for catalog in ({"enabled": True, "items": [_API_ROW]}, "",
                     {"enabled": False, "items": [_SESSION_ROW]},  # the list switched off
                     {"enabled": True, "items": [_API_ROW, {**_SESSION_ROW, "enabled": False}]}):  # its row off
         with task_settings_scope(_work(catalog)):
-            assert not standing("max") and not standing("low") and cold(), catalog
-            assert "delegate_start" in _names(reg.schemas())
+            assert standing_none("max") and standing_none("low") and cold_all(), catalog
+            visible = set(_names(reg.schemas()))
+            assert all(t in visible for t in session_trio)
+            # Peer-only / prior-run access: cold delegate_wait remains reachable via call_tool and enable_tools.
+            bind_resident_schemas(reg, initial_tool_schemas(reg, context_mode="max"), gateway=True)
+            schema_out = reg.execute("enable_tools", {"tools": "delegate_wait"})
+            assert "## delegate_wait" in schema_out and "run_id" in schema_out
+            call_out = reg.execute("call_tool", {"name": "delegate_wait", "arguments": {"run_id": "nonexistent-peer-run"}})
+            assert "Unknown tool" not in call_out and "not enabled" not in call_out.lower()
     assert len(reads) == 6  # once per work, however many selections it makes
 
     with task_settings_scope(_work({"enabled": True, "items": [_SESSION_ROW]})):
@@ -116,7 +134,7 @@ def test_delegate_start_stands_where_the_work_can_start_a_session_and_stays_on_d
         for _ in range(2):  # two rounds of one work; a catalog read again would say "no sessions"
             rounds.append((_names(initial_tool_schemas(reg, context_mode="max")), connection_views(reg, helper=False)))
             monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **kw: {})
-    assert rounds[0] == rounds[1] and "delegate_start" in rounds[0][0]
+    assert rounds[0] == rounds[1] and all(t in rounds[0][0] for t in session_trio)
 
 
 def test_a_works_answer_stays_with_its_task_start_settings_however_works_interleave(tmp_path, monkeypatch):
@@ -663,7 +681,7 @@ def test_legacy_mcp_history_continuation_migration_and_128_failover_keep_custom_
     projected_msgs = project_messages_for_openai_custom(messages, projected.catalog)
     assert projected_msgs is not None
 
-    # Failover to 128-cap with 51 standing + 90 called pinned extensions retains ALL 90 historical names:
+    # Failover to 128-cap with 49 standing (+3 when sessions configured) + 90 called pinned extensions retains ALL 90 historical names:
     standing = initial_tool_schemas(reg, context_mode="max")
     exts = [
         {"type": "function", "function": {"name": f"ext_10_skill_op_{i}", "description": f"Op {i}.", "parameters": {"type": "object"}}}

@@ -325,7 +325,7 @@ def test_a_cut_check_output_is_readable_whole_from_the_same_run(registry, tmp_pa
     # matcher, or zero with a failing one. The handled FAIL is a completed call, not a tool error.
     assert errors == 0 and "FAIL: exit=%d" % code in content
     assert (receipt["status"], receipt["returncode"], receipt["matched"]) == ("fail", code, matched)
-    view = content.split("Host-attested receipt recorded.\n\n", 1)[1]  # the header repeats `expected`, the output does not
+    view = content.split("Receipt recorded.\n\n", 1)[1]  # the header repeats `expected`, the output does not
     # Head+tail view keeps the start and tail failure summary visible while cutting the middle and retaining whole bytes.
     inline_view = view.split("\nFull masked output")[0]
     assert receipt["summary"].count("…[truncated") == 1 and TAIL_LINE in receipt["summary"] and TAIL_LINE in inline_view
@@ -360,7 +360,7 @@ def test_a_check_output_between_the_two_bounds_is_cut_in_the_reply_only(registry
     _errors, content, _row = _run(registry, tmp_path, "verify_and_record", args)
     receipt = _receipts(registry)[-1]
     # The reply cuts the middle (keeping head+tail inline) and links the whole text; the receipt summary stays uncut.
-    view = content.split("Host-attested receipt recorded.\n\n", 1)[1].split("\nFull masked output")[0]
+    view = content.split("Receipt recorded.\n\n", 1)[1].split("\nFull masked output")[0]
     assert view.count("…[truncated") == 1 and TAIL_LINE in view
     assert "…[truncated" not in receipt["summary"] and receipt["summary"].endswith(TAIL_LINE)
     assert receipt["output_source"]["size"] == len(receipt["summary"])  # uncut: the retained copy and the summary are one text
@@ -553,7 +553,7 @@ def test_bytes_equal_note_is_shown_beside_the_process_output_never_in_it(registr
     result = registry.execute_result("verify_and_record", {
         "contract_kind": "explicit_command", "check": ["true"], "expected_match": "bytes_equal", "artifact_paths": ["a.bin", "b.bin"]})
     receipt = _receipts(registry)[-1]
-    view = result.text.split("Host-attested receipt recorded.\n\n", 1)[1]
+    view = result.text.split("Receipt recorded.\n\n", 1)[1]
     # The note is shown, whatever the output's length; it takes nothing from it and is in no durable copy of it.
     assert "[bytes_equal] bytes differ at offset 0 (sizes 4 vs 5).\na.bin @0: 73 61 6d 65\nb.bin @0: 6f 74 68 65 72" in view
     assert "[bytes_equal]" not in receipt["summary"] and (size > 20_000 or receipt["summary"].endswith(TAIL_LINE))

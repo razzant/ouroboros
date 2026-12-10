@@ -55,13 +55,14 @@ def _exercise(mode, surface="tray"):
         workers.PENDING, workers.RUNNING = [], {}
         queue.init_queue_refs(workers.PENDING, workers.RUNNING, {'value': 0})
         from supervisor.worker_chat_lane import auto_resume_after_restart
+        queue.restore_pending_from_snapshot()  # server boot's order: the restore holds work by the input first
         auto_resume_after_restart()
         saved = state.load_state()
         assert saved['bg_consciousness_enabled'] is False
         assert saved['evolution_mode_enabled'] is False
         assert saved['evolution_owner_stopped'] is True
         assert not workers.PENDING
-        assert not (root / 'state/panic_stop.flag').exists()
+        assert (root / 'state/panic_stop.flag').read_bytes() == b''  # received: that file emptied in place
         print('BOOT_CONTROLS_OFF_NO_RETURN')
         return
     state.init_state()
@@ -100,7 +101,7 @@ def _exercise(mode, surface="tray"):
     else:
         api = background.DesktopApi()
         api._background = bg
-        assert api.panic_stop() == {'status': 'stopping'}
+        assert api.panic_stop() == {'status': 'stopping', 'persisted': True}
     assert bg.shutdown.is_set() and bg.quit.is_set()
     # The real non-daemon emergency owner must persist and hard-exit this interpreter.
     threading.Event().wait(20)

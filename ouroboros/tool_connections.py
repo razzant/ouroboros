@@ -12,7 +12,7 @@ listing; its health stays in the per-task capability notices.
 
 Density follows the focus and the mode, as the reference books do:
 - Integrating focus in Low/Max:
-  - Cold built-ins (outside the 51-tool standing seed + install pins, and ``delegate_start`` where the work can
+  - Cold built-ins (outside the 49-tool standing seed + install pins, and ``SESSION_STANDING_TOOLS`` where the work can
     start an external coding session): full top-level description.
   - Unpinned live skill extensions (``ext_*``): grouped by skill with lossless ``shared_text`` head/tail
     factoring and full top-level description per tool (framed as untrusted skill metadata); pinned
@@ -325,21 +325,57 @@ def connection_views(registry: Any, *, helper: bool, voice: bool = False) -> Tup
     for ns in sorted(ext_groups):
         items = ext_groups[ns]
         skill = ext_skills.get(ns, "")
-        on_demand = has_universal and any(s["function"]["name"] not in standing_non_mcp for s in items)
-        if not helper:
-            sections += _ext_full_section(ns, skill, items, ext_weights[ns], on_demand=on_demand)
+        if has_universal:
+            pinned_items = [s for s in items if s["function"]["name"] in standing_non_mcp]
+            cold_items = [s for s in items if s["function"]["name"] not in standing_non_mcp]
         else:
-            names = ", ".join(s["function"]["name"] for s in items)
-            sections.append(f"- {_ext_header(ns, skill, len(items), ext_weights[ns], on_demand=on_demand)}: {names}")
+            pinned_items, cold_items = items, []
+        if not helper:
+            if pinned_items:
+                p_tok = ext_weights[ns] if not cold_items else tool_schema_tokens(pinned_items)
+                sections += _ext_full_section(ns, skill, pinned_items, p_tok, on_demand=False)
+            if cold_items:
+                c_tok = ext_weights[ns] if not pinned_items else tool_schema_tokens(cold_items)
+                sections += _ext_full_section(ns, skill, cold_items, c_tok, on_demand=True)
+        else:
+            if pinned_items:
+                p_tok = ext_weights[ns] if not cold_items else tool_schema_tokens(pinned_items)
+                names = ", ".join(s["function"]["name"] for s in pinned_items)
+                sections.append(f"- {_ext_header(ns, skill, len(pinned_items), p_tok, on_demand=False)}: {names}")
+            if cold_items:
+                c_tok = ext_weights[ns] if not pinned_items else tool_schema_tokens(cold_items)
+                names = ", ".join(s["function"]["name"] for s in cold_items)
+                sections.append(f"- {_ext_header(ns, skill, len(cold_items), c_tok, on_demand=True)}: {names}")
     for server in sorted(rows):
-        server_facts, count = facts.get(server, {}), len(rows[server])
-        server_on_demand = not (server_facts.get("schemas_at_start") or all(r["name"] in pins for r in rows[server]))
-        if not helper:
-            sections += _full_section(server, rows[server], server_facts, weights[server],
-                                      whole=not reader, on_demand=server_on_demand)
+        server_facts, server_rows = facts.get(server, {}), rows[server]
+        if server_facts.get("schemas_at_start"):
+            pinned_rows, cold_rows = server_rows, []
         else:
-            names = ", ".join(_short(row["name"], f"mcp_{server}") for row in rows[server])
-            sections += _listed(server, server_facts, names, weights[server], count, on_demand=server_on_demand)
+            pinned_rows = [r for r in server_rows if r["name"] in pins]
+            cold_rows = [r for r in server_rows if r["name"] not in pins]
+        if pinned_rows and cold_rows:
+            p_names_set = {r["name"] for r in pinned_rows}
+            c_names_set = {r["name"] for r in cold_rows}
+            p_tok = tool_schema_tokens([s for s in schemas if s["function"]["name"] in p_names_set])
+            c_tok = tool_schema_tokens([s for s in schemas if s["function"]["name"] in c_names_set])
+            p_short = ", ".join(_short(r["name"], f"mcp_{server}") for r in pinned_rows)
+            pinned_line = f"- {_header(server, server_facts, len(pinned_rows), p_tok, on_demand=False)}: {p_short}"
+            if not helper:
+                sections += ["", pinned_line]
+                sections += _full_section(server, cold_rows, server_facts, c_tok, whole=not reader, on_demand=True)
+            else:
+                sections.append(pinned_line)
+                c_short = ", ".join(_short(r["name"], f"mcp_{server}") for r in cold_rows)
+                sections += _listed(server, server_facts, c_short, c_tok, len(cold_rows), on_demand=True)
+        else:
+            count = len(server_rows)
+            server_on_demand = bool(cold_rows)
+            if not helper:
+                sections += _full_section(server, server_rows, server_facts, weights[server],
+                                          whole=not reader, on_demand=server_on_demand)
+            else:
+                names = ", ".join(_short(row["name"], f"mcp_{server}") for row in server_rows)
+                sections += _listed(server, server_facts, names, weights[server], count, on_demand=server_on_demand)
 
     if sections:
         if has_universal and (cold_builtins or ext_groups):
